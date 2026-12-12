@@ -665,6 +665,7 @@ def _evaluate_mcq_suite(
     suites: Dict[str, Sequence[Dict[str, Any]]],
     *,
     dtype: torch.dtype = torch.bfloat16,
+    on_benchmark_done: Optional[Callable[[str, Dict[str, Any], List[Dict[str, Any]]], None]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     """Run conditional log-likelihood evaluation on MMLU and ARC-Challenge, then release VRAM."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -679,26 +680,30 @@ def _evaluate_mcq_suite(
     try:
         for bname, items in suites.items():
             correct = 0
+            bench_paired: List[Dict[str, Any]] = []
             for item in items:
                 pred_idx, _ = score_mcq_loglikelihood(model, tokenizer, item["question"], item["choices"])
                 ok = 1.0 if int(pred_idx) == int(item["answer_idx"]) else 0.0
                 correct += int(ok)
-                paired.append(
-                    {
-                        "benchmark": bname,
-                        "id": item.get("id"),
-                        "correct": ok,
-                        "num_tokens": 1,
-                        "finish_reason": "stop",
-                        "stop_reason": None,
-                        "parsed_answer": str(pred_idx),
-                    }
-                )
-            summaries[bname] = {
+                row_p = {
+                    "benchmark": bname,
+                    "id": item.get("id"),
+                    "correct": ok,
+                    "num_tokens": 1,
+                    "finish_reason": "stop",
+                    "stop_reason": None,
+                    "parsed_answer": str(pred_idx),
+                }
+                bench_paired.append(row_p)
+                paired.append(row_p)
+            bench_sum = {
                 "protocol": "loglikelihood_mcq",
                 "accuracy": correct / max(len(items), 1),
                 "n_items": len(items),
             }
+            summaries[bname] = bench_sum
+            if on_benchmark_done is not None:
+                on_benchmark_done(bname, bench_sum, bench_paired)
     finally:
         del model
         gc.collect()
@@ -708,15 +713,16 @@ def _evaluate_mcq_suite(
     return summaries, paired
 
 
-def _run_shared_vllm_generations(
+def _run_shared_vllm_incremental(
     model_path: str,
     benchmark_batches: Sequence[Tuple[str, Sequence[Dict[str, Any]]]],
     cfg: EvalConfig,
+    on_raw_benchmark_done: Callable[[str, List[Dict[str, Any]]], None],
     *,
     fewshot_prefix: str = "",
     system_prompt: Optional[str] = None,
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Load native vLLM once and generate outputs across all generative benchmarks."""
+) -> None:
+    """Load native vLLM once and invoke `on_raw_benchmark_done` immediately after each benchmark."""
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams  # type: ignore
 
@@ -736,7 +742,6 @@ def _run_shared_vllm_generations(
         max_tokens=cfg.max_tokens,
         stop=cfg.stop_sequences or None,
     )
-    results: Dict[str, List[Dict[str, Any]]] = {}
     try:
         for bname, items in benchmark_batches:
             prompts = [
@@ -766,13 +771,12 @@ def _run_shared_vllm_generations(
                         "stop_reason": getattr(comp, "stop_reason", None),
                     }
                 )
-            results[bname] = raw_list
+            on_raw_benchmark_done(bname, raw_list)
     finally:
         del llm
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-    return results
 
 
 def _score_math_records(
@@ -822,6 +826,60 @@ def _score_math_records(
     return summary, scored
 
 
+def _score_code_records(
+    bname: str,
+    items: Sequence[Dict[str, Any]],
+    raw_recs: Sequence[Dict[str, Any]],
+    cfg: EvalConfig,
+    valid_cif: Sequence[int],
+    code_timeout_sec: float,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    scored_recs: List[Dict[str, Any]] = []
+    compact_paired: List[Dict[str, Any]] = []
+    for item, r in zip(items, raw_recs):
+        text = str(r.get("text", ""))
+        entry = str(item.get("entry_point", ""))
+        ok, reason = execute_python_code_sandbox(
+            str(item.get("question", "")),
+            text,
+            str(item.get("test_code", "")),
+            entry_point=entry,
+            timeout_sec=code_timeout_sec,
+        )
+        rec_out = {
+            "benchmark": bname,
+            "id": item.get("id"),
+            "text": text,
+            "num_tokens": int(r.get("num_tokens", 0)),
+            "finish_reason": r.get("finish_reason"),
+            "stop_reason": r.get("stop_reason"),
+            "parsed_answer": _extract_python_code(text, entry_point=entry),
+            "correct": 1.0 if ok else 0.0,
+            "exec_status": reason,
+        }
+        scored_recs.append(rec_out)
+        compact_paired.append({k: v for k, v in rec_out.items() if k != "text"})
+
+    health: HorizonHealthStats = compute_horizon_and_format_health(scored_recs)
+    code_summary: Dict[str, Any] = {
+        "protocol": cfg.protocol,
+        "accuracy": sum(r["correct"] for r in scored_recs) / max(len(scored_recs), 1),
+        "n_items": len(scored_recs),
+        "eos_stop_rate": health.eos_stop_rate,
+        "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
+        "parse_failure_rate": health.parse_failure_rate,
+        "repetition_loop_rate": health.repetition_loop_rate,
+        "empty_rate": health.empty_rate,
+        "length_mean": health.length_mean,
+        "length_p90": health.length_p90,
+    }
+    if valid_cif:
+        code_summary["cif"] = compute_competing_risks_cif(
+            scored_recs, valid_cif, max_observed_budget=cfg.max_tokens
+        )
+    return code_summary, compact_paired
+
+
 def run_full_benchmark_suite(
     model_path: str | Path,
     run_id: str,
@@ -833,13 +891,16 @@ def run_full_benchmark_suite(
     cif_budgets: Sequence[int] = (256, 512, 1024, 2048),
     code_timeout_sec: float = 6.0,
     cleanup_model_dir: bool = True,
+    partial_metrics: Optional[Dict[str, Any]] = None,
+    partial_metrics_path: Optional[str | Path] = None,
+    on_benchmark_complete: Optional[Callable[[str, Dict[str, Any], Path], None]] = None,
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
     vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate an FP32->BF16 merged model on MMLU + ARC-C (log-likelihood) and GSM8K + MATH-500 +
-    HumanEval+ + MBPP+ (shared single-load vLLM + 6s code sandbox), emit `<500KB` `metrics_<run_id>.json`
-    and `paired_<run_id>.jsonl.zst`, and immediately delete the temporary `/dev/shm` merged weights.
+    Evaluate an FP32->BF16 merged model incrementally across 6 benchmarks (`mmlu` -> `arc_challenge`
+    -> `gsm8k` -> `math500` -> `humaneval_plus` -> `mbpp_plus`), flushing `partial_metrics.json`
+    after each benchmark and deleting `/dev/shm` weights in `finally:`.
     """
     model_dir = Path(model_path)
     out_dir = Path(output_dir)
@@ -847,41 +908,104 @@ def run_full_benchmark_suite(
     cfg = eval_cfg or EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
     t0 = time.perf_counter()
 
+    partial_file = Path(partial_metrics_path) if partial_metrics_path else (out_dir / f"partial_metrics_{run_id}.json")
+    init_partial: Dict[str, Any] = {}
+    if partial_metrics is not None:
+        init_partial = dict(partial_metrics)
+    elif partial_file.exists():
+        try:
+            init_partial = json.loads(partial_file.read_text(encoding="utf-8"))
+        except Exception:
+            init_partial = {}
+
+    summaries: Dict[str, Dict[str, Any]] = dict(init_partial.get("benchmarks", {}))
+    paired_by_bench: Dict[str, List[Dict[str, Any]]] = {
+        k: list(v) for k, v in init_partial.get("paired_by_benchmark", {}).items()
+    }
+
+    def _flush_benchmark(bname: str, bench_sum: Dict[str, Any], bench_paired: List[Dict[str, Any]]) -> None:
+        summaries[bname] = bench_sum
+        paired_by_bench[bname] = bench_paired
+        payload = {
+            "run_id": run_id,
+            "status": "in_progress",
+            "protocol": cfg.protocol,
+            "benchmarks": summaries,
+            "paired_by_benchmark": paired_by_bench,
+        }
+        tmp_pf = partial_file.with_suffix(".json.tmp")
+        tmp_pf.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_pf), str(partial_file))
+        if on_benchmark_complete is not None:
+            on_benchmark_complete(bname, payload, partial_file)
+
     try:
         if benchmark_suites is None:
             benchmark_suites = load_benchmark_suites_from_hf(limit_per_benchmark=limit_per_benchmark)
         elif limit_per_benchmark is not None:
             benchmark_suites = {k: list(v)[:limit_per_benchmark] for k, v in benchmark_suites.items()}
 
-        summaries: Dict[str, Dict[str, Any]] = {}
-        all_paired: List[Dict[str, Any]] = []
-
-        # 1. MCQ log-likelihood benchmarks (MMLU + ARC-Challenge)
-        mcq_suites = {k: benchmark_suites[k] for k in ("mmlu", "arc_challenge") if k in benchmark_suites and benchmark_suites[k]}
-        if mcq_suites:
-            fn_mcq = mcq_evaluator or _evaluate_mcq_suite
-            mcq_sum, mcq_paired = fn_mcq(str(model_dir), mcq_suites)
-            summaries.update(mcq_sum)
-            all_paired.extend(mcq_paired)
+        # 1. MCQ log-likelihood benchmarks (MMLU -> ARC-Challenge), skipping already completed
+        pending_mcq = [
+            k for k in ("mmlu", "arc_challenge")
+            if k in benchmark_suites and benchmark_suites[k] and k not in summaries
+        ]
+        if pending_mcq:
+            if mcq_evaluator is None:
+                _evaluate_mcq_suite(
+                    str(model_dir),
+                    {k: benchmark_suites[k] for k in pending_mcq},
+                    on_benchmark_done=_flush_benchmark,
+                )
+            else:
+                for bname in pending_mcq:
+                    mcq_sum, mcq_paired = mcq_evaluator(str(model_dir), {bname: benchmark_suites[bname]})
+                    if bname in mcq_sum:
+                        b_rows = [r for r in mcq_paired if r.get("benchmark", bname) == bname]
+                        _flush_benchmark(bname, mcq_sum[bname], b_rows)
 
         math_extractors: Dict[str, Callable[[str], Optional[str]]] = {
             "gsm8k": extract_gsm8k_answer,
             "math500": lambda txt: extract_boxed_answer(txt) or extract_gsm8k_answer(txt),
         }
         valid_cif = [b for b in cif_budgets if b <= cfg.max_tokens]
-        gen_names = [b for b in ("gsm8k", "math500", "humaneval_plus", "mbpp_plus") if benchmark_suites.get(b)]
+        pending_gen = [
+            b for b in ("gsm8k", "math500", "humaneval_plus", "mbpp_plus")
+            if benchmark_suites.get(b) and b not in summaries
+        ]
 
-        if gen_names:
+        def _handle_raw_gen(bname: str, raw_recs: List[Dict[str, Any]]) -> None:
+            items = benchmark_suites[bname]
+            if bname in math_extractors:
+                b_sum, b_scored = _score_math_records(items, raw_recs, math_extractors[bname], cfg, valid_cif)
+                compact = [
+                    {
+                        "benchmark": bname,
+                        "id": r.get("id"),
+                        "correct": float(r.get("correct", 0.0)),
+                        "num_tokens": int(r.get("num_tokens", 0)),
+                        "finish_reason": r.get("finish_reason"),
+                        "stop_reason": r.get("stop_reason"),
+                        "parsed_answer": r.get("parsed_answer"),
+                    }
+                    for r in b_scored
+                ]
+                _flush_benchmark(bname, b_sum, compact)
+            else:
+                c_sum, c_compact = _score_code_records(bname, items, raw_recs, cfg, valid_cif, code_timeout_sec)
+                _flush_benchmark(bname, c_sum, c_compact)
+
+        # 2 & 3. Generative Math & Code benchmarks (single shared vLLM load, incremental flush per benchmark)
+        if pending_gen:
             if vllm_evaluator is None:
-                # Single vLLM engine load shared across all generative benchmarks
-                shared_gens = _run_shared_vllm_generations(
+                _run_shared_vllm_incremental(
                     str(model_dir),
-                    [(b, benchmark_suites[b]) for b in gen_names],
+                    [(b, benchmark_suites[b]) for b in pending_gen],
                     cfg,
+                    on_raw_benchmark_done=_handle_raw_gen,
                 )
             else:
-                shared_gens = {}
-                for bname in gen_names:
+                for bname in pending_gen:
                     items = benchmark_suites[bname]
                     if bname in math_extractors:
                         b_sum, b_recs = vllm_evaluator(
@@ -891,8 +1015,19 @@ def run_full_benchmark_suite(
                             extractor=math_extractors[bname],
                             cif_budgets=valid_cif,
                         )
-                        summaries[bname] = b_sum
-                        shared_gens[bname] = b_recs
+                        compact = [
+                            {
+                                "benchmark": bname,
+                                "id": r.get("id"),
+                                "correct": float(r.get("correct", 0.0)),
+                                "num_tokens": int(r.get("num_tokens", 0)),
+                                "finish_reason": r.get("finish_reason"),
+                                "stop_reason": r.get("stop_reason"),
+                                "parsed_answer": r.get("parsed_answer"),
+                            }
+                            for r in b_recs
+                        ]
+                        _flush_benchmark(bname, b_sum, compact)
                     else:
                         code_items = [{"id": it.get("id"), "question": it["question"], "answer": ""} for it in items]
                         _, raw_recs = vllm_evaluator(
@@ -902,80 +1037,13 @@ def run_full_benchmark_suite(
                             extractor=lambda t: _extract_python_code(t),
                             cif_budgets=None,
                         )
-                        shared_gens[bname] = raw_recs
+                        c_sum, c_compact = _score_code_records(bname, items, raw_recs, cfg, valid_cif, code_timeout_sec)
+                        _flush_benchmark(bname, c_sum, c_compact)
 
-            # 2. Math scoring
-            for bname in ("gsm8k", "math500"):
-                if bname not in shared_gens:
-                    continue
-                items = benchmark_suites[bname]
-                if vllm_evaluator is None:
-                    b_sum, b_recs = _score_math_records(items, shared_gens[bname], math_extractors[bname], cfg, valid_cif)
-                    summaries[bname] = b_sum
-                else:
-                    b_recs = shared_gens[bname]
-                for r in b_recs:
-                    all_paired.append(
-                        {
-                            "benchmark": bname,
-                            "id": r.get("id"),
-                            "correct": float(r.get("correct", 0.0)),
-                            "num_tokens": int(r.get("num_tokens", 0)),
-                            "finish_reason": r.get("finish_reason"),
-                            "stop_reason": r.get("stop_reason"),
-                            "parsed_answer": r.get("parsed_answer"),
-                        }
-                    )
-
-            # 3. Code generative benchmarks (HumanEval+ + MBPP+) with 6s sandbox assertions
-            for bname in ("humaneval_plus", "mbpp_plus"):
-                if bname not in shared_gens:
-                    continue
-                items = benchmark_suites[bname]
-                raw_recs = shared_gens[bname]
-                scored_recs: List[Dict[str, Any]] = []
-                for item, r in zip(items, raw_recs):
-                    text = str(r.get("text", ""))
-                    entry = str(item.get("entry_point", ""))
-                    ok, reason = execute_python_code_sandbox(
-                        str(item.get("question", "")),
-                        text,
-                        str(item.get("test_code", "")),
-                        entry_point=entry,
-                        timeout_sec=code_timeout_sec,
-                    )
-                    rec_out = {
-                        "benchmark": bname,
-                        "id": item.get("id"),
-                        "text": text,
-                        "num_tokens": int(r.get("num_tokens", 0)),
-                        "finish_reason": r.get("finish_reason"),
-                        "stop_reason": r.get("stop_reason"),
-                        "parsed_answer": _extract_python_code(text, entry_point=entry),
-                        "correct": 1.0 if ok else 0.0,
-                        "exec_status": reason,
-                    }
-                    scored_recs.append(rec_out)
-                    all_paired.append({k: v for k, v in rec_out.items() if k != "text"})
-
-                health: HorizonHealthStats = compute_horizon_and_format_health(scored_recs)
-                code_summary: Dict[str, Any] = {
-                    "protocol": cfg.protocol,
-                    "accuracy": sum(r["correct"] for r in scored_recs) / max(len(scored_recs), 1),
-                    "n_items": len(scored_recs),
-                    "eos_stop_rate": health.eos_stop_rate,
-                    "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
-                    "parse_failure_rate": health.parse_failure_rate,
-                    "repetition_loop_rate": health.repetition_loop_rate,
-                    "empty_rate": health.empty_rate,
-                    "length_mean": health.length_mean,
-                    "length_p90": health.length_p90,
-                }
-                if valid_cif:
-                    code_summary["cif"] = compute_competing_risks_cif(
-                        scored_recs, valid_cif, max_observed_budget=cfg.max_tokens
-                    )
-                summaries[bname] = code_summary
+        ordered_names = ("mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus")
+        all_paired: List[Dict[str, Any]] = []
+        for bname in list(ordered_names) + [k for k in paired_by_bench if k not in ordered_names]:
+            all_paired.extend(paired_by_bench.get(bname, []))
 
         accs = [v["accuracy"] for v in summaries.values() if "accuracy" in v]
         macro_avg = sum(accs) / len(accs) if accs else 0.0
@@ -992,8 +1060,11 @@ def run_full_benchmark_suite(
             "elapsed_sec": round(time.perf_counter() - t0, 3),
         }
         metrics_path = out_dir / f"metrics_{run_id}.json"
-        with open(metrics_path, "w", encoding="utf-8") as fh:
-            json.dump(metrics_payload, fh, indent=2, ensure_ascii=False)
+        tmp_mp = metrics_path.with_suffix(".json.tmp")
+        tmp_mp.write_text(json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_mp), str(metrics_path))
+        if partial_file.exists():
+            partial_file.unlink()
         return metrics_payload
     finally:
         if cleanup_model_dir and model_dir.exists():

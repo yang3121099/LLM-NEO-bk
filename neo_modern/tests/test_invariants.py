@@ -1210,3 +1210,416 @@ def test_companion_oom_backoff_eval_cleanup_and_private_hf_guard(tmp_path: Path)
     fake_priv = FakeHF(is_private=True)
     sync_out = sync_run_to_private_hf("run_001", [m_file], hf_api_factory=lambda: fake_priv)
     assert sync_out["synced"] is True and fake_priv.uploads == ["llm_neo_2027/run_001/metrics_run_001.json"]
+
+
+def _install_toy_transformers_for_resume(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Install a deterministic seeded ToyCausalLM + ToyTok into sys.modules['transformers']."""
+    import sys
+    import types
+
+    class ToyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 32, dim: int = 8) -> None:
+            super().__init__()
+            self.config = type("Cfg", (), {"use_cache": True})()
+            g = torch.Generator(device="cpu").manual_seed(1337)
+            self.emb = nn.Embedding(vocab, dim)
+            self.q_proj = nn.Linear(dim, dim, bias=False)
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+            with torch.no_grad():
+                self.emb.weight.copy_(torch.randn(vocab, dim, generator=g) * 0.1)
+                self.q_proj.weight.copy_(torch.randn(dim, dim, generator=g) * 0.1)
+                self.lm_head.weight.copy_(torch.randn(vocab, dim, generator=g) * 0.1)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True):
+            h0 = self.emb(input_ids)
+            h1 = torch.tanh(self.q_proj(h0))
+            logits = self.lm_head(h1)
+            return type("Out", (), {"logits": logits, "hidden_states": (h0, h1) if output_hidden_states else None})()
+
+        def save_pretrained(self, out_dir: str, state_dict=None, safe_serialization: bool = True) -> None:
+            from safetensors.torch import save_file
+
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            sd = state_dict if state_dict is not None else self.state_dict()
+            save_file({k: v.detach().cpu().contiguous() for k, v in sd.items()}, str(Path(out_dir) / "model.safetensors"))
+
+    class ToyTok:
+        eos_token = "<eos>"
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+            base = [10 + (ord(c) % 10) for c in text]
+            return ([1] + base) if add_special_tokens else base
+
+        def convert_ids_to_tokens(self, ids: List[int]) -> List[str]:
+            return ["<eos>" if i == 2 else f"t{i}" for i in ids]
+
+        def save_pretrained(self, out_dir: str) -> None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            (Path(out_dir) / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = type("AutoModel", (), {"from_pretrained": staticmethod(lambda *a, **kw: ToyCausalLM())})
+    fake_tf.AutoTokenizer = type("AutoTok", (), {"from_pretrained": staticmethod(lambda *a, **kw: ToyTok())})
+    fake_tf.get_cosine_schedule_with_warmup = lambda opt, num_warmup_steps, num_training_steps: torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda step: max(0.1, 1.0 - step / max(num_training_steps, 1))
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+
+def test_midtrain_50pct_checkpoint_exact_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mid-train 50% preemption + resume must produce identical final weights and step logs to uninterrupted run."""
+    import json
+    from safetensors.torch import load_file
+    from neo_modern.train_kd import TrainKDConfig, run_training
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+
+    ds_path = tmp_path / "train.jsonl"
+    probe_path = tmp_path / "probe.jsonl"
+    rows = [{"prompt": f"question_{i}", "response": f"answer_{i}_xyz"} for i in range(8)]
+    ds_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    probe_path.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+
+    # 1. Uninterrupted 4-step baseline (8 items, mb=1, ga=2 -> 4 steps)
+    base_dir = tmp_path / "uninterrupted"
+    cfg_base = TrainKDConfig(
+        student_model="toy-stu",
+        teacher_model="toy-tea",
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_dir=str(base_dir),
+        run_id="mid_resume_test",
+        parameterization="rslora",
+        lora_rank=4,
+        objective="skl",
+        per_device_batch_size=1,
+        grad_accum_steps=2,
+        num_epochs=1.0,
+        eval_probe_every=2,
+        save_every_steps=0,
+        bf16=False,
+        gradient_checkpointing=False,
+    )
+    res_base = run_training(cfg_base)
+    assert res_base["steps"] == 4
+    w_base = load_file(str(base_dir / "adapter_weights.safetensors"))
+
+    # 2. Interrupted run: save_every_steps=2 -> abort right after step 2 checkpoint is flushed
+    part_dir = tmp_path / "interrupted"
+    cfg_part = TrainKDConfig(
+        student_model="toy-stu",
+        teacher_model="toy-tea",
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_dir=str(part_dir),
+        run_id="mid_resume_test",
+        parameterization="rslora",
+        lora_rank=4,
+        objective="skl",
+        per_device_batch_size=1,
+        grad_accum_steps=2,
+        num_epochs=1.0,
+        eval_probe_every=2,
+        save_every_steps=2,
+        bf16=False,
+        gradient_checkpointing=False,
+    )
+
+    class Preempted(RuntimeError):
+        pass
+
+    def abort_at_step2(ckpt_path: Path, step: int) -> None:
+        if step == 2:
+            raise Preempted("OUTBID_PREEMPTED at 50%")
+
+    with pytest.raises(Preempted):
+        run_training(cfg_part, on_checkpoint_saved=abort_at_step2)
+    assert (part_dir / "resume_state.pt").exists()
+
+    # 3. Resume from step 2 checkpoint -> complete steps 3..4
+    cfg_res = TrainKDConfig(
+        student_model="toy-stu",
+        teacher_model="toy-tea",
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_dir=str(part_dir),
+        run_id="mid_resume_test",
+        parameterization="rslora",
+        lora_rank=4,
+        objective="skl",
+        per_device_batch_size=1,
+        grad_accum_steps=2,
+        num_epochs=1.0,
+        eval_probe_every=2,
+        save_every_steps=2,
+        resume_from_checkpoint="auto",
+        bf16=False,
+        gradient_checkpointing=False,
+    )
+    res_cont = run_training(cfg_res)
+    assert res_cont["steps"] == 4
+    w_res = load_file(str(part_dir / "adapter_weights.safetensors"))
+
+    for k in w_base:
+        assert torch.allclose(w_base[k], w_res[k], atol=1e-6, rtol=1e-6), f"Mismatch on {k}"
+
+    base_steps = [json.loads(l)["step"] for l in (base_dir / "train_metrics.jsonl").read_text().splitlines() if l.strip()]
+    cont_steps = [json.loads(l)["step"] for l in (part_dir / "train_metrics.jsonl").read_text().splitlines() if l.strip()]
+    assert base_steps == [1, 2, 3, 4] and cont_steps == [1, 2, 3, 4]
+    assert (part_dir / "probe_trace.jsonl").exists()
+
+
+def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Verify:
+      1. LoRA train-done uploads `train_done_adapter.tar.zst` & deletes `rolling_mid_ckpt/<id>_latest.pt`.
+      2. New node resumes straight to eval with ZERO retraining (`run_training` called 0 times).
+      3. Eval preemption after 3/6 benchmarks skips completed 3 on resume & emits complete 6-bench paired file.
+      4. Full/Dense-KD uploads `rolling_full_ckpt/<id>.tar.zst` and deletes it via `delete_file` once all WiSE-FT evals emit DONE.json.
+    """
+    import json
+    import shutil
+    from neo_modern.data_pipeline import run_full_benchmark_suite
+    from neo_modern.orchestrator import ExperimentSpec, GPUDeviceSpec, detect_hardware_profile, run_single_experiment
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+
+    class FakeStatefulHF:
+        def __init__(self, store_dir: Path) -> None:
+            self.store = store_dir
+            self.store.mkdir(parents=True, exist_ok=True)
+            self.uploads: List[str] = []
+            self.deletes: List[str] = []
+
+        def repo_info(self, repo_id: str, repo_type: str = "model", files_metadata: bool = False):
+            siblings = []
+            for p in self.store.rglob("*"):
+                if p.is_file():
+                    siblings.append(type("S", (), {"rfilename": str(p.relative_to(self.store))})())
+            return type("RepoInfo", (), {"private": True, "siblings": siblings})()
+
+        def file_exists(self, repo_id: str, filename: str, repo_type: str = "model") -> bool:
+            return (self.store / filename).is_file()
+
+        def upload_file(self, path_or_fileobj: str, path_in_repo: str, repo_id: str, repo_type: str = "model", commit_message: str = "") -> None:
+            dst = self.store / path_in_repo
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path_or_fileobj, dst)
+            self.uploads.append(path_in_repo)
+
+        def hf_hub_download(self, repo_id: str, filename: str, repo_type: str = "model") -> str:
+            return str(self.store / filename)
+
+        def delete_file(self, path_in_repo: str, repo_id: str, repo_type: str = "model", commit_message: str = "") -> None:
+            p = self.store / path_in_repo
+            if p.exists():
+                p.unlink()
+            self.deletes.append(path_in_repo)
+
+    hf = FakeStatefulHF(tmp_path / "hf_remote")
+
+    ds_path = tmp_path / "train.jsonl"
+    probe_path = tmp_path / "probe.jsonl"
+    rows = [{"prompt": f"q_{i}", "response": f"a_{i}_ok"} for i in range(64)]
+    ds_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    probe_path.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+
+    # Full 6-benchmark mock suite
+    six_suites = {
+        "mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}],
+        "arc_challenge": [{"id": "a1", "question": "Q", "choices": [" A", " B"], "answer_idx": 1}],
+        "gsm8k": [{"id": "g1", "question": "1+1?", "answer": "2"}],
+        "math500": [{"id": "mt1", "question": "2+2?", "answer": "4"}],
+        "humaneval_plus": [{"id": "he1", "question": "def f(x):\n", "entry_point": "f", "test_code": "def check(fn):\n    assert fn(1)==2\n"}],
+        "mbpp_plus": [{"id": "mb1", "question": "def g(x):\n", "entry_point": "g", "test_code": "assert g(3)==6\n"}],
+    }
+
+    def ok_mcq(_mp: str, mcq_s):
+        out_sum, out_p = {}, []
+        for bname, items in mcq_s.items():
+            out_sum[bname] = {"accuracy": 1.0, "n_items": len(items)}
+            for it in items:
+                out_p.append({"benchmark": bname, "id": it["id"], "correct": 1.0, "num_tokens": 1, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "0"})
+        return out_sum, out_p
+
+    def ok_vllm(_mp: str, items, _cfg, **kw):
+        bid = items[0]["id"]
+        if bid == "g1":
+            return {"accuracy": 1.0, "n_items": 1}, [{"id": "g1", "text": "#### 2", "num_tokens": 4, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "2", "correct": 1.0}]
+        if bid == "mt1":
+            return {"accuracy": 1.0, "n_items": 1}, [{"id": "mt1", "text": r"\boxed{4}", "num_tokens": 4, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "4", "correct": 1.0}]
+        if bid == "he1":
+            return {"accuracy": 1.0, "n_items": 1}, [{"id": "he1", "text": "```python\ndef f(x):\n    return x+1\n```", "num_tokens": 6, "finish_reason": "stop", "stop_reason": None}]
+        return {"accuracy": 1.0, "n_items": 1}, [{"id": "mb1", "text": "```python\ndef g(x):\n    return x*2\n```", "num_tokens": 6, "finish_reason": "stop", "stop_reason": None}]
+
+    # Part A: Test 6-benchmark incremental flush & preemption after 3/6 benchmarks
+    called_benches_run1: List[str] = []
+    flushed_events: List[str] = []
+
+    def crash_on_math500(mp: str, items, cfg, **kw):
+        bid = items[0]["id"]
+        called_benches_run1.append(bid)
+        if bid == "mt1":
+            raise RuntimeError("PREEMPTED_MID_EVAL")
+        return ok_vllm(mp, items, cfg, **kw)
+
+    def mcq_spy(mp: str, mcq_s):
+        called_benches_run1.extend(mcq_s.keys())
+        return ok_mcq(mp, mcq_s)
+
+    m_dir1 = tmp_path / "shm_eval_p1"
+    m_dir1.mkdir()
+    eval_out = tmp_path / "eval_inc"
+    partial_p = eval_out / "partial_metrics_inc.json"
+    with pytest.raises(RuntimeError, match="PREEMPTED_MID_EVAL"):
+        run_full_benchmark_suite(
+            m_dir1,
+            "inc_run",
+            eval_out,
+            benchmark_suites=six_suites,
+            cleanup_model_dir=True,
+            partial_metrics_path=partial_p,
+            on_benchmark_complete=lambda b, _pl, _pf: flushed_events.append(b),
+            mcq_evaluator=mcq_spy,
+            vllm_evaluator=crash_on_math500,
+        )
+    assert flushed_events == ["mmlu", "arc_challenge", "gsm8k"]
+    assert partial_p.exists()
+
+    # Resume on new node with loaded partial_metrics -> MUST skip mmlu, arc_challenge, gsm8k!
+    called_benches_run2: List[str] = []
+    loaded_partial = json.loads(partial_p.read_text(encoding="utf-8"))
+    m_dir2 = tmp_path / "shm_eval_p2"
+    m_dir2.mkdir()
+    final_inc = run_full_benchmark_suite(
+        m_dir2,
+        "inc_run",
+        eval_out,
+        benchmark_suites=six_suites,
+        cleanup_model_dir=True,
+        partial_metrics=loaded_partial,
+        mcq_evaluator=lambda mp, ms: (called_benches_run2.extend(ms.keys()) or ok_mcq(mp, ms)),
+        vllm_evaluator=lambda mp, its, c, **kw: (called_benches_run2.append(its[0]["id"]) or ok_vllm(mp, its, c, **kw)),
+    )
+    assert called_benches_run2 == ["mt1", "he1", "mb1"]
+    assert set(final_inc["benchmarks"].keys()) == set(six_suites.keys())
+    assert final_inc["macro_avg"] == pytest.approx(1.0)
+
+    # Part B: Train-eval split resume (Node 1 finishes LoRA train -> crashes in eval; Node 2 resumes w/ 0 retrain)
+    prof = detect_hardware_profile(
+        mock_devices=[GPUDeviceSpec(0, "NVIDIA A100-SXM4-80GB", 80.0, 8, 0)],
+        mock_arch_list=["sm_80"],
+        mock_shm_free_gb=64.0,
+    )
+    prof.merged_temp_root = str(tmp_path / "shm_root")
+
+    lora_spec = ExperimentSpec(
+        run_id="split_lora_run",
+        tier="tier1",
+        stage="stage1",
+        teacher_model="toy-tea",
+        student_model="toy-stu",
+        parameterization="rslora",
+        scaling_rule="rslora",
+        lora_rank=4,
+        learning_rate=2e-4,
+        objective="skl",
+        max_steps=4,
+    )
+
+    with pytest.raises(RuntimeError, match="EVAL_CRASH_NODE1"):
+        run_single_experiment(
+            lora_spec,
+            dataset_jsonl=str(ds_path),
+            probe_jsonl=str(probe_path),
+            output_root=tmp_path / "node1_runs",
+            results_dir=tmp_path / "node1_res",
+            profile=prof,
+            save_every_steps=2,
+            hf_api_factory=lambda: hf,
+            benchmark_suites=six_suites,
+            mcq_evaluator=lambda *a: (_ for _ in ()).throw(RuntimeError("EVAL_CRASH_NODE1")),
+            vllm_evaluator=ok_vllm,
+        )
+
+    assert "llm_neo_2027/rolling_mid_ckpt/split_lora_run_latest.pt" in hf.uploads
+    assert "llm_neo_2027/rolling_mid_ckpt/split_lora_run_latest.pt" in hf.deletes
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/train_done_adapter.tar.zst").exists()
+
+    # Node 2: brand new empty local dirs, spy on run_training -> MUST NOT call run_training!
+    import neo_modern.orchestrator as orch_mod
+
+    train_calls: List[str] = []
+    orig_run_training = orch_mod.run_training
+
+    def spy_run_training(*a, **kw):
+        train_calls.append("called")
+        return orig_run_training(*a, **kw)
+
+    monkeypatch.setattr(orch_mod, "run_training", spy_run_training)
+    res_node2 = run_single_experiment(
+        lora_spec,
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_root=tmp_path / "node2_runs",
+        results_dir=tmp_path / "node2_res",
+        profile=prof,
+        hf_api_factory=lambda: hf,
+        benchmark_suites=six_suites,
+        mcq_evaluator=ok_mcq,
+        vllm_evaluator=ok_vllm,
+    )
+    monkeypatch.setattr(orch_mod, "run_training", orig_run_training)
+
+    assert train_calls == [] and res_node2["reused_train_bundle"] is True
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/DONE.json").exists()
+
+    # Node 3: remote DONE.json exists -> skips immediately
+    res_node3 = run_single_experiment(
+        lora_spec,
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_root=tmp_path / "node3_runs",
+        results_dir=tmp_path / "node3_res",
+        profile=prof,
+        hf_api_factory=lambda: hf,
+    )
+    assert res_node3["status"] == "skipped_completed"
+
+    # Part C: Dense-KD / Full-KD rolling_full_ckpt uploaded post-train & deleted after all WiSE-FT evals complete
+    dense_spec = ExperimentSpec(
+        run_id="dense_wise_run",
+        tier="tier1",
+        stage="stage1",
+        teacher_model="toy-tea",
+        student_model="toy-stu",
+        parameterization="same_module_dense",
+        scaling_rule=None,
+        lora_rank=0,
+        learning_rate=2e-4,
+        objective="skl",
+        wise_ft_lambdas="0.5,1.0",
+        max_steps=2,
+    )
+    res_dense = run_single_experiment(
+        dense_spec,
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_root=tmp_path / "dense_runs",
+        results_dir=tmp_path / "dense_res",
+        profile=prof,
+        hf_api_factory=lambda: hf,
+        benchmark_suites=six_suites,
+        mcq_evaluator=ok_mcq,
+        vllm_evaluator=ok_vllm,
+    )
+    assert res_dense["status"] == "completed"
+    full_rolling_key = "llm_neo_2027/rolling_full_ckpt/dense_wise_run.tar.zst"
+    assert full_rolling_key in hf.uploads
+    assert full_rolling_key in hf.deletes
+    assert not (tmp_path / "hf_remote" / full_rolling_key).exists()
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/DONE.json").exists()
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam0.5.json").exists()
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam1.json").exists()

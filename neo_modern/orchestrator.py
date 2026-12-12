@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import io
 import json
 import os
 import queue
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -22,7 +24,7 @@ from .data_pipeline import run_full_benchmark_suite
 from .eval_harness import EvalConfig
 from .losses import DistillationObjective, WeightScope
 from .scaling import ParameterizationMode, ScalingRule
-from .train_kd import TrainKDConfig, run_training
+from .train_kd import TrainKDConfig, merge_saved_bundle_to_export_dir, run_training
 
 TierName = Literal["tier0", "tier1", "tier2", "tier3"]
 DEFAULT_HF_PRIVATE_REPO = "yang31210999/gemini-icml2027-ops"
@@ -833,6 +835,184 @@ def is_run_completed(run_id: str, results_dir: str | Path, output_root: str | Pa
     return False
 
 
+def _pack_bundle_tar_zst(files: Sequence[Path], out_archive: Path) -> Path:
+    """Pack run artifacts into a zstd-compressed tar archive (gzip fallback if zstandard absent)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for fp in files:
+            if fp.exists():
+                tf.add(str(fp), arcname=fp.name)
+    raw = buf.getvalue()
+    out_archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_archive.with_suffix(out_archive.suffix + ".tmp")
+    try:
+        import zstandard as zstd  # type: ignore
+
+        cctx = zstd.ZstdCompressor(level=3)
+        tmp.write_bytes(cctx.compress(raw))
+    except ImportError:
+        import gzip
+
+        tmp.write_bytes(gzip.compress(raw, compresslevel=5))
+    os.replace(str(tmp), str(out_archive))
+    return out_archive
+
+
+def _unpack_bundle_tar_zst(archive_path: Path, dest_dir: Path) -> None:
+    """Extract a `.tar.zst` (or gzip fallback) bundle safely into `dest_dir`."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw = archive_path.read_bytes()
+    tar_bytes: bytes
+    if raw[:4] == b"\x28\xb5\x2f\xfd":
+        import zstandard as zstd  # type: ignore
+
+        tar_bytes = zstd.ZstdDecompressor().decompress(raw)
+    elif raw[:2] == b"\x1f\x8b":
+        import gzip
+
+        tar_bytes = gzip.decompress(raw)
+    else:
+        tar_bytes = raw
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for member in tf.getmembers():
+            member_path = (dest_dir / member.name).resolve()
+            if not str(member_path).startswith(str(dest_dir.resolve())):
+                raise ValueError(f"Unsafe tar path traversal detected: {member.name!r}")
+        try:
+            tf.extractall(path=str(dest_dir), filter="data")
+        except TypeError:
+            tf.extractall(path=str(dest_dir))
+
+
+class PrivateHFSyncClient:
+    """Private-only HuggingFace Hub sync & rolling-checkpoint cleanup client."""
+
+    def __init__(
+        self,
+        *,
+        repo_id: str = DEFAULT_HF_PRIVATE_REPO,
+        subdir: str = DEFAULT_HF_SUBDIR,
+        hf_api_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        self.repo_id = repo_id
+        self.subdir = subdir
+        self._hf_api_factory = hf_api_factory
+        self._api: Any = None
+        self._verified_private = False
+
+    def _get_api(self) -> Any:
+        if self._api is not None:
+            return self._api
+        if self._hf_api_factory is not None:
+            self._api = self._hf_api_factory()
+            return self._api
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if not token:
+            try:
+                from huggingface_hub import get_token  # type: ignore
+
+                token = get_token()
+            except Exception:
+                token = None
+        if not token:
+            return None
+        from huggingface_hub import HfApi  # type: ignore
+
+        self._api = HfApi(token=token)
+        return self._api
+
+    @property
+    def available(self) -> bool:
+        return self._get_api() is not None
+
+    def ensure_private(self) -> Any:
+        api = self._get_api()
+        if api is None:
+            return None
+        if not self._verified_private:
+            info = api.repo_info(repo_id=self.repo_id, repo_type="model")
+            if not bool(getattr(info, "private", False)):
+                raise PermissionError(
+                    f"Refusing to access or upload to non-private HuggingFace repo {self.repo_id!r}!"
+                )
+            self._verified_private = True
+        return api
+
+    def list_remote_files(self, prefix: Optional[str] = None) -> Set[str]:
+        api = self.ensure_private()
+        if api is None:
+            return set()
+        info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
+        siblings = getattr(info, "siblings", []) or []
+        names = {str(getattr(s, "rfilename", "")) for s in siblings if getattr(s, "rfilename", None)}
+        if prefix:
+            return {n for n in names if n.startswith(prefix)}
+        return names
+
+    def file_exists(self, remote_path: str) -> bool:
+        api = self.ensure_private()
+        if api is None:
+            return False
+        if hasattr(api, "file_exists"):
+            return bool(api.file_exists(repo_id=self.repo_id, filename=remote_path, repo_type="model"))
+        info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
+        siblings = getattr(info, "siblings", []) or []
+        return any(getattr(s, "rfilename", None) == remote_path for s in siblings)
+
+    def upload_file(self, local_path: str | Path, remote_path: str, commit_message: str) -> bool:
+        api = self.ensure_private()
+        p = Path(local_path)
+        if api is None or not p.exists():
+            return False
+        api.upload_file(
+            path_or_fileobj=str(p),
+            path_in_repo=remote_path,
+            repo_id=self.repo_id,
+            repo_type="model",
+            commit_message=commit_message,
+        )
+        return True
+
+    def download_file(self, remote_path: str, local_path: str | Path) -> bool:
+        api = self.ensure_private()
+        if api is None or not self.file_exists(remote_path):
+            return False
+        dst = Path(local_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if hasattr(api, "hf_hub_download"):
+            downloaded = api.hf_hub_download(repo_id=self.repo_id, filename=remote_path, repo_type="model")
+            if Path(downloaded).resolve() != dst.resolve():
+                shutil.copy2(downloaded, dst)
+            return True
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        downloaded = hf_hub_download(
+            repo_id=self.repo_id,
+            filename=remote_path,
+            repo_type="model",
+            token=getattr(api, "token", None),
+        )
+        shutil.copy2(downloaded, dst)
+        return True
+
+    def delete_file(self, remote_path: str, commit_message: str = "neo_modern: prune rolling ckpt") -> bool:
+        api = self.ensure_private()
+        if api is None:
+            return False
+        if not self.file_exists(remote_path):
+            return False
+        try:
+            api.delete_file(
+                path_in_repo=remote_path,
+                repo_id=self.repo_id,
+                repo_type="model",
+                commit_message=commit_message,
+            )
+            return True
+        except Exception:
+            return False
+
+
 def sync_run_to_private_hf(
     run_id: str,
     files: Sequence[str | Path],
@@ -845,30 +1025,10 @@ def sync_run_to_private_hf(
     Upload lightweight run artifacts to `yang31210999/gemini-icml2027-ops/llm_neo_2027/<run_id>/`
     ONLY after verifying `repo_info.private == True`. Falls back cleanly if `HF_TOKEN` is absent.
     """
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    if not token and hf_api_factory is None:
-        try:
-            from huggingface_hub import get_token  # type: ignore
-
-            token = get_token()
-        except Exception:
-            token = None
-
-    if not token and hf_api_factory is None:
+    client = PrivateHFSyncClient(repo_id=repo_id, subdir=subdir, hf_api_factory=hf_api_factory)
+    if not client.available:
         return {"synced": False, "reason": "pending_no_hf_token", "run_id": run_id}
-
-    if hf_api_factory is not None:
-        api = hf_api_factory()
-    else:
-        from huggingface_hub import HfApi  # type: ignore
-
-        api = HfApi(token=token)
-
-    info = api.repo_info(repo_id=repo_id, repo_type="model")
-    if not bool(getattr(info, "private", False)):
-        raise PermissionError(
-            f"Refusing to upload {run_id!r} to non-private HuggingFace repo {repo_id!r}!"
-        )
+    client.ensure_private()
 
     uploaded: List[str] = []
     for fpath in files:
@@ -876,14 +1036,8 @@ def sync_run_to_private_hf(
         if not p.exists():
             continue
         remote_path = f"{subdir}/{run_id}/{p.name}"
-        api.upload_file(
-            path_or_fileobj=str(p),
-            path_in_repo=remote_path,
-            repo_id=repo_id,
-            repo_type="model",
-            commit_message=f"neo_modern: archive {run_id}/{p.name}",
-        )
-        uploaded.append(remote_path)
+        if client.upload_file(p, remote_path, commit_message=f"neo_modern: archive {run_id}/{p.name}"):
+            uploaded.append(remote_path)
 
     return {"synced": True, "repo_id": repo_id, "uploaded": uploaded}
 
@@ -902,6 +1056,8 @@ def _run_eval_subprocess(
     eval_limit: Optional[int],
     gpu_mem_util: float,
     cuda_visible_device: Optional[int] = None,
+    parent_run_id: Optional[str] = None,
+    partial_name: str = "partial_metrics.json",
 ) -> Dict[str, Any]:
     """Run benchmark evaluation in a clean subprocess (isolating VRAM and CUDA_VISIBLE_DEVICES)."""
     cmd = [
@@ -916,7 +1072,11 @@ def _run_eval_subprocess(
         str(results_dir),
         "--eval_vllm_mem_util",
         str(gpu_mem_util),
+        "--eval_partial_name",
+        partial_name,
     ]
+    if parent_run_id:
+        cmd.extend(["--eval_parent_run_id", parent_run_id])
     if eval_limit is not None:
         cmd.extend(["--eval_limit", str(eval_limit)])
     env = dict(os.environ)
@@ -983,77 +1143,157 @@ def run_single_experiment(
     enable_companion_stream: bool = False,
     companion_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None,
     deferred_eval_queue: Optional[List[Tuple[ExperimentSpec, List[Tuple[float, Path]]]]] = None,
+    save_every_steps: Optional[int] = None,
+    hf_api_factory: Optional[Callable[[], Any]] = None,
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
+    mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
+    vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]] = None,
 ) -> Dict[str, Any]:
-    """Run one `ExperimentSpec` with adaptive OOM schedule backoff, WiSE-FT merge, and eval."""
+    """
+    Run one `ExperimentSpec` with 3-tier atomic anti-preemption fault tolerance:
+      1. Train-eval split resume (reconstruct merged weights from remote HF adapter/full bundle with 0 retrain).
+      2. Mid-train rolling checkpoint (`resume_state.pt` -> HF `rolling_mid_ckpt/<run_id>_latest.pt`, deleted post-train).
+      3. Per-benchmark incremental flush (`partial_metrics.json` uploaded after each benchmark; rolling 3.4GB full ckpt deleted upon DONE).
+    """
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     res_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_run_completed(spec.run_id, res_dir, output_root):
+    hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
+    run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
+    remote_done_path = f"{run_prefix}/DONE.json"
+    is_lora = spec.parameterization in ("lora", "rslora", "fixed_alpha", "dora")
+    remote_train_bundle = (
+        f"{run_prefix}/train_done_adapter.tar.zst"
+        if is_lora
+        else f"{hf_client.subdir}/rolling_full_ckpt/{spec.run_id}.tar.zst"
+    )
+    remote_mid_ckpt = f"{hf_client.subdir}/rolling_mid_ckpt/{spec.run_id}_latest.pt"
+
+    # Tier-0 skip check: local DONE/metrics or remote HF DONE.json
+    if is_run_completed(spec.run_id, res_dir, output_root) or hf_client.file_exists(remote_done_path):
         return {"run_id": spec.run_id, "status": "skipped_completed"}
 
     sched = profile.batch_schedule
     merged_base = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
+    use_bf16 = torch.cuda.is_available()
 
-    # Train with OOM-preserving (mb, ga) step-down if needed
+    # Tier-1 check: Did training already finish before a previous preemption?
+    local_bundle_ready = (out_dir / "adapter_meta.json").exists()
+    if not local_bundle_ready and hf_client.file_exists(remote_train_bundle):
+        local_archive = out_dir / Path(remote_train_bundle).name
+        if hf_client.download_file(remote_train_bundle, local_archive):
+            _unpack_bundle_tar_zst(local_archive, out_dir)
+            local_archive.unlink(missing_ok=True)
+            local_bundle_ready = (out_dir / "adapter_meta.json").exists()
+
     train_res: Optional[Dict[str, Any]] = None
-    cur_sched = sched
-    for _ in range(4):
-        cfg = TrainKDConfig(
-            student_model=spec.student_model,
-            teacher_model=spec.teacher_model,
-            dataset_jsonl=dataset_jsonl,
-            probe_jsonl=probe_jsonl,
-            output_dir=str(out_dir),
-            export_dir=str(merged_base) if spec.eval_limit != 0 else None,
-            wise_ft_lambdas=spec.wise_ft_lambdas,
-            run_id=spec.run_id,
-            parameterization=spec.parameterization,
-            scaling_rule=spec.scaling_rule,
-            lora_rank=spec.lora_rank if spec.lora_rank > 0 else 64,
-            loraplus_lr_ratio=spec.loraplus_lr_ratio,
-            init_lora_weights=spec.init_lora_weights,
-            target_modules=spec.target_modules,
-            objective=spec.objective,
-            on_policy_objective=spec.on_policy_objective,
-            kd_ratio=spec.kd_ratio,
-            skew_beta=spec.skew_beta,
-            on_policy_prob=spec.on_policy_prob,
-            use_intruder_damping=spec.use_intruder_damping,
-            damping_mode=spec.damping_mode,
-            use_seven_zone_weights=spec.use_seven_zone_weights,
-            seven_zone_format_weight=spec.seven_zone_format_weight,
-            token_weight_mode=spec.token_weight_mode,
-            weight_scope=spec.weight_scope,
-            cutoff_len=spec.cutoff_len,
-            per_device_batch_size=cur_sched.per_device_batch_size,
-            grad_accum_steps=cur_sched.grad_accum_steps,
-            learning_rate=spec.learning_rate,
-            num_epochs=spec.num_epochs,
-            max_steps=spec.max_steps,
-            seed=spec.seed,
-            gradient_checkpointing=cur_sched.gradient_checkpointing,
-        )
-        try:
-            train_res = run_training(cfg)
-            break
-        except Exception as exc:
-            if is_oom_exception(exc) and cur_sched.per_device_batch_size > 1:
-                cur_sched = backoff_batch_schedule(cur_sched)
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                continue
-            raise
+    reused_train_bundle = False
+    if local_bundle_ready:
+        reused_train_bundle = True
+        if spec.eval_limit != 0:
+            merge_saved_bundle_to_export_dir(
+                out_dir,
+                merged_base,
+                wise_ft_lambdas=spec.wise_ft_lambdas,
+                bf16=use_bf16,
+            )
+    else:
+        # Tier-2 check: Pull mid-train rolling checkpoint from HF if absent locally
+        local_resume = out_dir / "resume_state.pt"
+        if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
+            hf_client.download_file(remote_mid_ckpt, local_resume)
+
+        def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
+            if is_lora:
+                hf_client.upload_file(
+                    ckpt_file,
+                    remote_mid_ckpt,
+                    commit_message=f"neo_modern: rolling mid ckpt {spec.run_id} step={_step}",
+                )
+
+        cur_sched = sched
+        for _ in range(4):
+            cfg = TrainKDConfig(
+                student_model=spec.student_model,
+                teacher_model=spec.teacher_model,
+                dataset_jsonl=dataset_jsonl,
+                probe_jsonl=probe_jsonl,
+                output_dir=str(out_dir),
+                export_dir=str(merged_base) if spec.eval_limit != 0 else None,
+                wise_ft_lambdas=spec.wise_ft_lambdas,
+                run_id=spec.run_id,
+                parameterization=spec.parameterization,
+                scaling_rule=spec.scaling_rule,
+                lora_rank=spec.lora_rank if spec.lora_rank > 0 else 64,
+                loraplus_lr_ratio=spec.loraplus_lr_ratio,
+                init_lora_weights=spec.init_lora_weights,
+                target_modules=spec.target_modules,
+                objective=spec.objective,
+                on_policy_objective=spec.on_policy_objective,
+                kd_ratio=spec.kd_ratio,
+                skew_beta=spec.skew_beta,
+                on_policy_prob=spec.on_policy_prob,
+                use_intruder_damping=spec.use_intruder_damping,
+                damping_mode=spec.damping_mode,
+                use_seven_zone_weights=spec.use_seven_zone_weights,
+                seven_zone_format_weight=spec.seven_zone_format_weight,
+                token_weight_mode=spec.token_weight_mode,
+                weight_scope=spec.weight_scope,
+                cutoff_len=spec.cutoff_len,
+                per_device_batch_size=cur_sched.per_device_batch_size,
+                grad_accum_steps=cur_sched.grad_accum_steps,
+                learning_rate=spec.learning_rate,
+                num_epochs=spec.num_epochs,
+                max_steps=spec.max_steps,
+                seed=spec.seed,
+                save_every_steps=save_every_steps,
+                resume_from_checkpoint="auto",
+                gradient_checkpointing=cur_sched.gradient_checkpointing,
+            )
+            try:
+                train_res = run_training(cfg, on_checkpoint_saved=_on_mid_ckpt)
+                break
+            except Exception as exc:
+                if is_oom_exception(exc) and cur_sched.per_device_batch_size > 1:
+                    cur_sched = backoff_batch_schedule(cur_sched)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    continue
+                raise
+
+        # Immediately pack & upload post-training bundle BEFORE entering eval, and delete mid-train rolling ckpt!
+        weights_file = "adapter_weights.safetensors" if is_lora else "tuned_weights.safetensors"
+        bundle_files = [
+            out_dir / weights_file,
+            out_dir / "adapter_meta.json",
+            out_dir / "train_metrics.jsonl",
+            out_dir / "probe_trace.jsonl",
+            out_dir / "dataset_integrity.json",
+        ]
+        archive_local = out_dir / Path(remote_train_bundle).name
+        if (out_dir / "adapter_meta.json").exists():
+            _pack_bundle_tar_zst(bundle_files, archive_local)
+            hf_client.upload_file(
+                archive_local,
+                remote_train_bundle,
+                commit_message=f"neo_modern: archive post-train bundle {spec.run_id}",
+            )
+            archive_local.unlink(missing_ok=True)
+        if local_resume.exists():
+            local_resume.unlink(missing_ok=True)
+        hf_client.delete_file(remote_mid_ckpt, commit_message=f"neo_modern: cleanup mid ckpt {spec.run_id}")
 
     if spec.eval_limit == 0:
         if spec.cleanup_model_cache:
             _cleanup_hf_model_cache(spec.student_model)
-        sync_run_to_private_hf(
-            spec.run_id,
-            [out_dir / "DONE.json", out_dir / "train_metrics.jsonl", out_dir / "dataset_integrity.json"],
-        )
-        return {"run_id": spec.run_id, "status": "completed_train_only", "train": train_res}
+        for fp in (out_dir / "DONE.json", out_dir / "train_metrics.jsonl", out_dir / "probe_trace.jsonl", out_dir / "dataset_integrity.json"):
+            if fp.exists():
+                hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: {spec.run_id}/{fp.name}")
+        if not is_lora:
+            hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: cleanup rolling full ckpt {spec.run_id}")
+        return {"run_id": spec.run_id, "status": "completed_train_only", "train": train_res, "reused_train_bundle": reused_train_bundle}
 
     targets = _export_targets_for_spec(merged_base, spec.wise_ft_lambdas)
 
@@ -1062,7 +1302,29 @@ def run_single_experiment(
         last_metrics: Dict[str, Any] = {}
         for lam, tpath in targets:
             sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
-            if use_subprocess:
+            local_metrics_p = res_dir / f"metrics_{sub_id}.json"
+            remote_sub_metrics = f"{run_prefix}/metrics_{sub_id}.json"
+
+            # Skip already evaluated WiSE-FT variant if present locally or remotely
+            if local_metrics_p.exists():
+                last_metrics = json.loads(local_metrics_p.read_text(encoding="utf-8"))
+                shutil.rmtree(tpath, ignore_errors=True)
+                continue
+            if hf_client.file_exists(remote_sub_metrics) and hf_client.download_file(remote_sub_metrics, local_metrics_p):
+                last_metrics = json.loads(local_metrics_p.read_text(encoding="utf-8"))
+                shutil.rmtree(tpath, ignore_errors=True)
+                continue
+
+            partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
+            local_partial_p = res_dir / f"{sub_id}_{partial_name}"
+            remote_partial_p = f"{run_prefix}/{partial_name}"
+            if not local_partial_p.exists() and hf_client.file_exists(remote_partial_p):
+                hf_client.download_file(remote_partial_p, local_partial_p)
+
+            def _on_bench(_bname: str, _payload: Dict[str, Any], pf: Path) -> None:
+                hf_client.upload_file(pf, remote_partial_p, commit_message=f"neo_modern: partial {_bname} {sub_id}")
+
+            if use_subprocess and benchmark_suites is None and mcq_evaluator is None and vllm_evaluator is None:
                 last_metrics = _run_eval_subprocess(
                     tpath,
                     sub_id,
@@ -1070,6 +1332,8 @@ def run_single_experiment(
                     eval_limit=spec.eval_limit,
                     gpu_mem_util=util,
                     cuda_visible_device=gpu_index,
+                    parent_run_id=spec.run_id,
+                    partial_name=partial_name,
                 )
             else:
                 last_metrics = run_full_benchmark_suite(
@@ -1077,18 +1341,38 @@ def run_single_experiment(
                     sub_id,
                     res_dir,
                     eval_cfg=ev_cfg,
+                    benchmark_suites=benchmark_suites,
                     limit_per_benchmark=spec.eval_limit,
                     cleanup_model_dir=True,
+                    partial_metrics_path=local_partial_p,
+                    on_benchmark_complete=_on_bench,
+                    mcq_evaluator=mcq_evaluator,
+                    vllm_evaluator=vllm_evaluator,
                 )
-            sync_run_to_private_hf(
-                sub_id,
-                [
-                    res_dir / f"metrics_{sub_id}.json",
-                    res_dir / f"paired_{sub_id}.jsonl.zst",
-                    res_dir / f"paired_{sub_id}.jsonl.gz",
-                    out_dir / "train_metrics.jsonl",
-                ],
-            )
+
+            for fp in (
+                res_dir / f"metrics_{sub_id}.json",
+                res_dir / f"paired_{sub_id}.jsonl.zst",
+                res_dir / f"paired_{sub_id}.jsonl.gz",
+            ):
+                if fp.exists():
+                    hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: archive {sub_id}/{fp.name}")
+            hf_client.delete_file(remote_partial_p, commit_message=f"neo_modern: cleanup partial {sub_id}")
+
+        # All WiSE-FT variants completed -> emit DONE.json & delete 3.4GB rolling full ckpt!
+        done_file = out_dir / "DONE.json"
+        done_payload = {
+            "run_id": spec.run_id,
+            "status": "completed",
+            "reused_train_bundle": reused_train_bundle,
+            "variants": [spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}" for lam, _ in targets],
+        }
+        done_file.write_text(json.dumps(done_payload, indent=2), encoding="utf-8")
+        for fp in (done_file, out_dir / "train_metrics.jsonl", out_dir / "probe_trace.jsonl", out_dir / "dataset_integrity.json"):
+            if fp.exists():
+                hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: done {spec.run_id}/{fp.name}")
+        if not is_lora:
+            hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune rolling full ckpt {spec.run_id}")
         return last_metrics
 
     if enable_companion_stream and companion_executor is not None and cur_sched.companion_vllm_gpu_mem_util > 0.0:
@@ -1104,7 +1388,12 @@ def run_single_experiment(
         return {"run_id": spec.run_id, "status": "trained_companion_eval_queued", "gpu_index": gpu_index}
 
     eval_metrics = _eval_all(0.85, use_subprocess=False)
-    return {"run_id": spec.run_id, "status": "completed", "metrics": eval_metrics}
+    return {
+        "run_id": spec.run_id,
+        "status": "completed",
+        "reused_train_bundle": reused_train_bundle,
+        "metrics": eval_metrics,
+    }
 
 
 def _cleanup_hf_model_cache(model_id: str) -> None:
@@ -1126,13 +1415,22 @@ def run_orchestrator(
     enable_companion_stream: bool = False,
     strict_arch_check: bool = True,
     dry_run: bool = False,
+    save_every_steps: Optional[int] = None,
+    hf_api_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute a manifest across all visible GPUs (`1 isolated worker process per GPU`, zero NCCL
-    overhead) with idempotent resume and OOM-safe companion stream saturation.
+    overhead) with idempotent local+HF resume and OOM-safe companion stream saturation.
     """
     profile = detect_hardware_profile(strict_arch_check=strict_arch_check)
-    pending = [s for s in manifest if not is_run_completed(s.run_id, results_dir, output_root)]
+    hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
+    remote_files = hf_client.list_remote_files(prefix=f"{hf_client.subdir}/runs/") if hf_client.available else set()
+    pending = [
+        s
+        for s in manifest
+        if not is_run_completed(s.run_id, results_dir, output_root)
+        and f"{hf_client.subdir}/runs/{s.run_id}/DONE.json" not in remote_files
+    ]
     if dry_run:
         return {
             "status": "dry_run",
@@ -1181,6 +1479,8 @@ def run_orchestrator(
                             enable_companion_stream=enable_companion_stream,
                             companion_executor=comp_exec,
                             deferred_eval_queue=deferred_evals,
+                            save_every_steps=save_every_steps,
+                            hf_api_factory=hf_api_factory,
                         )
                     with lock:
                         results.append(res)
@@ -1219,8 +1519,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--single_run_id", default=None, help="Execute only this single run_id in-process")
     p.add_argument("--eval_only_dir", default=None, help="Run benchmark evaluation on an already merged directory")
     p.add_argument("--eval_only_run_id", default=None)
+    p.add_argument("--eval_parent_run_id", default=None)
+    p.add_argument("--eval_partial_name", default="partial_metrics.json")
     p.add_argument("--eval_limit", type=int, default=None)
     p.add_argument("--eval_vllm_mem_util", type=float, default=0.85)
+    p.add_argument("--save_every_steps", type=int, default=None)
     p.add_argument("--dataset_jsonl", default="data_cache/train_10k.jsonl")
     p.add_argument("--probe_jsonl", default="data_cache/probe.jsonl")
     p.add_argument("--output_root", default="runs_output")
@@ -1235,6 +1538,12 @@ if __name__ == "__main__":
     args = build_arg_parser().parse_args()
     if args.eval_only_dir:
         rid = args.eval_only_run_id or Path(args.eval_only_dir).name
+        parent_rid = args.eval_parent_run_id or rid
+        hf_client = PrivateHFSyncClient()
+        remote_partial = f"{hf_client.subdir}/runs/{parent_rid}/{args.eval_partial_name}"
+        local_partial = Path(args.results_dir) / f"{rid}_{args.eval_partial_name}"
+        if not local_partial.exists() and hf_client.file_exists(remote_partial):
+            hf_client.download_file(remote_partial, local_partial)
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util)
         out = run_full_benchmark_suite(
             args.eval_only_dir,
@@ -1243,6 +1552,10 @@ if __name__ == "__main__":
             eval_cfg=ev_cfg,
             limit_per_benchmark=args.eval_limit,
             cleanup_model_dir=True,
+            partial_metrics_path=local_partial,
+            on_benchmark_complete=lambda b, _pl, pf: hf_client.upload_file(
+                pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}"
+            ),
         )
         print(json.dumps(out, indent=2, default=str))
         sys.exit(0)
@@ -1261,6 +1574,7 @@ if __name__ == "__main__":
             output_root=args.output_root,
             results_dir=args.results_dir,
             profile=prof,
+            save_every_steps=args.save_every_steps,
             enable_companion_stream=False,
         )
         print(json.dumps(res, indent=2, default=str))
@@ -1275,5 +1589,6 @@ if __name__ == "__main__":
         enable_companion_stream=args.enable_companion_stream,
         strict_arch_check=not args.no_strict_arch_check,
         dry_run=args.dry_run,
+        save_every_steps=args.save_every_steps,
     )
     print(json.dumps(summary, indent=2, default=str))

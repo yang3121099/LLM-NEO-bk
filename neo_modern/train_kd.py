@@ -12,7 +12,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -430,6 +430,8 @@ class TrainKDConfig:
     warmup_ratio: float = 0.1
     seed: int = 42
     eval_probe_every: int = 50
+    save_every_steps: Optional[int] = None
+    resume_from_checkpoint: Optional[str] = None
     attn_implementation: str = "sdpa"
     bf16: bool = True
     fp32_master_weights: bool = True
@@ -489,14 +491,144 @@ def _git_revision() -> str:
         return "unknown"
 
 
-def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
-    """Execute end-to-end modern distillation run with tail-batch handling, DDP parity, and Method A/B."""
+def _atomic_torch_save(payload: Dict[str, Any], target_path: Path) -> Path:
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    torch.save(payload, str(tmp_path))
+    os.replace(str(tmp_path), str(target_path))
+    return target_path
+
+
+def save_trainable_bundle(
+    model: torch.nn.Module,
+    out_dir: Path,
+    cfg: TrainKDConfig,
+) -> Path:
+    """Save lightweight trainable weights (`adapter_weights.safetensors` or `tuned_weights.safetensors`) + meta."""
+    from safetensors.torch import save_file
+
+    base_stu = model.module if hasattr(model, "module") else model
+    is_lora = cfg.parameterization in ("lora", "rslora", "fixed_alpha", "dora")
+    tensors = {
+        k: v.detach().cpu().contiguous()
+        for k, v in base_stu.named_parameters()
+        if v.requires_grad
+    }
+    w_name = "adapter_weights.safetensors" if is_lora else "tuned_weights.safetensors"
+    w_path = out_dir / w_name
+    tmp_w = w_path.with_suffix(".safetensors.tmp")
+    save_file(tensors, str(tmp_w))
+    os.replace(str(tmp_w), str(w_path))
+
+    meta = {
+        "run_id": cfg.run_id,
+        "student_model": cfg.student_model,
+        "parameterization": cfg.parameterization,
+        "scaling_rule": cfg.scaling_rule,
+        "lora_rank": cfg.lora_rank,
+        "ref_rank": cfg.ref_rank,
+        "ref_scaling": cfg.ref_scaling,
+        "init_lora_weights": cfg.init_lora_weights,
+        "target_modules": cfg.target_modules,
+        "wise_ft_lambdas": cfg.wise_ft_lambdas,
+        "weights_file": w_name,
+        "is_lora": is_lora,
+    }
+    meta_path = out_dir / "adapter_meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return w_path
+
+
+def merge_saved_bundle_to_export_dir(
+    bundle_dir: str | Path,
+    export_dir: str | Path,
+    *,
+    wise_ft_lambdas: Optional[str] = None,
+    bf16: bool = True,
+) -> List[Tuple[float, Path]]:
+    """
+    Reconstruct FP32->BF16 merged HuggingFace model(s) from a saved trainable bundle without retraining.
+    """
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    bdir = Path(bundle_dir)
+    meta = json.loads((bdir / "adapter_meta.json").read_text(encoding="utf-8"))
+    student_model = meta["student_model"]
+    param_mode: ParameterizationMode = meta["parameterization"]
+    lambdas_str = wise_ft_lambdas or meta.get("wise_ft_lambdas", "1.0")
+    lambdas = [float(x.strip()) for x in lambdas_str.split(",") if x.strip()]
+    out_dtype = torch.bfloat16 if (bf16 and torch.cuda.is_available()) else torch.float32
+
+    tokenizer = AutoTokenizer.from_pretrained(student_model)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    clean_base = AutoModelForCausalLM.from_pretrained(student_model, torch_dtype=torch.float32)
+    weights_sd = load_file(str(bdir / meta["weights_file"]))
+    exp_base = Path(export_dir)
+    exported: List[Tuple[float, Path]] = []
+
+    if meta.get("is_lora", False):
+        work_model = AutoModelForCausalLM.from_pretrained(student_model, torch_dtype=torch.float32)
+        spec = resolve_scaling_spec(
+            param_mode,
+            meta.get("scaling_rule"),
+            lora_rank=int(meta.get("lora_rank", 64)),
+            ref_rank=int(meta.get("ref_rank", 64)),
+            ref_scaling=float(meta.get("ref_scaling", 2.0)),
+            init_lora_weights=meta.get("init_lora_weights"),
+            target_modules=meta.get("target_modules"),
+        )
+        work_model = apply_parameterization(work_model, mode=param_mode, spec=spec)
+        curr_sd = dict(work_model.named_parameters())
+        with torch.no_grad():
+            for k, v in weights_sd.items():
+                if k in curr_sd:
+                    curr_sd[k].copy_(v.to(device=curr_sd[k].device, dtype=curr_sd[k].dtype))
+        deltas, extra_tuned = extract_lora_deltas_fp32(work_model, base_state_dict=clean_base.state_dict())
+        for lam in lambdas:
+            target = exp_base if len(lambdas) == 1 else Path(f"{exp_base}_lam{lam:g}")
+            export_wise_ft_model(
+                clean_base,
+                target,
+                delta_state_dict=deltas,
+                extra_tuned_state_dict=extra_tuned or None,
+                lam=lam,
+                out_dtype=out_dtype,
+                tokenizer=tokenizer,
+            )
+            exported.append((lam, target))
+    else:
+        tuned_sd = {k: v.detach().cpu() for k, v in clean_base.state_dict().items()}
+        for k, v in weights_sd.items():
+            tuned_sd[k] = v.detach().cpu()
+        for lam in lambdas:
+            target = exp_base if len(lambdas) == 1 else Path(f"{exp_base}_lam{lam:g}")
+            export_wise_ft_model(
+                clean_base,
+                target,
+                tuned_state_dict=tuned_sd,
+                lam=lam,
+                out_dtype=out_dtype,
+                tokenizer=tokenizer,
+            )
+            exported.append((lam, target))
+    return exported
+
+
+def run_training(
+    cfg: TrainKDConfig,
+    *,
+    on_checkpoint_saved: Optional[Callable[[Path, int], None]] = None,
+) -> Dict[str, Any]:
+    """Execute end-to-end modern distillation run with rolling mid-train checkpoints, DDP parity, and Method A/B."""
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
     _validate_config(cfg)
     _set_seed(cfg.seed)
     rollout_rng = random.Random(cfg.seed + 10007)
     data_gen = torch.Generator(device="cpu").manual_seed(cfg.seed + 20011)
+    loader_gen = torch.Generator(device="cpu").manual_seed(cfg.seed + 30013)
 
     global_rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -604,7 +736,7 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
         dataset,
         batch_size=cfg.per_device_batch_size,
         shuffle=(sampler is None),
-        generator=data_gen if sampler is None else None,
+        generator=loader_gen if sampler is None else None,
         sampler=sampler,
         collate_fn=lambda fs: collate_distill_batch(
             fs, tokenizer.pad_token_id, ignore_index=cfg.ignore_index
@@ -633,19 +765,84 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
         torch.cuda.reset_peak_memory_stats(device)
 
     metrics_log_path = out_dir / "train_metrics.jsonl"
+    probe_log_path = out_dir / "probe_trace.jsonl"
     global_step = 0
-    total_epochs = int(math.ceil(cfg.num_epochs))
-    stop_training = False
+    start_epoch = 0
+    resume_batch_idx = 0
+    resume_ckpt: Optional[Dict[str, Any]] = None
+    pending_inner_rng_restore: Optional[Dict[str, Any]] = None
 
-    for epoch in range(total_epochs):
+    ckpt_candidate: Optional[Path] = None
+    if cfg.resume_from_checkpoint:
+        if cfg.resume_from_checkpoint == "auto":
+            cand = out_dir / "resume_state.pt"
+            if cand.exists():
+                ckpt_candidate = cand
+        else:
+            cand = Path(cfg.resume_from_checkpoint)
+            if cand.exists():
+                ckpt_candidate = cand
+
+    if ckpt_candidate is not None:
+        resume_ckpt = torch.load(str(ckpt_candidate), map_location="cpu", weights_only=False)
+        if resume_ckpt.get("run_id") not in (None, cfg.run_id):
+            raise ValueError(f"Checkpoint run_id {resume_ckpt.get('run_id')!r} != cfg.run_id {cfg.run_id!r}")
+        base_stu = student.module if hasattr(student, "module") else student
+        param_map = dict(base_stu.named_parameters())
+        with torch.no_grad():
+            for pname, pval in resume_ckpt["trainable_state_dict"].items():
+                if pname in param_map:
+                    param_map[pname].copy_(pval.to(device=param_map[pname].device, dtype=param_map[pname].dtype))
+        optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+        scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+        global_step = int(resume_ckpt["global_step"])
+        start_epoch = int(resume_ckpt["start_epoch"])
+        resume_batch_idx = int(resume_ckpt["resume_batch_idx"])
+        pending_inner_rng_restore = resume_ckpt
+        if resume_batch_idx == 0 and "loader_gen_state" in resume_ckpt:
+            loader_gen.set_state(resume_ckpt["loader_gen_state"])
+        if is_main:
+            for log_p in (metrics_log_path, probe_log_path):
+                if log_p.exists():
+                    kept_lines = []
+                    for ln in log_p.read_text(encoding="utf-8").splitlines():
+                        if ln.strip():
+                            try:
+                                if int(json.loads(ln).get("step", 0)) <= global_step:
+                                    kept_lines.append(ln)
+                            except Exception:
+                                continue
+                    log_p.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
+
+    save_interval = cfg.save_every_steps if cfg.save_every_steps is not None else (total_steps // 4)
+    total_epochs = int(math.ceil(cfg.num_epochs))
+    stop_training = global_step >= total_steps
+
+    for epoch in range(start_epoch, total_epochs):
         if stop_training:
             break
         if sampler is not None:
             sampler.set_epoch(epoch)
+        if resume_ckpt is not None and epoch == start_epoch and resume_batch_idx > 0 and "epoch_loader_gen_state" in resume_ckpt:
+            loader_gen.set_state(resume_ckpt["epoch_loader_gen_state"])
+        epoch_loader_gen_state = loader_gen.get_state()
+
         micro_buffer: List[Dict[str, torch.Tensor]] = []
         n_batches = len(loader)
 
         for batch_idx, batch in enumerate(loader):
+            if resume_ckpt is not None and epoch == start_epoch and batch_idx < resume_batch_idx:
+                continue
+            if pending_inner_rng_restore is not None:
+                random.setstate(pending_inner_rng_restore["python_rng_state"])
+                rollout_rng.setstate(pending_inner_rng_restore["rollout_rng_state"])
+                torch.set_rng_state(pending_inner_rng_restore["torch_cpu_rng_state"])
+                data_gen.set_state(pending_inner_rng_restore["data_gen_state"])
+                if torch.cuda.is_available() and pending_inner_rng_restore.get("torch_cuda_rng_state") is not None:
+                    torch.cuda.set_rng_state_all(pending_inner_rng_restore["torch_cuda_rng_state"])
+                pending_inner_rng_restore = None
+                resume_ckpt = None
+
             micro_buffer.append(batch)
             is_flush = (len(micro_buffer) == cfg.grad_accum_steps) or (batch_idx == n_batches - 1)
             if not is_flush:
@@ -830,24 +1027,54 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
 
                 if probe_batches and (global_step % cfg.eval_probe_every == 0 or global_step == total_steps):
                     base_stu = student.module if hasattr(student, "module") else student
-                    rec.update(
-                        evaluate_heldout_probe(
-                            base_stu,
-                            teacher,
-                            probe_batches,
-                            objective=cfg.objective,
-                            temperature=cfg.temperature,
-                            skew_beta=cfg.skew_beta,
-                            chunk_size=cfg.chunk_size,
-                            ignore_index=cfg.ignore_index,
-                            vocab_policy=cfg.vocab_policy,
-                        )
+                    probe_res = evaluate_heldout_probe(
+                        base_stu,
+                        teacher,
+                        probe_batches,
+                        objective=cfg.objective,
+                        temperature=cfg.temperature,
+                        skew_beta=cfg.skew_beta,
+                        chunk_size=cfg.chunk_size,
+                        ignore_index=cfg.ignore_index,
+                        vocab_policy=cfg.vocab_policy,
                     )
+                    rec.update(probe_res)
+                    with open(probe_log_path, "a", encoding="utf-8") as pf:
+                        pf.write(json.dumps({"run_id": cfg.run_id, "step": global_step, **probe_res}) + "\n")
                 with open(metrics_log_path, "a", encoding="utf-8") as mf:
                     mf.write(json.dumps(rec) + "\n")
 
+            if is_main and save_interval > 0 and (global_step % save_interval == 0) and global_step < total_steps:
+                next_epoch = epoch + 1 if batch_idx == n_batches - 1 else epoch
+                next_batch_idx = 0 if batch_idx == n_batches - 1 else (batch_idx + 1)
+                base_stu = student.module if hasattr(student, "module") else student
+                ckpt_payload: Dict[str, Any] = {
+                    "run_id": cfg.run_id,
+                    "global_step": global_step,
+                    "start_epoch": next_epoch,
+                    "resume_batch_idx": next_batch_idx,
+                    "epoch_loader_gen_state": epoch_loader_gen_state,
+                    "loader_gen_state": loader_gen.get_state(),
+                    "data_gen_state": data_gen.get_state(),
+                    "rollout_rng_state": rollout_rng.getstate(),
+                    "python_rng_state": random.getstate(),
+                    "torch_cpu_rng_state": torch.get_rng_state(),
+                    "torch_cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                    "trainable_state_dict": {
+                        k: v.detach().cpu().clone() for k, v in base_stu.named_parameters() if v.requires_grad
+                    },
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                }
+                ckpt_file = _atomic_torch_save(ckpt_payload, out_dir / "resume_state.pt")
+                if on_checkpoint_saved is not None:
+                    on_checkpoint_saved(ckpt_file, global_step)
+
             if is_dist and probe_batches and (global_step % cfg.eval_probe_every == 0 or global_step == total_steps):
                 dist.barrier()
+
+    if is_main:
+        save_trainable_bundle(student, out_dir, cfg)
 
     if is_main and cfg.export_dir:
         base_stu = student.module if hasattr(student, "module") else student
@@ -934,6 +1161,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup_ratio", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--eval_probe_every", type=int, default=50)
+    p.add_argument("--save_every_steps", type=int, default=None, help="Rolling checkpoint interval (default ~25% of total_steps)")
+    p.add_argument("--resume_from_checkpoint", default=None, help="Path to resume_state.pt or 'auto'")
     p.add_argument("--attn_implementation", default="sdpa")
     p.add_argument("--no_bf16", action="store_true")
     p.add_argument("--no_fp32_master_weights", action="store_true")
@@ -989,6 +1218,8 @@ if __name__ == "__main__":
         warmup_ratio=args.warmup_ratio,
         seed=args.seed,
         eval_probe_every=args.eval_probe_every,
+        save_every_steps=args.save_every_steps,
+        resume_from_checkpoint=args.resume_from_checkpoint,
         attn_implementation=args.attn_implementation,
         bf16=not args.no_bf16,
         fp32_master_weights=not args.no_fp32_master_weights,

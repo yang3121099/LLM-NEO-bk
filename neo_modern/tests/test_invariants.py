@@ -15,6 +15,7 @@ from neo_modern.eval_harness import (
     extract_boxed_answer,
     extract_gsm8k_answer,
     extract_mcq_choice,
+    normalize_numeric_str,
     paired_bootstrap_diff,
     spearman_rank_correlation,
     topk_hit_rate,
@@ -27,11 +28,16 @@ from neo_modern.losses import (
 )
 from neo_modern.probes import (
     block_bootstrap_cka,
+    build_seven_zone_token_weights,
+    compute_competing_risks_cif,
     compute_horizon_and_format_health,
+    compute_intruder_threshold_damping,
+    compute_lora_top_singular_value_exact,
     compute_weight_delta_spectrum,
     debiased_linear_cka,
     debiased_linear_cka_feature,
     debiased_linear_cka_gram,
+    estimate_top_singular_value_power_iter,
     extract_valid_token_hidden_states,
     map_relative_layers,
 )
@@ -44,10 +50,13 @@ from neo_modern.scaling import (
     configure_same_module_dense_kd,
     export_wise_ft_model,
     extract_lora_deltas_fp32,
+    resolve_scaling_spec,
     verify_lora_scaling,
     wise_ft_merge_state_dict,
 )
 from neo_modern.train_kd import (
+    TrainKDConfig,
+    _validate_config,
     collate_distill_batch,
     evaluate_heldout_probe,
     tokenize_and_validate_sft_examples,
@@ -543,13 +552,16 @@ def test_fp32_wise_ft_merge_spectral_and_eos_integrity(tmp_path: Path) -> None:
     with torch.no_grad():
         nn.init.normal_(stu.q_proj.lora_B["default"].weight, std=0.05)
 
-    deltas = extract_lora_deltas_fp32(stu)
-    saved_path = export_wise_ft_model(base, tmp_path / "exported", delta_state_dict=deltas, lam=0.5, out_dtype=torch.bfloat16)
+    deltas, extra_tuned = extract_lora_deltas_fp32(stu, base_state_dict=base.state_dict())
+    saved_path = export_wise_ft_model(
+        base, tmp_path / "exported", delta_state_dict=deltas, extra_tuned_state_dict=extra_tuned or None, lam=0.5, out_dtype=torch.bfloat16
+    )
     assert (saved_path / "model.safetensors").exists()
 
     batch = collate_distill_batch(kept_pres, pad_token_id=0)
     probe_metrics = evaluate_heldout_probe(stu, teacher, [batch], objective="skl")
     assert "probe/cka_mean" in probe_metrics
+    assert math.isfinite(probe_metrics["probe/ce"]) and probe_metrics["probe/ce"] > 0.0
 
     # On-policy rollout smoke test
     out_ids, out_mask, out_lbl = build_on_policy_rollout_batch(
@@ -565,3 +577,320 @@ def test_fp32_wise_ft_merge_spectral_and_eos_integrity(tmp_path: Path) -> None:
     off_out = compute_offline_topk_kd_loss(s_logits, lbls, top_idx, torch.log(top_vals.clamp_min(1e-12)), objective="srkl", skew_beta=0.2)
     off_out.loss.backward()
     assert torch.isfinite(off_out.loss) and torch.isfinite(s_logits.grad).all()
+
+
+# 8. L-level audit regression tests
+def test_jsd_skl_endpoints_and_peaked_offline_topk_stability() -> None:
+    torch.manual_seed(77)
+    s_logits = torch.randn(2, 5, 16, requires_grad=True)
+    t_logits = torch.randn(2, 5, 16)
+    labels = torch.tensor([[-100, 1, 2, 3, 4], [-100, -100, 5, 6, -100]])
+
+    # JSD endpoints beta=0 and beta=1 must be exact 0.0 with connected autograd graph
+    for beta in (0.0, 1.0):
+        s_in = s_logits.clone().detach().requires_grad_(True)
+        out_jsd = compute_chunked_kd_loss(s_in, labels, t_logits, objective="jsd", kd_ratio=1.0, skew_beta=beta)
+        assert out_jsd.loss.item() == pytest.approx(0.0, abs=1e-12)
+        out_jsd.loss.backward()
+        assert s_in.grad is not None and torch.allclose(s_in.grad, torch.zeros_like(s_in))
+
+    # SKL/SRKL at beta=1.0 with kd_ratio=1.0 must not crash backward
+    for obj in ("skl", "srkl"):
+        s_in = s_logits.clone().detach().requires_grad_(True)
+        out_sk = compute_chunked_kd_loss(s_in, labels, t_logits, objective=obj, kd_ratio=1.0, skew_beta=1.0)  # type: ignore[arg-type]
+        out_sk.loss.backward()
+        assert s_in.grad is not None and torch.isfinite(s_in.grad).all()
+
+    # Peaked distribution in offline top-K (p_1 = 1 - 1e-9, student peaked) -> ZERO NaNs/Infs!
+    s_peak = torch.full((1, 4, 32), -30.0)
+    s_peak[0, :, 0] = 30.0
+    s_peak.requires_grad_(True)
+    t_idx = torch.tensor([[[0, 1, 2, 3]] * 4])
+    t_logp = torch.tensor([[[math.log(1.0 - 1e-9), -25.0, -26.0, -27.0]] * 4], dtype=torch.float32)
+    lbl = torch.tensor([[-100, 0, 1, 2]])
+    for obj in ("fkl", "rkl", "skl", "srkl"):
+        s_in = s_peak.clone().detach().requires_grad_(True)
+        res = compute_offline_topk_kd_loss(s_in, lbl, t_idx, t_logp, objective=obj, kd_ratio=0.8, skew_beta=0.1)  # type: ignore[arg-type]
+        assert torch.isfinite(res.loss)
+        res.loss.backward()
+        assert s_in.grad is not None and torch.isfinite(s_in.grad).all()
+
+    # Vocab mismatch strict vs truncate_shared
+    t_big = torch.randn(2, 5, 24)
+    with pytest.raises(ValueError):
+        compute_chunked_kd_loss(s_logits, labels, t_big, vocab_policy="strict")
+    res_trunc = compute_chunked_kd_loss(s_logits, labels, t_big, vocab_policy="truncate_shared")
+    assert torch.isfinite(res_trunc.loss)
+
+
+def test_ddp_sparse_scaling_and_weighted_chunked_kd() -> None:
+    torch.manual_seed(88)
+    # Simulate W=4 DDP ranks with N_global=1 valid token on rank 0 (previously clamped 0.25 -> 1.0!)
+    s = torch.randn(1, 3, 10, requires_grad=True)
+    t = torch.randn(1, 3, 10)
+    lbl = torch.tensor([[-100, 4, -100]])  # 1 valid token
+    out_single = compute_chunked_kd_loss(s, lbl, t, objective="skl", kd_ratio=0.5)
+    out_single.loss.backward()
+    ref_grad = s.grad.clone()
+
+    s_ddp = s.clone().detach().requires_grad_(True)
+    out_ddp = compute_chunked_kd_loss(
+        s_ddp, lbl, t, objective="skl", kd_ratio=0.5, total_valid_tokens_in_step=1.0, loss_scale=4.0
+    )
+    out_ddp.loss.backward()
+    # DDP divides grad by W=4, so local grad * (1/4) must equal ref_grad
+    assert torch.allclose(s_ddp.grad / 4.0, ref_grad, atol=1e-6, rtol=1e-6)
+
+    # Weighted chunked loss equivalence (both kd_only and both scopes)
+    lbl2 = torch.tensor([[-100, 1, 2, 3, 4], [-100, -100, 5, 6, 7]])
+    s2 = torch.randn(2, 5, 12, requires_grad=True)
+    t2 = torch.randn(2, 5, 12)
+    w = build_seven_zone_token_weights(lbl2, format_weight=0.5, content_weight=1.0, eos_token_id=4)
+    # Position 0 must be 0.0; active shifted positions mean must be 1.0
+    assert torch.allclose(w[:, 0], torch.zeros(2))
+    assert w[0, 1:].mean().item() == pytest.approx(1.0, abs=1e-6)
+    assert w[1, 2:].mean().item() == pytest.approx(1.0, abs=1e-6)
+
+    out_c2 = compute_chunked_kd_loss(s2, lbl2, t2, objective="skl", chunk_size=2, token_weights=w, weight_scope="both")
+    out_c8 = compute_chunked_kd_loss(s2, lbl2, t2, objective="skl", chunk_size=64, token_weights=w, weight_scope="both")
+    assert torch.allclose(out_c2.loss, out_c8.loss, atol=1e-6)
+
+
+def test_scaling_conflict_dora_merge_and_spectral_probes() -> None:
+    # Scaling conflict detection & auto-resolution
+    sp_rs = resolve_scaling_spec("rslora", None, lora_rank=512, ref_rank=64, ref_scaling=2.0)
+    assert sp_rs is not None and sp_rs.expected_scaling == pytest.approx(2.0 * math.sqrt(64 / 512), rel=1e-7)
+    sp_fa = resolve_scaling_spec("fixed_alpha", None, lora_rank=512, ref_rank=64, ref_scaling=2.0)
+    assert sp_fa is not None and sp_fa.expected_scaling == pytest.approx(0.25, rel=1e-7)
+    with pytest.raises(ValueError):
+        resolve_scaling_spec("rslora", "alpha_2r")
+    with pytest.raises(ValueError):
+        _validate_config(TrainKDConfig("stu", "d.jsonl", "out", objective="fkl", kd_ratio=0.5, teacher_model=None))
+
+    # Strict delta key check catches prefix mismatch
+    with pytest.raises(KeyError):
+        wise_ft_merge_state_dict({"a.weight": torch.zeros(4, 4)}, {"wrong.weight": torch.ones(4, 4)}, strict_keys=True)
+
+    # DoRA delta formula & WiSE-FT monotonicity
+    w0 = torch.randn(8, 8)
+    a = torch.randn(2, 8) * 0.1
+    b = torch.randn(8, 2) * 0.1
+    mag = (w0 + 2.0 * (b @ a)).norm(p=2, dim=1)
+    dw_dora = compute_lora_delta_fp32(a, b, scaling=2.0, dora_magnitude=mag, base_weight=w0)
+    assert torch.allclose(dw_dora, 2.0 * (b @ a), atol=1e-5)
+
+    # Power iteration on zero-row-sum matrix [[1, -1], [2, -2]] -> true sigma_1 = sqrt(10)
+    mat_zero_sum = torch.tensor([[1.0, -1.0], [2.0, -2.0]])
+    sig_pi = estimate_top_singular_value_power_iter(mat_zero_sum)
+    assert sig_pi == pytest.approx(math.sqrt(10.0), rel=1e-5)
+
+    # Exact r x r top singular value matches full SVD of B @ A
+    sig_exact = compute_lora_top_singular_value_exact(b, a)
+    sig_ref = float(torch.linalg.svdvals(b @ a)[0].item())
+    assert sig_exact == pytest.approx(sig_ref, rel=1e-5)
+
+    # Continuous damping: no jump at 0.5 and no overflow at ratio=200
+    d0 = compute_intruder_threshold_damping(0.0, 2.0, 1.0)
+    d_left = compute_intruder_threshold_damping(0.249999, 2.0, 1.0)
+    d_right = compute_intruder_threshold_damping(0.250001, 2.0, 1.0)
+    d_huge = compute_intruder_threshold_damping(100.0, 2.0, 1.0)
+    assert d0 == pytest.approx(1.0, abs=1e-12)
+    assert abs(d_left - d_right) < 1e-4
+    assert math.isfinite(d_huge) and d_huge == pytest.approx(0.1, abs=1e-4)
+
+    # Intruder full-base check: permuting singular vectors must NOT trigger intruder positive
+    base_diag = torch.diag(torch.tensor([2.0, 1.0, 0.5, 0.2]))
+    delta_swap = torch.diag(torch.tensor([0.0, 2.0, 0.0, 0.0]))  # diag(2, 3, 0.5, 0.2)
+    sp_stats = compute_weight_delta_spectrum(delta_swap, base_w=base_diag, top_k=1)
+    assert sp_stats.intruder_count == 0 and sp_stats.intruder_min_max_cos == pytest.approx(1.0, abs=1e-6)
+
+
+def test_eval_extractors_cif_repetition_and_tokenizer_cache_regression() -> None:
+    # MCQ choice edge cases
+    assert extract_mcq_choice("I think the answer is D.") == "D"
+    assert extract_mcq_choice("A good start, wait actually Answer: (B)") == "B"
+    assert extract_mcq_choice("I believe this is tricky.") is None
+    assert extract_mcq_choice("C") == "C"
+
+    # GSM8K punctuation & decimal equivalence
+    assert extract_gsm8k_answer("#### 3\n#### 42.00.") == "42"
+    assert normalize_numeric_str("18.") == "18"
+
+    # Non-finite Spearman & Top-K reject NaN
+    assert math.isnan(spearman_rank_correlation([1.0, float("nan"), 3.0], [1.0, 2.0, 3.0]))
+    assert math.isnan(topk_hit_rate([1.0, float("nan")], [1.0, 2.0], k=1))
+
+    # Paired bootstrap ID check & smooth p-value > 0
+    with pytest.raises(ValueError):
+        paired_bootstrap_diff([1, 0], [1, 0], ids_a=[1, 2], ids_b=[2, 1])
+    pb = paired_bootstrap_diff([1, 1, 1, 1], [0, 0, 0, 0], num_resamples=100)
+    assert pb["p_value"] >= 1.0 / 101.0
+
+    # Repetition loop period=3 + CIF mutually exclusive conservation + external stop_reason
+    recs = [
+        {"num_tokens": 50, "text": "abc" * 40, "finish_reason": "stop", "stop_reason": "User:", "correct": False, "parsed_answer": None},
+        {"num_tokens": 120, "text": "done #### 5", "finish_reason": "stop", "stop_reason": None, "correct": True, "parsed_answer": "5"},
+        {"num_tokens": 500, "text": "cut...", "finish_reason": "length", "stop_reason": None, "correct": False, "parsed_answer": None},
+    ]
+    h = compute_horizon_and_format_health(recs)
+    assert h.repetition_loop_rate == pytest.approx(1.0 / 3.0)
+    assert h.eos_stop_rate == pytest.approx(1.0 / 3.0)  # stop_reason="User:" NOT counted as natural EOS!
+    assert h.max_tokens_truncation_rate == pytest.approx(1.0 / 3.0)
+
+    cifs = compute_competing_risks_cif(recs, budgets=[100, 300, 500], max_observed_budget=500)
+    for row in cifs:
+        assert row["F_correct"] + row["F_wrong"] + row["S_open"] == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        compute_competing_risks_cif(recs, budgets=[1000], max_observed_budget=500)
+
+    # 7-Zone length mismatch raises ValueError + byte-level ĊĊ detection
+    with pytest.raises(ValueError):
+        build_seven_zone_token_weights(torch.tensor([[-100, 1, 2, 3]]), token_texts_batch=[["a", "b"]])
+    w_bpe = build_seven_zone_token_weights(
+        torch.tensor([[-100, 10, 11, 12, 13, 14, 15]]),
+        token_texts_batch=[["<bos>", "a", "b", "c", "x", "ĊĊ", "y"]],
+        format_weight=0.25,
+        content_weight=1.0,
+        normalize_mean=False,
+    )
+    assert w_bpe[0, 5].item() == pytest.approx(0.25)
+    assert w_bpe[0, 4].item() == pytest.approx(1.0)
+
+    # Tokenize preserves offline top-K cache & len(p) == cutoff_len - 1
+    class MockTok:
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+            base = [10 + (ord(c) % 10) for c in text]
+            return ([1] + base) if add_special_tokens else base
+
+    items, rep = tokenize_and_validate_sft_examples(
+        [
+            {
+                "prompt": "abcd",  # len=5 == cutoff_len - 1 -> 1 EOS token fits!
+                "response": "xyz",
+                "teacher_topk_indices": [[0, 1]] * 10,
+                "teacher_topk_logprobs": [[-0.1, -2.0]] * 10,
+            }
+        ],
+        MockTok(),
+        cutoff_len=6,
+        truncation_policy="preserve_eos",
+    )
+    assert rep.kept_examples == 1 and items[0]["input_ids"][-1] == 2
+    assert len(items[0]["teacher_topk_indices"]) == 6
+
+    # All-ignore rollout safety (does not treat right padding as prompt)
+    class TinyGen(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type("Cfg", (), {"use_cache": False})()
+
+        def generate(self, input_ids: torch.Tensor, **kwargs) -> torch.Tensor:
+            return torch.cat([input_ids, torch.full((input_ids.size(0), 2), 2, dtype=torch.long)], dim=1)
+
+    tg = TinyGen()
+    r_ids, r_mask, r_lbl = build_on_policy_rollout_batch(
+        tg,
+        torch.tensor([[1, 5, 0, 0]]),
+        torch.tensor([[-100, -100, -100, -100]]),
+        eos_token_id=2,
+        pad_token_id=0,
+        attention_mask=torch.tensor([[1, 1, 0, 0]]),
+    )
+    assert tg.config.use_cache is False  # restored cleanly
+    assert r_ids[0, :2].tolist() == [1, 5] and r_lbl[0, 2:].tolist() == [2]
+
+
+def test_train_kd_tail_batch_and_method_a_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify tail residual micro-batches are NOT dropped and Method A damping scales LoRA grads."""
+    import json
+    import sys
+    import types
+    from neo_modern.train_kd import run_training
+
+    class ToyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 32, dim: int = 8) -> None:
+            super().__init__()
+            self.config = type("Cfg", (), {"use_cache": True})()
+            self.emb = nn.Embedding(vocab, dim)
+            self.q_proj = nn.Linear(dim, dim, bias=False)
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True):
+            h0 = self.emb(input_ids)
+            h1 = torch.tanh(self.q_proj(h0))
+            logits = self.lm_head(h1)
+            return type("Out", (), {"logits": logits, "hidden_states": (h0, h1) if output_hidden_states else None})()
+
+    class ToyTok:
+        eos_token = "<eos>"
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+            base = [10 + (ord(c) % 10) for c in text]
+            return ([1] + base) if add_special_tokens else base
+
+        def convert_ids_to_tokens(self, ids: List[int]) -> List[str]:
+            return ["<eos>" if i == 2 else f"t{i}" for i in ids]
+
+        def save_pretrained(self, out_dir: str) -> None:
+            pass
+
+    # 5 samples with grad_accum_steps=3, batch_size=1 => 1 full window (3) + 1 tail residual window (2) = 2 steps!
+    ds_path = tmp_path / "train.jsonl"
+    probe_path = tmp_path / "probe.jsonl"
+    rows = [{"prompt": f"q{i}", "response": f"ans{i}"} for i in range(5)]
+    ds_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    probe_path.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+
+    # Save dummy config so AutoModelForCausalLM.from_pretrained / AutoTokenizer can be monkeypatched cleanly
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = type(
+        "AutoModel",
+        (),
+        {"from_pretrained": staticmethod(lambda *a, **kw: ToyCausalLM())},
+    )
+    fake_tf.AutoTokenizer = type(
+        "AutoTok",
+        (),
+        {"from_pretrained": staticmethod(lambda *a, **kw: ToyTok())},
+    )
+    fake_tf.get_cosine_schedule_with_warmup = lambda opt, num_warmup_steps, num_training_steps: torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    out_dir = tmp_path / "run_out"
+    exp_dir = tmp_path / "export_out"
+    cfg = TrainKDConfig(
+        student_model="toy-stu",
+        teacher_model="toy-tea",
+        dataset_jsonl=str(ds_path),
+        probe_jsonl=str(probe_path),
+        output_dir=str(out_dir),
+        export_dir=str(exp_dir),
+        wise_ft_lambdas="0.0,1.0",
+        parameterization="rslora",
+        lora_rank=4,
+        objective="skl",
+        use_seven_zone_weights=True,
+        use_intruder_damping=True,
+        per_device_batch_size=1,
+        grad_accum_steps=3,
+        num_epochs=1.0,
+        eval_probe_every=2,
+        bf16=False,
+        gradient_checkpointing=False,
+    )
+    res = run_training(cfg)
+    # Must execute BOTH windows (full 3-batch + tail 2-batch), NOT drop the 2 residual batches!
+    assert res["steps"] == 2
+    lines = (out_dir / "train_metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    last_rec = json.loads(lines[-1])
+    assert last_rec["step"] == 2
+    assert math.isfinite(last_rec["probe/ce"]) and last_rec["probe/ce"] > 0.0
+    assert "method_a/damped_frac" in last_rec
+    assert (tmp_path / "export_out_lam0" / "model.safetensors").exists()
+    assert (tmp_path / "export_out_lam1" / "model.safetensors").exists()

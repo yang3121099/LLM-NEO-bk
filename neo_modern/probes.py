@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 
@@ -44,7 +44,7 @@ def extract_valid_token_hidden_states(
     shift_inputs: bool = True,
 ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
     """
-    Extract paired valid-token representations `[N_valid, D]` plus per-sequence blocks for bootstrap.
+    Extract paired valid-token representations `[N_valid, D]` plus per-sequence blocks for bootstrap/jackknife.
 
     Aligns with CausalLM next-token prediction (`hidden[:, :-1, :]` vs `labels[:, 1:]`) when `shift_inputs=True`.
     """
@@ -64,12 +64,18 @@ def extract_valid_token_hidden_states(
     return torch.cat(per_seq, dim=0), per_seq
 
 
+def _relative_hsic_floor(centered_sq_sum: torch.Tensor, n: int, eps: float) -> float:
+    """Scale-aware floor for self-HSIC to handle small activation magnitudes without false NaN."""
+    mean_var_sq = float((centered_sq_sum / float(max(n, 1))).item()) ** 2
+    return max(eps * mean_var_sq, 1e-30)
+
+
 @torch.no_grad()
 def debiased_linear_cka_feature(X: torch.Tensor, Y: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """
     Feature-space Song et al. / Kornblith et al. debiased linear CKA: O(n * (d_S^2 + d_T^2 + d_S*d_T)).
 
-    Computed strictly in float64 with autocast disabled. Returns NaN when n < 4 or self-HSIC <= eps.
+    Computed strictly in float64 with autocast disabled. Returns NaN when n < 4 or self-HSIC <= relative floor.
     Negative unbiased estimates near zero are preserved (never clamped) to retain unbiasedness.
     """
     if X.ndim != 2 or Y.ndim != 2 or X.size(0) != Y.size(0):
@@ -97,7 +103,9 @@ def debiased_linear_cka_feature(X: torch.Tensor, Y: torch.Tensor, eps: float = 1
         u_xx = u_hsic(Xc, Xc, a, a, sum_a, sum_a)
         u_yy = u_hsic(Yc, Yc, b, b, sum_b, sum_b)
 
-        if not torch.isfinite(u_xx) or not torch.isfinite(u_yy) or u_xx <= eps or u_yy <= eps:
+        floor_x = _relative_hsic_floor(sum_a, n, eps)
+        floor_y = _relative_hsic_floor(sum_b, n, eps)
+        if not torch.isfinite(u_xx) or not torch.isfinite(u_yy) or u_xx <= floor_x or u_yy <= floor_y:
             return torch.tensor(float("nan"), dtype=torch.float64, device=X.device)
         return u_xy / torch.sqrt(u_xx * u_yy)
 
@@ -131,13 +139,17 @@ def debiased_linear_cka_gram(X: torch.Tensor, Y: torch.Tensor, eps: float = 1e-1
     with torch.amp.autocast(device_type=X.device.type, enabled=False):
         X64 = X.detach().to(torch.float64)
         Y64 = Y.detach().to(torch.float64)
-        K_hat = _u_center_gram(X64 @ X64.T)
-        L_hat = _u_center_gram(Y64 @ Y64.T)
+        Xc = X64 - X64.mean(dim=0, keepdim=True)
+        Yc = Y64 - Y64.mean(dim=0, keepdim=True)
+        K_hat = _u_center_gram(Xc @ Xc.T)
+        L_hat = _u_center_gram(Yc @ Yc.T)
         u_xy = (K_hat * L_hat).sum()
         u_xx = (K_hat * K_hat).sum()
         u_yy = (L_hat * L_hat).sum()
 
-        if not torch.isfinite(u_xx) or not torch.isfinite(u_yy) or u_xx <= eps or u_yy <= eps:
+        floor_x = _relative_hsic_floor((Xc * Xc).sum(), n, eps)
+        floor_y = _relative_hsic_floor((Yc * Yc).sum(), n, eps)
+        if not torch.isfinite(u_xx) or not torch.isfinite(u_yy) or u_xx <= floor_x or u_yy <= floor_y:
             return torch.tensor(float("nan"), dtype=torch.float64, device=X.device)
         return u_xy / torch.sqrt(u_xx * u_yy)
 
@@ -158,9 +170,13 @@ def block_bootstrap_cka(
     num_resamples: int = 200,
     seed: int = 42,
     alpha: float = 0.05,
+    method: Literal["jackknife", "subsample"] = "jackknife",
 ) -> Dict[str, float]:
     """
-    Sequence-level block bootstrap for debiased linear CKA to account for within-sequence token autocorrelation.
+    Sequence-level uncertainty quantification for debiased linear CKA.
+
+    Uses delete-1 sequence jackknife (default) or without-replacement m-out-of-n subsampling rather than
+    with-replacement bootstrap, because duplicate sequences artificially inflate U-statistic cross-terms.
     """
     if len(seq_blocks_x) != len(seq_blocks_y):
         raise ValueError("seq_blocks_x and seq_blocks_y must have the same number of sequences.")
@@ -171,30 +187,53 @@ def block_bootstrap_cka(
     X_all = torch.cat(list(seq_blocks_x), dim=0)
     Y_all = torch.cat(list(seq_blocks_y), dim=0)
     point = float(debiased_linear_cka(X_all, Y_all).item())
-    if num_seqs < 2 or num_resamples <= 0:
+    if num_seqs < 2 or not math.isfinite(point):
         return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
 
+    if method == "jackknife":
+        loo_vals: List[float] = []
+        for leave_out in range(num_seqs):
+            xb = torch.cat([seq_blocks_x[i] for i in range(num_seqs) if i != leave_out], dim=0)
+            yb = torch.cat([seq_blocks_y[i] for i in range(num_seqs) if i != leave_out], dim=0)
+            val = float(debiased_linear_cka(xb, yb).item())
+            if math.isfinite(val):
+                loo_vals.append(val)
+        if len(loo_vals) < 2:
+            return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
+        t = torch.tensor(loo_vals, dtype=torch.float64)
+        mean_loo = t.mean()
+        # Delete-1 jackknife SE: sqrt(((S-1)/S) * sum((theta_(-i) - mean_theta)^2))
+        se = float(torch.sqrt(((len(loo_vals) - 1.0) / float(len(loo_vals))) * ((t - mean_loo) ** 2).sum()).item())
+        z = 1.959963984540054 if abs(alpha - 0.05) < 1e-6 else 1.96
+        return {
+            "point": point,
+            "ci_low": point - z * se,
+            "ci_high": point + z * se,
+            "std": se,
+        }
+
+    # Without-replacement subsampling (m = max(2, floor(0.8 * S)))
+    m_sub = max(2, int(math.floor(0.8 * num_seqs)))
+    if m_sub >= num_seqs:
+        m_sub = max(2, num_seqs - 1)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
-    boot_vals: List[float] = []
-    for _ in range(num_resamples):
-        idx = torch.randint(0, num_seqs, (num_seqs,), generator=gen).tolist()
-        xb = torch.cat([seq_blocks_x[i] for i in idx], dim=0)
-        yb = torch.cat([seq_blocks_y[i] for i in idx], dim=0)
+    sub_vals: List[float] = []
+    for _ in range(max(1, num_resamples)):
+        perm = torch.randperm(num_seqs, generator=gen)[:m_sub].tolist()
+        xb = torch.cat([seq_blocks_x[i] for i in perm], dim=0)
+        yb = torch.cat([seq_blocks_y[i] for i in perm], dim=0)
         val = float(debiased_linear_cka(xb, yb).item())
         if math.isfinite(val):
-            boot_vals.append(val)
+            sub_vals.append(val)
 
-    if len(boot_vals) < 2:
+    if len(sub_vals) < 2:
         return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
-
-    t = torch.tensor(boot_vals, dtype=torch.float64)
-    q_low = float(torch.quantile(t, alpha / 2.0).item())
-    q_high = float(torch.quantile(t, 1.0 - alpha / 2.0).item())
+    t = torch.tensor(sub_vals, dtype=torch.float64)
     return {
         "point": point,
-        "ci_low": q_low,
-        "ci_high": q_high,
+        "ci_low": float(torch.quantile(t, alpha / 2.0).item()),
+        "ci_high": float(torch.quantile(t, 1.0 - alpha / 2.0).item()),
         "std": float(t.std(unbiased=True).item()),
     }
 
@@ -220,13 +259,15 @@ def compute_weight_delta_spectrum(
     base_w: Optional[torch.Tensor] = None,
     *,
     top_k: int = 16,
+    base_compare_k: Optional[int] = None,
     intruder_cos_threshold: float = 0.5,
     eps: float = 1e-12,
 ) -> SpectralDeltaStats:
     """
-    Analyze the singular spectrum of Delta_W in fp32, plus optional base-subspace & intruder alignment.
+    Analyze the singular spectrum of Delta_W in fp32, plus base-subspace & intruder alignment.
 
-    `effective_rank` implements Roy & Vetterli (2007): exp(-sum(p_i * ln(p_i))), where p_i = sigma_i / sum(sigma).
+    By default (`base_compare_k=None`), compares top-k singular vectors of `W_0 + Delta_W` against ALL
+    pre-trained singular vectors of `W_0` (per Shuttleworth et al. / Xie 2026) to avoid false intruder positives.
     """
     with torch.amp.autocast(device_type=delta_w.device.type, enabled=False):
         dw = delta_w.detach().to(torch.float32)
@@ -266,7 +307,8 @@ def compute_weight_delta_spectrum(
             w1 = w0 + dw
             u1, _, _ = torch.linalg.svd(w1, full_matrices=False)
             u1_k = u1[:, :k_eff]
-            cos_mat = torch.abs(u1_k.T @ u0_k)
+            u0_cmp = u0[:, : min(base_compare_k, u0.size(1))] if base_compare_k is not None else u0
+            cos_mat = torch.abs(u1_k.T @ u0_cmp)
             max_cos = cos_mat.max(dim=1).values
             intruder_min = float(max_cos.min().item())
             intruder_mean = float(max_cos.mean().item())
@@ -301,24 +343,37 @@ class HorizonHealthStats:
     parse_failure_rate: float
 
 
-def _has_repetition_loop(text: str, ngram_chars: int = 32, min_repeats: int = 3) -> bool:
-    """Detect degenerate tail repetition loops where a character block repeats >= min_repeats times."""
+def _has_repetition_loop(
+    text: str, min_repeats: int = 3, max_period: int = 64, min_loop_chars: int = 12
+) -> bool:
+    """Detect degenerate tail repetition loops across periods 1..max_period (ignoring short punctuation like '...')."""
     stripped = text.strip()
-    if len(stripped) < ngram_chars * min_repeats:
+    if len(stripped) < min_loop_chars:
         return False
-    tail = stripped[-(ngram_chars * min_repeats) :]
-    unit = tail[-ngram_chars:]
-    return tail.count(unit) >= min_repeats
+    tail = stripped[-(max_period * min_repeats) :]
+    tlen = len(tail)
+    for period in range(1, min(max_period, tlen // min_repeats) + 1):
+        reps = max(min_repeats, math.ceil(min_loop_chars / period))
+        if tlen < period * reps:
+            continue
+        unit = tail[-period:]
+        if not unit.strip():
+            continue
+        if tail.endswith(unit * reps):
+            return True
+    return False
 
 
 def compute_horizon_and_format_health(records: Sequence[Dict[str, Any]]) -> HorizonHealthStats:
     """
-    Summarize generation horizon and format health without conflating formatting collapse with knowledge loss.
+    Summarize generation horizon and format health with mutually exclusive EOS vs truncation accounting.
 
     Expected optional keys per record:
       - `num_tokens` (int)
       - `text` (str)
-      - `finish_reason` ("stop" | "length") or `ended_with_eos` (bool)
+      - `finish_reason` ("stop" | "length")
+      - `stop_reason` (optional; non-None external stop string/token is NOT counted as natural EOS)
+      - `ended_with_eos` (optional bool; overrides finish_reason inference when present)
       - `parsed_answer` (Any; None counts as parse failure)
     """
     n = len(records)
@@ -338,10 +393,16 @@ def compute_horizon_and_format_health(records: Sequence[Dict[str, Any]]) -> Hori
         lengths.append(tok_len)
 
         finish_reason = rec.get("finish_reason")
+        stop_reason = rec.get("stop_reason")
         ended_eos = rec.get("ended_with_eos")
-        if ended_eos is True or finish_reason == "stop":
+        if ended_eos is None:
+            is_nat_eos = (finish_reason == "stop") and (stop_reason is None)
+        else:
+            is_nat_eos = bool(ended_eos)
+
+        if is_nat_eos:
             eos_hits += 1
-        if finish_reason == "length" or ended_eos is False:
+        elif finish_reason == "length" or (ended_eos is False and stop_reason is None):
             trunc_hits += 1
 
         if not text.strip():
@@ -369,3 +430,188 @@ def compute_horizon_and_format_health(records: Sequence[Dict[str, Any]]) -> Hori
         repetition_loop_rate=rep_hits / float(n),
         parse_failure_rate=parse_fails / float(n),
     )
+
+
+@torch.no_grad()
+def estimate_top_singular_value_power_iter(
+    mat: torch.Tensor,
+    num_iters: int = 8,
+    seed: int = 0,
+    eps: float = 1e-12,
+) -> float:
+    """
+    Power-iteration estimate of largest singular value sigma_1(mat) in fp32 using a seeded Gaussian probe.
+    """
+    if mat.ndim != 2 or mat.numel() == 0:
+        return 0.0
+    m = mat.detach().to(torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    v = torch.randn(m.size(1), dtype=torch.float32, generator=gen).to(m.device)
+    v = v / v.norm().clamp_min(eps)
+    u = m @ v
+    for _ in range(max(1, num_iters)):
+        u = m @ v
+        u_norm = u.norm()
+        if u_norm <= eps:
+            return 0.0
+        u = u / u_norm
+        v = m.T @ u
+        v_norm = v.norm()
+        if v_norm <= eps:
+            return 0.0
+        v = v / v_norm
+    return float((u @ (m @ v)).abs().item())
+
+
+@torch.no_grad()
+def compute_lora_top_singular_value_exact(lora_b: torch.Tensor, lora_a: torch.Tensor) -> float:
+    """
+    Exact largest singular value of B @ A via tiny r x r matrix eigendecomposition:
+      sigma_1(BA) = sqrt(lambda_max((B^T B) (A A^T))).
+    Notice Tr/eigenvalues of symmetric M = C^{1/2} (A A^T) C^{1/2} or direct SVD of QR factors avoids r^2 asymmetry;
+    computing SVD of R_B @ R_A (both r x r) is exact, numerically rock-solid, and O((m+n)r^2 + r^3).
+    """
+    b = lora_b.detach().to(torch.float32)
+    a = lora_a.detach().to(torch.float32)
+    if b.numel() == 0 or a.numel() == 0:
+        return 0.0
+    _, r_b = torch.linalg.qr(b, mode="r")
+    _, r_a = torch.linalg.qr(a.T, mode="r")
+    core = r_b @ r_a.T
+    s = torch.linalg.svdvals(core)
+    return float(s[0].item()) if s.numel() > 0 else 0.0
+
+
+def compute_intruder_threshold_damping(
+    sigma1_ba: float,
+    scaling: float,
+    bulk_edge_theta: float,
+    *,
+    sharpness: float = 4.0,
+    min_scale: float = 0.1,
+) -> float:
+    """
+    C^inf-smooth continuous layerwise damping factor based on The Intruder Threshold (arXiv:2607.23711):
+      ratio = (|gamma| * sigma_1(BA)) / theta_bar.
+    Normalized so `damping(0) == 1.0`, decreasing smoothly toward `min_scale` as ratio >= 1.0 without OverflowError.
+    """
+    if bulk_edge_theta <= 0.0:
+        return 1.0
+    ratio = (abs(float(scaling)) * max(float(sigma1_ba), 0.0)) / float(bulk_edge_theta)
+    s_f = float(sharpness)
+    z0 = -s_f
+    raw0 = 1.0 / (1.0 + math.exp(min(max(z0, -60.0), 60.0)))
+    zr = min(max(s_f * (ratio - 1.0), -60.0), 60.0)
+    raw = 1.0 / (1.0 + math.exp(zr))
+    gate = min(max(raw / raw0, 0.0), 1.0)
+    return float(min_scale + (1.0 - min_scale) * gate)
+
+
+def build_seven_zone_token_weights(
+    labels: torch.Tensor,
+    token_texts_batch: Optional[Sequence[Sequence[str]]] = None,
+    *,
+    eos_token_id: Optional[int] = None,
+    format_weight: float = 0.5,
+    content_weight: float = 1.0,
+    ignore_index: int = -100,
+    normalize_mean: bool = True,
+) -> torch.Tensor:
+    """
+    Build position-aware format-vs-content weights aligned strictly with shifted CausalLM loss `labels[:, 1:]`.
+
+    - Requires `len(texts) == labels.size(1)` when `token_texts_batch` is provided (raises ValueError otherwise).
+    - Position 0 (never supervised under CausalLM shift) is excluded from both `opening_3` and normalization.
+    - Normalizes over active shifted positions `labels[:, 1:] != ignore_index` so mean weight == 1.0.
+    """
+    bsz, seq_len = labels.shape
+    weights = torch.zeros((bsz, seq_len), dtype=torch.float32, device=labels.device)
+    if seq_len < 2:
+        return weights
+    if token_texts_batch is not None:
+        if len(token_texts_batch) != bsz:
+            raise ValueError(f"token_texts_batch length {len(token_texts_batch)} != batch size {bsz}")
+        for b in range(bsz):
+            if len(token_texts_batch[b]) != seq_len:
+                raise ValueError(
+                    f"token_texts_batch[{b}] length {len(token_texts_batch[b])} != labels seq_len {seq_len}"
+                )
+
+    format_markers = ("\\boxed", "####", "<think>", "</think>", "```", "\n\n", "**", "ĊĊ")
+    labels_cpu = labels.detach().cpu().tolist()
+
+    for b in range(bsz):
+        row_lbls = labels_cpu[b]
+        shifted_valid = [pos for pos in range(1, seq_len) if row_lbls[pos] != ignore_index]
+        if not shifted_valid:
+            continue
+        texts = token_texts_batch[b] if token_texts_batch is not None else None
+        row_w: List[float] = []
+        for rank_idx, pos_t in enumerate(shifted_valid):
+            tok_id = row_lbls[pos_t]
+            is_fmt = False
+            if rank_idx < 3:
+                is_fmt = True  # Zone 1: opening_3
+            elif eos_token_id is not None and tok_id == eos_token_id:
+                is_fmt = True  # Zone 7: eos_stop
+            elif texts is not None:
+                t_str = texts[pos_t].replace("Ġ", " ").replace("▁", " ").replace("Ċ", "\n")
+                if not t_str.strip() or any(mk in texts[pos_t] or mk in t_str for mk in format_markers):
+                    is_fmt = True  # Zones 5/6: delimiters & answer triggers
+            row_w.append(format_weight if is_fmt else content_weight)
+
+        w_t = torch.tensor(row_w, dtype=torch.float32, device=labels.device)
+        if normalize_mean:
+            mean_w = w_t.mean().clamp_min(1e-8)
+            w_t = w_t / mean_w
+        pos_tensor = torch.tensor(shifted_valid, dtype=torch.long, device=labels.device)
+        weights[b, pos_tensor] = w_t
+
+    return weights
+
+
+def compute_competing_risks_cif(
+    records: Sequence[Dict[str, Any]],
+    budgets: Sequence[int],
+    *,
+    max_observed_budget: Optional[int] = None,
+) -> List[Dict[str, float]]:
+    """
+    Compute Competing-Risks Cumulative Incidence Functions at virtual budgets <= max_observed_budget:
+      F_correct(b) + F_wrong(b) + S_open(b) == 1.0 (with mutually exclusive event definitions).
+    """
+    n = len(records)
+    if n == 0:
+        return [{"budget": float(b), "F_correct": 0.0, "F_wrong": 0.0, "S_open": 0.0} for b in budgets]
+
+    if max_observed_budget is not None:
+        bad = [b for b in budgets if b > max_observed_budget]
+        if bad:
+            raise ValueError(f"Virtual budgets {bad} exceed max_observed_budget={max_observed_budget}.")
+
+    out: List[Dict[str, float]] = []
+    for b in budgets:
+        f_ok = 0
+        f_err = 0
+        s_open = 0
+        for rec in records:
+            tok_len = int(rec.get("num_tokens", 0))
+            ended_eos = rec.get("ended_with_eos")
+            if ended_eos is None:
+                ended_eos = (rec.get("finish_reason") == "stop") and (rec.get("stop_reason") is None)
+            if bool(ended_eos) and tok_len <= b:
+                if bool(rec.get("correct", False)):
+                    f_ok += 1
+                else:
+                    f_err += 1
+            else:
+                s_open += 1
+        out.append(
+            {
+                "budget": float(b),
+                "F_correct": f_ok / float(n),
+                "F_wrong": f_err / float(n),
+                "S_open": s_open / float(n),
+            }
+        )
+    return out

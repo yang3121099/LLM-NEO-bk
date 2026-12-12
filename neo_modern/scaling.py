@@ -139,11 +139,12 @@ class StandaloneLoRALinear(nn.Module):
         self.scaling = {adapter_name: scale}
         self.active_adapter = adapter_name
 
+        dev = base_layer.weight.device
         self.lora_A = nn.ModuleDict(
-            {adapter_name: nn.Linear(self.in_features, r, bias=False, dtype=torch.float32)}
+            {adapter_name: nn.Linear(self.in_features, r, bias=False, dtype=torch.float32, device=dev)}
         )
         self.lora_B = nn.ModuleDict(
-            {adapter_name: nn.Linear(r, self.out_features, bias=False, dtype=torch.float32)}
+            {adapter_name: nn.Linear(r, self.out_features, bias=False, dtype=torch.float32, device=dev)}
         )
         self.lora_dropout = nn.Dropout(p=lora_dropout) if lora_dropout > 0.0 else nn.Identity()
         nn.init.kaiming_uniform_(self.lora_A[adapter_name].weight, a=math.sqrt(5))
@@ -248,6 +249,47 @@ def configure_full_kd(model: nn.Module, freeze_embeddings: bool = False) -> Tupl
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     return trainable, total
+
+
+def resolve_scaling_spec(
+    parameterization: ParameterizationMode,
+    scaling_rule: Optional[ScalingRule] = None,
+    *,
+    lora_rank: int = 64,
+    ref_rank: int = 64,
+    ref_scaling: float = 2.0,
+    lora_dropout: float = 0.0,
+    target_modules: Optional[Union[str, List[str]]] = None,
+    modules_to_save: Optional[List[str]] = None,
+) -> Optional[LoRAScalingSpec]:
+    """
+    Resolve an unambiguous `LoRAScalingSpec` from `parameterization` and `scaling_rule`, rejecting conflicts.
+    """
+    if parameterization in ("full", "same_module_dense"):
+        return None
+    if parameterization == "rslora":
+        if scaling_rule is not None and scaling_rule != "rslora":
+            raise ValueError(f"Conflict: parameterization='rslora' vs scaling_rule={scaling_rule!r}.")
+        rule: ScalingRule = "rslora"
+    elif parameterization == "fixed_alpha":
+        if scaling_rule is not None and scaling_rule != "fixed_alpha":
+            raise ValueError(f"Conflict: parameterization='fixed_alpha' vs scaling_rule={scaling_rule!r}.")
+        rule = "fixed_alpha"
+    else:
+        rule = scaling_rule or "alpha_2r"
+
+    kwargs: Dict[str, Any] = {
+        "rule": rule,
+        "rank": lora_rank,
+        "ref_rank": ref_rank,
+        "ref_scaling": ref_scaling,
+        "lora_dropout": lora_dropout,
+        "use_dora": (parameterization == "dora"),
+        "modules_to_save": modules_to_save,
+    }
+    if target_modules is not None:
+        kwargs["target_modules"] = target_modules
+    return LoRAScalingSpec(**kwargs)
 
 
 def apply_parameterization(
@@ -360,7 +402,7 @@ def build_optimizer_param_groups(
         if loraplus_lr_ratio is not None:
             if "lora_embedding_B" in name:
                 add_param("lora_emb_b", loraplus_lr_embedding, wd, param)
-            elif "lora_B" in name:
+            elif "lora_B" in name and param.ndim >= 2:
                 add_param("lora_b", base_lr * loraplus_lr_ratio, wd, param)
             elif "lora_A" in name or "lora_embedding_A" in name:
                 add_param("lora_a", base_lr, wd, param)
@@ -401,11 +443,27 @@ def compute_lora_delta_fp32(
 def extract_lora_deltas_fp32(
     model: nn.Module,
     adapter_name: str = "default",
-) -> Dict[str, torch.Tensor]:
+    base_state_dict: Optional[Dict[str, torch.Tensor]] = None,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
     """
-    Extract `{base_weight_key: delta_W_fp32}` from either StandaloneLoRALinear or PEFT LoraLayer modules.
+    Extract `(deltas_fp32, extra_tuned_fp32)` from StandaloneLoRALinear or PEFT LoraLayer modules.
+
+    Handles `_orig_mod.` (torch.compile), `fan_in_fan_out` transposition, LoRA biases, and `modules_to_save`.
+    If `base_state_dict` is provided, keys are validated against it to prevent silent prefix mismatches.
     """
     deltas: Dict[str, torch.Tensor] = {}
+    tuned: Dict[str, torch.Tensor] = {}
+
+    def _clean_key(mod_name: str) -> str:
+        clean = mod_name
+        if clean.startswith("_orig_mod."):
+            clean = clean[len("_orig_mod.") :]
+        for prefix in ("base_model.model.", "base_model."):
+            if clean.startswith(prefix):
+                clean = clean[len(prefix) :]
+                break
+        return clean
+
     for mod_name, mod in model.named_modules():
         if hasattr(mod, "lora_A") and hasattr(mod, "lora_B") and hasattr(mod, "scaling"):
             lora_a_dict = getattr(mod, "lora_A")
@@ -424,14 +482,33 @@ def extract_lora_deltas_fp32(
                 dora_magnitude=dora_mag,
                 base_weight=base_w,
             )
-            # Strip PEFT prefix `base_model.model.` if present so keys match base model state_dict
-            clean_name = mod_name
-            for prefix in ("base_model.model.", "base_model."):
-                if clean_name.startswith(prefix):
-                    clean_name = clean_name[len(prefix) :]
-                    break
-            deltas[f"{clean_name}.weight"] = delta
-    return deltas
+            if getattr(mod, "fan_in_fan_out", False):
+                delta = delta.T
+            clean_name = _clean_key(mod_name)
+            w_key = f"{clean_name}.weight" if clean_name else "weight"
+            deltas[w_key] = delta
+            if getattr(lora_b_dict[adapter_name], "bias", None) is not None:
+                b_key = f"{clean_name}.bias" if clean_name else "bias"
+                deltas[b_key] = lora_b_dict[adapter_name].bias.detach().to(torch.float32)
+
+        # Capture PEFT modules_to_save weights
+        mts = getattr(mod, "modules_to_save", None)
+        if mts is not None and hasattr(mts, "__contains__") and adapter_name in mts:
+            clean_name = _clean_key(mod_name)
+            for pname, pval in mts[adapter_name].named_parameters():
+                full_key = f"{clean_name}.{pname}" if clean_name else pname
+                tuned[full_key] = pval.detach().to(torch.float32)
+
+    if base_state_dict is not None:
+        for d_dict in (deltas, tuned):
+            missing = set(d_dict.keys()) - set(base_state_dict.keys())
+            if missing:
+                raise KeyError(f"Extracted delta/tuned keys do not exist in base_state_dict: {sorted(missing)}")
+            for k, v in d_dict.items():
+                if v.shape != base_state_dict[k].shape:
+                    raise ValueError(f"Shape mismatch for {k}: {v.shape} vs base {base_state_dict[k].shape}")
+
+    return deltas, tuned
 
 
 @torch.no_grad()
@@ -441,10 +518,21 @@ def wise_ft_merge_state_dict(
     lam: float = 1.0,
     is_delta: bool = True,
     out_dtype: torch.dtype = torch.bfloat16,
+    extra_tuned_state_dict: Optional[Dict[str, torch.Tensor]] = None,
+    strict_keys: bool = True,
 ) -> Dict[str, torch.Tensor]:
     """
     Compute W_export = out_dtype(fp32(W_0) + lam * fp32(Delta_W)) without low-precision accumulation loss.
     """
+    if strict_keys:
+        missing = set(delta_or_tuned_state_dict.keys()) - set(base_state_dict.keys())
+        if missing:
+            raise KeyError(f"Unmatched keys in delta_or_tuned_state_dict: {sorted(missing)}")
+        if extra_tuned_state_dict:
+            missing_ex = set(extra_tuned_state_dict.keys()) - set(base_state_dict.keys())
+            if missing_ex:
+                raise KeyError(f"Unmatched keys in extra_tuned_state_dict: {sorted(missing_ex)}")
+
     merged: Dict[str, torch.Tensor] = {}
     lam_f = float(lam)
     for k, w0 in base_state_dict.items():
@@ -454,8 +542,15 @@ def wise_ft_merge_state_dict(
         w0_f32 = w0.detach().to(torch.float32)
         if k in delta_or_tuned_state_dict:
             other_f32 = delta_or_tuned_state_dict[k].detach().to(torch.float32).to(w0_f32.device)
+            if other_f32.shape != w0_f32.shape:
+                raise ValueError(f"Shape mismatch on key {k}: {other_f32.shape} vs {w0_f32.shape}")
             dw_f32 = other_f32 if is_delta else (other_f32 - w0_f32)
             out_f32 = w0_f32 + lam_f * dw_f32
+        elif extra_tuned_state_dict is not None and k in extra_tuned_state_dict:
+            ex_f32 = extra_tuned_state_dict[k].detach().to(torch.float32).to(w0_f32.device)
+            if ex_f32.shape != w0_f32.shape:
+                raise ValueError(f"Shape mismatch on extra key {k}: {ex_f32.shape} vs {w0_f32.shape}")
+            out_f32 = w0_f32 + lam_f * (ex_f32 - w0_f32)
         else:
             out_f32 = w0_f32
         merged[k] = out_f32.to(out_dtype)
@@ -469,6 +564,7 @@ def export_wise_ft_model(
     *,
     delta_state_dict: Optional[Dict[str, torch.Tensor]] = None,
     tuned_state_dict: Optional[Dict[str, torch.Tensor]] = None,
+    extra_tuned_state_dict: Optional[Dict[str, torch.Tensor]] = None,
     lam: float = 1.0,
     out_dtype: torch.dtype = torch.bfloat16,
     tokenizer: Any = None,
@@ -483,13 +579,30 @@ def export_wise_ft_model(
     out_path.mkdir(parents=True, exist_ok=True)
     base_sd = base_model.state_dict()
     if delta_state_dict is not None:
-        merged_sd = wise_ft_merge_state_dict(base_sd, delta_state_dict, lam=lam, is_delta=True, out_dtype=out_dtype)
+        merged_sd = wise_ft_merge_state_dict(
+            base_sd,
+            delta_state_dict,
+            lam=lam,
+            is_delta=True,
+            out_dtype=out_dtype,
+            extra_tuned_state_dict=extra_tuned_state_dict,
+            strict_keys=True,
+        )
     else:
         assert tuned_state_dict is not None
-        merged_sd = wise_ft_merge_state_dict(base_sd, tuned_state_dict, lam=lam, is_delta=False, out_dtype=out_dtype)
+        merged_sd = wise_ft_merge_state_dict(
+            base_sd,
+            tuned_state_dict,
+            lam=lam,
+            is_delta=False,
+            out_dtype=out_dtype,
+            extra_tuned_state_dict=extra_tuned_state_dict,
+            strict_keys=True,
+        )
 
     if hasattr(base_model, "save_pretrained"):
         if hasattr(base_model, "config"):
+            base_model.config.dtype = out_dtype
             base_model.config.torch_dtype = out_dtype
         base_model.save_pretrained(str(out_path), state_dict=merged_sd, safe_serialization=True)
     else:

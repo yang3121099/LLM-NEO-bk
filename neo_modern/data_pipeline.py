@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import gc
 import gzip
 import hashlib
@@ -602,13 +603,135 @@ MBPP_FEWSHOT_PREFIX = (
 )
 
 
+_NON_TARGET_FUNC_NAMES: Set[str] = {
+    "np",
+    "math",
+    "len",
+    "abs",
+    "round",
+    "set",
+    "list",
+    "tuple",
+    "dict",
+    "str",
+    "int",
+    "float",
+    "bool",
+    "sorted",
+    "sum",
+    "min",
+    "max",
+    "isinstance",
+    "all",
+    "any",
+    "assertion",
+    "is_floats",
+    "check",
+    "print",
+    "range",
+    "enumerate",
+    "zip",
+}
+
+
+def _extract_first_inputs_arity(test_code: str) -> Optional[int]:
+    """Safely inspect `inputs = [...]` in EvalPlus MBPP+ test_code to infer argument count."""
+    m = re.search(r"^\s*inputs\s*=\s*(\[.*)", test_code, flags=re.MULTILINE | re.DOTALL)
+    if not m:
+        return None
+    tail = m.group(1)
+    # Find matching closing bracket of the outer inputs list
+    depth = 0
+    end_pos = -1
+    in_str: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(tail):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str is not None:
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if in_str is None:
+                in_str = ch
+            elif in_str == ch:
+                in_str = None
+            continue
+        if in_str is not None:
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end_pos = idx + 1
+                break
+    if end_pos == -1:
+        return None
+    try:
+        parsed = ast.literal_eval(tail[:end_pos])
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], (list, tuple)):
+            return len(parsed[0])
+    except Exception:
+        return None
+    return None
+
+
+def extract_mbpp_target_info(
+    test_code: str,
+    entry_point: str = "",
+) -> Tuple[Optional[str], Optional[str], Optional[int]]:
+    """
+    Extract `(fn_name, top_level_assert_line, first_input_arity)` from EvalPlus or classic MBPP test_code,
+    skipping indented helper functions like `def assertion(...)` / `assert np.allclose(...)`.
+    """
+    helper_defs = {
+        m.lower()
+        for m in re.findall(r"^def\s+([A-Za-z_]\w*)\s*\(", test_code, flags=re.MULTILINE)
+    }
+    excluded = _NON_TARGET_FUNC_NAMES | helper_defs
+
+    # 1. Top-level (non-indented) assert lines only
+    top_assert: Optional[str] = None
+    for m in re.finditer(r"^assert\s+([^\n]+)", test_code, flags=re.MULTILINE):
+        line = f"assert {m.group(1).strip()}"
+        if not re.match(r"^assert\s+(?:assertion|is_floats)\s*\(", line):
+            top_assert = line
+            break
+
+    # 2. Target function name resolution
+    fn_name: Optional[str] = entry_point.strip() or None
+    if fn_name is None:
+        for pat in (
+            r"\bassertion\s*\(\s*([A-Za-z_]\w*)\s*\(",
+            r"\bresults\s*=\s*\[\s*([A-Za-z_]\w*)\s*\(",
+            r"^assert\s+(?:not\s+)?([A-Za-z_]\w*)\s*\(",
+        ):
+            for cand in re.findall(pat, test_code, flags=re.MULTILINE):
+                if cand.lower() not in excluded:
+                    fn_name = cand
+                    break
+            if fn_name is not None:
+                break
+
+    if fn_name is None and top_assert is not None:
+        for cand in re.findall(r"\b([A-Za-z_]\w*)\s*\(", top_assert):
+            if cand.lower() not in excluded:
+                fn_name = cand
+                break
+
+    arity = _extract_first_inputs_arity(test_code)
+    return fn_name, top_assert, arity
+
+
 def extract_first_assert(test_code: str, entry_point: str = "") -> Optional[str]:
-    """Extract the first `assert ...` line from MBPP test_code so models know the exact function name."""
-    m = re.search(r"^\s*(assert\s+[^\n]+)", test_code, flags=re.MULTILINE)
-    if m:
-        return m.group(1).strip()
-    if entry_point.strip():
-        return f"assert {entry_point.strip()}(...)  # implement {entry_point.strip()}"
+    """Extract the first top-level `assert ...` line (skipping EvalPlus helpers) or synthesize signature hint."""
+    fn_name, top_assert, _ = extract_mbpp_target_info(test_code, entry_point=entry_point)
+    if top_assert:
+        return top_assert
+    if fn_name:
+        return f"assert {fn_name}(...)  # define def {fn_name}(...):"
     return None
 
 
@@ -621,11 +744,14 @@ def format_mbpp_prompt(
     tokenizer: Any = None,
     system_prompt: Optional[str] = None,
 ) -> str:
-    """Build MBPP+ prompt containing the first test assertion (for exact function signature)."""
+    """Build MBPP+ prompt explicitly specifying the target function name/arity and top-level assertion."""
     base_q = question.strip()
-    first_assert = extract_first_assert(test_code, entry_point=entry_point)
-    if first_assert and "Your code should satisfy" not in base_q and first_assert not in base_q:
-        base_q = f"{base_q}\nYour code should satisfy the following assertion:\n{first_assert}"
+    fn_name, top_assert, arity = extract_mbpp_target_info(test_code, entry_point=entry_point)
+    if top_assert and "Your code should satisfy" not in base_q and top_assert not in base_q:
+        base_q = f"{base_q}\nYour code should satisfy the following assertion:\n{top_assert}"
+    if fn_name and f"def {fn_name}" not in base_q:
+        sig_args = ", ".join(f"arg{i + 1}" for i in range(arity)) if arity is not None else "..."
+        base_q = f"{base_q}\nYour Python code MUST define the function `def {fn_name}({sig_args}):` matching the task specification."
     if protocol == "plain_fewshot":
         return f"{MBPP_FEWSHOT_PREFIX}{base_q}\n```python\n"
     return format_prompt_for_protocol(base_q, protocol, tokenizer=tokenizer, system_prompt=system_prompt)  # type: ignore[arg-type]
@@ -699,13 +825,18 @@ def execute_python_code_sandbox(
     """
     Execute HumanEval+/MBPP+ unit-test assertions in an isolated subprocess with hard timeout.
     """
-    extracted = _extract_python_code(completion, entry_point=entry_point)
+    eff_entry = entry_point.strip()
+    if not eff_entry and test_code:
+        inferred_fn, _, _ = extract_mbpp_target_info(test_code)
+        eff_entry = inferred_fn or ""
+
+    extracted = _extract_python_code(completion, entry_point=eff_entry)
     if not extracted:
         return False, "empty_or_unparseable_code"
 
-    if entry_point and re.search(rf"\bdef\s+{re.escape(entry_point)}\s*\(", extracted):
+    if eff_entry and re.search(rf"\bdef\s+{re.escape(eff_entry)}\s*\(", extracted):
         candidate_code = extracted
-    elif prompt_prefix.strip() and entry_point and f"def {entry_point}" in prompt_prefix:
+    elif prompt_prefix.strip() and eff_entry and f"def {eff_entry}" in prompt_prefix:
         # Preserve original 4-space indentation if line 0 is already indented; else indent all lines uniformly
         if extracted[0] in (" ", "\t"):
             body = extracted
@@ -720,7 +851,7 @@ def execute_python_code_sandbox(
     harness = (
         f"{candidate_code}\n\n"
         f"{test_code}\n\n"
-        + (f"check({entry_point})\n" if "def check(" in test_code and entry_point else "")
+        + (f"check({eff_entry})\n" if "def check(" in test_code and eff_entry else "")
     )
     with tempfile.TemporaryDirectory(prefix="neo_code_sandbox_") as tmpdir:
         script_path = Path(tmpdir) / "run_test.py"
@@ -984,7 +1115,10 @@ def _score_code_records(
     compact_paired: List[Dict[str, Any]] = []
     for item, r in zip(items, raw_recs):
         text = str(r.get("text", ""))
-        entry = str(item.get("entry_point", ""))
+        entry = str(item.get("entry_point", "")).strip()
+        if not entry:
+            inferred_fn, _, _ = extract_mbpp_target_info(str(item.get("test_code", "")))
+            entry = inferred_fn or ""
         ok, reason = execute_python_code_sandbox(
             str(item.get("question", "")),
             text,

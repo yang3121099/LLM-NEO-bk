@@ -1842,3 +1842,83 @@ def test_eval_fixes_mcq_batch_humaneval_indent_mbpp_assert_and_math_norm() -> No
         normalizer=normalize_math_answer,
     )
     assert math_summary["accuracy"] == pytest.approx(1.0)
+
+
+def test_evalplus_mbpp_helper_skip_and_entry_point_inference() -> None:
+    """Bug E-5: EvalPlus MBPP+ skips indented helper `assert np.allclose` and infers target fn & arity."""
+    from neo_modern.data_pipeline import (
+        _score_code_records,
+        extract_first_assert,
+        extract_mbpp_target_info,
+        format_mbpp_prompt,
+    )
+    from neo_modern.eval_harness import EvalConfig
+
+    evalplus_test = (
+        "def is_floats(x) -> bool:\n"
+        "    assert isinstance(x, float) or isinstance(x, int)\n"
+        "    return False\n\n"
+        "def assertion(out, exp, atol):\n"
+        "    assert out == exp\n\n"
+        "inputs = [[(3, 4, 5), (4, 5, 6)], [(1, 2), (2, 3)]]\n"
+        "expected = [(4, 5), (2,)]\n"
+        "for inp, exp in zip(inputs, expected):\n"
+        "    assertion(similar_elements(*inp), exp, 0)\n"
+    )
+    fn_name, top_assert, arity = extract_mbpp_target_info(evalplus_test, entry_point="")
+    assert fn_name == "similar_elements"
+    assert top_assert is None  # Must NOT grab indented `assert isinstance` or `assert out == exp`
+    assert arity == 2
+
+    first_assert = extract_first_assert(evalplus_test, entry_point="")
+    assert first_assert is not None and "np.allclose" not in first_assert and "similar_elements" in first_assert
+
+    prompt = format_mbpp_prompt(
+        "Write a function to find the shared elements from the given two tuples.",
+        test_code=evalplus_test,
+        entry_point="",
+        protocol="plain_fewshot",
+    )
+    assert "def similar_elements(arg1, arg2):" in prompt
+    assert "np.allclose" not in prompt and "isinstance" not in prompt
+
+    # Also test `results = [foo(*x) ...]` pattern without `assertion(...)`
+    results_test = (
+        "def helper():\n    assert len([1]) == 1\n"
+        "inputs = [[5]]\n"
+        "results = [square_num(*x) for x in inputs]\n"
+        "assert results == [25]\n"
+    )
+    fn2, top2, ar2 = extract_mbpp_target_info(results_test, entry_point="")
+    assert fn2 == "square_num" and top2 == "assert results == [25]" and ar2 == 1
+
+    # `_score_code_records` with empty entry_point infers `similar_elements` to pick right fenced block & pass
+    items = [
+        {
+            "id": "mbpp_2",
+            "question": "Write a function to find shared elements.",
+            "entry_point": "",
+            "test_code": evalplus_test,
+        }
+    ]
+    raw_recs = [
+        {
+            "id": "mbpp_2",
+            "text": (
+                "```python\n"
+                "def similar_elements(a, b):\n"
+                "    return tuple(sorted(set(a) & set(b)))\n"
+                "```\n"
+                "Demo:\n"
+                "```python\n"
+                "print(similar_elements((1, 2), (2, 3)))\n"
+                "```\n"
+            ),
+            "num_tokens": 20,
+            "finish_reason": "stop",
+            "stop_reason": None,
+        }
+    ]
+    summary, compact = _score_code_records("mbpp_plus", items, raw_recs, EvalConfig(), [], 6.0)
+    assert summary["accuracy"] == pytest.approx(1.0)
+    assert "def similar_elements" in compact[0]["parsed_answer"]

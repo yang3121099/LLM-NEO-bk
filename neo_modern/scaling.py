@@ -75,6 +75,7 @@ class LoRAScalingSpec:
     ref_scaling: float = 2.0
     lora_dropout: float = 0.0
     use_dora: bool = False
+    init_lora_weights: Optional[Union[bool, str]] = None
     target_modules: Union[str, List[str]] = field(
         default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     )
@@ -95,7 +96,7 @@ class LoRAScalingSpec:
         return rslora
 
     def to_peft_kwargs(self) -> Dict[str, Any]:
-        return {
+        kw: Dict[str, Any] = {
             "r": self.rank,
             "lora_alpha": self.lora_alpha,
             "lora_dropout": self.lora_dropout,
@@ -104,6 +105,9 @@ class LoRAScalingSpec:
             "target_modules": self.target_modules,
             "modules_to_save": self.modules_to_save,
         }
+        if self.init_lora_weights is not None:
+            kw["init_lora_weights"] = self.init_lora_weights
+        return kw
 
 
 class StandaloneLoRALinear(nn.Module):
@@ -259,6 +263,7 @@ def resolve_scaling_spec(
     ref_rank: int = 64,
     ref_scaling: float = 2.0,
     lora_dropout: float = 0.0,
+    init_lora_weights: Optional[Union[bool, str]] = None,
     target_modules: Optional[Union[str, List[str]]] = None,
     modules_to_save: Optional[List[str]] = None,
 ) -> Optional[LoRAScalingSpec]:
@@ -285,6 +290,7 @@ def resolve_scaling_spec(
         "ref_scaling": ref_scaling,
         "lora_dropout": lora_dropout,
         "use_dora": (parameterization == "dora"),
+        "init_lora_weights": init_lora_weights,
         "modules_to_save": modules_to_save,
     }
     if target_modules is not None:

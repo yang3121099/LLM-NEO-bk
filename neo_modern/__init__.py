@@ -68,4 +68,44 @@ __all__ = [
     "resolve_scaling_spec",
     "verify_lora_scaling",
     "wise_ft_merge_state_dict",
+    "ContaminationReport",
+    "deduplicate_against_benchmarks",
+    "generate_teacher_trajectories_vllm",
+    "run_full_benchmark_suite",
+    "verify_zero_benchmark_contamination",
+    "BatchSchedule",
+    "ExperimentSpec",
+    "GPUDeviceSpec",
+    "HardwareProfile",
+    "build_experiment_manifest",
+    "detect_hardware_profile",
+    "execute_companion_with_oom_backoff",
+    "resolve_batch_schedule",
+    "sync_run_to_private_hf",
 ]
+
+_LAZY_EXPORTS = {
+    "ContaminationReport": ".data_pipeline",
+    "deduplicate_against_benchmarks": ".data_pipeline",
+    "generate_teacher_trajectories_vllm": ".data_pipeline",
+    "run_full_benchmark_suite": ".data_pipeline",
+    "verify_zero_benchmark_contamination": ".data_pipeline",
+    "BatchSchedule": ".orchestrator",
+    "ExperimentSpec": ".orchestrator",
+    "GPUDeviceSpec": ".orchestrator",
+    "HardwareProfile": ".orchestrator",
+    "build_experiment_manifest": ".orchestrator",
+    "detect_hardware_profile": ".orchestrator",
+    "execute_companion_with_oom_backoff": ".orchestrator",
+    "resolve_batch_schedule": ".orchestrator",
+    "sync_run_to_private_hf": ".orchestrator",
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        import importlib
+
+        mod = importlib.import_module(_LAZY_EXPORTS[name], __name__)
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

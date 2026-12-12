@@ -1,0 +1,983 @@
+"""Cloud-only teacher trajectory generator, contamination guard, and deterministic benchmark suite."""
+
+from __future__ import annotations
+
+import gc
+import gzip
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+
+import torch
+
+from .eval_harness import (
+    EvalConfig,
+    extract_boxed_answer,
+    extract_gsm8k_answer,
+    normalize_numeric_str,
+    run_vllm_eval,
+    score_mcq_loglikelihood,
+)
+from .probes import HorizonHealthStats, compute_competing_risks_cif, compute_horizon_and_format_health
+from .train_kd import tokenize_and_validate_sft_examples
+
+DomainName = Literal["general", "math", "code"]
+
+
+@dataclass(frozen=True)
+class SeedDatasetSource:
+    """Deterministic open-source HuggingFace seed dataset specification."""
+
+    name: str
+    hf_id: str
+    domain: DomainName
+    subset: Optional[str] = None
+    split: str = "train"
+    prompt_fields: Tuple[str, ...] = ("instruction", "question", "prompt", "problem", "input")
+
+
+DEFAULT_SEED_SOURCES: Tuple[SeedDatasetSource, ...] = (
+    # General instruction pools
+    SeedDatasetSource("magpie_align", "Magpie-Align/Magpie-Pro-300K-Filtered", "general", split="train"),
+    SeedDatasetSource("openhermes_2_5", "teknium/OpenHermes-2.5", "general", split="train"),
+    SeedDatasetSource("slimorca", "Open-Orca/SlimOrca-Dedup", "general", split="train"),
+    # Math pools (strictly train splits, further n-gram deduplicated against GSM8K-test & MATH-500)
+    SeedDatasetSource("numinamath_cot", "AI-MO/NuminaMath-CoT", "math", split="train"),
+    SeedDatasetSource("gsm8k_train", "openai/gsm8k", "math", subset="main", split="train"),
+    SeedDatasetSource("math_train", "DigitalLearningGmbH/MATH-lighteval", "math", split="train"),
+    # Code pools (strictly hash/signature deduplicated against HumanEval+ & MBPP+)
+    SeedDatasetSource("magicoder_oss", "ise-uiuc/Magicoder-OSS-Instruct-75K", "code", split="train"),
+    SeedDatasetSource("kodcode", "KodCode/KodCode-Light-RL-10K", "code", split="train"),
+)
+
+DEFAULT_DOMAIN_WEIGHTS: Dict[DomainName, float] = {
+    "general": 0.40,
+    "math": 0.35,
+    "code": 0.25,
+}
+
+BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {
+    "mmlu": {"hf_id": "cais/mmlu", "subset": "all", "split": "test", "kind": "mcq"},
+    "arc_challenge": {"hf_id": "allenai/ai2_arc", "subset": "ARC-Challenge", "split": "test", "kind": "mcq"},
+    "gsm8k": {"hf_id": "openai/gsm8k", "subset": "main", "split": "test", "kind": "math"},
+    "math500": {"hf_id": "HuggingFaceH4/MATH-500", "subset": None, "split": "test", "kind": "math"},
+    "humaneval_plus": {"hf_id": "evalplus/humanevalplus", "subset": None, "split": "test", "kind": "code"},
+    "mbpp_plus": {"hf_id": "evalplus/mbppplus", "subset": None, "split": "test", "kind": "code"},
+}
+
+_STOP_BOILERPLATE_FUNCS: Set[str] = {
+    "main",
+    "solve",
+    "solution",
+    "helper",
+    "test",
+    "check",
+    "foo",
+    "bar",
+    "f",
+    "g",
+}
+
+
+def _normalize_text_tokens(text: str) -> List[str]:
+    """Normalize text into lowercase alphanumeric/underscore tokens for n-gram contamination checks."""
+    cleaned = re.sub(r"[^a-z0-9_]+", " ", text.lower())
+    return [tok for tok in cleaned.split() if tok]
+
+
+def _extract_ngrams(tokens: Sequence[str], n: int) -> Set[Tuple[str, ...]]:
+    if len(tokens) < n or n <= 0:
+        return set()
+    return {tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)}
+
+
+def _extract_python_def_names(text: str) -> Set[str]:
+    return {m.lower() for m in re.findall(r"\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)}
+
+
+def _canonical_hash(obj: Any) -> str:
+    payload = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass
+class ContaminationReport:
+    """Zero-leakage audit report across all held-out evaluation benchmarks."""
+
+    ngram_size: int
+    total_train_checked: int
+    leaked_count: int
+    by_benchmark: Dict[str, int] = field(default_factory=dict)
+    leaked_examples: List[Dict[str, Any]] = field(default_factory=list)
+    passed: bool = True
+
+
+def _build_benchmark_index(
+    benchmark_suites: Dict[str, Sequence[Dict[str, Any]]],
+    ngram_size: int = 13,
+) -> Tuple[Dict[Tuple[str, ...], List[Tuple[str, str]]], Dict[str, List[Tuple[str, str]]], Dict[str, List[Tuple[str, str]]]]:
+    """Index benchmark n-grams, normalized short-text hashes, and function entry points."""
+    ngram_index: Dict[Tuple[str, ...], List[Tuple[str, str]]] = {}
+    short_hash_index: Dict[str, List[Tuple[str, str]]] = {}
+    func_index: Dict[str, List[Tuple[str, str]]] = {}
+
+    for bench_name, items in benchmark_suites.items():
+        for idx, item in enumerate(items):
+            item_id = str(item.get("id", f"{bench_name}_{idx}"))
+            text_parts = [
+                str(item.get("question", "")),
+                str(item.get("prompt", "")),
+                str(item.get("problem", "")),
+            ]
+            combined = " ".join(p for p in text_parts if p).strip()
+            toks = _normalize_text_tokens(combined)
+            if toks:
+                if len(toks) >= ngram_size:
+                    for ng in _extract_ngrams(toks, ngram_size):
+                        ngram_index.setdefault(ng, []).append((bench_name, item_id))
+                elif len(toks) >= 5:
+                    short_hash_index.setdefault(" ".join(toks), []).append((bench_name, item_id))
+
+            entry = str(item.get("entry_point", "")).strip().lower()
+            if entry and entry not in _STOP_BOILERPLATE_FUNCS:
+                func_index.setdefault(entry, []).append((bench_name, item_id))
+            for fn in _extract_python_def_names(combined):
+                if fn not in _STOP_BOILERPLATE_FUNCS:
+                    func_index.setdefault(fn, []).append((bench_name, item_id))
+
+    return ngram_index, short_hash_index, func_index
+
+
+def verify_zero_benchmark_contamination(
+    records: Sequence[Dict[str, Any]],
+    benchmark_suites: Dict[str, Sequence[Dict[str, Any]]],
+    *,
+    ngram_size: int = 13,
+    raise_on_leak: bool = True,
+    max_recorded_leaks: int = 50,
+) -> ContaminationReport:
+    """
+    Verify zero n-gram (13-gram), normalized text hash, or function-signature leakage against benchmarks.
+
+    Covers `MMLU`, `ARC-C`, `GSM8K-test`, `MATH-500`, `HumanEval+`, and `MBPP+`.
+    """
+    ngram_idx, short_idx, func_idx = _build_benchmark_index(benchmark_suites, ngram_size=ngram_size)
+    by_bench: Dict[str, int] = {k: 0 for k in benchmark_suites}
+    leaks: List[Dict[str, Any]] = []
+
+    for row_i, row in enumerate(records):
+        prompt = str(row.get("prompt", ""))
+        response = str(row.get("response", ""))
+        full_text = f"{prompt}\n{response}".strip()
+        toks = _normalize_text_tokens(full_text)
+        prompt_toks = _normalize_text_tokens(prompt)
+
+        hit: Optional[Tuple[str, str, str]] = None
+        if len(toks) >= ngram_size:
+            for ng in _extract_ngrams(toks, ngram_size):
+                if ng in ngram_idx:
+                    bname, bid = ngram_idx[ng][0]
+                    hit = (bname, bid, f"{ngram_size}-gram")
+                    break
+
+        if hit is None and len(prompt_toks) >= 5:
+            p_norm = " ".join(prompt_toks)
+            if p_norm in short_idx:
+                bname, bid = short_idx[p_norm][0]
+                hit = (bname, bid, "normalized_prompt")
+            else:
+                for p_str, targets in short_idx.items():
+                    if p_str in p_norm:
+                        bname, bid = targets[0]
+                        hit = (bname, bid, "normalized_substring")
+                        break
+
+        if hit is None:
+            for fn in _extract_python_def_names(full_text):
+                if fn in func_idx:
+                    bname, bid = func_idx[fn][0]
+                    hit = (bname, bid, f"func_sig:{fn}")
+                    break
+
+        if hit is not None:
+            bname, bid, reason = hit
+            by_bench[bname] = by_bench.get(bname, 0) + 1
+            if len(leaks) < max_recorded_leaks:
+                leaks.append(
+                    {
+                        "row_index": row_i,
+                        "row_id": row.get("id"),
+                        "benchmark": bname,
+                        "benchmark_id": bid,
+                        "reason": reason,
+                    }
+                )
+
+    leaked_total = sum(by_bench.values())
+    report = ContaminationReport(
+        ngram_size=ngram_size,
+        total_train_checked=len(records),
+        leaked_count=leaked_total,
+        by_benchmark=by_bench,
+        leaked_examples=leaks,
+        passed=(leaked_total == 0),
+    )
+    if raise_on_leak and not report.passed:
+        raise ValueError(
+            f"Benchmark contamination detected ({leaked_total} leaks across {by_bench}): {leaks[:5]}"
+        )
+    return report
+
+
+def deduplicate_against_benchmarks(
+    records: Sequence[Dict[str, Any]],
+    benchmark_suites: Dict[str, Sequence[Dict[str, Any]]],
+    *,
+    ngram_size: int = 13,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Filter out exact duplicates and any candidate colliding with benchmark n-grams or signatures."""
+    clean: List[Dict[str, Any]] = []
+    seen_prompt_hashes: Set[str] = set()
+    removed = 0
+
+    for row in records:
+        p_norm = " ".join(_normalize_text_tokens(str(row.get("prompt", ""))))
+        if not p_norm:
+            removed += 1
+            continue
+        p_hash = hashlib.sha256(p_norm.encode("utf-8")).hexdigest()
+        if p_hash in seen_prompt_hashes:
+            removed += 1
+            continue
+        rep = verify_zero_benchmark_contamination([row], benchmark_suites, ngram_size=ngram_size, raise_on_leak=False)
+        if not rep.passed:
+            removed += 1
+            continue
+        seen_prompt_hashes.add(p_hash)
+        clean.append(dict(row))
+
+    return clean, removed
+
+
+def _extract_prompt_from_hf_row(row: Dict[str, Any], source: SeedDatasetSource) -> Optional[str]:
+    """Normalize heterogeneous HF dataset schemas into a single user prompt string."""
+    if "conversations" in row and isinstance(row["conversations"], list):
+        for turn in row["conversations"]:
+            if isinstance(turn, dict) and turn.get("from") in ("human", "user"):
+                val = str(turn.get("value", "")).strip()
+                if val:
+                    return val
+    if "messages" in row and isinstance(row["messages"], list):
+        for turn in row["messages"]:
+            if isinstance(turn, dict) and turn.get("role") == "user":
+                val = str(turn.get("content", "")).strip()
+                if val:
+                    return val
+    for key in source.prompt_fields:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            inp = str(row.get("input", "")).strip()
+            if key == "instruction" and inp:
+                return f"{val.strip()}\n\n{inp}"
+            return val.strip()
+    return None
+
+
+def _load_seed_pools_from_hf(
+    sources: Sequence[SeedDatasetSource],
+    *,
+    per_source_cap: int = 12000,
+    seed: int = 42,
+) -> Dict[DomainName, List[Dict[str, Any]]]:
+    """Cloud-only HF loader for open-source seed prompt pools."""
+    from datasets import load_dataset  # type: ignore
+
+    pools: Dict[DomainName, List[Dict[str, Any]]] = {"general": [], "math": [], "code": []}
+    for src in sources:
+        ds = load_dataset(src.hf_id, src.subset, split=src.split, streaming=True)
+        taken = 0
+        for idx, row in enumerate(ds):
+            prompt = _extract_prompt_from_hf_row(row, src)
+            if not prompt:
+                continue
+            pools[src.domain].append(
+                {
+                    "id": f"{src.name}_{idx}",
+                    "domain": src.domain,
+                    "source": src.name,
+                    "prompt": prompt,
+                }
+            )
+            taken += 1
+            if taken >= per_source_cap:
+                break
+
+    rng = random.Random(seed)
+    for dom in pools:
+        rng.shuffle(pools[dom])
+    return pools
+
+
+def load_benchmark_suites_from_hf(
+    names: Optional[Sequence[str]] = None,
+    *,
+    limit_per_benchmark: Optional[int] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Cloud-only deterministic loader for MMLU, ARC-C, GSM8K, MATH-500, HumanEval+, MBPP+."""
+    from datasets import load_dataset  # type: ignore
+
+    target_names = list(names) if names is not None else list(BENCHMARK_SPECS.keys())
+    suites: Dict[str, List[Dict[str, Any]]] = {}
+    for name in target_names:
+        if name not in BENCHMARK_SPECS:
+            raise ValueError(f"Unknown benchmark {name!r}; expected one of {sorted(BENCHMARK_SPECS)}")
+        spec = BENCHMARK_SPECS[name]
+        ds = load_dataset(spec["hf_id"], spec["subset"], split=spec["split"])
+        items: List[Dict[str, Any]] = []
+        for idx, row in enumerate(ds):
+            if limit_per_benchmark is not None and idx >= limit_per_benchmark:
+                break
+            if name == "mmlu":
+                choices = list(row["choices"])
+                ans_idx = int(row["answer"])
+                letters = ["A", "B", "C", "D"][: len(choices)]
+                q_txt = row["question"].strip() + "\n" + "\n".join(f"{l}. {c}" for l, c in zip(letters, choices))
+                items.append({"id": f"mmlu_{idx}", "question": q_txt, "choices": [f" {l}" for l in letters], "answer_idx": ans_idx})
+            elif name == "arc_challenge":
+                texts = list(row["choices"]["text"])
+                labels = list(row["choices"]["label"])
+                ans_key = str(row["answerKey"]).strip()
+                ans_idx = labels.index(ans_key) if ans_key in labels else 0
+                q_txt = row["question"].strip() + "\n" + "\n".join(f"{l}. {t}" for l, t in zip(labels, texts))
+                items.append({"id": f"arc_{row.get('id', idx)}", "question": q_txt, "choices": [f" {l}" for l in labels], "answer_idx": ans_idx})
+            elif name == "gsm8k":
+                gold = extract_gsm8k_answer(str(row["answer"])) or str(row["answer"]).strip()
+                items.append({"id": f"gsm8k_{idx}", "question": str(row["question"]).strip(), "answer": gold})
+            elif name == "math500":
+                items.append({"id": f"math500_{row.get('unique_id', idx)}", "question": str(row["problem"]).strip(), "answer": str(row["answer"]).strip()})
+            elif name == "humaneval_plus":
+                items.append(
+                    {
+                        "id": str(row.get("task_id", f"he_{idx}")),
+                        "question": str(row["prompt"]),
+                        "entry_point": str(row["entry_point"]),
+                        "test_code": str(row["test"]),
+                    }
+                )
+            elif name == "mbpp_plus":
+                test_list = row.get("test_list") or []
+                test_code = str(row.get("test") or "\n".join(test_list))
+                items.append(
+                    {
+                        "id": f"mbpp_{row.get('task_id', idx)}",
+                        "question": str(row["prompt"]),
+                        "entry_point": str(row.get("entry_point", "")),
+                        "test_code": test_code,
+                    }
+                )
+        suites[name] = items
+    return suites
+
+
+def _format_non_thinking_prompt(prompt: str, tokenizer: Any) -> str:
+    """Format user prompt with `enable_thinking=False` enforced for Qwen3 non-thinking mode."""
+    if hasattr(tokenizer, "apply_chat_template"):
+        msgs = [{"role": "user", "content": prompt}]
+        try:
+            return tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    return prompt
+
+
+def _strip_empty_think_prefix(text: str) -> str:
+    return re.sub(r"^\s*<think>\s*</think>\s*", "", text)
+
+
+def generate_teacher_trajectories_vllm(
+    output_dir: str | Path,
+    *,
+    teacher_model: str = "Qwen/Qwen3-8B",
+    total_samples: int = 10000,
+    probe_samples: int = 64,
+    cutoff_len: int = 4096,
+    max_new_tokens: int = 3072,
+    temperature: float = 0.2,
+    top_p: float = 0.95,
+    seed: int = 42,
+    tensor_parallel_size: int = 1,
+    gpu_memory_utilization: float = 0.88,
+    domain_weights: Optional[Dict[DomainName, float]] = None,
+    seed_pools: Optional[Dict[DomainName, Sequence[Dict[str, Any]]]] = None,
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
+    llm_factory: Optional[Callable[..., Any]] = None,
+    tokenizer_factory: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Sample 10,000 deduplicated prompts across General/Math/Code, generate non-thinking Qwen3-8B
+    trajectories via vLLM, enforce zero benchmark contamination, and write `.jsonl` + `dataset_integrity.json`.
+    """
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    weights = dict(domain_weights or DEFAULT_DOMAIN_WEIGHTS)
+    rng = random.Random(seed)
+
+    if benchmark_suites is None:
+        benchmark_suites = load_benchmark_suites_from_hf()
+    if seed_pools is None:
+        seed_pools = _load_seed_pools_from_hf(DEFAULT_SEED_SOURCES, seed=seed)
+
+    # Deduplicate each domain pool against benchmarks BEFORE sampling
+    clean_pools: Dict[DomainName, List[Dict[str, Any]]] = {}
+    removed_by_domain: Dict[str, int] = {}
+    for dom in ("general", "math", "code"):
+        c_list, rem = deduplicate_against_benchmarks(seed_pools.get(dom, []), benchmark_suites, ngram_size=13)
+        rng.shuffle(c_list)
+        clean_pools[dom] = c_list
+        removed_by_domain[dom] = rem
+
+    total_needed = total_samples + probe_samples
+    w_sum = sum(weights.values())
+    quotas: Dict[DomainName, int] = {
+        "general": int(round(total_needed * (weights["general"] / w_sum))),
+        "math": int(round(total_needed * (weights["math"] / w_sum))),
+        "code": 0,
+    }
+    quotas["code"] = total_needed - quotas["general"] - quotas["math"]
+
+    sampled: List[Dict[str, Any]] = []
+    for dom in ("general", "math", "code"):
+        avail = clean_pools[dom]
+        take = min(quotas[dom], len(avail))
+        sampled.extend(avail[:take])
+    # Top up from remaining clean items if any domain was short
+    if len(sampled) < total_needed:
+        used_ids = {r.get("id") for r in sampled}
+        leftovers = [r for dom in ("general", "math", "code") for r in clean_pools[dom] if r.get("id") not in used_ids]
+        sampled.extend(leftovers[: total_needed - len(sampled)])
+    rng.shuffle(sampled)
+
+    if tokenizer_factory is not None:
+        tokenizer = tokenizer_factory(teacher_model)
+    else:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(teacher_model)
+
+    formatted_prompts = [_format_non_thinking_prompt(str(row["prompt"]), tokenizer) for row in sampled]
+    if llm_factory is not None:
+        llm, sampling_params = llm_factory(
+            teacher_model,
+            tensor_parallel_size=tensor_parallel_size,
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+    else:
+        from vllm import LLM, SamplingParams  # type: ignore
+
+        llm = LLM(
+            model=teacher_model,
+            dtype="bfloat16",
+            tensor_parallel_size=tensor_parallel_size,
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_model_len=cutoff_len,
+        )
+        sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens)
+
+    outputs = llm.generate(formatted_prompts, sampling_params)
+    all_records: List[Dict[str, Any]] = []
+    natural_eos_hits = 0
+    for row, out in zip(sampled, outputs):
+        comp = out.outputs[0]
+        resp_text = _strip_empty_think_prefix(comp.text).strip()
+        is_nat_eos = (comp.finish_reason == "stop") and (getattr(comp, "stop_reason", None) is None)
+        if is_nat_eos:
+            natural_eos_hits += 1
+        all_records.append(
+            {
+                "id": row.get("id"),
+                "domain": row.get("domain"),
+                "source": row.get("source"),
+                "prompt": row["prompt"],
+                "response": resp_text,
+                "teacher_finish_reason": comp.finish_reason,
+                "teacher_num_tokens": len(comp.token_ids),
+            }
+        )
+
+    probe_records = all_records[: min(probe_samples, len(all_records))]
+    train_records = all_records[len(probe_records) : len(probe_records) + total_samples]
+
+    # Hard contamination check on generated corpus
+    contam_report = verify_zero_benchmark_contamination(
+        train_records + probe_records, benchmark_suites, ngram_size=13, raise_on_leak=True
+    )
+    _, tok_integrity = tokenize_and_validate_sft_examples(
+        train_records, tokenizer, cutoff_len=cutoff_len, truncation_policy="drop"
+    )
+
+    train_jsonl_path = out_path / "train_10k.jsonl"
+    probe_jsonl_path = out_path / "probe.jsonl"
+    with open(train_jsonl_path, "w", encoding="utf-8") as fh:
+        for r in train_records:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with open(probe_jsonl_path, "w", encoding="utf-8") as fh:
+        for r in probe_records:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    dataset_sha256 = _canonical_hash(train_records)
+    integrity_payload = {
+        "teacher_model": teacher_model,
+        "enable_thinking": False,
+        "seed": seed,
+        "cutoff_len": cutoff_len,
+        "total_train_records": len(train_records),
+        "total_probe_records": len(probe_records),
+        "dataset_sha256": dataset_sha256,
+        "teacher_natural_eos_rate": natural_eos_hits / max(len(all_records), 1),
+        "token_integrity": asdict(tok_integrity),
+        "dedup_removed_by_domain": removed_by_domain,
+        "contamination_report": asdict(contam_report),
+        "train_jsonl": str(train_jsonl_path),
+        "probe_jsonl": str(probe_jsonl_path),
+    }
+    integrity_path = out_path / "dataset_integrity.json"
+    with open(integrity_path, "w", encoding="utf-8") as fh:
+        json.dump(integrity_payload, fh, indent=2, ensure_ascii=False)
+    return integrity_payload
+
+
+def _extract_python_code(text: str, entry_point: str = "") -> Optional[str]:
+    """Extract candidate Python solution from fenced markdown or raw completion."""
+    fenced = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        code = fenced[-1].strip()
+        return code or None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if entry_point and f"def {entry_point}" not in stripped and stripped.startswith((" ", "\t", "return", "for ", "if ", "while ")):
+        return stripped
+    return stripped
+
+
+def execute_python_code_sandbox(
+    prompt_prefix: str,
+    completion: str,
+    test_code: str,
+    entry_point: str = "",
+    *,
+    timeout_sec: float = 6.0,
+) -> Tuple[bool, str]:
+    """
+    Execute HumanEval+/MBPP+ unit-test assertions in an isolated subprocess with hard timeout.
+    """
+    extracted = _extract_python_code(completion, entry_point=entry_point)
+    if not extracted:
+        return False, "empty_or_unparseable_code"
+
+    if entry_point and f"def {entry_point}" in extracted:
+        candidate_code = extracted
+    elif prompt_prefix.strip() and f"def {entry_point}" in prompt_prefix:
+        # Handle raw function-body continuation completions cleanly
+        body = extracted if extracted.startswith((" ", "\t")) else "\n".join("    " + ln for ln in extracted.splitlines())
+        candidate_code = f"{prompt_prefix.rstrip()}\n{body}\n"
+    else:
+        candidate_code = f"{prompt_prefix.rstrip()}\n{extracted}\n"
+
+    harness = (
+        f"{candidate_code}\n\n"
+        f"{test_code}\n\n"
+        + (f"check({entry_point})\n" if "def check(" in test_code and entry_point else "")
+    )
+    with tempfile.TemporaryDirectory(prefix="neo_code_sandbox_") as tmpdir:
+        script_path = Path(tmpdir) / "run_test.py"
+        script_path.write_text(harness, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", str(script_path)],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if proc.returncode == 0:
+                return True, "passed"
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return False, (err[-1][:180] if err else f"returncode_{proc.returncode}")
+        except subprocess.TimeoutExpired:
+            return False, f"timeout_{timeout_sec}s"
+        except Exception as exc:
+            return False, f"sandbox_error:{type(exc).__name__}"
+
+
+def _write_paired_records_compressed(records: Sequence[Dict[str, Any]], base_path: Path) -> Path:
+    """Write paired item-level evaluation details as `.jsonl.zst` (fallback `.jsonl.gz`)."""
+    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "")
+    raw_bytes = payload.encode("utf-8")
+    try:
+        import zstandard as zstd  # type: ignore
+
+        out_file = base_path.with_suffix(".jsonl.zst")
+        cctx = zstd.ZstdCompressor(level=6)
+        out_file.write_bytes(cctx.compress(raw_bytes))
+        return out_file
+    except ImportError:
+        out_file = base_path.with_suffix(".jsonl.gz")
+        with gzip.open(out_file, "wb", compresslevel=6) as gf:
+            gf.write(raw_bytes)
+        return out_file
+
+
+def _evaluate_mcq_suite(
+    model_path: str,
+    suites: Dict[str, Sequence[Dict[str, Any]]],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Run conditional log-likelihood evaluation on MMLU and ARC-Challenge, then release VRAM."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype).to(device)
+    model.eval()
+
+    summaries: Dict[str, Dict[str, Any]] = {}
+    paired: List[Dict[str, Any]] = []
+    try:
+        for bname, items in suites.items():
+            correct = 0
+            for item in items:
+                pred_idx, _ = score_mcq_loglikelihood(model, tokenizer, item["question"], item["choices"])
+                ok = 1.0 if int(pred_idx) == int(item["answer_idx"]) else 0.0
+                correct += int(ok)
+                paired.append(
+                    {
+                        "benchmark": bname,
+                        "id": item.get("id"),
+                        "correct": ok,
+                        "num_tokens": 1,
+                        "finish_reason": "stop",
+                        "stop_reason": None,
+                        "parsed_answer": str(pred_idx),
+                    }
+                )
+            summaries[bname] = {
+                "protocol": "loglikelihood_mcq",
+                "accuracy": correct / max(len(items), 1),
+                "n_items": len(items),
+            }
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return summaries, paired
+
+
+def _run_shared_vllm_generations(
+    model_path: str,
+    benchmark_batches: Sequence[Tuple[str, Sequence[Dict[str, Any]]]],
+    cfg: EvalConfig,
+    *,
+    fewshot_prefix: str = "",
+    system_prompt: Optional[str] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Load native vLLM once and generate outputs across all generative benchmarks."""
+    from transformers import AutoTokenizer
+    from vllm import LLM, SamplingParams  # type: ignore
+
+    from .eval_harness import format_prompt_for_protocol
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    llm = LLM(
+        model=model_path,
+        dtype=cfg.dtype,
+        tensor_parallel_size=cfg.tensor_parallel_size,
+        gpu_memory_utilization=cfg.gpu_memory_utilization,
+        max_model_len=max(cfg.max_tokens + 1024, 4096),
+    )
+    sampling = SamplingParams(
+        temperature=cfg.temperature,
+        top_p=cfg.top_p,
+        max_tokens=cfg.max_tokens,
+        stop=cfg.stop_sequences or None,
+    )
+    results: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        for bname, items in benchmark_batches:
+            prompts = [
+                format_prompt_for_protocol(
+                    str(item["question"]),
+                    cfg.protocol,
+                    fewshot_prefix=fewshot_prefix,
+                    tokenizer=tokenizer,
+                    system_prompt=system_prompt,
+                )
+                for item in items
+            ]
+            if cfg.protocol == "chat_template":
+                prompt_inputs: Any = [{"prompt_token_ids": tokenizer.encode(p, add_special_tokens=False)} for p in prompts]
+            else:
+                prompt_inputs = prompts
+            outputs = llm.generate(prompt_inputs, sampling)
+            raw_list: List[Dict[str, Any]] = []
+            for item, out in zip(items, outputs):
+                comp = out.outputs[0]
+                raw_list.append(
+                    {
+                        "id": item.get("id"),
+                        "text": comp.text,
+                        "num_tokens": len(comp.token_ids),
+                        "finish_reason": comp.finish_reason,
+                        "stop_reason": getattr(comp, "stop_reason", None),
+                    }
+                )
+            results[bname] = raw_list
+    finally:
+        del llm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return results
+
+
+def _score_math_records(
+    items: Sequence[Dict[str, Any]],
+    raw_recs: Sequence[Dict[str, Any]],
+    extractor: Callable[[str], Optional[str]],
+    cfg: EvalConfig,
+    valid_cif: Sequence[int],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    scored: List[Dict[str, Any]] = []
+    correct_flags: List[float] = []
+    for item, raw in zip(items, raw_recs):
+        text = str(raw.get("text", ""))
+        parsed = extractor(text)
+        gold_raw = str(item["answer"]).strip()
+        gold_norm = normalize_numeric_str(gold_raw)
+        parsed_norm = normalize_numeric_str(parsed)
+        ok = 1.0 if (parsed_norm is not None and gold_norm is not None and parsed_norm == gold_norm) else 0.0
+        correct_flags.append(ok)
+        scored.append(
+            {
+                "id": item.get("id"),
+                "text": text,
+                "num_tokens": int(raw.get("num_tokens", 0)),
+                "finish_reason": raw.get("finish_reason"),
+                "stop_reason": raw.get("stop_reason"),
+                "parsed_answer": parsed,
+                "gold": gold_raw,
+                "correct": ok,
+            }
+        )
+    health: HorizonHealthStats = compute_horizon_and_format_health(scored)
+    summary: Dict[str, Any] = {
+        "protocol": cfg.protocol,
+        "accuracy": sum(correct_flags) / max(len(correct_flags), 1),
+        "n_items": len(correct_flags),
+        "eos_stop_rate": health.eos_stop_rate,
+        "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
+        "parse_failure_rate": health.parse_failure_rate,
+        "repetition_loop_rate": health.repetition_loop_rate,
+        "empty_rate": health.empty_rate,
+        "length_mean": health.length_mean,
+        "length_p90": health.length_p90,
+    }
+    if valid_cif:
+        summary["cif"] = compute_competing_risks_cif(scored, valid_cif, max_observed_budget=cfg.max_tokens)
+    return summary, scored
+
+
+def run_full_benchmark_suite(
+    model_path: str | Path,
+    run_id: str,
+    output_dir: str | Path,
+    *,
+    eval_cfg: Optional[EvalConfig] = None,
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
+    limit_per_benchmark: Optional[int] = None,
+    cif_budgets: Sequence[int] = (256, 512, 1024, 2048),
+    code_timeout_sec: float = 6.0,
+    cleanup_model_dir: bool = True,
+    mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
+    vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate an FP32->BF16 merged model on MMLU + ARC-C (log-likelihood) and GSM8K + MATH-500 +
+    HumanEval+ + MBPP+ (shared single-load vLLM + 6s code sandbox), emit `<500KB` `metrics_<run_id>.json`
+    and `paired_<run_id>.jsonl.zst`, and immediately delete the temporary `/dev/shm` merged weights.
+    """
+    model_dir = Path(model_path)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = eval_cfg or EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
+    t0 = time.perf_counter()
+
+    try:
+        if benchmark_suites is None:
+            benchmark_suites = load_benchmark_suites_from_hf(limit_per_benchmark=limit_per_benchmark)
+        elif limit_per_benchmark is not None:
+            benchmark_suites = {k: list(v)[:limit_per_benchmark] for k, v in benchmark_suites.items()}
+
+        summaries: Dict[str, Dict[str, Any]] = {}
+        all_paired: List[Dict[str, Any]] = []
+
+        # 1. MCQ log-likelihood benchmarks (MMLU + ARC-Challenge)
+        mcq_suites = {k: benchmark_suites[k] for k in ("mmlu", "arc_challenge") if k in benchmark_suites and benchmark_suites[k]}
+        if mcq_suites:
+            fn_mcq = mcq_evaluator or _evaluate_mcq_suite
+            mcq_sum, mcq_paired = fn_mcq(str(model_dir), mcq_suites)
+            summaries.update(mcq_sum)
+            all_paired.extend(mcq_paired)
+
+        math_extractors: Dict[str, Callable[[str], Optional[str]]] = {
+            "gsm8k": extract_gsm8k_answer,
+            "math500": lambda txt: extract_boxed_answer(txt) or extract_gsm8k_answer(txt),
+        }
+        valid_cif = [b for b in cif_budgets if b <= cfg.max_tokens]
+        gen_names = [b for b in ("gsm8k", "math500", "humaneval_plus", "mbpp_plus") if benchmark_suites.get(b)]
+
+        if gen_names:
+            if vllm_evaluator is None:
+                # Single vLLM engine load shared across all generative benchmarks
+                shared_gens = _run_shared_vllm_generations(
+                    str(model_dir),
+                    [(b, benchmark_suites[b]) for b in gen_names],
+                    cfg,
+                )
+            else:
+                shared_gens = {}
+                for bname in gen_names:
+                    items = benchmark_suites[bname]
+                    if bname in math_extractors:
+                        b_sum, b_recs = vllm_evaluator(
+                            str(model_dir),
+                            items,
+                            cfg,
+                            extractor=math_extractors[bname],
+                            cif_budgets=valid_cif,
+                        )
+                        summaries[bname] = b_sum
+                        shared_gens[bname] = b_recs
+                    else:
+                        code_items = [{"id": it.get("id"), "question": it["question"], "answer": ""} for it in items]
+                        _, raw_recs = vllm_evaluator(
+                            str(model_dir),
+                            code_items,
+                            cfg,
+                            extractor=lambda t: _extract_python_code(t),
+                            cif_budgets=None,
+                        )
+                        shared_gens[bname] = raw_recs
+
+            # 2. Math scoring
+            for bname in ("gsm8k", "math500"):
+                if bname not in shared_gens:
+                    continue
+                items = benchmark_suites[bname]
+                if vllm_evaluator is None:
+                    b_sum, b_recs = _score_math_records(items, shared_gens[bname], math_extractors[bname], cfg, valid_cif)
+                    summaries[bname] = b_sum
+                else:
+                    b_recs = shared_gens[bname]
+                for r in b_recs:
+                    all_paired.append(
+                        {
+                            "benchmark": bname,
+                            "id": r.get("id"),
+                            "correct": float(r.get("correct", 0.0)),
+                            "num_tokens": int(r.get("num_tokens", 0)),
+                            "finish_reason": r.get("finish_reason"),
+                            "stop_reason": r.get("stop_reason"),
+                            "parsed_answer": r.get("parsed_answer"),
+                        }
+                    )
+
+            # 3. Code generative benchmarks (HumanEval+ + MBPP+) with 6s sandbox assertions
+            for bname in ("humaneval_plus", "mbpp_plus"):
+                if bname not in shared_gens:
+                    continue
+                items = benchmark_suites[bname]
+                raw_recs = shared_gens[bname]
+                scored_recs: List[Dict[str, Any]] = []
+                for item, r in zip(items, raw_recs):
+                    text = str(r.get("text", ""))
+                    entry = str(item.get("entry_point", ""))
+                    ok, reason = execute_python_code_sandbox(
+                        str(item.get("question", "")),
+                        text,
+                        str(item.get("test_code", "")),
+                        entry_point=entry,
+                        timeout_sec=code_timeout_sec,
+                    )
+                    rec_out = {
+                        "benchmark": bname,
+                        "id": item.get("id"),
+                        "text": text,
+                        "num_tokens": int(r.get("num_tokens", 0)),
+                        "finish_reason": r.get("finish_reason"),
+                        "stop_reason": r.get("stop_reason"),
+                        "parsed_answer": _extract_python_code(text, entry_point=entry),
+                        "correct": 1.0 if ok else 0.0,
+                        "exec_status": reason,
+                    }
+                    scored_recs.append(rec_out)
+                    all_paired.append({k: v for k, v in rec_out.items() if k != "text"})
+
+                health: HorizonHealthStats = compute_horizon_and_format_health(scored_recs)
+                code_summary: Dict[str, Any] = {
+                    "protocol": cfg.protocol,
+                    "accuracy": sum(r["correct"] for r in scored_recs) / max(len(scored_recs), 1),
+                    "n_items": len(scored_recs),
+                    "eos_stop_rate": health.eos_stop_rate,
+                    "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
+                    "parse_failure_rate": health.parse_failure_rate,
+                    "repetition_loop_rate": health.repetition_loop_rate,
+                    "empty_rate": health.empty_rate,
+                    "length_mean": health.length_mean,
+                    "length_p90": health.length_p90,
+                }
+                if valid_cif:
+                    code_summary["cif"] = compute_competing_risks_cif(
+                        scored_recs, valid_cif, max_observed_budget=cfg.max_tokens
+                    )
+                summaries[bname] = code_summary
+
+        accs = [v["accuracy"] for v in summaries.values() if "accuracy" in v]
+        macro_avg = sum(accs) / len(accs) if accs else 0.0
+        paired_path = _write_paired_records_compressed(all_paired, out_dir / f"paired_{run_id}")
+
+        metrics_payload: Dict[str, Any] = {
+            "run_id": run_id,
+            "status": "completed",
+            "protocol": cfg.protocol,
+            "max_tokens": cfg.max_tokens,
+            "macro_avg": macro_avg,
+            "benchmarks": summaries,
+            "paired_file": str(paired_path),
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+        }
+        metrics_path = out_dir / f"metrics_{run_id}.json"
+        with open(metrics_path, "w", encoding="utf-8") as fh:
+            json.dump(metrics_payload, fh, indent=2, ensure_ascii=False)
+        return metrics_payload
+    finally:
+        if cleanup_model_dir and model_dir.exists():
+            shutil.rmtree(model_dir, ignore_errors=True)

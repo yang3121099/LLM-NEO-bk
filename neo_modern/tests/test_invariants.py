@@ -894,3 +894,319 @@ def test_train_kd_tail_batch_and_method_a_integration(tmp_path: Path, monkeypatc
     assert "method_a/damped_frac" in last_rec
     assert (tmp_path / "export_out_lam0" / "model.safetensors").exists()
     assert (tmp_path / "export_out_lam1" / "model.safetensors").exists()
+
+
+# 9. Cross-GPU adaptive orchestrator, data pipeline, OOM backoff & private HF tests
+def test_hardware_profile_cross_gpu_batch_invariant_blackwell_and_shm_fallback() -> None:
+    from neo_modern.orchestrator import (
+        GPUDeviceSpec,
+        backoff_batch_schedule,
+        detect_hardware_profile,
+        resolve_batch_schedule,
+    )
+
+    # Cross-GPU mathematical equivalence: mb * ga == 16 across 40G / 80G / 94G / 141G / 180G / 288G
+    expected_tiers = [
+        (40.0, 8, 0, 1, 16, True, 0.0),
+        (80.0, 9, 0, 4, 4, True, 0.22),
+        (94.0, 9, 0, 4, 4, False, 0.28),
+        (141.0, 9, 0, 8, 2, False, 0.38),
+        (180.0, 10, 0, 8, 2, False, 0.44),
+        (288.0, 10, 0, 8, 2, False, 0.44),
+    ]
+    for vram, maj, min_cc, exp_mb, exp_ga, exp_ckpt, exp_util in expected_tiers:
+        prof = detect_hardware_profile(
+            mock_devices=[GPUDeviceSpec(0, f"GPU-{vram}G", vram, maj, min_cc)],
+            mock_arch_list=["sm_80", "sm_90", "sm_100"],
+            mock_shm_free_gb=32.0,
+            mock_var_tmp_free_gb=100.0,
+            strict_arch_check=True,
+        )
+        sched = prof.batch_schedule
+        assert sched.per_device_batch_size == exp_mb
+        assert sched.grad_accum_steps == exp_ga
+        assert sched.per_device_batch_size * sched.grad_accum_steps == 16
+        assert sched.gradient_checkpointing is exp_ckpt
+        assert sched.companion_vllm_gpu_mem_util == pytest.approx(exp_util)
+        assert prof.merged_temp_root == "/dev/shm/neo_merged"
+        assert prof.shm_fallback_used is False
+
+    # DDP world_size=4 preserves mb * ga * 4 == 16; OOM backoff preserves mb * ga
+    ddp_sched = resolve_batch_schedule(141.0, target_micro_sequences_per_step=16, world_size=4)
+    assert ddp_sched.per_device_batch_size * ddp_sched.grad_accum_steps * 4 == 16
+    backed = backoff_batch_schedule(resolve_batch_schedule(141.0))
+    assert backed.per_device_batch_size == 4 and backed.grad_accum_steps == 4
+
+    # Blackwell sm_100 without cu128 PyTorch support must emit explicit cu128 upgrade hint & fail fast
+    prof_bad = detect_hardware_profile(
+        mock_devices=[GPUDeviceSpec(0, "NVIDIA B200", 180.0, 10, 0)],
+        mock_arch_list=["sm_80", "sm_90"],
+        mock_shm_free_gb=64.0,
+        strict_arch_check=False,
+    )
+    assert prof_bad.arch_supported is False
+    assert prof_bad.upgrade_hint is not None and "cu128" in prof_bad.upgrade_hint
+    with pytest.raises(RuntimeError, match="cu128"):
+        detect_hardware_profile(
+            mock_devices=[GPUDeviceSpec(0, "NVIDIA B200", 180.0, 10, 0)],
+            mock_arch_list=["sm_80", "sm_90"],
+            mock_shm_free_gb=64.0,
+            strict_arch_check=True,
+        )
+
+    # /dev/shm < 16 GiB falls back to /var/tmp/neo_merged
+    prof_low_shm = detect_hardware_profile(
+        mock_devices=[GPUDeviceSpec(0, "NVIDIA A100-SXM4-80GB", 80.0, 8, 0)],
+        mock_arch_list=["sm_80"],
+        mock_shm_free_gb=4.0,
+        mock_var_tmp_free_gb=120.0,
+    )
+    assert prof_low_shm.shm_fallback_used is True
+    assert prof_low_shm.merged_temp_root == "/var/tmp/neo_merged"
+
+
+def test_experiment_manifest_deduplication_sharding_and_resume(tmp_path: Path) -> None:
+    import json
+    from neo_modern.orchestrator import build_experiment_manifest, is_run_completed
+
+    full_manifest = build_experiment_manifest(tiers=["tier0", "tier1", "tier2", "tier3"])
+    ids = [s.run_id for s in full_manifest]
+    assert len(ids) == len(set(ids))
+
+    # Tier-1 exact count: 20 (alpha_2r) + 24 (rslora/fixed_alpha w/o r=64) + 20 (SeqKD w/o fixed r=64) + 4 (Full) + 4 (Dense) = 72
+    t1 = build_experiment_manifest(tiers=["tier1"])
+    assert len(t1) == 72
+
+    # Verify r=64 anchor is NEVER duplicated across (alpha_2r, rslora, fixed_alpha) for SKL or SeqKD
+    skl_r64 = [s for s in t1 if s.objective == "skl" and s.lora_rank == 64]
+    seqkd_r64 = [s for s in t1 if s.objective == "ce" and s.lora_rank == 64]
+    assert len(skl_r64) == 4  # 4 LRs only, shared across all 3 scaling rules
+    assert len(seqkd_r64) == 4  # 4 LRs only, shared across alpha_2r and fixed_alpha
+
+    # Sharding partitions manifest cleanly into disjoint subsets
+    s0 = build_experiment_manifest(tiers=["tier1"], node_shard="0/2")
+    s1 = build_experiment_manifest(tiers=["tier1"], node_shard="1/2")
+    assert len(s0) + len(s1) == len(t1)
+    assert set(x.run_id for x in s0).isdisjoint(x.run_id for x in s1)
+    assert set(x.run_id for x in s0) | set(x.run_id for x in s1) == set(x.run_id for x in t1)
+
+    # Idempotent completion detection
+    res_dir = tmp_path / "results"
+    out_root = tmp_path / "runs"
+    res_dir.mkdir()
+    out_root.mkdir()
+    assert is_run_completed("run_x", res_dir, out_root) is False
+    (res_dir / "metrics_run_x.json").write_text(json.dumps({"run_id": "run_x", "status": "completed"}), encoding="utf-8")
+    assert is_run_completed("run_x", res_dir, out_root) is True
+
+
+def test_contamination_guard_and_teacher_pipeline(tmp_path: Path) -> None:
+    import json
+    from neo_modern.data_pipeline import (
+        deduplicate_against_benchmarks,
+        generate_teacher_trajectories_vllm,
+        verify_zero_benchmark_contamination,
+    )
+
+    benchmarks = {
+        "gsm8k": [
+            {
+                "id": "gsm8k_0",
+                "question": "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four.",
+                "answer": "18",
+            }
+        ],
+        "humaneval_plus": [
+            {
+                "id": "HumanEval/0",
+                "question": "def has_close_elements(numbers: List[float], threshold: float) -> bool:\n    pass",
+                "entry_point": "has_close_elements",
+                "test_code": "assert True",
+            }
+        ],
+    }
+
+    leaked_13gram = {
+        "id": "bad_1",
+        "prompt": "Solve: Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins!",
+        "response": "18",
+    }
+    leaked_func = {
+        "id": "bad_2",
+        "prompt": "Write Python function def has_close_elements(nums, thresh): to check closeness.",
+        "response": "return False",
+    }
+    clean_row = {
+        "id": "ok_1",
+        "prompt": "Explain why cosine similarity is invariant to positive scalar rescaling in linear algebra.",
+        "response": "Because normalizing vectors cancels positive scalar factors.",
+    }
+
+    with pytest.raises(ValueError, match="Benchmark contamination detected"):
+        verify_zero_benchmark_contamination([clean_row, leaked_13gram], benchmarks, ngram_size=13, raise_on_leak=True)
+
+    with pytest.raises(ValueError, match="func_sig:has_close_elements"):
+        verify_zero_benchmark_contamination([clean_row, leaked_func], benchmarks, ngram_size=13, raise_on_leak=True)
+
+    clean_only, removed = deduplicate_against_benchmarks([clean_row, leaked_13gram, leaked_func, clean_row], benchmarks)
+    assert len(clean_only) == 1 and removed == 3
+    rep = verify_zero_benchmark_contamination(clean_only, benchmarks, ngram_size=13, raise_on_leak=True)
+    assert rep.passed is True
+
+    # End-to-end offline mocked vLLM teacher trajectory generation
+    seed_pools = {
+        "general": [{"id": f"g_{i}", "domain": "general", "source": "mock", "prompt": f"General question topic alpha beta gamma {i}"} for i in range(6)],
+        "math": [
+            leaked_13gram,
+            *[{"id": f"m_{i}", "domain": "math", "source": "mock", "prompt": f"Compute unique integral polynomial term {i} squared plus five"} for i in range(6)],
+        ],
+        "code": [
+            leaked_func,
+            *[{"id": f"c_{i}", "domain": "code", "source": "mock", "prompt": f"Implement custom_matrix_trace_{i} in Python cleanly"} for i in range(6)],
+        ],
+    }
+
+    class MockTok:
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+            assert enable_thinking is False
+            return f"<user>{msgs[0]['content']}</user>"
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+            base = [10 + (ord(c) % 20) for c in text[:40]]
+            return ([1] + base) if add_special_tokens else base
+
+    class MockLLM:
+        def generate(self, prompts, sampling_params):
+            return [
+                type("ReqOut", (), {"outputs": [type("Comp", (), {"text": f"Answer for item {idx}.", "token_ids": [11, 12, 2], "finish_reason": "stop", "stop_reason": None})()]})()
+                for idx in range(len(prompts))
+            ]
+
+    out_dir = tmp_path / "teacher_data"
+    integrity = generate_teacher_trajectories_vllm(
+        out_dir,
+        total_samples=8,
+        probe_samples=2,
+        cutoff_len=512,
+        seed=42,
+        seed_pools=seed_pools,
+        benchmark_suites=benchmarks,
+        llm_factory=lambda *a, **kw: (MockLLM(), None),
+        tokenizer_factory=lambda *a, **kw: MockTok(),
+    )
+    assert integrity["enable_thinking"] is False
+    assert integrity["total_train_records"] == 8
+    assert integrity["total_probe_records"] == 2
+    assert integrity["contamination_report"]["passed"] is True
+    assert len(integrity["dataset_sha256"]) == 64
+    assert (out_dir / "train_10k.jsonl").exists()
+    assert (out_dir / "probe.jsonl").exists()
+    saved_int = json.loads((out_dir / "dataset_integrity.json").read_text(encoding="utf-8"))
+    assert saved_int["dataset_sha256"] == integrity["dataset_sha256"]
+
+
+def test_companion_oom_backoff_eval_cleanup_and_private_hf_guard(tmp_path: Path) -> None:
+    import json
+    from neo_modern.data_pipeline import execute_python_code_sandbox, run_full_benchmark_suite
+    from neo_modern.orchestrator import execute_companion_with_oom_backoff, sync_run_to_private_hf
+
+    # 0. Sandbox timeout enforcement
+    ok_fast, msg_fast = execute_python_code_sandbox("def f(x):\n", "    return x + 1", "assert f(2) == 3", entry_point="f", timeout_sec=6.0)
+    assert ok_fast is True and msg_fast == "passed"
+    ok_slow, msg_slow = execute_python_code_sandbox("def f(x):\n", "import time\ndef f(x):\n    time.sleep(2)\n    return x", "assert f(1) == 1", entry_point="f", timeout_sec=0.3)
+    assert ok_slow is False and "timeout" in msg_slow
+
+    # 1. Companion OOM backoff recovers at lower GPU memory util
+    seen_utils: List[float] = []
+
+    def flaky_vllm(util: float) -> Dict[str, str]:
+        seen_utils.append(util)
+        if util > 0.30:
+            raise torch.OutOfMemoryError("CUDA out of memory during vLLM KV cache alloc")
+        return {"ok": "recovered"}
+
+    res_ok = execute_companion_with_oom_backoff(flaky_vllm, initial_gpu_mem_util=0.44, backoff_factor=0.75, max_retries=3)
+    assert res_ok["status"] == "completed" and len(seen_utils) == 3 and seen_utils[-1] <= 0.30
+
+    # Exhausted companion OOM NEVER kills primary training caller
+    res_def = execute_companion_with_oom_backoff(
+        lambda u: (_ for _ in ()).throw(RuntimeError("CUDA error: out of memory")),
+        initial_gpu_mem_util=0.22,
+        min_util=0.14,
+        max_retries=3,
+    )
+    assert res_def["status"] == "deferred_oom"
+
+    # 2. run_full_benchmark_suite produces <500KB metrics + compressed paired file & cleans /dev/shm dir even on error
+    merged_dir = tmp_path / "shm_run_001_merged"
+    merged_dir.mkdir()
+    (merged_dir / "weights.safetensors").write_bytes(b"dummy")
+
+    suites = {
+        "mmlu": [{"id": "m1", "question": "Q1", "choices": [" A", " B"], "answer_idx": 0}],
+        "gsm8k": [{"id": "g1", "question": "2+2?", "answer": "4"}],
+        "humaneval_plus": [
+            {"id": "he1", "question": "def add_two(x):\n", "entry_point": "add_two", "test_code": "def check(fn):\n    assert fn(2) == 4\n"}
+        ],
+    }
+
+    def mock_mcq(model_path: str, mcq_s):
+        return {"mmlu": {"accuracy": 1.0, "n_items": 1}}, [{"benchmark": "mmlu", "id": "m1", "correct": 1.0, "num_tokens": 1, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "0"}]
+
+    def mock_vllm(model_path: str, items, cfg, **kw):
+        if items[0]["id"] == "g1":
+            return {"accuracy": 1.0, "n_items": 1}, [{"id": "g1", "text": "#### 4", "num_tokens": 5, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "4", "correct": 1.0}]
+        return {"accuracy": 1.0, "n_items": 1}, [{"id": "he1", "text": "```python\ndef add_two(x):\n    return x + 2\n```", "num_tokens": 8, "finish_reason": "stop", "stop_reason": None}]
+
+    res_dir = tmp_path / "results_sync"
+    metrics = run_full_benchmark_suite(
+        merged_dir,
+        "run_001",
+        res_dir,
+        benchmark_suites=suites,
+        cleanup_model_dir=True,
+        mcq_evaluator=mock_mcq,
+        vllm_evaluator=mock_vllm,
+    )
+    assert not merged_dir.exists()  # Immediately deleted!
+    assert metrics["benchmarks"]["humaneval_plus"]["accuracy"] == 1.0
+    m_file = res_dir / "metrics_run_001.json"
+    assert m_file.exists() and m_file.stat().st_size < 500 * 1024
+    assert Path(metrics["paired_file"]).exists()
+
+    # Even if eval crashes, temporary merged directory MUST still be cleaned up
+    bad_dir = tmp_path / "shm_crash_merged"
+    bad_dir.mkdir()
+    (bad_dir / "w.bin").write_bytes(b"123")
+    with pytest.raises(RuntimeError, match="boom"):
+        run_full_benchmark_suite(
+            bad_dir,
+            "crash_run",
+            res_dir,
+            benchmark_suites=suites,
+            cleanup_model_dir=True,
+            mcq_evaluator=lambda *a: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+    assert not bad_dir.exists()
+
+    # 3. Private HF repo guard blocks public repos and uploads only to private=True
+    class FakeHF:
+        def __init__(self, is_private: bool) -> None:
+            self.is_private = is_private
+            self.uploads: List[str] = []
+
+        def repo_info(self, repo_id: str, repo_type: str = "model"):
+            return type("RepoInfo", (), {"private": self.is_private})()
+
+        def upload_file(self, path_or_fileobj: str, path_in_repo: str, repo_id: str, repo_type: str = "model", commit_message: str = ""):
+            self.uploads.append(path_in_repo)
+
+    with pytest.raises(PermissionError, match="non-private"):
+        sync_run_to_private_hf("run_001", [m_file], hf_api_factory=lambda: FakeHF(is_private=False))
+
+    fake_priv = FakeHF(is_private=True)
+    sync_out = sync_run_to_private_hf("run_001", [m_file], hf_api_factory=lambda: fake_priv)
+    assert sync_out["synced"] is True and fake_priv.uploads == ["llm_neo_2027/run_001/metrics_run_001.json"]

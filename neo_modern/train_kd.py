@@ -327,13 +327,14 @@ def apply_intruder_threshold_grad_damping(
     adapter_name: str = "default",
     sharpness: float = 4.0,
     min_scale: float = 0.1,
+    damping_mode: Literal["intruder", "global_norm", "random_layer"] = "intruder",
+    rng: Optional[random.Random] = None,
 ) -> Dict[str, float]:
     """
     Method A: Compute exact sigma_1(BA) per LoRA layer and scale gradients by `compute_intruder_threshold_damping`.
-    Returns summary telemetry (`damped_layer_frac`, `min_damping_scale`, `max_ratio`).
+    Supports `global_norm` (equal-norm uniform scaling) and `random_layer` (permuted scales) controls.
     """
-    scales: List[float] = []
-    ratios: List[float] = []
+    layer_records: List[Tuple[torch.nn.Parameter, torch.nn.Parameter, float, float]] = []
     for name, mod in model.named_modules():
         if name not in bulk_edges:
             continue
@@ -346,22 +347,35 @@ def apply_intruder_threshold_grad_damping(
             s_val = float(scaling[adapter_name])
             sig1 = compute_lora_top_singular_value_exact(wb, wa)
             theta = bulk_edges[name]
-            ratios.append((abs(s_val) * sig1) / max(theta, 1e-12))
+            ratio = (abs(s_val) * sig1) / max(theta, 1e-12)
             damp = compute_intruder_threshold_damping(
                 sig1, s_val, theta, sharpness=sharpness, min_scale=min_scale
             )
-            scales.append(damp)
-            if damp < 1.0 - 1e-6:
-                if wa.grad is not None:
-                    wa.grad.mul_(damp)
-                if wb.grad is not None:
-                    wb.grad.mul_(damp)
-    if not scales:
+            layer_records.append((wa, wb, damp, ratio))
+    if not layer_records:
         return {"method_a/damped_frac": 0.0, "method_a/min_scale": 1.0, "method_a/max_ratio": 0.0}
-    damped = sum(1 for sc in scales if sc < 0.99)
+
+    scales = [r[2] for r in layer_records]
+    ratios = [r[3] for r in layer_records]
+    if damping_mode == "global_norm":
+        mean_scale = sum(scales) / float(len(scales))
+        applied_scales = [mean_scale] * len(scales)
+    elif damping_mode == "random_layer":
+        applied_scales = list(scales)
+        (rng or random).shuffle(applied_scales)
+    else:
+        applied_scales = scales
+
+    for (wa, wb, _, _), damp in zip(layer_records, applied_scales):
+        if damp < 1.0 - 1e-6:
+            if wa.grad is not None:
+                wa.grad.mul_(damp)
+            if wb.grad is not None:
+                wb.grad.mul_(damp)
+    damped = sum(1 for sc in applied_scales if sc < 0.99)
     return {
-        "method_a/damped_frac": damped / float(len(scales)),
-        "method_a/min_scale": min(scales),
+        "method_a/damped_frac": damped / float(len(applied_scales)),
+        "method_a/min_scale": min(applied_scales),
         "method_a/max_ratio": max(ratios),
     }
 
@@ -384,6 +398,8 @@ class TrainKDConfig:
     ref_rank: int = 64
     ref_scaling: float = 2.0
     loraplus_lr_ratio: Optional[float] = None
+    init_lora_weights: Optional[str] = None
+    target_modules: Optional[List[str]] = None
     objective: DistillationObjective = "skl"
     on_policy_objective: DistillationObjective = "srkl"
     kd_ratio: float = 0.5
@@ -394,8 +410,10 @@ class TrainKDConfig:
     on_policy_ce_ratio: float = 0.0
     use_seven_zone_weights: bool = False
     seven_zone_format_weight: float = 0.5
+    token_weight_mode: Literal["seven_zone", "dft", "random_permute"] = "seven_zone"
     weight_scope: WeightScope = "kd_only"
     use_intruder_damping: bool = False
+    damping_mode: Literal["intruder", "global_norm", "random_layer"] = "intruder"
     intruder_sharpness: float = 4.0
     intruder_min_scale: float = 0.1
     vocab_policy: VocabPolicy = "strict"
@@ -431,6 +449,8 @@ def _validate_config(cfg: TrainKDConfig) -> None:
         lora_rank=cfg.lora_rank,
         ref_rank=cfg.ref_rank,
         ref_scaling=cfg.ref_scaling,
+        init_lora_weights=cfg.init_lora_weights,
+        target_modules=cfg.target_modules,
     )
 
 
@@ -560,6 +580,8 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
         lora_rank=cfg.lora_rank,
         ref_rank=cfg.ref_rank,
         ref_scaling=cfg.ref_scaling,
+        init_lora_weights=cfg.init_lora_weights,
+        target_modules=cfg.target_modules,
     )
     student = apply_parameterization(student, mode=cfg.parameterization, spec=spec)
     student.train()
@@ -675,7 +697,7 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
                     else contextlib.nullcontext()
                 )
                 tok_weights = None
-                if cfg.use_seven_zone_weights:
+                if cfg.use_seven_zone_weights and cfg.token_weight_mode in ("seven_zone", "random_permute"):
                     tok_texts = [
                         tokenizer.convert_ids_to_tokens(mb_dev["input_ids"][b].tolist())
                         for b in range(mb_dev["input_ids"].size(0))
@@ -688,14 +710,34 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
                         ignore_index=cfg.ignore_index,
                         normalize_mean=True,
                     )
+                    if cfg.token_weight_mode == "random_permute":
+                        for b_idx in range(tok_weights.size(0)):
+                            active = labels[b_idx, 1:].ne(cfg.ignore_index)
+                            if active.any():
+                                vals = tok_weights[b_idx, 1:][active]
+                                perm = torch.randperm(vals.numel(), generator=data_gen).to(vals.device)
+                                tok_weights[b_idx, 1:][active] = vals[perm]
 
                 with sync_ctx:
                     with amp_ctx:
                         stu_out = student(**stu_inputs, output_hidden_states=False, return_dict=True)
 
+                    if cfg.use_seven_zone_weights and cfg.token_weight_mode == "dft":
+                        with torch.no_grad():
+                            s_logits_det = stu_out.logits.detach().float()
+                            tok_weights = torch.zeros_like(labels, dtype=torch.float32)
+                            if labels.size(1) >= 2:
+                                valid_mask = labels[:, 1:].ne(cfg.ignore_index)
+                                safe_y = labels[:, 1:].clamp_min(0)
+                                probs_y = torch.softmax(s_logits_det[:, :-1, :], dim=-1).gather(
+                                    -1, safe_y.unsqueeze(-1)
+                                ).squeeze(-1)
+                                tok_weights[:, 1:] = torch.where(valid_mask, probs_y, torch.zeros_like(probs_y))
+
                     mb_obj = cfg.on_policy_objective if is_on_policy else cfg.objective
                     mb_kd_ratio = (1.0 - cfg.on_policy_ce_ratio) if is_on_policy else cfg.kd_ratio
 
+                    eff_weight_scope = "both" if (cfg.use_seven_zone_weights and cfg.token_weight_mode == "dft") else cfg.weight_scope
                     if "teacher_topk_indices" in mb_dev and not is_on_policy:
                         if mb_obj not in ("fkl", "rkl", "skl", "srkl"):
                             raise ValueError(f"Offline top-K cache does not support objective={mb_obj!r}")
@@ -714,7 +756,7 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
                             total_valid_tokens_in_step=total_step_tokens,
                             loss_scale=float(world_size),
                             token_weights=tok_weights,
-                            weight_scope=cfg.weight_scope,
+                            weight_scope=eff_weight_scope,
                         )
                     else:
                         t_logits = None
@@ -734,7 +776,7 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
                             total_valid_tokens_in_step=total_step_tokens,
                             loss_scale=float(world_size),
                             token_weights=tok_weights,
-                            weight_scope=cfg.weight_scope,
+                            weight_scope=eff_weight_scope,
                             vocab_policy=cfg.vocab_policy,
                         )
 
@@ -750,6 +792,8 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
                     bulk_edges,
                     sharpness=cfg.intruder_sharpness,
                     min_scale=cfg.intruder_min_scale,
+                    damping_mode=cfg.damping_mode,
+                    rng=rollout_rng,
                 )
 
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
@@ -835,6 +879,11 @@ def run_training(cfg: TrainKDConfig) -> Dict[str, Any]:
                     tokenizer=tokenizer,
                 )
 
+    if is_main:
+        done_payload = {"run_id": cfg.run_id, "status": "completed", "steps": global_step, "integrity": asdict(integrity)}
+        with open(out_dir / "DONE.json", "w", encoding="utf-8") as df:
+            json.dump(done_payload, df, indent=2)
+
     return {"steps": global_step, "integrity": asdict(integrity)}
 
 
@@ -854,6 +903,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ref_rank", type=int, default=64)
     p.add_argument("--ref_scaling", type=float, default=2.0)
     p.add_argument("--loraplus_lr_ratio", type=float, default=None)
+    p.add_argument("--init_lora_weights", default=None)
+    p.add_argument("--target_modules", default=None, help="Comma-separated target linear module names")
     p.add_argument("--objective", default="skl", choices=["ce", "fkl", "rkl", "skl", "srkl", "jsd"])
     p.add_argument("--on_policy_objective", default="srkl", choices=["ce", "fkl", "rkl", "skl", "srkl", "jsd"])
     p.add_argument("--kd_ratio", type=float, default=0.5)
@@ -864,8 +915,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--on_policy_ce_ratio", type=float, default=0.0)
     p.add_argument("--use_seven_zone_weights", action="store_true")
     p.add_argument("--seven_zone_format_weight", type=float, default=0.5)
+    p.add_argument("--token_weight_mode", default="seven_zone", choices=["seven_zone", "dft", "random_permute"])
     p.add_argument("--weight_scope", default="kd_only", choices=["kd_only", "both"])
     p.add_argument("--use_intruder_damping", action="store_true")
+    p.add_argument("--damping_mode", default="intruder", choices=["intruder", "global_norm", "random_layer"])
     p.add_argument("--intruder_sharpness", type=float, default=4.0)
     p.add_argument("--intruder_min_scale", type=float, default=0.1)
     p.add_argument("--vocab_policy", default="strict", choices=["strict", "truncate_shared"])
@@ -905,6 +958,8 @@ if __name__ == "__main__":
         ref_rank=args.ref_rank,
         ref_scaling=args.ref_scaling,
         loraplus_lr_ratio=args.loraplus_lr_ratio,
+        init_lora_weights=args.init_lora_weights,
+        target_modules=[x.strip() for x in args.target_modules.split(",") if x.strip()] if args.target_modules else None,
         objective=args.objective,
         on_policy_objective=args.on_policy_objective,
         kd_ratio=args.kd_ratio,
@@ -915,8 +970,10 @@ if __name__ == "__main__":
         on_policy_ce_ratio=args.on_policy_ce_ratio,
         use_seven_zone_weights=args.use_seven_zone_weights,
         seven_zone_format_weight=args.seven_zone_format_weight,
+        token_weight_mode=args.token_weight_mode,
         weight_scope=args.weight_scope,
         use_intruder_damping=args.use_intruder_damping,
+        damping_mode=args.damping_mode,
         intruder_sharpness=args.intruder_sharpness,
         intruder_min_scale=args.intruder_min_scale,
         vocab_policy=args.vocab_policy,

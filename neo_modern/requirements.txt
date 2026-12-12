@@ -4,4 +4,6 @@ peft>=0.14.0
 accelerate>=1.2.0
 safetensors>=0.4.5
 datasets>=3.0.0
+huggingface_hub>=0.26.0
+zstandard>=0.23.0
 pytest>=8.0.0

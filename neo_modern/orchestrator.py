@@ -14,6 +14,7 @@ import sys
 import tarfile
 import threading
 import time
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
@@ -30,6 +31,7 @@ TierName = Literal["tier0", "tier1", "tier2", "tier3"]
 DEFAULT_HF_PRIVATE_REPO = "yang31210999/gemini-icml2027-ops"
 DEFAULT_HF_SUBDIR = "llm_neo_2027"
 DEFAULT_LRS: Tuple[float, ...] = (2e-5, 7e-5, 2e-4, 6e-4)
+MAX_HF_ADAPTER_BUNDLE_BYTES = 150 * 1024 * 1024
 
 _OOM_SIGNATURES = (
     "out of memory",
@@ -950,58 +952,76 @@ class PrivateHFSyncClient:
         return names
 
     def file_exists(self, remote_path: str) -> bool:
-        api = self.ensure_private()
-        if api is None:
+        try:
+            api = self.ensure_private()
+            if api is None:
+                return False
+            if hasattr(api, "file_exists"):
+                return bool(api.file_exists(repo_id=self.repo_id, filename=remote_path, repo_type="model"))
+            info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
+            siblings = getattr(info, "siblings", []) or []
+            return any(getattr(s, "rfilename", None) == remote_path for s in siblings)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            warnings.warn(f"[hf-sync] Non-fatal file_exists failure for {remote_path}: {exc}")
             return False
-        if hasattr(api, "file_exists"):
-            return bool(api.file_exists(repo_id=self.repo_id, filename=remote_path, repo_type="model"))
-        info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
-        siblings = getattr(info, "siblings", []) or []
-        return any(getattr(s, "rfilename", None) == remote_path for s in siblings)
 
     def upload_file(self, local_path: str | Path, remote_path: str, commit_message: str) -> bool:
-        api = self.ensure_private()
         p = Path(local_path)
-        if api is None or not p.exists():
-            return False
-        api.upload_file(
-            path_or_fileobj=str(p),
-            path_in_repo=remote_path,
-            repo_id=self.repo_id,
-            repo_type="model",
-            commit_message=commit_message,
-        )
-        return True
-
-    def download_file(self, remote_path: str, local_path: str | Path) -> bool:
-        api = self.ensure_private()
-        if api is None or not self.file_exists(remote_path):
-            return False
-        dst = Path(local_path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if hasattr(api, "hf_hub_download"):
-            downloaded = api.hf_hub_download(repo_id=self.repo_id, filename=remote_path, repo_type="model")
-            if Path(downloaded).resolve() != dst.resolve():
-                shutil.copy2(downloaded, dst)
-            return True
-        from huggingface_hub import hf_hub_download  # type: ignore
-
-        downloaded = hf_hub_download(
-            repo_id=self.repo_id,
-            filename=remote_path,
-            repo_type="model",
-            token=getattr(api, "token", None),
-        )
-        shutil.copy2(downloaded, dst)
-        return True
-
-    def delete_file(self, remote_path: str, commit_message: str = "neo_modern: prune rolling ckpt") -> bool:
-        api = self.ensure_private()
-        if api is None:
-            return False
-        if not self.file_exists(remote_path):
+        if not p.exists():
             return False
         try:
+            api = self.ensure_private()
+            if api is None:
+                return False
+            api.upload_file(
+                path_or_fileobj=str(p),
+                path_in_repo=remote_path,
+                repo_id=self.repo_id,
+                repo_type="model",
+                commit_message=commit_message,
+            )
+            return True
+        except PermissionError:
+            raise
+        except Exception as exc:
+            warnings.warn(f"[hf-sync] Non-fatal upload_file failure for {remote_path}: {exc}")
+            return False
+
+    def download_file(self, remote_path: str, local_path: str | Path) -> bool:
+        try:
+            api = self.ensure_private()
+            if api is None or not self.file_exists(remote_path):
+                return False
+            dst = Path(local_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if hasattr(api, "hf_hub_download"):
+                downloaded = api.hf_hub_download(repo_id=self.repo_id, filename=remote_path, repo_type="model")
+                if Path(downloaded).resolve() != dst.resolve():
+                    shutil.copy2(downloaded, dst)
+                return True
+            from huggingface_hub import hf_hub_download  # type: ignore
+
+            downloaded = hf_hub_download(
+                repo_id=self.repo_id,
+                filename=remote_path,
+                repo_type="model",
+                token=getattr(api, "token", None),
+            )
+            shutil.copy2(downloaded, dst)
+            return True
+        except PermissionError:
+            raise
+        except Exception as exc:
+            warnings.warn(f"[hf-sync] Non-fatal download_file failure for {remote_path}: {exc}")
+            return False
+
+    def delete_file(self, remote_path: str, commit_message: str = "neo_modern: prune rolling ckpt") -> bool:
+        try:
+            api = self.ensure_private()
+            if api is None or not self.file_exists(remote_path):
+                return False
             api.delete_file(
                 path_in_repo=remote_path,
                 repo_id=self.repo_id,
@@ -1009,7 +1029,10 @@ class PrivateHFSyncClient:
                 commit_message=commit_message,
             )
             return True
-        except Exception:
+        except PermissionError:
+            raise
+        except Exception as exc:
+            warnings.warn(f"[hf-sync] Non-fatal delete_file failure for {remote_path}: {exc}")
             return False
 
 
@@ -1150,10 +1173,10 @@ def run_single_experiment(
     vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]] = None,
 ) -> Dict[str, Any]:
     """
-    Run one `ExperimentSpec` with 3-tier atomic anti-preemption fault tolerance:
-      1. Train-eval split resume (reconstruct merged weights from remote HF adapter/full bundle with 0 retrain).
-      2. Mid-train rolling checkpoint (`resume_state.pt` -> HF `rolling_mid_ckpt/<run_id>_latest.pt`, deleted post-train).
-      3. Per-benchmark incremental flush (`partial_metrics.json` uploaded after each benchmark; rolling 3.4GB full ckpt deleted upon DONE).
+    Run one `ExperimentSpec` with lightweight <2MB/run anti-preemption fault tolerance:
+      1. Train-eval split resume for compact LoRA bundles (<=150 MiB, auto-deleted once DONE.json is written).
+      2. Mid-train rolling checkpoints (`resume_state.pt`) and multi-GB Dense/Full checkpoints stay strictly local on disk.
+      3. Per-benchmark incremental flush (`partial_metrics.json`, lightweight metrics/paired/traces only; all HF sync non-fatal).
     """
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
@@ -1206,12 +1229,8 @@ def run_single_experiment(
             hf_client.download_file(remote_mid_ckpt, local_resume)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
-            if is_lora:
-                hf_client.upload_file(
-                    ckpt_file,
-                    remote_mid_ckpt,
-                    commit_message=f"neo_modern: rolling mid ckpt {spec.run_id} step={_step}",
-                )
+            # Keep multi-GB mid-train optimizer states strictly on local node disk to preserve HF quota.
+            return None
 
         cur_sched = sched
         for _ in range(4):
@@ -1263,7 +1282,7 @@ def run_single_experiment(
                     continue
                 raise
 
-        # Immediately pack & upload post-training bundle BEFORE entering eval, and delete mid-train rolling ckpt!
+        # Pack & upload compact (<=150 MiB) LoRA adapter bundle BEFORE eval; skip multi-GB full/high-rank bundles on HF.
         weights_file = "adapter_weights.safetensors" if is_lora else "tuned_weights.safetensors"
         bundle_files = [
             out_dir / weights_file,
@@ -1273,17 +1292,23 @@ def run_single_experiment(
             out_dir / "dataset_integrity.json",
         ]
         archive_local = out_dir / Path(remote_train_bundle).name
-        if (out_dir / "adapter_meta.json").exists():
+        if is_lora and (out_dir / "adapter_meta.json").exists():
             _pack_bundle_tar_zst(bundle_files, archive_local)
-            hf_client.upload_file(
-                archive_local,
-                remote_train_bundle,
-                commit_message=f"neo_modern: archive post-train bundle {spec.run_id}",
-            )
+            bundle_size = archive_local.stat().st_size if archive_local.exists() else 0
+            if 0 < bundle_size <= MAX_HF_ADAPTER_BUNDLE_BYTES:
+                hf_client.upload_file(
+                    archive_local,
+                    remote_train_bundle,
+                    commit_message=f"neo_modern: archive post-train bundle {spec.run_id}",
+                )
+            else:
+                warnings.warn(
+                    f"[hf-sync] Skipping upload of {archive_local.name} "
+                    f"({bundle_size / (1024 * 1024):.1f} MiB > 150 MiB limit); keeping locally."
+                )
             archive_local.unlink(missing_ok=True)
         if local_resume.exists():
             local_resume.unlink(missing_ok=True)
-        hf_client.delete_file(remote_mid_ckpt, commit_message=f"neo_modern: cleanup mid ckpt {spec.run_id}")
 
     if spec.eval_limit == 0:
         if spec.cleanup_model_cache:
@@ -1359,7 +1384,7 @@ def run_single_experiment(
                     hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: archive {sub_id}/{fp.name}")
             hf_client.delete_file(remote_partial_p, commit_message=f"neo_modern: cleanup partial {sub_id}")
 
-        # All WiSE-FT variants completed -> emit DONE.json & delete 3.4GB rolling full ckpt!
+        # All WiSE-FT variants completed -> emit DONE.json & delete temporary adapter/bundle from HF!
         done_file = out_dir / "DONE.json"
         done_payload = {
             "run_id": spec.run_id,
@@ -1371,8 +1396,7 @@ def run_single_experiment(
         for fp in (done_file, out_dir / "train_metrics.jsonl", out_dir / "probe_trace.jsonl", out_dir / "dataset_integrity.json"):
             if fp.exists():
                 hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: done {spec.run_id}/{fp.name}")
-        if not is_lora:
-            hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune rolling full ckpt {spec.run_id}")
+        hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune post-eval bundle {spec.run_id}")
         return last_metrics
 
     if enable_companion_stream and companion_executor is not None and cur_sched.companion_vllm_gpu_mem_util > 0.0:

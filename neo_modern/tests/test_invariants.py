@@ -1544,8 +1544,8 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
             vllm_evaluator=ok_vllm,
         )
 
-    assert "llm_neo_2027/rolling_mid_ckpt/split_lora_run_latest.pt" in hf.uploads
-    assert "llm_neo_2027/rolling_mid_ckpt/split_lora_run_latest.pt" in hf.deletes
+    assert "llm_neo_2027/rolling_mid_ckpt/split_lora_run_latest.pt" not in hf.uploads
+    assert not (tmp_path / "node1_runs/split_lora_run/resume_state.pt").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/train_done_adapter.tar.zst").exists()
 
     # Node 2: brand new empty local dirs, spy on run_training -> MUST NOT call run_training!
@@ -1575,6 +1575,10 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
 
     assert train_calls == [] and res_node2["reused_train_bundle"] is True
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/DONE.json").exists()
+    # Ephemeral post-eval cleanup: train_done_adapter.tar.zst deleted from HF once DONE.json is archived
+    lora_bundle_key = "llm_neo_2027/runs/split_lora_run/train_done_adapter.tar.zst"
+    assert lora_bundle_key in hf.deletes
+    assert not (tmp_path / "hf_remote" / lora_bundle_key).exists()
 
     # Node 3: remote DONE.json exists -> skips immediately
     res_node3 = run_single_experiment(
@@ -1617,12 +1621,22 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
     )
     assert res_dense["status"] == "completed"
     full_rolling_key = "llm_neo_2027/rolling_full_ckpt/dense_wise_run.tar.zst"
-    assert full_rolling_key in hf.uploads
-    assert full_rolling_key in hf.deletes
-    assert not (tmp_path / "hf_remote" / full_rolling_key).exists()
+    assert full_rolling_key not in hf.uploads
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/DONE.json").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam0.5.json").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam1.json").exists()
+
+    # Part D: Non-fatal HF 403 storage error resilience & >150 MiB bundle upload skip
+    class QuotaErrorHF(FakeStatefulHF):
+        def upload_file(self, path_or_fileobj: str, path_in_repo: str, repo_id: str, repo_type: str = "model", commit_message: str = "") -> None:
+            raise RuntimeError("403 Forbidden: Private storage limit reached")
+
+    q_hf = QuotaErrorHF(tmp_path / "hf_quota")
+    q_client = orch_mod.PrivateHFSyncClient(hf_api_factory=lambda: q_hf)
+    dummy_f = tmp_path / "tiny.json"
+    dummy_f.write_text("{}", encoding="utf-8")
+    with pytest.warns(UserWarning, match="Non-fatal upload_file failure"):
+        assert q_client.upload_file(dummy_f, "llm_neo_2027/tiny.json", "test") is False
 
 
 def test_jackknife_cka_sufficient_stats_exact_equivalence() -> None:

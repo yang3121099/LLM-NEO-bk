@@ -165,13 +165,23 @@ def verify_zero_benchmark_contamination(
     ngram_size: int = 13,
     raise_on_leak: bool = True,
     max_recorded_leaks: int = 50,
+    _precomputed_index: Optional[
+        Tuple[
+            Dict[Tuple[str, ...], List[Tuple[str, str]]],
+            Dict[str, List[Tuple[str, str]]],
+            Dict[str, List[Tuple[str, str]]],
+        ]
+    ] = None,
 ) -> ContaminationReport:
     """
     Verify zero n-gram (13-gram), normalized text hash, or function-signature leakage against benchmarks.
 
     Covers `MMLU`, `ARC-C`, `GSM8K-test`, `MATH-500`, `HumanEval+`, and `MBPP+`.
     """
-    ngram_idx, short_idx, func_idx = _build_benchmark_index(benchmark_suites, ngram_size=ngram_size)
+    if _precomputed_index is not None:
+        ngram_idx, short_idx, func_idx = _precomputed_index
+    else:
+        ngram_idx, short_idx, func_idx = _build_benchmark_index(benchmark_suites, ngram_size=ngram_size)
     by_bench: Dict[str, int] = {k: 0 for k in benchmark_suites}
     leaks: List[Dict[str, Any]] = []
 
@@ -249,6 +259,7 @@ def deduplicate_against_benchmarks(
     clean: List[Dict[str, Any]] = []
     seen_prompt_hashes: Set[str] = set()
     removed = 0
+    pre_idx = _build_benchmark_index(benchmark_suites, ngram_size=ngram_size)
 
     for row in records:
         p_norm = " ".join(_normalize_text_tokens(str(row.get("prompt", ""))))
@@ -259,7 +270,13 @@ def deduplicate_against_benchmarks(
         if p_hash in seen_prompt_hashes:
             removed += 1
             continue
-        rep = verify_zero_benchmark_contamination([row], benchmark_suites, ngram_size=ngram_size, raise_on_leak=False)
+        rep = verify_zero_benchmark_contamination(
+            [row],
+            benchmark_suites,
+            ngram_size=ngram_size,
+            raise_on_leak=False,
+            _precomputed_index=pre_idx,
+        )
         if not rep.passed:
             removed += 1
             continue

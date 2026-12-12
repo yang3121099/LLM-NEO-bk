@@ -24,9 +24,15 @@ from .eval_harness import (
     EvalConfig,
     extract_boxed_answer,
     extract_gsm8k_answer,
+    format_gsm8k_prompt,
+    format_math_prompt,
+    format_mcq_prompt,
+    format_prompt_for_protocol,
+    normalize_math_answer,
     normalize_numeric_str,
     run_vllm_eval,
     score_mcq_loglikelihood,
+    score_mcq_loglikelihood_batch,
 )
 from .probes import HorizonHealthStats, compute_competing_risks_cif, compute_horizon_and_format_health
 from .train_kd import tokenize_and_validate_sft_examples
@@ -578,18 +584,108 @@ def generate_teacher_trajectories_vllm(
     return integrity_payload
 
 
+MBPP_FEWSHOT_PREFIX = (
+    "Write a function to find the minimum of two numbers.\n"
+    "Your code should satisfy the following assertion:\n"
+    "assert min_two(3, 5) == 3\n"
+    "```python\n"
+    "def min_two(a, b):\n"
+    "    return a if a < b else b\n"
+    "```\n\n"
+    "Write a function to check whether an integer is even.\n"
+    "Your code should satisfy the following assertion:\n"
+    "assert is_even(4) is True\n"
+    "```python\n"
+    "def is_even(n):\n"
+    "    return n % 2 == 0\n"
+    "```\n\n"
+)
+
+
+def extract_first_assert(test_code: str, entry_point: str = "") -> Optional[str]:
+    """Extract the first `assert ...` line from MBPP test_code so models know the exact function name."""
+    m = re.search(r"^\s*(assert\s+[^\n]+)", test_code, flags=re.MULTILINE)
+    if m:
+        return m.group(1).strip()
+    if entry_point.strip():
+        return f"assert {entry_point.strip()}(...)  # implement {entry_point.strip()}"
+    return None
+
+
+def format_mbpp_prompt(
+    question: str,
+    *,
+    test_code: str = "",
+    entry_point: str = "",
+    protocol: str = "plain_fewshot",
+    tokenizer: Any = None,
+    system_prompt: Optional[str] = None,
+) -> str:
+    """Build MBPP+ prompt containing the first test assertion (for exact function signature)."""
+    base_q = question.strip()
+    first_assert = extract_first_assert(test_code, entry_point=entry_point)
+    if first_assert and "Your code should satisfy" not in base_q and first_assert not in base_q:
+        base_q = f"{base_q}\nYour code should satisfy the following assertion:\n{first_assert}"
+    if protocol == "plain_fewshot":
+        return f"{MBPP_FEWSHOT_PREFIX}{base_q}\n```python\n"
+    return format_prompt_for_protocol(base_q, protocol, tokenizer=tokenizer, system_prompt=system_prompt)  # type: ignore[arg-type]
+
+
+def _truncate_raw_body_tail(raw: str, *, starts_indented: bool) -> str:
+    """Stop raw completion before trailing top-level tests/examples without altering leading indent."""
+    lines = raw.splitlines()
+    kept: List[str] = []
+    top_stop_prefixes = ("def ", "class ", "if __name__", "assert ", "print(", "# Test", "# Example", "```")
+    for idx, ln in enumerate(lines):
+        if idx > 0 and ln.strip():
+            is_top_level = not ln[0].isspace()
+            if (starts_indented and is_top_level) or ln.lstrip().startswith(top_stop_prefixes):
+                if ln.startswith(top_stop_prefixes) or (starts_indented and is_top_level):
+                    break
+        kept.append(ln)
+    return "\n".join(kept).rstrip()
+
+
 def _extract_python_code(text: str, entry_point: str = "") -> Optional[str]:
-    """Extract candidate Python solution from fenced markdown or raw completion."""
+    """
+    Extract candidate Python solution cleanly:
+      - Among multiple fenced markdown blocks, prefer the one defining `entry_point` (or any `def `).
+      - For raw function-body continuations, preserve line-0 leading indentation and trim trailing top-level blocks.
+    """
     fenced = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
-        code = fenced[-1].strip()
-        return code or None
-    stripped = text.strip()
-    if not stripped:
+        chosen: Optional[str] = None
+        if entry_point:
+            pat = re.compile(rf"\bdef\s+{re.escape(entry_point)}\s*\(")
+            for blk in fenced:
+                if pat.search(blk):
+                    chosen = blk
+                    break
+        if chosen is None:
+            def_pat = re.compile(r"\bdef\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
+            for blk in fenced:
+                if def_pat.search(blk):
+                    chosen = blk
+                    break
+        if chosen is None:
+            chosen = fenced[0]
+        cleaned = chosen.lstrip("\r\n").rstrip()
+        return cleaned or None
+
+    # Handle unclosed ```python or closing ``` fence when stop=["```"] cut off the fence
+    if "```" in text:
+        before_close = text.split("```", 1)[0]
+        if before_close.strip():
+            text = before_close
+
+    raw = text.lstrip("\r\n").rstrip()
+    if not raw.strip():
         return None
-    if entry_point and f"def {entry_point}" not in stripped and stripped.startswith((" ", "\t", "return", "for ", "if ", "while ")):
-        return stripped
-    return stripped
+    if entry_point and f"def {entry_point}" not in raw:
+        starts_indented = raw[0] in (" ", "\t")
+        trimmed = _truncate_raw_body_tail(raw, starts_indented=starts_indented)
+        return trimmed or None
+    return raw
 
 
 def execute_python_code_sandbox(
@@ -607,12 +703,17 @@ def execute_python_code_sandbox(
     if not extracted:
         return False, "empty_or_unparseable_code"
 
-    if entry_point and f"def {entry_point}" in extracted:
+    if entry_point and re.search(rf"\bdef\s+{re.escape(entry_point)}\s*\(", extracted):
         candidate_code = extracted
-    elif prompt_prefix.strip() and f"def {entry_point}" in prompt_prefix:
-        # Handle raw function-body continuation completions cleanly
-        body = extracted if extracted.startswith((" ", "\t")) else "\n".join("    " + ln for ln in extracted.splitlines())
+    elif prompt_prefix.strip() and entry_point and f"def {entry_point}" in prompt_prefix:
+        # Preserve original 4-space indentation if line 0 is already indented; else indent all lines uniformly
+        if extracted[0] in (" ", "\t"):
+            body = extracted
+        else:
+            body = "\n".join(("    " + ln) if ln.strip() else "" for ln in extracted.splitlines())
         candidate_code = f"{prompt_prefix.rstrip()}\n{body}\n"
+    elif re.search(r"\bdef\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", extracted):
+        candidate_code = extracted
     else:
         candidate_code = f"{prompt_prefix.rstrip()}\n{extracted}\n"
 
@@ -665,13 +766,16 @@ def _evaluate_mcq_suite(
     suites: Dict[str, Sequence[Dict[str, Any]]],
     *,
     dtype: torch.dtype = torch.bfloat16,
+    batch_size: int = 32,
     on_benchmark_done: Optional[Callable[[str, Dict[str, Any], List[Dict[str, Any]]], None]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
-    """Run conditional log-likelihood evaluation on MMLU and ARC-Challenge, then release VRAM."""
+    """Run batched left-padded conditional log-likelihood evaluation on MMLU and ARC-Challenge."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(model_path)
+    if tokenizer.pad_token_id is None and getattr(tokenizer, "eos_token_id", None) is not None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
     model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype).to(device)
     model.eval()
 
@@ -679,10 +783,10 @@ def _evaluate_mcq_suite(
     paired: List[Dict[str, Any]] = []
     try:
         for bname, items in suites.items():
+            preds = score_mcq_loglikelihood_batch(model, tokenizer, items, batch_size=batch_size, auto_format=True)
             correct = 0
             bench_paired: List[Dict[str, Any]] = []
-            for item in items:
-                pred_idx, _ = score_mcq_loglikelihood(model, tokenizer, item["question"], item["choices"])
+            for item, (pred_idx, _) in zip(items, preds):
                 ok = 1.0 if int(pred_idx) == int(item["answer_idx"]) else 0.0
                 correct += int(ok)
                 row_p = {
@@ -713,20 +817,67 @@ def _evaluate_mcq_suite(
     return summaries, paired
 
 
+def _build_gen_prompts_and_stops(
+    bname: str,
+    items: Sequence[Dict[str, Any]],
+    cfg: EvalConfig,
+    tokenizer: Any,
+    *,
+    system_prompt: Optional[str] = None,
+) -> Tuple[List[str], Optional[List[str]]]:
+    """Construct per-benchmark prompts and stop sequences for `plain_fewshot` vs `chat_template`."""
+    prompts: List[str] = []
+    stop_seqs: Optional[List[str]] = list(cfg.stop_sequences) if cfg.stop_sequences else None
+
+    if bname == "gsm8k":
+        prompts = [format_gsm8k_prompt(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt) for it in items]
+        if cfg.protocol == "plain_fewshot" and not stop_seqs:
+            stop_seqs = ["\nQuestion:", "\n\nQuestion:"]
+    elif bname == "math500":
+        prompts = [format_math_prompt(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt) for it in items]
+        if cfg.protocol == "plain_fewshot" and not stop_seqs:
+            stop_seqs = ["\nProblem:", "\n\nProblem:"]
+    elif bname == "humaneval_plus":
+        prompts = [
+            format_prompt_for_protocol(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt)
+            for it in items
+        ]
+        if cfg.protocol == "plain_fewshot" and not stop_seqs:
+            if any(str(it["question"]).lstrip().startswith(("def ", "from ", "import ")) for it in items):
+                stop_seqs = ["\ndef ", "\nclass ", "\nif __name__", "\n# Test"]
+    elif bname == "mbpp_plus":
+        prompts = [
+            format_mbpp_prompt(
+                str(it["question"]),
+                test_code=str(it.get("test_code", "")),
+                entry_point=str(it.get("entry_point", "")),
+                protocol=cfg.protocol,
+                tokenizer=tokenizer,
+                system_prompt=system_prompt,
+            )
+            for it in items
+        ]
+        if cfg.protocol == "plain_fewshot" and not stop_seqs:
+            stop_seqs = ["```", "\nassert ", "\n# Task"]
+    else:
+        prompts = [
+            format_prompt_for_protocol(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt)
+            for it in items
+        ]
+    return prompts, stop_seqs
+
+
 def _run_shared_vllm_incremental(
     model_path: str,
     benchmark_batches: Sequence[Tuple[str, Sequence[Dict[str, Any]]]],
     cfg: EvalConfig,
     on_raw_benchmark_done: Callable[[str, List[Dict[str, Any]]], None],
     *,
-    fewshot_prefix: str = "",
     system_prompt: Optional[str] = None,
 ) -> None:
-    """Load native vLLM once and invoke `on_raw_benchmark_done` immediately after each benchmark."""
+    """Load native vLLM once and run per-benchmark fewshot/stop sampling with incremental callbacks."""
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams  # type: ignore
-
-    from .eval_harness import format_prompt_for_protocol
 
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     llm = LLM(
@@ -734,26 +885,19 @@ def _run_shared_vllm_incremental(
         dtype=cfg.dtype,
         tensor_parallel_size=cfg.tensor_parallel_size,
         gpu_memory_utilization=cfg.gpu_memory_utilization,
-        max_model_len=max(cfg.max_tokens + 1024, 4096),
-    )
-    sampling = SamplingParams(
-        temperature=cfg.temperature,
-        top_p=cfg.top_p,
-        max_tokens=cfg.max_tokens,
-        stop=cfg.stop_sequences or None,
+        max_model_len=max(cfg.max_tokens + 1536, 4096),
     )
     try:
         for bname, items in benchmark_batches:
-            prompts = [
-                format_prompt_for_protocol(
-                    str(item["question"]),
-                    cfg.protocol,
-                    fewshot_prefix=fewshot_prefix,
-                    tokenizer=tokenizer,
-                    system_prompt=system_prompt,
-                )
-                for item in items
-            ]
+            prompts, stop_seqs = _build_gen_prompts_and_stops(
+                bname, items, cfg, tokenizer, system_prompt=system_prompt
+            )
+            sampling = SamplingParams(
+                temperature=cfg.temperature,
+                top_p=cfg.top_p,
+                max_tokens=cfg.max_tokens,
+                stop=stop_seqs,
+            )
             if cfg.protocol == "chat_template":
                 prompt_inputs: Any = [{"prompt_token_ids": tokenizer.encode(p, add_special_tokens=False)} for p in prompts]
             else:
@@ -785,6 +929,8 @@ def _score_math_records(
     extractor: Callable[[str], Optional[str]],
     cfg: EvalConfig,
     valid_cif: Sequence[int],
+    *,
+    normalizer: Callable[[Optional[str]], Optional[str]] = normalize_numeric_str,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     scored: List[Dict[str, Any]] = []
     correct_flags: List[float] = []
@@ -792,8 +938,8 @@ def _score_math_records(
         text = str(raw.get("text", ""))
         parsed = extractor(text)
         gold_raw = str(item["answer"]).strip()
-        gold_norm = normalize_numeric_str(gold_raw)
-        parsed_norm = normalize_numeric_str(parsed)
+        gold_norm = normalizer(gold_raw)
+        parsed_norm = normalizer(parsed)
         ok = 1.0 if (parsed_norm is not None and gold_norm is not None and parsed_norm == gold_norm) else 0.0
         correct_flags.append(ok)
         scored.append(
@@ -977,7 +1123,10 @@ def run_full_benchmark_suite(
         def _handle_raw_gen(bname: str, raw_recs: List[Dict[str, Any]]) -> None:
             items = benchmark_suites[bname]
             if bname in math_extractors:
-                b_sum, b_scored = _score_math_records(items, raw_recs, math_extractors[bname], cfg, valid_cif)
+                norm_fn = normalize_math_answer if bname == "math500" else normalize_numeric_str
+                b_sum, b_scored = _score_math_records(
+                    items, raw_recs, math_extractors[bname], cfg, valid_cif, normalizer=norm_fn
+                )
                 compact = [
                     {
                         "benchmark": bname,

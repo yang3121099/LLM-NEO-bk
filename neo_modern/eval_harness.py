@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
@@ -68,6 +69,165 @@ def normalize_numeric_str(val: Optional[str]) -> Optional[str]:
                 return str(int(round(f)))
             return f"{f:g}"
     return s
+
+
+def _unwrap_latex_cmd(expr: str, cmd: str) -> str:
+    """Replace `\\cmd{inner}` with `inner`, supporting nested braces."""
+    token = f"\\{cmd}{{"
+    while token in expr:
+        idx = expr.find(token)
+        start = idx + len(token)
+        depth = 0
+        end = -1
+        for pos in range(start, len(expr)):
+            if expr[pos] == "{":
+                depth += 1
+            elif expr[pos] == "}":
+                if depth == 0:
+                    end = pos
+                    break
+                depth -= 1
+        if end == -1:
+            break
+        expr = expr[:idx] + expr[start:end] + expr[end + 1 :]
+    return expr
+
+
+def _replace_latex_frac_with_slash(expr: str) -> str:
+    """Convert `\\frac{a}{b}` (and `\\frac12`) to `a/b` or `(a)/(b)` cleanly."""
+    # Expand shorthand \frac12 -> \frac{1}{2}
+    expr = re.sub(r"\\frac\s*([0-9])\s*([0-9])", r"\\frac{\1}{\2}", expr)
+    while "\\frac{" in expr:
+        idx = expr.find("\\frac{")
+        # parse numerator
+        pos = idx + len("\\frac{")
+        depth = 0
+        num_end = -1
+        for p in range(pos, len(expr)):
+            if expr[p] == "{":
+                depth += 1
+            elif expr[p] == "}":
+                if depth == 0:
+                    num_end = p
+                    break
+                depth -= 1
+        if num_end == -1:
+            break
+        num = expr[pos:num_end].strip()
+        # skip spaces before denominator brace
+        den_start = num_end + 1
+        while den_start < len(expr) and expr[den_start].isspace():
+            den_start += 1
+        if den_start >= len(expr) or expr[den_start] != "{":
+            break
+        depth = 0
+        den_end = -1
+        for p in range(den_start + 1, len(expr)):
+            if expr[p] == "{":
+                depth += 1
+            elif expr[p] == "}":
+                if depth == 0:
+                    den_end = p
+                    break
+                depth -= 1
+        if den_end == -1:
+            break
+        den = expr[den_start + 1 : den_end].strip()
+        rep = f"{num}/{den}" if (re.fullmatch(r"[-+]?[A-Za-z0-9.]+", num) and re.fullmatch(r"[-+]?[A-Za-z0-9.]+", den)) else f"({num})/({den})"
+        expr = expr[:idx] + rep + expr[den_end + 1 :]
+    return expr
+
+
+def normalize_math_answer(val: Optional[str]) -> Optional[str]:
+    """
+    Normalize MATH-500 / LaTeX answers: strips `$`, `\\left`/`\\right`, `\\text{...}`,
+    normalizes `\\dfrac`/`\\tfrac` -> `\\frac`, `\\frac{a}{b}` <-> `a/b`, and canonicalizes
+    rational/decimal equivalence (e.g., `\\dfrac{1}{2}` == `0.5` == `\\frac{ 1 }{ 2 }`).
+    """
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    s = s.strip("$").strip()
+    s = _strip_trailing_punct(s)
+    for noise in ("\\left", "\\right", "\\displaystyle", "\\,", "\\!", "\\;", "\\:"):
+        s = s.replace(noise, "")
+    for cmd in ("text", "mathrm", "mbox", "mathbf", "textbf"):
+        s = _unwrap_latex_cmd(s, cmd)
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = re.sub(r"\\frac\s+\{", r"\\frac{", s)
+    s = _replace_latex_frac_with_slash(s)
+    s = s.replace(",", "").replace(" ", "")
+    if not s:
+        return None
+    # Numeric / rational equivalence check
+    if re.fullmatch(r"[-+]?\d+/\d+", s):
+        try:
+            frac = Fraction(s)
+            f = float(frac)
+            if math.isfinite(f):
+                if abs(f - round(f)) < 1e-12:
+                    return str(int(round(f)))
+                return f"{f:.12g}"
+        except ZeroDivisionError:
+            return s
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
+        f = float(s)
+        if math.isfinite(f):
+            if abs(f - round(f)) < 1e-12:
+                return str(int(round(f)))
+            return f"{f:.12g}"
+    return s
+
+
+GSM8K_FEWSHOT_PREFIX = (
+    "Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May?\n"
+    "Answer: Natalia sold 48/2 = 24 clips in May. Natalia sold 48+24 = 72 clips altogether in April and May. #### 72\n\n"
+    "Question: Weng earns $12 an hour for babysitting. Yesterday, she just did 50 minutes of babysitting. How much did she earn?\n"
+    "Answer: Weng earns 12/60 = $0.2 per minute. Working 50 minutes, she earned 0.2 x 50 = $10. #### 10\n\n"
+    "Question: Betty is saving money for a new wallet which costs $100. Betty has only half of the money she needs. Her parents decided to give her $15 for that purpose, and her grandparents twice as much as her parents. How much more money does Betty need to buy the wallet?\n"
+    "Answer: In the beginning, Betty has only 100 / 2 = $50. Betty's grandparents gave her 15 * 2 = $30. This means, Betty needs 100 - 50 - 30 - 15 = $5 more. #### 5\n\n"
+    "Question: Julie is reading a 120-page book. Yesterday, she was able to read 12 pages and today, she read twice as many pages as yesterday. If she wants to read half of the remaining pages tomorrow, how many pages should she read?\n"
+    "Answer: Maila read 12 x 2 = 24 pages today. So she was able to read a total of 12 + 24 = 36 pages since yesterday. There are 120 - 36 = 84 pages left to be read. Since she wants to read half of the remaining pages tomorrow, then she should read 84 / 2 = 42 pages. #### 42\n\n"
+)
+
+MATH_FEWSHOT_PREFIX = (
+    "Problem:\nFind the domain of the expression $\\frac{\\sqrt{x-2}}{\\sqrt{5-x}}$.\n"
+    "Solution:\nThe expressions inside each square root must be non-negative. Therefore, $x - 2 \\ge 0$ so $x \\ge 2$, and $5 - x \\ge 0$ so $x \\le 5$. "
+    "Also, the denominator cannot be zero, so $5 - x > 0$, giving $x < 5$. Therefore, the domain is $[2, 5)$. The final answer is $\\boxed{[2,5)}$.\n\n"
+    "Problem:\nIf $\\det \\mathbf{A} = 2$ and $\\det \\mathbf{B} = 12$, then find $\\det (\\mathbf{A} \\mathbf{B})$.\n"
+    "Solution:\nWe have that $\\det (\\mathbf{A} \\mathbf{B}) = (\\det \\mathbf{A})(\\det \\mathbf{B}) = (2)(12) = 24$. The final answer is $\\boxed{24}$.\n\n"
+    "Problem:\nTerrell usually lifts two 20-pound weights 12 times. If he uses two 15-pound weights instead, how many times must Terrell lift them in order to lift the same total weight?\n"
+    "Solution:\nIf Terrell lifts two 20-pound weights 12 times, he lifts a total of $2 \\cdot 12 \\cdot 20 = 480$ pounds. With two 15-pound weights, he lifts $2 \\cdot 15 \\cdot n = 30n$ pounds. "
+    "Setting $30n = 480$ gives $n = 16$. The final answer is $\\boxed{16}$.\n\n"
+    "Problem:\nCompute $\\frac{1}{2} + \\frac{1}{3}$.\n"
+    "Solution:\nFinding a common denominator of 6, we get $\\frac{3}{6} + \\frac{2}{6} = \\frac{5}{6}$. The final answer is $\\boxed{\\frac{5}{6}}$.\n\n"
+)
+
+
+def format_mcq_prompt(question: str) -> str:
+    """Format MMLU / ARC-Challenge prompts with standard `Question: ...\\nAnswer:` suffix."""
+    q = question.strip()
+    if re.search(r"(?:^|\n)Answer:\s*$", q):
+        return q
+    if not q.startswith("Question:"):
+        q = f"Question: {q}"
+    return f"{q}\nAnswer:"
+
+
+def format_gsm8k_prompt(question: str, protocol: EvalProtocol, tokenizer: Any = None, system_prompt: Optional[str] = None) -> str:
+    q = f"Question: {question.strip()}\nAnswer:"
+    if protocol == "plain_fewshot":
+        return f"{GSM8K_FEWSHOT_PREFIX}{q}"
+    return format_prompt_for_protocol(question.strip(), protocol, tokenizer=tokenizer, system_prompt=system_prompt)
+
+
+def format_math_prompt(question: str, protocol: EvalProtocol, tokenizer: Any = None, system_prompt: Optional[str] = None) -> str:
+    q = f"Problem:\n{question.strip()}\nSolution:\n"
+    if protocol == "plain_fewshot":
+        return f"{MATH_FEWSHOT_PREFIX}{q}"
+    return format_prompt_for_protocol(question.strip(), protocol, tokenizer=tokenizer, system_prompt=system_prompt)
 
 
 def extract_gsm8k_answer(text: str) -> Optional[str]:
@@ -223,12 +383,14 @@ def score_mcq_loglikelihood(
     choices: Sequence[str],
     *,
     length_normalize: bool = True,
+    auto_format: bool = True,
 ) -> Tuple[int, List[float]]:
     """
     Compute conditional log-likelihood (or length-normalized log-prob) for MMLU / ARC-C multiple choice.
     """
     device = next(model.parameters()).device
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=True)
+    formatted = format_mcq_prompt(prompt) if auto_format else prompt
+    prompt_ids = tokenizer.encode(formatted, add_special_tokens=True)
     scores: List[float] = []
     for ch in choices:
         ch_ids = tokenizer.encode(ch, add_special_tokens=False)
@@ -242,6 +404,81 @@ def score_mcq_loglikelihood(
         scores.append(val)
     best_idx = max(range(len(scores)), key=lambda i: scores[i])
     return best_idx, scores
+
+
+@torch.no_grad()
+def score_mcq_loglikelihood_batch(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    items: Sequence[Dict[str, Any]],
+    *,
+    batch_size: int = 32,
+    length_normalize: bool = True,
+    auto_format: bool = True,
+) -> List[Tuple[int, List[float]]]:
+    """
+    Fast left-padded batched MCQ scorer (`batch_size=32`, 1 forward pass per batch when all
+    choices are single-token IDs), falling back per-item to `score_mcq_loglikelihood` for
+    multi-token choices. Mathematically equivalent to `score_mcq_loglikelihood`.
+    """
+    if not items:
+        return []
+    device = next(model.parameters()).device
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", 0) or 0
+
+    results: List[Optional[Tuple[int, List[float]]]] = [None] * len(items)
+    single_tok_indices: List[int] = []
+    single_tok_prompts: List[List[int]] = []
+    single_tok_choice_ids: List[List[int]] = []
+
+    for idx, item in enumerate(items):
+        choices = item["choices"]
+        ch_encoded = [tokenizer.encode(ch, add_special_tokens=False) for ch in choices]
+        if all(len(c) == 1 for c in ch_encoded) and len(ch_encoded) > 0:
+            formatted = format_mcq_prompt(str(item["question"])) if auto_format else str(item["question"])
+            p_ids = tokenizer.encode(formatted, add_special_tokens=True)
+            single_tok_indices.append(idx)
+            single_tok_prompts.append(p_ids)
+            single_tok_choice_ids.append([c[0] for c in ch_encoded])
+        else:
+            results[idx] = score_mcq_loglikelihood(
+                model,
+                tokenizer,
+                str(item["question"]),
+                choices,
+                length_normalize=length_normalize,
+                auto_format=auto_format,
+            )
+
+    for start in range(0, len(single_tok_indices), max(1, batch_size)):
+        end = min(start + max(1, batch_size), len(single_tok_indices))
+        b_prompts = single_tok_prompts[start:end]
+        max_len = max(len(p) for p in b_prompts)
+        bsz = len(b_prompts)
+        input_ids = torch.full((bsz, max_len), int(pad_id), dtype=torch.long, device=device)
+        attn_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=device)
+        for row_i, p_ids in enumerate(b_prompts):
+            n = len(p_ids)
+            input_ids[row_i, max_len - n :] = torch.tensor(p_ids, dtype=torch.long, device=device)
+            attn_mask[row_i, max_len - n :] = 1
+        pos_ids = (attn_mask.cumsum(dim=-1) - 1).clamp_min(0)
+
+        try:
+            out = model(input_ids=input_ids, attention_mask=attn_mask, position_ids=pos_ids, return_dict=True)
+        except TypeError:
+            out = model(input_ids=input_ids, attention_mask=attn_mask, return_dict=True)
+
+        last_log_probs = torch.log_softmax(out.logits[:, -1, :].float(), dim=-1)
+        for row_i in range(bsz):
+            orig_idx = single_tok_indices[start + row_i]
+            c_ids = single_tok_choice_ids[start + row_i]
+            scores = [float(last_log_probs[row_i, cid].item()) for cid in c_ids]
+            best_idx = max(range(len(scores)), key=lambda i: scores[i])
+            results[orig_idx] = (best_idx, scores)
+
+    return [r for r in results if r is not None]
 
 
 def run_vllm_eval(

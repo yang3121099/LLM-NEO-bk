@@ -1683,3 +1683,162 @@ def test_jackknife_cka_sufficient_stats_exact_equivalence() -> None:
     assert math.isnan(tiny["point"]) and math.isnan(tiny["std"])
     const = block_bootstrap_cka([torch.ones(5, 8), torch.ones(5, 8)], [torch.randn(5, 8), torch.randn(5, 8)], method="jackknife")
     assert math.isnan(const["point"]) and math.isnan(const["std"])
+
+
+def test_eval_fixes_mcq_batch_humaneval_indent_mbpp_assert_and_math_norm() -> None:
+    """
+    Regression suite for Bugs E-1..E-4:
+      E-1: Auto-append `Question: ...\\nAnswer:` & batched left-padded MCQ matches single-item scorer.
+      E-2: MBPP+ extracts first `assert` from `test_code` dynamically for exact function naming.
+      E-3: HumanEval+ preserves 4-space indentation, trims trailing junk, and picks `def entry_point` fence.
+      E-4: GSM8K/MATH plain_fewshot prompts & stops + LaTeX MATH answer normalization.
+    """
+    from neo_modern.data_pipeline import (
+        _build_gen_prompts_and_stops,
+        _score_math_records,
+        execute_python_code_sandbox,
+        format_mbpp_prompt,
+    )
+    from neo_modern.eval_harness import (
+        EvalConfig,
+        extract_boxed_answer,
+        format_mcq_prompt,
+        normalize_math_answer,
+        score_mcq_loglikelihood,
+        score_mcq_loglikelihood_batch,
+    )
+
+    # --- E-1: MCQ prompt formatting + batched left-padded single-forward parity ---
+    raw_q = "What is the capital of Italy?\nA. Paris\nB. Berlin\nC. Madrid\nD. Rome"
+    fmt_q = format_mcq_prompt(raw_q)
+    assert fmt_q.startswith("Question: What is the capital") and fmt_q.endswith("\nD. Rome\nAnswer:")
+    assert format_mcq_prompt(fmt_q) == fmt_q  # Idempotent
+
+    class CausalShiftToy(nn.Module):
+        def __init__(self, vocab: int = 64, dim: int = 12) -> None:
+            super().__init__()
+            torch.manual_seed(99)
+            self.emb = nn.Embedding(vocab, dim)
+            self.proj = nn.Linear(dim, dim, bias=False)
+            self.head = nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, position_ids: torch.Tensor | None = None, return_dict: bool = True):
+            # Position-aware causal attention/conv proxy using attention_mask so left padding does not leak!
+            x = self.emb(input_ids)
+            if attention_mask is not None:
+                x = x * attention_mask.unsqueeze(-1).to(x.dtype)
+            # Causal sum over valid non-pad prefix tokens (strictly invariant to left-padding)
+            h = torch.tanh(self.proj(x.cumsum(dim=1) / 4.0))
+            return type("Out", (), {"logits": self.head(h)})()
+
+    class MockMCQTok:
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+            # Choices " A", " B", " C", " D" -> single token; " MULTI" -> 2 tokens to test fallback
+            if text in (" A", " B", " C", " D"):
+                return [30 + ord(text.strip()) - ord("A")]
+            if text == " MULTI":
+                return [40, 41]
+            toks = [10 + (ord(c) % 15) for c in text]
+            return ([1] + toks) if add_special_tokens else toks
+
+    mcq_model = CausalShiftToy().eval()
+    mcq_tok = MockMCQTok()
+    mcq_items = [
+        {"id": "q1", "question": raw_q, "choices": [" A", " B", " C", " D"], "answer_idx": 3},
+        {"id": "q2", "question": "Short?\nA. x\nB. y\nC. z\nD. w", "choices": [" A", " B", " C", " D"], "answer_idx": 0},
+        {"id": "q3", "question": "Mixed multi-token fallback?\nA. x\nB. y", "choices": [" A", " MULTI"], "answer_idx": 0},
+    ]
+    batched_preds = score_mcq_loglikelihood_batch(mcq_model, mcq_tok, mcq_items, batch_size=2, auto_format=True)
+    for item, (b_idx, b_scores) in zip(mcq_items, batched_preds):
+        s_idx, s_scores = score_mcq_loglikelihood(mcq_model, mcq_tok, item["question"], item["choices"], auto_format=True)
+        assert b_idx == s_idx
+        for bv, sv in zip(b_scores, s_scores):
+            assert bv == pytest.approx(sv, abs=1e-5)
+
+    # --- E-2: MBPP+ prompt extracts first assert dynamically from test_code ---
+    mbpp_prompt = format_mbpp_prompt(
+        "Write a function to find shared elements from two lists.",
+        test_code="assert set(similar_elements((3, 4, 5, 6), (5, 7, 4, 10))) == set((4, 5))\nassert True",
+        protocol="plain_fewshot",
+    )
+    assert "Your code should satisfy the following assertion:" in mbpp_prompt
+    assert "assert set(similar_elements((3, 4, 5, 6), (5, 7, 4, 10))) == set((4, 5))" in mbpp_prompt
+    assert mbpp_prompt.endswith("```python\n")
+
+    # --- E-3: HumanEval+ 4-space raw body indentation + multi-fence trailing example block ---
+    he_prefix = (
+        "from typing import List\n\n"
+        "def has_close_elements(numbers: List[float], threshold: float) -> bool:\n"
+        '    """Check if two numbers are closer than threshold."""\n'
+    )
+    he_test = (
+        "def check(candidate):\n"
+        "    assert candidate([1.0, 2.0, 3.9, 4.0], 0.3) is True\n"
+        "    assert candidate([1.0, 2.0, 3.0], 0.5) is False\n"
+    )
+    # Case 3a: Raw continuation with 4-space indent on line 0 + trailing top-level print()
+    raw_body_completion = (
+        "    for i in range(len(numbers)):\n"
+        "        for j in range(i + 1, len(numbers)):\n"
+        "            if abs(numbers[i] - numbers[j]) < threshold:\n"
+        "                return True\n"
+        "    return False\n\n"
+        "print(has_close_elements([1.0, 2.0], 0.5))\n"
+    )
+    ok_raw, msg_raw = execute_python_code_sandbox(he_prefix, raw_body_completion, he_test, entry_point="has_close_elements")
+    assert ok_raw is True, f"Raw 4-space continuation failed: {msg_raw}"
+
+    # Case 3b: Multi-fence response where fence 0 defines function and fence 1 is an example block
+    multi_fence_completion = (
+        "Here is the solution:\n"
+        "```python\n"
+        "from typing import List\n"
+        "def has_close_elements(numbers: List[float], threshold: float) -> bool:\n"
+        "    for i, a in enumerate(numbers):\n"
+        "        for b in numbers[i + 1:]:\n"
+        "            if abs(a - b) < threshold:\n"
+        "                return True\n"
+        "    return False\n"
+        "```\n"
+        "Example usage:\n"
+        "```python\n"
+        "print(has_close_elements([1.0, 2.0, 2.1], 0.2))\n"
+        "```\n"
+    )
+    ok_fence, msg_fence = execute_python_code_sandbox(he_prefix, multi_fence_completion, he_test, entry_point="has_close_elements")
+    assert ok_fence is True, f"Multi-fence extraction failed: {msg_fence}"
+
+    # --- E-4: GSM8K/MATH fewshot prompts, stop sequences, and LaTeX equivalence normalizer ---
+    ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048)
+    gsm_p, gsm_stops = _build_gen_prompts_and_stops("gsm8k", [{"question": "What is 2+3?"}], ev_cfg, mcq_tok)
+    assert "Natalia sold clips" in gsm_p[0] and gsm_p[0].endswith("Question: What is 2+3?\nAnswer:")
+    assert gsm_stops == ["\nQuestion:", "\n\nQuestion:"]
+
+    math_p, math_stops = _build_gen_prompts_and_stops("math500", [{"question": "Compute 1+1."}], ev_cfg, mcq_tok)
+    assert "Problem:\nCompute 1+1.\nSolution:\n" in math_p[0]
+    assert math_stops == ["\nProblem:", "\n\nProblem:"]
+
+    he_p, he_stops = _build_gen_prompts_and_stops("humaneval_plus", [{"question": he_prefix}], ev_cfg, mcq_tok)
+    assert he_p[0] == he_prefix and "\ndef " in (he_stops or [])
+
+    assert normalize_math_answer(r"\dfrac{1}{2}") == "0.5"
+    assert normalize_math_answer(r"$\frac{ 1 }{ 2 }$") == "0.5"
+    assert normalize_math_answer("0.50") == "0.5"
+    assert normalize_math_answer(r"\left(\text{ans: } \tfrac{3}{4}\right)") == "(ans:3/4)"
+    assert normalize_math_answer(r"-\tfrac{3}{4}") == "-0.75"
+
+    math_summary, _ = _score_math_records(
+        [{"id": "m1", "answer": r"\frac{1}{2}"}, {"id": "m2", "answer": r"\dfrac{ 3 }{ 4 }"}],
+        [
+            {"text": r"So the answer is $\boxed{\dfrac{1}{2}}$.", "num_tokens": 10, "finish_reason": "stop"},
+            {"text": r"Final answer: \boxed{0.75}", "num_tokens": 8, "finish_reason": "stop"},
+        ],
+        lambda txt: extract_boxed_answer(txt),
+        ev_cfg,
+        [],
+        normalizer=normalize_math_answer,
+    )
+    assert math_summary["accuracy"] == pytest.approx(1.0)

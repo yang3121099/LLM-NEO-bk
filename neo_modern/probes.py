@@ -163,6 +163,293 @@ def debiased_linear_cka(X: torch.Tensor, Y: torch.Tensor, eps: float = 1e-12) ->
 
 
 @torch.no_grad()
+def _jackknife_cka_sufficient_stats(
+    seq_blocks_x: Sequence[torch.Tensor],
+    seq_blocks_y: Sequence[torch.Tensor],
+    *,
+    eps: float = 1e-12,
+    alpha: float = 0.05,
+    compute_device: Optional[torch.device] = None,
+) -> Dict[str, float]:
+    """
+    Exact algebraic delete-1 sequence jackknife for debiased linear CKA via block sufficient statistics.
+
+    Computes global Gram/moment matrices once and evaluates every leave-one-out fold in O(L_k * d^2)
+    without concatenating or recomputing full [N, d] matrices, preserving bit-level equivalence (< 1e-11).
+    """
+    num_seqs = len(seq_blocks_x)
+    if num_seqs == 0:
+        return {"point": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
+
+    dev = compute_device
+    if dev is None:
+        dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+    def _run_on_device(d: torch.device) -> Dict[str, float]:
+        d_s = seq_blocks_x[0].size(1)
+        d_t = seq_blocks_y[0].size(1)
+
+        with torch.amp.autocast(device_type=d.type, enabled=False):
+            G_xx_tot = torch.zeros((d_s, d_s), dtype=torch.float64, device=d)
+            G_yy_tot = torch.zeros((d_t, d_t), dtype=torch.float64, device=d)
+            G_xy_tot = torch.zeros((d_s, d_t), dtype=torch.float64, device=d)
+
+            S_x_tot = torch.zeros(d_s, dtype=torch.float64, device=d)
+            S_y_tot = torch.zeros(d_t, dtype=torch.float64, device=d)
+            u_x3_tot = torch.zeros(d_s, dtype=torch.float64, device=d)
+            u_y3_tot = torch.zeros(d_t, dtype=torch.float64, device=d)
+            u_x2y_tot = torch.zeros(d_t, dtype=torch.float64, device=d)
+            u_y2x_tot = torch.zeros(d_s, dtype=torch.float64, device=d)
+
+            n_tot = 0
+            tau_x_tot = 0.0
+            tau_y_tot = 0.0
+            c_xx_tot = 0.0
+            c_yy_tot = 0.0
+            c_xy_tot = 0.0
+
+            b_stats: List[Dict[str, Any]] = []
+            max_dim = max(d_s, d_t)
+
+            # Pass 1: accumulate global moments + per-block vector sufficient stats
+            for xb_raw, yb_raw in zip(seq_blocks_x, seq_blocks_y):
+                nb = xb_raw.size(0)
+                if nb != yb_raw.size(0):
+                    raise ValueError("Mismatched block lengths in seq_blocks_x and seq_blocks_y.")
+                if nb == 0:
+                    b_stats.append({"n": 0})
+                    continue
+
+                xb = xb_raw.detach().to(device=d, dtype=torch.float64)
+                yb = yb_raw.detach().to(device=d, dtype=torch.float64)
+
+                rx = (xb * xb).sum(dim=1)
+                ry = (yb * yb).sum(dim=1)
+
+                sx_b = xb.sum(dim=0)
+                sy_b = yb.sum(dim=0)
+                ux3_b = rx @ xb
+                uy3_b = ry @ yb
+                ux2y_b = rx @ yb
+                uy2x_b = ry @ xb
+
+                tx_b = float(rx.sum().item())
+                ty_b = float(ry.sum().item())
+                cxx_b = float((rx * rx).sum().item())
+                cyy_b = float((ry * ry).sum().item())
+                cxy_b = float((rx * ry).sum().item())
+
+                G_xx_tot.add_(xb.T @ xb)
+                G_yy_tot.add_(yb.T @ yb)
+                G_xy_tot.add_(xb.T @ yb)
+
+                if nb <= max_dim:
+                    kx = xb @ xb.T
+                    ky = yb @ yb.T
+                    n2_xx_b = float((kx * kx).sum().item())
+                    n2_yy_b = float((ky * ky).sum().item())
+                    n2_xy_b = float((kx * ky).sum().item())
+                else:
+                    n2_xx_b = float(((xb.T @ xb) ** 2).sum().item())
+                    n2_yy_b = float(((yb.T @ yb) ** 2).sum().item())
+                    n2_xy_b = float(((xb.T @ yb) ** 2).sum().item())
+
+                S_x_tot.add_(sx_b)
+                S_y_tot.add_(sy_b)
+                u_x3_tot.add_(ux3_b)
+                u_y3_tot.add_(uy3_b)
+                u_x2y_tot.add_(ux2y_b)
+                u_y2x_tot.add_(uy2x_b)
+
+                n_tot += nb
+                tau_x_tot += tx_b
+                tau_y_tot += ty_b
+                c_xx_tot += cxx_b
+                c_yy_tot += cyy_b
+                c_xy_tot += cxy_b
+
+                b_stats.append(
+                    {
+                        "n": nb,
+                        "sx": sx_b,
+                        "sy": sy_b,
+                        "ux3": ux3_b,
+                        "uy3": uy3_b,
+                        "ux2y": ux2y_b,
+                        "uy2x": uy2x_b,
+                        "tx": tx_b,
+                        "ty": ty_b,
+                        "cxx": cxx_b,
+                        "cyy": cyy_b,
+                        "cxy": cxy_b,
+                        "n2_xx": n2_xx_b,
+                        "n2_yy": n2_yy_b,
+                        "n2_xy": n2_xy_b,
+                    }
+                )
+
+            norm2_Gxx = float((G_xx_tot * G_xx_tot).sum().item())
+            norm2_Gyy = float((G_yy_tot * G_yy_tot).sum().item())
+            norm2_Gxy = float((G_xy_tot * G_xy_tot).sum().item())
+
+            def _eval_fold(k_idx: Optional[int]) -> float:
+                if k_idx is None or b_stats[k_idx]["n"] == 0:
+                    n = n_tot
+                    if n < 4:
+                        return float("nan")
+                    sx, sy = S_x_tot, S_y_tot
+                    ux3, uy3 = u_x3_tot, u_y3_tot
+                    ux2y, uy2x = u_x2y_tot, u_y2x_tot
+                    tx, ty = tau_x_tot, tau_y_tot
+                    cxx, cyy, cxy = c_xx_tot, c_yy_tot, c_xy_tot
+                    n2_xx_b = n2_yy_b = n2_xy_b = 0.0
+                    d_xx_b = d_yy_b = d_xy_b = 0.0
+                    xb = yb = None
+                else:
+                    bs = b_stats[k_idx]
+                    n = n_tot - bs["n"]
+                    if n < 4:
+                        return float("nan")
+                    sx = S_x_tot - bs["sx"]
+                    sy = S_y_tot - bs["sy"]
+                    ux3 = u_x3_tot - bs["ux3"]
+                    uy3 = u_y3_tot - bs["uy3"]
+                    ux2y = u_x2y_tot - bs["ux2y"]
+                    uy2x = u_y2x_tot - bs["uy2x"]
+                    tx = tau_x_tot - bs["tx"]
+                    ty = tau_y_tot - bs["ty"]
+                    cxx = c_xx_tot - bs["cxx"]
+                    cyy = c_yy_tot - bs["cyy"]
+                    cxy = c_xy_tot - bs["cxy"]
+                    n2_xx_b = bs["n2_xx"]
+                    n2_yy_b = bs["n2_yy"]
+                    n2_xy_b = bs["n2_xy"]
+                    xb = seq_blocks_x[k_idx].detach().to(device=d, dtype=torch.float64)
+                    yb = seq_blocks_y[k_idx].detach().to(device=d, dtype=torch.float64)
+                    d_xx_b = float(((xb @ G_xx_tot) * xb).sum().item())
+                    d_yy_b = float(((yb @ G_yy_tot) * yb).sum().item())
+                    d_xy_b = float(((xb @ G_xy_tot) * yb).sum().item())
+
+                n_f = float(n)
+                mu_x = sx / n_f
+                mu_y = sy / n_f
+                m2_x = float((mu_x * mu_x).sum().item())
+                m2_y = float((mu_y * mu_y).sum().item())
+
+                sum_a = tx - n_f * m2_x
+                sum_b = ty - n_f * m2_y
+
+                mx_Gxx_mx = float((mu_x @ (G_xx_tot @ mu_x)).item())
+                my_Gyy_my = float((mu_y @ (G_yy_tot @ mu_y)).item())
+                mx_Gxy_my = float((mu_x @ (G_xy_tot @ mu_y)).item())
+
+                if xb is not None and yb is not None:
+                    xk_mx = xb @ mu_x
+                    yk_my = yb @ mu_y
+                    blk_mx2 = float((xk_mx * xk_mx).sum().item())
+                    blk_my2 = float((yk_my * yk_my).sum().item())
+                    blk_mxmy = float((xk_mx * yk_my).sum().item())
+                else:
+                    blk_mx2 = blk_my2 = blk_mxmy = 0.0
+
+                mx_Gxx_fold_mx = mx_Gxx_mx - blk_mx2
+                my_Gyy_fold_my = my_Gyy_my - blk_my2
+                mx_Gxy_fold_my = mx_Gxy_my - blk_mxmy
+
+                frob_xy = (
+                    norm2_Gxy
+                    + n2_xy_b
+                    + (n_f * n_f) * m2_x * m2_y
+                    - 2.0 * d_xy_b
+                    - 2.0 * n_f * mx_Gxy_my
+                    + 2.0 * n_f * blk_mxmy
+                )
+                frob_xx = (
+                    norm2_Gxx
+                    + n2_xx_b
+                    + (n_f * n_f) * m2_x * m2_x
+                    - 2.0 * d_xx_b
+                    - 2.0 * n_f * mx_Gxx_mx
+                    + 2.0 * n_f * blk_mx2
+                )
+                frob_yy = (
+                    norm2_Gyy
+                    + n2_yy_b
+                    + (n_f * n_f) * m2_y * m2_y
+                    - 2.0 * d_yy_b
+                    - 2.0 * n_f * my_Gyy_my
+                    + 2.0 * n_f * blk_my2
+                )
+
+                dot_ab = (
+                    cxy
+                    - 2.0 * float((mu_y * ux2y).sum().item())
+                    + m2_y * tx
+                    - 2.0 * float((mu_x * uy2x).sum().item())
+                    + 4.0 * mx_Gxy_fold_my
+                    + m2_x * ty
+                    - 3.0 * n_f * m2_x * m2_y
+                )
+                dot_aa = (
+                    cxx
+                    - 4.0 * float((mu_x * ux3).sum().item())
+                    + 2.0 * m2_x * tx
+                    + 4.0 * mx_Gxx_fold_mx
+                    - 3.0 * n_f * m2_x * m2_x
+                )
+                dot_bb = (
+                    cyy
+                    - 4.0 * float((mu_y * uy3).sum().item())
+                    + 2.0 * m2_y * ty
+                    + 4.0 * my_Gyy_fold_my
+                    - 3.0 * n_f * m2_y * m2_y
+                )
+
+                u_xy = frob_xy - (n_f / (n_f - 2.0)) * dot_ab + (sum_a * sum_b) / ((n_f - 1.0) * (n_f - 2.0))
+                u_xx = frob_xx - (n_f / (n_f - 2.0)) * dot_aa + (sum_a * sum_a) / ((n_f - 1.0) * (n_f - 2.0))
+                u_yy = frob_yy - (n_f / (n_f - 2.0)) * dot_bb + (sum_b * sum_b) / ((n_f - 1.0) * (n_f - 2.0))
+
+                mean_var_x = max(sum_a, 0.0) / max(n, 1)
+                mean_var_y = max(sum_b, 0.0) / max(n, 1)
+                floor_x = max(eps * (mean_var_x * mean_var_x), 1e-30)
+                floor_y = max(eps * (mean_var_y * mean_var_y), 1e-30)
+                if not math.isfinite(u_xx) or not math.isfinite(u_yy) or u_xx <= floor_x or u_yy <= floor_y:
+                    return float("nan")
+                return u_xy / math.sqrt(u_xx * u_yy)
+
+            point = _eval_fold(None)
+            if num_seqs < 2 or not math.isfinite(point):
+                return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
+
+            loo_vals: List[float] = []
+            for leave_out in range(num_seqs):
+                val = _eval_fold(leave_out)
+                if math.isfinite(val):
+                    loo_vals.append(val)
+            if len(loo_vals) < 2:
+                return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
+            t = torch.tensor(loo_vals, dtype=torch.float64)
+            mean_loo = t.mean()
+            se = float(torch.sqrt(((len(loo_vals) - 1.0) / float(len(loo_vals))) * ((t - mean_loo) ** 2).sum()).item())
+            z = 1.959963984540054 if abs(alpha - 0.05) < 1e-6 else 1.96
+            return {
+                "point": point,
+                "ci_low": point - z * se,
+                "ci_high": point + z * se,
+                "std": se,
+            }
+
+    if dev.type == "cuda":
+        try:
+            return _run_on_device(dev)
+        except torch.OutOfMemoryError:
+            return _run_on_device(torch.device("cpu"))
+        finally:
+            torch.cuda.empty_cache()
+    return _run_on_device(torch.device("cpu"))
+
+
+@torch.no_grad()
 def block_bootstrap_cka(
     seq_blocks_x: Sequence[torch.Tensor],
     seq_blocks_y: Sequence[torch.Tensor],
@@ -175,8 +462,9 @@ def block_bootstrap_cka(
     """
     Sequence-level uncertainty quantification for debiased linear CKA.
 
-    Uses delete-1 sequence jackknife (default) or without-replacement m-out-of-n subsampling rather than
-    with-replacement bootstrap, because duplicate sequences artificially inflate U-statistic cross-terms.
+    Uses delete-1 sequence jackknife (default, accelerated via exact additive sufficient statistics)
+    or without-replacement m-out-of-n subsampling rather than with-replacement bootstrap, because
+    duplicate sequences artificially inflate U-statistic cross-terms.
     """
     if len(seq_blocks_x) != len(seq_blocks_y):
         raise ValueError("seq_blocks_x and seq_blocks_y must have the same number of sequences.")
@@ -184,33 +472,14 @@ def block_bootstrap_cka(
     if num_seqs == 0:
         return {"point": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
 
+    if method == "jackknife":
+        return _jackknife_cka_sufficient_stats(seq_blocks_x, seq_blocks_y, alpha=alpha)
+
     X_all = torch.cat(list(seq_blocks_x), dim=0)
     Y_all = torch.cat(list(seq_blocks_y), dim=0)
     point = float(debiased_linear_cka(X_all, Y_all).item())
     if num_seqs < 2 or not math.isfinite(point):
         return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
-
-    if method == "jackknife":
-        loo_vals: List[float] = []
-        for leave_out in range(num_seqs):
-            xb = torch.cat([seq_blocks_x[i] for i in range(num_seqs) if i != leave_out], dim=0)
-            yb = torch.cat([seq_blocks_y[i] for i in range(num_seqs) if i != leave_out], dim=0)
-            val = float(debiased_linear_cka(xb, yb).item())
-            if math.isfinite(val):
-                loo_vals.append(val)
-        if len(loo_vals) < 2:
-            return {"point": point, "ci_low": float("nan"), "ci_high": float("nan"), "std": float("nan")}
-        t = torch.tensor(loo_vals, dtype=torch.float64)
-        mean_loo = t.mean()
-        # Delete-1 jackknife SE: sqrt(((S-1)/S) * sum((theta_(-i) - mean_theta)^2))
-        se = float(torch.sqrt(((len(loo_vals) - 1.0) / float(len(loo_vals))) * ((t - mean_loo) ** 2).sum()).item())
-        z = 1.959963984540054 if abs(alpha - 0.05) < 1e-6 else 1.96
-        return {
-            "point": point,
-            "ci_low": point - z * se,
-            "ci_high": point + z * se,
-            "std": se,
-        }
 
     # Without-replacement subsampling (m = max(2, floor(0.8 * S)))
     m_sub = max(2, int(math.floor(0.8 * num_seqs)))

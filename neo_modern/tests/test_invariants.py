@@ -1623,3 +1623,49 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/DONE.json").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam0.5.json").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam1.json").exists()
+
+
+def test_jackknife_cka_sufficient_stats_exact_equivalence() -> None:
+    torch.manual_seed(202705)
+
+    def _brute_force_jackknife(seq_x: List[torch.Tensor], seq_y: List[torch.Tensor], alpha: float = 0.05) -> Dict[str, float]:
+        x_all = torch.cat(seq_x, dim=0)
+        y_all = torch.cat(seq_y, dim=0)
+        point = float(debiased_linear_cka(x_all, y_all).item())
+        loo = []
+        for k in range(len(seq_x)):
+            xb = torch.cat([seq_x[i] for i in range(len(seq_x)) if i != k], dim=0)
+            yb = torch.cat([seq_y[i] for i in range(len(seq_y)) if i != k], dim=0)
+            v = float(debiased_linear_cka(xb, yb).item())
+            if math.isfinite(v):
+                loo.append(v)
+        t = torch.tensor(loo, dtype=torch.float64)
+        se = float(torch.sqrt(((len(loo) - 1.0) / float(len(loo))) * ((t - t.mean()) ** 2).sum()).item())
+        z = 1.959963984540054 if abs(alpha - 0.05) < 1e-6 else 1.96
+        return {"point": point, "std": se, "ci_low": point - z * se, "ci_high": point + z * se}
+
+    # Case 1: N > max(d_S, d_T), non-uniform block sizes, non-zero means, bfloat16 inputs
+    lengths_1 = [7, 15, 3, 21, 9, 12, 18, 6, 11, 14]
+    w_proj = torch.randn(16, 24)
+    seq_x1 = [(torch.randn(L, 16) + 0.75).to(torch.bfloat16) for L in lengths_1]
+    seq_y1 = [(sx.float() @ w_proj + 0.35 * torch.randn(sx.size(0), 24) - 1.2).to(torch.bfloat16) for sx in seq_x1]
+    fast_1 = block_bootstrap_cka(seq_x1, seq_y1, method="jackknife")
+    ref_1 = _brute_force_jackknife(seq_x1, seq_y1)
+    for k in ("point", "std", "ci_low", "ci_high"):
+        assert fast_1[k] == pytest.approx(ref_1[k], abs=1e-10)
+
+    # Case 2: N <= max(d_S, d_T) (where reference uses U-centered Gram path) + empty block
+    lengths_2 = [4, 0, 5, 3, 4, 6]
+    w_proj2 = torch.randn(32, 20)
+    seq_x2 = [torch.randn(L, 32) + 0.3 for L in lengths_2]
+    seq_y2 = [sx @ w_proj2 + 0.2 * torch.randn(sx.size(0), 20) for sx in seq_x2]
+    fast_2 = block_bootstrap_cka(seq_x2, seq_y2, method="jackknife")
+    ref_2 = _brute_force_jackknife(seq_x2, seq_y2)
+    for k in ("point", "std", "ci_low", "ci_high"):
+        assert fast_2[k] == pytest.approx(ref_2[k], abs=1e-10)
+
+    # Case 3: Edge cases (n < 4 and zero-variance)
+    tiny = block_bootstrap_cka([torch.randn(1, 8), torch.randn(2, 8)], [torch.randn(1, 8), torch.randn(2, 8)], method="jackknife")
+    assert math.isnan(tiny["point"]) and math.isnan(tiny["std"])
+    const = block_bootstrap_cka([torch.ones(5, 8), torch.ones(5, 8)], [torch.randn(5, 8), torch.randn(5, 8)], method="jackknife")
+    assert math.isnan(const["point"]) and math.isnan(const["std"])

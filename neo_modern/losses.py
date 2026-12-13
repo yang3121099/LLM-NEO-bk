@@ -120,6 +120,46 @@ def _align_vocab(
     return s_chunk[..., :v_min], t_chunk[..., :v_min]
 
 
+def remap_teacher_eos_logits(
+    teacher_logits: torch.Tensor,
+    student_eos_token_id: Optional[int],
+    teacher_eos_token_id: Optional[int],
+) -> torch.Tensor:
+    """
+    Merge teacher EOS probability mass (`teacher_eos_token_id`, e.g. `<|im_end|>`) into
+    `student_eos_token_id` (e.g. `<|endoftext|>`) via numerically exact `logaddexp`, preventing
+    teacher/student EOS token symbol conflicts in `PA-KD` alignment.
+    """
+    if (
+        student_eos_token_id is None
+        or teacher_eos_token_id is None
+        or int(student_eos_token_id) == int(teacher_eos_token_id)
+    ):
+        return teacher_logits
+    s_id = int(student_eos_token_id)
+    t_id = int(teacher_eos_token_id)
+    vocab_n = teacher_logits.size(-1)
+    if s_id < 0 or s_id >= vocab_n or t_id < 0 or t_id >= vocab_n:
+        return teacher_logits
+    out = teacher_logits.clone()
+    out[..., s_id] = torch.logaddexp(out[..., s_id].float(), out[..., t_id].float()).to(out.dtype)
+    out[..., t_id] = torch.finfo(out.dtype).min
+    return out
+
+
+def _terminal_eos_mask(
+    labels: torch.Tensor,
+    label_mask: torch.Tensor,
+    eos_token_id: int,
+) -> torch.Tensor:
+    """Identify ONLY the terminal supervised token per row when it equals `eos_token_id`."""
+    pos_grid = torch.arange(label_mask.size(1), device=label_mask.device).unsqueeze(0).expand_as(label_mask)
+    masked_pos = torch.where(label_mask, pos_grid, torch.full_like(pos_grid, -1))
+    last_pos = masked_pos.max(dim=1, keepdim=True).values
+    is_last_valid = label_mask & (pos_grid == last_pos) & (last_pos >= 0)
+    return is_last_valid & labels.eq(int(eos_token_id))
+
+
 def compute_chunked_kd_loss(
     student_logits: torch.Tensor,
     labels: torch.Tensor,
@@ -143,6 +183,8 @@ def compute_chunked_kd_loss(
     eos_token_id: Optional[int] = None,
     eos_mask: Optional[torch.Tensor] = None,
     teacher_labels: Optional[torch.Tensor] = None,
+    student_eos_token_id: Optional[int] = None,
+    teacher_eos_token_id: Optional[int] = None,
 ) -> DistillationLossOutput:
     """
     Compute exact full-vocabulary CausalLM CE + KD loss in token chunks.
@@ -167,6 +209,10 @@ def compute_chunked_kd_loss(
         raise ValueError(f"Unsupported eos_kd_mode: {eos_kd_mode!r}")
     if eos_kd_mode != "standard" and eos_token_id is None and eos_mask is None:
         raise ValueError("eos_token_id or eos_mask must be provided when eos_kd_mode != 'standard'.")
+    if eos_kd_mode != "standard" and kd_ratio >= 1.0:
+        raise ValueError(
+            f"kd_ratio={kd_ratio} with eos_kd_mode={eos_kd_mode!r} would zero both CE and KD gradients on EOS."
+        )
     if objective != "ce" and kd_ratio > 0.0 and teacher_logits is None:
         raise ValueError(f"teacher_logits is required when objective={objective!r} and kd_ratio > 0.")
 
@@ -233,6 +279,12 @@ def compute_chunked_kd_loss(
         return DistillationLossOutput(zero, zero, zero, 0, zero, zero, 0)
 
     v_s = student_logits.size(-1)
+    if t_logit_mask is not None:
+        if not torch.equal(logit_mask.sum(dim=1), t_logit_mask.sum(dim=1)):
+            raise ValueError(
+                f"Per-example KD alignment mismatch: student={logit_mask.sum(dim=1).tolist()} vs "
+                f"teacher={t_logit_mask.sum(dim=1).tolist()}"
+            )
     s_valid = student_logits.reshape(-1, v_s)[flat_logit_mask]
     y_valid = labels.reshape(-1)[flat_label_mask]
     if teacher_logits is not None and t_logit_mask is not None:
@@ -249,7 +301,8 @@ def compute_chunked_kd_loss(
         if eos_mask is not None:
             eos_valid = eos_mask.reshape(-1)[flat_label_mask].bool()
         else:
-            eos_valid = y_valid.eq(int(eos_token_id))  # type: ignore[arg-type]
+            eos_term = _terminal_eos_mask(labels, label_mask, int(eos_token_id))  # type: ignore[arg-type]
+            eos_valid = eos_term.reshape(-1)[flat_label_mask].bool()
         eos_count = int(eos_valid.sum().item())
         kd_tokens = valid_tokens - eos_count
     else:
@@ -288,7 +341,11 @@ def compute_chunked_kd_loss(
                 ce_log_sum = ce_log_sum + F.cross_entropy(s_chunk, y_chunk, reduction="sum")
 
         if kd_weight > 0.0 and t_valid is not None:
-            t_chunk = t_valid[start:end].float()
+            t_chunk = remap_teacher_eos_logits(
+                t_valid[start:end].float(),
+                student_eos_token_id=student_eos_token_id,
+                teacher_eos_token_id=teacher_eos_token_id,
+            )
             s_kd, t_kd = _align_vocab(s_chunk, t_chunk, vocab_policy=vocab_policy)
             with torch.no_grad():
                 log_p = F.log_softmax(t_kd * inv_t, dim=-1)
@@ -359,6 +416,8 @@ def compute_offline_topk_kd_loss(
     eos_token_id: Optional[int] = None,
     eos_mask: Optional[torch.Tensor] = None,
     teacher_labels: Optional[torch.Tensor] = None,
+    student_eos_token_id: Optional[int] = None,
+    teacher_eos_token_id: Optional[int] = None,
 ) -> DistillationLossOutput:
     """
     Compute coarse-grained KD loss from pre-cached teacher top-K indices/log-probs plus a tail probability bucket.
@@ -375,6 +434,10 @@ def compute_offline_topk_kd_loss(
         raise ValueError(f"Unsupported offline top-K objective: {objective!r}")
     if eos_kd_mode != "standard" and eos_token_id is None and eos_mask is None:
         raise ValueError("eos_token_id or eos_mask must be provided when eos_kd_mode != 'standard'.")
+    if eos_kd_mode != "standard" and kd_ratio >= 1.0:
+        raise ValueError(
+            f"kd_ratio={kd_ratio} with eos_kd_mode={eos_kd_mode!r} would zero both CE and KD gradients on EOS."
+        )
 
     if shift_inputs:
         if student_logits.size(1) < 2 or labels.size(1) < 2:
@@ -418,6 +481,11 @@ def compute_offline_topk_kd_loss(
 
     vocab_size = student_logits.size(-1)
     top_k = teacher_topk_indices.size(-1)
+    if not torch.equal(logit_mask.sum(dim=1), t_mask.sum(dim=1)):
+        raise ValueError(
+            f"Per-example offline top-K alignment mismatch: student={logit_mask.sum(dim=1).tolist()} vs "
+            f"teacher={t_mask.sum(dim=1).tolist()}"
+        )
     s_valid = student_logits.reshape(-1, vocab_size)[flat_logit_mask]
     y_valid = labels.reshape(-1)[flat_label_mask]
     idx_valid = teacher_topk_indices.reshape(-1, top_k)[flat_t_mask]
@@ -431,7 +499,8 @@ def compute_offline_topk_kd_loss(
         if eos_mask is not None:
             eos_valid = eos_mask.reshape(-1)[flat_label_mask].bool()
         else:
-            eos_valid = y_valid.eq(int(eos_token_id))  # type: ignore[arg-type]
+            eos_term = _terminal_eos_mask(labels, label_mask, int(eos_token_id))  # type: ignore[arg-type]
+            eos_valid = eos_term.reshape(-1)[flat_label_mask].bool()
         kd_tokens = valid_tokens - int(eos_valid.sum().item())
     else:
         eos_valid = None
@@ -561,10 +630,13 @@ class ChunkedDistillationLoss(nn.Module):
         labels: torch.Tensor,
         teacher_logits: Optional[torch.Tensor] = None,
         total_valid_tokens_in_step: Optional[float | torch.Tensor] = None,
+        total_kd_tokens_in_step: Optional[float | torch.Tensor] = None,
         loss_scale: float = 1.0,
         shift_inputs: bool = True,
         token_weights: Optional[torch.Tensor] = None,
         teacher_labels: Optional[torch.Tensor] = None,
+        student_eos_token_id: Optional[int] = None,
+        teacher_eos_token_id: Optional[int] = None,
     ) -> DistillationLossOutput:
         return compute_chunked_kd_loss(
             student_logits=student_logits,
@@ -577,6 +649,7 @@ class ChunkedDistillationLoss(nn.Module):
             chunk_size=self.chunk_size,
             ignore_index=self.ignore_index,
             total_valid_tokens_in_step=total_valid_tokens_in_step,
+            total_kd_tokens_in_step=total_kd_tokens_in_step,
             loss_scale=loss_scale,
             shift_inputs=shift_inputs,
             token_weights=token_weights,
@@ -585,6 +658,8 @@ class ChunkedDistillationLoss(nn.Module):
             eos_kd_mode=self.eos_kd_mode,
             eos_token_id=self.eos_token_id,
             teacher_labels=teacher_labels,
+            student_eos_token_id=student_eos_token_id,
+            teacher_eos_token_id=teacher_eos_token_id,
         )
 
 
@@ -597,6 +672,7 @@ def build_on_policy_rollout_batch_with_stats(
     *,
     attention_mask: Optional[torch.Tensor] = None,
     max_new_tokens: int = 512,
+    max_total_len: Optional[int] = None,
     temperature: float = 1.0,
     top_p: float = 1.0,
     ignore_index: int = -100,
@@ -639,11 +715,17 @@ def build_on_policy_rollout_batch_with_stats(
             left_padded[i, max_p_len - plen :] = p
             left_mask[i, max_p_len - plen :] = 1
 
+    eff_max_new = int(max_new_tokens)
+    if max_total_len is not None:
+        max_tp_len = int(teacher_prompt_mask.sum(dim=1).max().item()) if teacher_prompt_mask is not None else (
+            int(teacher_prompt_ids.size(1)) if teacher_prompt_ids is not None else 0
+        )
+        eff_max_new = max(1, min(eff_max_new, int(max_total_len) - max(max_p_len, max_tp_len)))
     do_sample = temperature > 0.0
     gen_kwargs: Dict[str, Any] = {
         "input_ids": left_padded,
         "attention_mask": left_mask,
-        "max_new_tokens": max_new_tokens,
+        "max_new_tokens": eff_max_new,
         "do_sample": do_sample,
         "eos_token_id": eos_token_id,
         "pad_token_id": pad_token_id,

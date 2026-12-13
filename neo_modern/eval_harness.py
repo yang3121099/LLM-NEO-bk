@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
@@ -15,17 +17,41 @@ from .probes import HorizonHealthStats, compute_competing_risks_cif, compute_hor
 EVAL_HARNESS_VERSION = "neo_modern_eval_v2.0"
 
 EvalProtocol = Literal["plain_fewshot", "chat_template"]
-_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_GROUPED_SCALAR_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+
+
+def compute_eval_protocol_hash(
+    code_eval_protocol: str = "P0_default",
+    *,
+    include_zebralogic: bool = False,
+    zebralogic_sha256: Optional[str] = None,
+    stop_sequences: Optional[Sequence[str]] = None,
+) -> str:
+    """Compute SHA-256 fingerprint over evaluator source code + active decoding/scoring protocol config."""
+    here = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for fname in ("eval_harness.py", "data_pipeline.py", "zebralogic_csp.py"):
+        fpath = here / fname
+        if fpath.exists():
+            h.update(fname.encode("utf-8"))
+            h.update(fpath.read_bytes())
+    cfg_payload = (
+        f"{EVAL_HARNESS_VERSION}|{code_eval_protocol}|zl={int(include_zebralogic)}|"
+        f"zl_sha={zebralogic_sha256 or ''}|stops={list(stop_sequences or ())}"
+    )
+    h.update(cfg_payload.encode("utf-8"))
+    return h.hexdigest()
 
 
 def strip_thousands_commas(text: str) -> str:
-    """Strip only thousands-separator commas (e.g. '1,234' -> '1234') while preserving tuples like '(1, 23)'."""
-    prev = None
-    cur = text
-    while prev != cur:
-        prev = cur
-        cur = _THOUSANDS_COMMA_RE.sub("", cur)
-    return cur
+    """
+    Strip commas ONLY on well-formed standalone thousands-grouped scalars (`1,000`, `-1,234,567.89`).
+    Preserves ordered pairs/tuples like `(1,234)` and `(1, 23)` and non-grouped `1234,567`.
+    """
+    s = text.strip()
+    if _GROUPED_SCALAR_RE.fullmatch(s):
+        return s.replace(",", "")
+    return s
 
 
 @dataclass
@@ -61,7 +87,12 @@ def format_prompt_for_protocol(
         if system_prompt:
             msgs.append({"role": "system", "content": system_prompt})
         msgs.append({"role": "user", "content": f"{fewshot_prefix}{question}" if fewshot_prefix else question})
-        return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        try:
+            return tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
 
     raise ValueError(f"Unknown eval protocol: {protocol}")
 
@@ -78,9 +109,9 @@ def normalize_numeric_str(val: Optional[str]) -> Optional[str]:
     if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
         f = float(s)
         if math.isfinite(f):
-            if abs(f - round(f)) < 1e-9:
+            if abs(f - round(f)) < 1e-12:
                 return str(int(round(f)))
-            return f"{f:g}"
+            return f"{f:.12g}"
     return s
 
 
@@ -174,6 +205,10 @@ def normalize_math_answer(val: Optional[str]) -> Optional[str]:
     s = strip_thousands_commas(s).replace(" ", "")
     if not s:
         return None
+    if "/" in s and s.count("/") == 1:
+        num_p, den_p = s.split("/", 1)
+        num_c, den_c = strip_thousands_commas(num_p), strip_thousands_commas(den_p)
+        s = f"{num_c}/{den_c}"
     # Numeric / rational equivalence check
     if re.fullmatch(r"[-+]?\d+/\d+", s):
         try:
@@ -244,16 +279,25 @@ def format_math_prompt(question: str, protocol: EvalProtocol, tokenizer: Any = N
 
 
 def extract_gsm8k_answer(text: str) -> Optional[str]:
-    """Extract final answer from the LAST `#### <ans>` marker (supporting fractions/decimals) or last number."""
+    """Extract final answer from the LAST `#### <ans>` marker (supporting `$72`, `**72**`, fractions/decimals) or last number."""
     matches = re.findall(r"####\s*([^\n]+)", text)
     if matches:
         last = _strip_trailing_punct(matches[-1])
-        m_num = re.match(r"^([-+]?\d[\d,]*(?:\.\d+)?(?:/\d+)?)", last)
+        cleaned = re.sub(r"^[\s$*\\]+", "", last).rstrip("*$ ")
+        m_num = re.match(r"^([-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?)", cleaned)
         if m_num:
-            return normalize_numeric_str(m_num.group(1)) if "/" not in m_num.group(1) else m_num.group(1)
-        return last
-    nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
-    return normalize_numeric_str(nums[-1]) if nums else None
+            raw_tok = m_num.group(1)
+            return normalize_numeric_str(raw_tok) if "/" not in raw_tok else raw_tok
+        m_plain = re.match(r"^([-+]?\d+(?:\.\d+)?(?:/\d+)?)", cleaned)
+        if m_plain:
+            raw_tok = m_plain.group(1)
+            return normalize_numeric_str(raw_tok) if "/" not in raw_tok else raw_tok
+        return cleaned or last
+    nums = re.findall(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?|[-+]?\d+(?:\.\d+)?(?:/\d+)?", text)
+    if not nums:
+        return None
+    last_n = nums[-1]
+    return normalize_numeric_str(last_n) if "/" not in last_n else last_n
 
 
 def extract_boxed_answer(text: str) -> Optional[str]:

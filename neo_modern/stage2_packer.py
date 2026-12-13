@@ -1,30 +1,31 @@
-"""Hardened Stage-2 dual-stream dynamic work-stealing packer with 45s weight cleaner and GPU profiles."""
+"""Hardened Stage-2 dual-stream dynamic work-stealing packer with 45s cleaner, dataset routing, and CLI."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from .data_pipeline import generate_self_kd_trajectories
 from .orchestrator import (
     BatchSchedule,
-    HardwareProfile,
-    PrivateHFSyncClient,
+    ExperimentSpec,
     detect_hardware_profile,
     is_eval_completed,
     is_run_verified,
-    resolve_batch_schedule,
     run_orchestrator,
 )
-from .stage2_specs import build_stage2_manifest
+from .stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
 
-MAX_RETAINED_ADAPTER_BYTES = 150 * 1024 * 1024  # 150 MiB hard cap for retained LoRA adapters
+MAX_RETAINED_ADAPTER_BYTES = 150 * 1024 * 1024  # Soft advisory threshold; retain policy always takes precedence
 DEFAULT_CLEAN_INTERVAL_SEC = 45.0
 
 
@@ -44,7 +45,7 @@ class Stage2GPUProfileSpec:
 
 STAGE2_GPU_PROFILES: Dict[str, Stage2GPUProfileSpec] = {
     "A100-40G": Stage2GPUProfileSpec("A100-40G", 40.0, 1, 1, True, True, 0.0, 0.0),
-    "A100-80G": Stage2GPUProfileSpec("A100-80G", 80.0, 4, 2, True, True, 0.22, 0.0),
+    "A100-80G": Stage2GPUProfileSpec("A100-80G", 80.0, 4, 1, True, True, 0.22, 0.0),
     "PRO-6000-96G": Stage2GPUProfileSpec("PRO-6000-96G", 96.0, 4, 2, False, True, 0.28, 0.18),
     "H200-140G": Stage2GPUProfileSpec("H200-140G", 140.0, 8, 4, False, False, 0.38, 0.26),
     "B200-180G+": Stage2GPUProfileSpec("B200-180G+", 180.0, 8, 4, False, False, 0.44, 0.32),
@@ -72,6 +73,7 @@ def resolve_stage2_schedule(
     student_model: str = "Qwen/Qwen3-1.7B-Base",
     target_micro_sequences_per_step: int = 16,
     world_size: int = 1,
+    on_policy: bool = False,
 ) -> BatchSchedule:
     """
     Resolve adaptive `(mb, ga, grad_ckpt, companion_util)` for `A100-40G / A100-80G / PRO-6000-96G / H200-140G`
@@ -89,7 +91,7 @@ def resolve_stage2_schedule(
 
     desired_mb = prof.micro_batch_4b if is_4b_plus else prof.micro_batch_1p7b
     grad_ckpt = prof.grad_ckpt_4b if is_4b_plus else prof.grad_ckpt_1p7b
-    companion_util = prof.companion_util_4b if is_4b_plus else prof.companion_util_1p7b
+    companion_util = 0.0 if on_policy else (prof.companion_util_4b if is_4b_plus else prof.companion_util_1p7b)
 
     per_rank_seq = target_micro_sequences_per_step // world_size
     mb = min(desired_mb, per_rank_seq)
@@ -135,8 +137,8 @@ def configure_shm_tmpdir(
 class Stage2ArtifactCleaner:
     """
     Periodic 45s artifact sweeper removing heavy merged weights & optimizer states ONLY after
-    `EVAL_DONE.json` + `VERIFIED.json` confirmation, while strictly protecting whitelisted
-    lightweight LoRA adapters (`<150 MiB`) for downstream `P0..P3` / `ZebraLogic` re-eval.
+    `EVAL_DONE.json` + `VERIFIED.json` confirmation, while strictly and UNCONDITIONALLY protecting
+    whitelisted retained LoRA adapters (regardless of file size) and active running jobs.
     """
 
     def __init__(
@@ -168,6 +170,7 @@ class Stage2ArtifactCleaner:
         active_ids: Set[str] = self.active_run_ids_fn() if self.active_run_ids_fn is not None else set()
         deleted_paths: List[str] = []
         protected_adapters: List[str] = []
+        oversized_retained: List[str] = []
         skipped_unverified: List[str] = []
         reclaimed_bytes = 0
 
@@ -180,7 +183,6 @@ class Stage2ArtifactCleaner:
                     skipped_unverified.append(rid)
                     continue
 
-                # Safe to prune rolling optimizer checkpoints & dense/full model weights
                 for heavy_name in ("resume_state.pt", "tuned_weights.safetensors"):
                     hp = run_dir / heavy_name
                     if hp.exists():
@@ -199,8 +201,11 @@ class Stage2ArtifactCleaner:
                 adapter_p = run_dir / "adapter_weights.safetensors"
                 if adapter_p.exists():
                     sz = adapter_p.stat().st_size
-                    if self._is_retained(rid, run_dir) and sz <= self.max_retained_adapter_bytes:
+                    if self._is_retained(rid, run_dir):
+                        # Retention policy unconditionally wins over size caps (e.g. ~300 MiB r=64 adapters)
                         protected_adapters.append(rid)
+                        if sz > self.max_retained_adapter_bytes:
+                            oversized_retained.append(rid)
                     else:
                         adapter_p.unlink(missing_ok=True)
                         reclaimed_bytes += sz
@@ -208,7 +213,6 @@ class Stage2ArtifactCleaner:
 
         if self.merged_temp_root is not None and self.merged_temp_root.exists():
             for mdir in sorted(p for p in self.merged_temp_root.iterdir() if p.is_dir()):
-                # Matches `<run_id>_merged` or `<run_id>_merged_lamX`
                 stem = mdir.name.split("_merged", 1)[0]
                 if stem in active_ids:
                     continue
@@ -222,6 +226,7 @@ class Stage2ArtifactCleaner:
             "deleted_count": len(deleted_paths),
             "deleted_paths": deleted_paths,
             "protected_adapters": protected_adapters,
+            "oversized_retained": oversized_retained,
             "skipped_unverified": skipped_unverified,
             "reclaimed_bytes": reclaimed_bytes,
         }
@@ -251,45 +256,106 @@ class Stage2ArtifactCleaner:
         return None
 
 
+def build_default_dataset_map(
+    dataset_jsonl: str,
+    probe_jsonl: Optional[str],
+    cache_root: str | Path = "data_cache",
+) -> Dict[str, Tuple[str, Optional[str]]]:
+    """Build per-`dataset_tag` `(train_jsonl, probe_jsonl)` routing table."""
+    root = Path(cache_root)
+    return {
+        "qwen3_8b_10k": (dataset_jsonl, probe_jsonl),
+        "self_kd_orig_1p7b_10k": (str(root / "self_kd_orig_1p7b_10k.jsonl"), probe_jsonl),
+        "olmo2_7b_10k": (
+            str(root / "olmo2_7b_10k.jsonl"),
+            str(root / "olmo2_probe.jsonl") if (root / "olmo2_probe.jsonl").exists() else probe_jsonl,
+        ),
+        "qwen35_9b_10k": (
+            str(root / "qwen35_9b_10k.jsonl"),
+            str(root / "qwen35_probe.jsonl") if (root / "qwen35_probe.jsonl").exists() else probe_jsonl,
+        ),
+    }
+
+
+def _active_ids_from_output_root(output_root: Path) -> Set[str]:
+    """Detect in-flight run IDs (`train_manifest.json` exists, `VERIFIED.json` absent)."""
+    active: Set[str] = set()
+    if not output_root.exists():
+        return active
+    for d in output_root.iterdir():
+        if d.is_dir() and (d / "train_manifest.json").exists() and not (d / "VERIFIED.json").exists():
+            active.add(d.name)
+    return active
+
+
 def run_stage2_packer(
     *,
     dataset_jsonl: str,
     probe_jsonl: Optional[str],
     output_root: str | Path,
     results_dir: str | Path,
+    manifest_kind: str = "stage2",
     groups: Optional[Sequence[str]] = None,
     seeds: Sequence[int] = (42, 43, 44),
     node_shard: Optional[str] = None,
     enable_companion_stream: bool = True,
     strict_arch_check: bool = True,
     dry_run: bool = False,
+    require_probe: bool = True,
     clean_interval_sec: float = DEFAULT_CLEAN_INTERVAL_SEC,
     save_every_steps: Optional[int] = None,
     zebralogic_cache_jsonl: Optional[str] = None,
+    dataset_map: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
+    auto_generate_self_kd: bool = True,
     hf_api_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """
     Launch hardened Stage-2 dual-stream work-stealing packer:
       - Configures `TMPDIR=/dev/shm/neo_tmp`
-      - Detects `A100-40G / A100-80G / PRO-6000-96G / H200-140G` adaptive schedules
-      - Starts 45s periodic `Stage2ArtifactCleaner` protecting `<150 MiB` retained LoRA adapters
-      - Executes `run_orchestrator` with OOM-backoff companion eval stream.
+      - Routes per-`dataset_tag` trajectories & auto-generates `self_kd_orig_1p7b_10k` if missing
+      - Starts 45s periodic `Stage2ArtifactCleaner` unconditionally protecting retained LoRA adapters
+      - Executes `run_orchestrator` with OOM-backoff companion eval stream & strict failure exit status.
     """
     tmpdir = configure_shm_tmpdir()
-    manifest = build_stage2_manifest(
-        groups=groups,
-        seeds=seeds,
-        node_shard=node_shard,
-        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-    )
-    retained_ids = {s.run_id for s in manifest if s.retain_lora_adapter}
+    if manifest_kind == "stage2_eval_only":
+        manifest: List[ExperimentSpec] = build_stage2_eval_only_manifest(
+            node_shard=node_shard,
+            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+        )
+        eff_require_probe = False
+    else:
+        manifest = build_stage2_manifest(
+            groups=groups,
+            seeds=seeds,
+            node_shard=node_shard,
+            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+        )
+        eff_require_probe = require_probe
+
+    eff_map = dict(build_default_dataset_map(dataset_jsonl, probe_jsonl, Path(dataset_jsonl).parent))
+    if dataset_map:
+        eff_map.update(dataset_map)
+
+    if not dry_run and auto_generate_self_kd and manifest_kind != "stage2_eval_only":
+        needs_self_kd = any(s.dataset_tag == "self_kd_orig_1p7b_10k" for s in manifest)
+        self_ds_path = Path(eff_map["self_kd_orig_1p7b_10k"][0])
+        if needs_self_kd and not self_ds_path.exists() and Path(dataset_jsonl).exists():
+            generate_self_kd_trajectories(
+                dataset_jsonl,
+                self_ds_path,
+                student_model="Qwen/Qwen3-1.7B-Base",
+            )
+
+    retained_ids = {s.run_id for s in manifest if (s.retain_adapter or s.retain_lora_adapter)}
     prof = detect_hardware_profile(strict_arch_check=strict_arch_check)
+    out_root_p = Path(output_root)
 
     cleaner = Stage2ArtifactCleaner(
-        output_root=output_root,
+        output_root=out_root_p,
         results_dir=results_dir,
         merged_temp_root=prof.merged_temp_root,
         retained_run_ids=retained_ids,
+        active_run_ids_fn=lambda: _active_ids_from_output_root(out_root_p),
         interval_sec=clean_interval_sec,
     )
     if dry_run:
@@ -297,18 +363,23 @@ def run_stage2_packer(
             manifest,
             dataset_jsonl=dataset_jsonl,
             probe_jsonl=probe_jsonl,
-            output_root=output_root,
+            output_root=out_root_p,
             results_dir=results_dir,
             enable_companion_stream=enable_companion_stream,
             strict_arch_check=strict_arch_check,
             dry_run=True,
             save_every_steps=save_every_steps,
+            require_probe=eff_require_probe,
+            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+            dataset_map=eff_map,
             hf_api_factory=hf_api_factory,
         )
         return {
             "status": "dry_run",
+            "manifest_kind": manifest_kind,
             "tmpdir": str(tmpdir),
             "retained_adapter_count": len(retained_ids),
+            "dataset_map": eff_map,
             "orchestrator": orch_res,
         }
 
@@ -318,21 +389,77 @@ def run_stage2_packer(
             manifest,
             dataset_jsonl=dataset_jsonl,
             probe_jsonl=probe_jsonl,
-            output_root=output_root,
+            output_root=out_root_p,
             results_dir=results_dir,
             enable_companion_stream=enable_companion_stream,
             strict_arch_check=strict_arch_check,
             dry_run=False,
             save_every_steps=save_every_steps,
+            require_probe=eff_require_probe,
+            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+            dataset_map=eff_map,
             hf_api_factory=hf_api_factory,
         )
     finally:
         clean_summary = cleaner.stop(final_sweep=True)
 
     return {
-        "status": "completed",
+        "status": orch_res.get("status", "completed"),
+        "manifest_kind": manifest_kind,
         "tmpdir": str(tmpdir),
         "retained_adapter_count": len(retained_ids),
         "orchestrator": orch_res,
         "cleanup_summary": clean_summary,
     }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Hardened Stage-2 Dynamic Work-Stealing Packer")
+    p.add_argument("--manifest", default="stage2", choices=["stage2", "stage2_eval_only"])
+    p.add_argument("--groups", default=None, help="Comma-separated batches: 2A,2B,2C,2D")
+    p.add_argument("--seeds", default="42,43,44")
+    p.add_argument("--node_shard", default=None, help="Optional shard i/N (e.g. 0/4)")
+    p.add_argument("--dataset_jsonl", default="data_cache/qwen3_8b_10k.jsonl")
+    p.add_argument("--probe_jsonl", default="data_cache/qwen3_probe.jsonl")
+    p.add_argument("--dataset_map_json", default=None, help="JSON mapping dataset_tag -> [train_jsonl, probe_jsonl]")
+    p.add_argument("--output_root", default="runs_stage2")
+    p.add_argument("--results_dir", default="results_stage2")
+    p.add_argument("--zebralogic_cache_jsonl", default=None)
+    p.add_argument("--save_every_steps", type=int, default=None)
+    p.add_argument("--clean_interval_sec", type=float, default=DEFAULT_CLEAN_INTERVAL_SEC)
+    p.add_argument("--disable_companion_stream", action="store_true")
+    p.add_argument("--no_require_probe", action="store_true")
+    p.add_argument("--no_strict_arch_check", action="store_true")
+    p.add_argument("--dry_run", action="store_true")
+    return p
+
+
+if __name__ == "__main__":
+    args = build_arg_parser().parse_args()
+    groups_arg = [x.strip() for x in args.groups.split(",") if x.strip()] if args.groups else None
+    seeds_arg = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    ds_map = None
+    if args.dataset_map_json:
+        raw_map = json.loads(Path(args.dataset_map_json).read_text(encoding="utf-8"))
+        ds_map = {str(k): (str(v[0]), str(v[1]) if len(v) > 1 and v[1] else None) for k, v in raw_map.items()}
+    res = run_stage2_packer(
+        dataset_jsonl=args.dataset_jsonl,
+        probe_jsonl=args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
+        output_root=args.output_root,
+        results_dir=args.results_dir,
+        manifest_kind=args.manifest,
+        groups=groups_arg,
+        seeds=seeds_arg,
+        node_shard=args.node_shard,
+        enable_companion_stream=not args.disable_companion_stream,
+        strict_arch_check=not args.no_strict_arch_check,
+        dry_run=args.dry_run,
+        require_probe=not args.no_require_probe,
+        clean_interval_sec=args.clean_interval_sec,
+        save_every_steps=args.save_every_steps,
+        zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
+        dataset_map=ds_map,
+    )
+    print(json.dumps(res, indent=2, default=str))
+    if res.get("status") == "failed":
+        sys.exit(1)

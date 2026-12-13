@@ -915,22 +915,53 @@ def compute_competing_risks_cif(
 
 
 @torch.no_grad()
-def capture_base_weight_snapshot(model: torch.nn.Module) -> Dict[str, Any]:
+def capture_base_weight_snapshot(
+    model: torch.nn.Module,
+    *,
+    adapter_name: str = "default",
+) -> Dict[str, Any]:
     """
-    Capture initial student parameter norms (plus CPU snapshot for dense/full models) at step 0
-    for zero-overhead `probe/weight_rel_frob` and `probe/delta_stable_rank` tracking.
+    Capture initial student parameter norms (plus CPU snapshot for dense/full models and non-zero
+    PiSSA/OLoRA initial LoRA adapters) at step 0 for zero-overhead `probe/weight_rel_frob`
+    and `probe/delta_stable_rank` tracking.
     """
     base_stu = model.module if hasattr(model, "module") else model
     base_frob_sq: Dict[str, float] = {}
     dense_orig_weights: Dict[str, torch.Tensor] = {}
+    lora_a0: Dict[str, torch.Tensor] = {}
+    lora_b0: Dict[str, torch.Tensor] = {}
+    dora_mag0: Dict[str, torch.Tensor] = {}
     is_lora = any(hasattr(m, "lora_A") and hasattr(m, "lora_B") for m in base_stu.modules())
 
     for name, mod in base_stu.named_modules():
         if hasattr(mod, "lora_A") and hasattr(mod, "base_layer"):
             bw = getattr(mod.base_layer, "weight", None)
-            if bw is not None:
-                w32 = bw.detach().to(torch.float32)
+            if bw is None:
+                continue
+            w32 = bw.detach().to(torch.float32)
+            la = getattr(mod, "lora_A", None)
+            lb = getattr(mod, "lora_B", None)
+            sc = getattr(mod, "scaling", None)
+            if la and lb and sc and adapter_name in la:
+                wa0 = la[adapter_name].weight.detach().to(torch.float32)
+                wb0 = lb[adapter_name].weight.detach().to(torch.float32)
+                s_val = float(sc[adapter_name])
+                if float(wb0.abs().max().item()) > 0.0 and float(wa0.abs().max().item()) > 0.0:
+                    # PiSSA / non-zero LoRA init: effective W_0 = W_res + s * B_0 A_0
+                    lora_a0[name] = wa0.cpu().clone()
+                    lora_b0[name] = wb0.cpu().clone()
+                    w_eff0 = w32 + s_val * (wb0 @ wa0)
+                    base_frob_sq[name] = float((w_eff0 * w_eff0).sum().item())
+                else:
+                    base_frob_sq[name] = float((w32 * w32).sum().item())
+            else:
                 base_frob_sq[name] = float((w32 * w32).sum().item())
+
+            mag_vec = getattr(mod, "lora_magnitude_vector", None)
+            if isinstance(mag_vec, torch.nn.ParameterDict) and adapter_name in mag_vec:
+                dora_mag0[name] = mag_vec[adapter_name].detach().cpu().clone()
+            elif isinstance(mag_vec, dict) and adapter_name in mag_vec and torch.is_tensor(mag_vec[adapter_name]):
+                dora_mag0[name] = mag_vec[adapter_name].detach().cpu().clone()
 
     if not is_lora:
         for pname, p in base_stu.named_parameters():
@@ -939,7 +970,14 @@ def capture_base_weight_snapshot(model: torch.nn.Module) -> Dict[str, Any]:
                 base_frob_sq[pname] = float((w32 * w32).sum().item())
                 dense_orig_weights[pname] = p.detach().cpu().clone()
 
-    return {"is_lora": is_lora, "base_frob_sq": base_frob_sq, "dense_orig_weights": dense_orig_weights}
+    return {
+        "is_lora": is_lora,
+        "base_frob_sq": base_frob_sq,
+        "dense_orig_weights": dense_orig_weights,
+        "lora_a0": lora_a0,
+        "lora_b0": lora_b0,
+        "dora_mag0": dora_mag0,
+    }
 
 
 @torch.no_grad()
@@ -952,10 +990,13 @@ def compute_model_weight_drift_metrics(
 ) -> Dict[str, float]:
     """
     Compute `probe/weight_rel_frob` = ||Delta_W||_F / ||W_0||_F and mean `probe/delta_stable_rank`.
+    Handles both zero-init LoRA (`s * B A`) and non-zero PiSSA (`s * (B_t A_t - B_0 A_0)`) via exact 2r x 2r Gram.
     """
     base_stu = model.module if hasattr(model, "module") else model
     base_frob_sq_map: Dict[str, float] = base_snapshot.get("base_frob_sq", {})
     dense_orig: Dict[str, torch.Tensor] = base_snapshot.get("dense_orig_weights", {})
+    lora_a0_map: Dict[str, torch.Tensor] = base_snapshot.get("lora_a0", {})
+    lora_b0_map: Dict[str, torch.Tensor] = base_snapshot.get("lora_b0", {})
 
     total_dw_sq = 0.0
     total_w0_sq = 0.0
@@ -972,11 +1013,17 @@ def compute_model_weight_drift_metrics(
                 wa = la[adapter_name].weight.detach().to(torch.float32)
                 wb = lb[adapter_name].weight.detach().to(torch.float32)
                 s_val = float(sc[adapter_name])
-                # Exact ||s B A||_F^2 = s^2 * tr((B^T B)(A A^T)) via r x r matrices (zero O(mn) materialization!)
-                gram_b = wb.T @ wb
-                gram_a = wa @ wa.T
+                if name in lora_a0_map and name in lora_b0_map:
+                    wa0 = lora_a0_map[name].to(device=wa.device, dtype=torch.float32)
+                    wb0 = lora_b0_map[name].to(device=wb.device, dtype=torch.float32)
+                    b_eff = torch.cat([wb, wb0], dim=1)
+                    a_eff = torch.cat([wa, -wa0], dim=0)
+                else:
+                    b_eff, a_eff = wb, wa
+                gram_b = b_eff.T @ b_eff
+                gram_a = a_eff @ a_eff.T
                 dw_sq = max(float((s_val * s_val) * torch.sum(gram_b * gram_a).item()), 0.0)
-                sig1 = compute_lora_top_singular_value_exact(wb, wa) * abs(s_val)
+                sig1 = compute_lora_top_singular_value_exact(b_eff, a_eff) * abs(s_val)
                 total_dw_sq += dw_sq
                 total_w0_sq += base_frob_sq_map[name]
                 if sig1 > eps:
@@ -1010,37 +1057,139 @@ def cache_orig_probe_topk(
     *,
     top_k: int = 64,
     ignore_index: int = -100,
-) -> List[Dict[str, torch.Tensor]]:
+    token_chunk_size: int = 128,
+) -> List[Dict[str, Any]]:
     """
-    Cache step-0 initial student top-K logprobs + tail bucket on CPU (<20 MB) for `probe/func_drift_kl_orig`.
+    Cache step-0 initial student top-K logprobs + tail bucket strictly in valid shifted positions
+    using `micro_batch_size=1` + `token_chunk_size=128` FP32 chunks (`<0.3 GiB` extra VRAM) stored
+    in FP32 on CPU for `probe/func_drift_kl_orig_top64_tail`.
     """
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
-    cached: List[Dict[str, torch.Tensor]] = []
+    cached: List[Dict[str, Any]] = []
     allowed = {"input_ids", "attention_mask", "position_ids"}
+    amp_ctx = torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda"))
 
     for batch in probe_batches:
-        b_dev = {k: v.to(device) for k, v in batch.items() if k in allowed and torch.is_tensor(v)}
-        out = model(**b_dev, output_hidden_states=False, return_dict=True)
-        logits_f = out.logits.detach().float()
-        k_eff = min(top_k, logits_f.size(-1))
-        log_probs = torch.log_softmax(logits_f, dim=-1)
-        top_vals, top_idx = torch.topk(log_probs, k=k_eff, dim=-1)
-        if k_eff < logits_f.size(-1):
-            p_sum = top_vals.to(torch.float64).exp().sum(dim=-1)
-            tail_lp = torch.log((1.0 - p_sum).clamp(min=1e-15)).to(torch.float16)
+        bsz = batch["input_ids"].size(0)
+        idx_chunks: List[torch.Tensor] = []
+        val_chunks: List[torch.Tensor] = []
+        tail_chunks: List[torch.Tensor] = []
+
+        for r in range(bsz):
+            row_in = {k: v[r : r + 1].to(device) for k, v in batch.items() if k in allowed and torch.is_tensor(v)}
+            with amp_ctx:
+                out = model(**row_in, output_hidden_states=False, return_dict=True)
+            row_logits = out.logits.detach()
+            if row_logits.size(1) < 2:
+                continue
+            if "labels" in batch:
+                valid_mask = batch["labels"][r, 1:].ne(ignore_index).to(device)
+            elif "attention_mask" in batch:
+                valid_mask = batch["attention_mask"][r, 1:].ne(0).to(device)
+            else:
+                valid_mask = torch.ones(row_logits.size(1) - 1, dtype=torch.bool, device=device)
+
+            s_valid = row_logits[0, :-1, :][valid_mask]
+            del row_logits, out
+            n_val = s_valid.size(0)
+            vocab_n = s_valid.size(-1)
+            k_eff = min(top_k, vocab_n)
+
+            for start in range(0, n_val, token_chunk_size):
+                end = min(start + token_chunk_size, n_val)
+                chunk_f32 = s_valid[start:end].float()
+                log_p = torch.log_softmax(chunk_f32, dim=-1)
+                top_v, top_i = torch.topk(log_p, k=k_eff, dim=-1)
+                if k_eff < vocab_n:
+                    p_sum = top_v.to(torch.float64).exp().sum(dim=-1)
+                    tail_lp = torch.log((1.0 - p_sum).clamp(min=1e-15)).to(torch.float32)
+                else:
+                    tail_lp = torch.full((end - start,), -45.0, dtype=torch.float32, device=device)
+                idx_chunks.append(top_i.cpu())
+                val_chunks.append(top_v.to(torch.float32).cpu())
+                tail_chunks.append(tail_lp.cpu())
+            del s_valid
+
+        if idx_chunks:
+            cached.append(
+                {
+                    "valid_topk_indices": torch.cat(idx_chunks, dim=0),
+                    "valid_topk_logprobs": torch.cat(val_chunks, dim=0),
+                    "valid_tail_logprob": torch.cat(tail_chunks, dim=0),
+                    "num_valid": int(sum(c.size(0) for c in idx_chunks)),
+                }
+            )
         else:
-            tail_lp = torch.full(top_vals.shape[:2], -45.0, dtype=torch.float16)
-        cached.append(
-            {
-                "topk_indices": top_idx.cpu(),
-                "topk_logprobs": top_vals.to(torch.float16).cpu(),
-                "tail_logprob": tail_lp.cpu(),
-            }
-        )
+            cached.append(
+                {
+                    "valid_topk_indices": torch.zeros((0, 0), dtype=torch.long),
+                    "valid_topk_logprobs": torch.zeros((0, 0), dtype=torch.float32),
+                    "valid_tail_logprob": torch.zeros((0,), dtype=torch.float32),
+                    "num_valid": 0,
+                }
+            )
 
     if was_training:
         model.train()
     return cached
+
+
+@torch.no_grad()
+def compute_chunked_orig_drift_kl(
+    student_logits: torch.Tensor,
+    labels: torch.Tensor,
+    cached_entry: Dict[str, Any],
+    *,
+    ignore_index: int = -100,
+    token_chunk_size: int = 128,
+) -> Tuple[float, int]:
+    """
+    Compute sum of FKL(p_orig || p_theta) against cached valid-token top-64+tail entry in
+    `token_chunk_size=128` FP32 chunks (`<0.3 GiB` VRAM). Returns `(kl_sum, n_valid)`.
+    """
+    if student_logits.size(1) < 2 or labels.size(1) < 2:
+        return 0.0, 0
+    valid_mask = labels[:, 1:].ne(ignore_index)
+    s_valid = student_logits[:, :-1, :][valid_mask]
+    n_val = int(s_valid.size(0))
+    if n_val == 0:
+        return 0.0, 0
+    exp_n = int(cached_entry.get("num_valid", -1))
+    if exp_n != n_val:
+        raise ValueError(f"Orig probe cache token count mismatch: cached={exp_n} vs batch={n_val}")
+
+    idx_cpu: torch.Tensor = cached_entry["valid_topk_indices"]
+    val_cpu: torch.Tensor = cached_entry["valid_topk_logprobs"]
+    tail_cpu: torch.Tensor = cached_entry["valid_tail_logprob"]
+    vocab_size = s_valid.size(-1)
+    top_k = idx_cpu.size(-1)
+    include_tail = top_k < vocab_size
+    device = s_valid.device
+
+    kl_sum = 0.0
+    for start in range(0, n_val, token_chunk_size):
+        end = min(start + token_chunk_size, n_val)
+        s_chunk = s_valid[start:end].float()
+        log_q_full = torch.log_softmax(s_chunk, dim=-1)
+        idx_c = idx_cpu[start:end].to(device=device, dtype=torch.long)
+        log_q_top = torch.gather(log_q_full, dim=-1, index=idx_c)
+        log_p_top = val_cpu[start:end].to(device=device, dtype=torch.float32)
+
+        if include_tail:
+            masked_q = log_q_full.scatter(-1, idx_c, float("-inf"))
+            log_q_tail = torch.logsumexp(masked_q, dim=-1, keepdim=True).clamp(min=-45.0)
+            log_p_tail = tail_cpu[start:end].to(device=device, dtype=torch.float32).unsqueeze(-1)
+            log_q_cat = torch.cat([log_q_top, log_q_tail], dim=-1)
+            log_p_cat = torch.cat([log_p_top, log_p_tail], dim=-1)
+        else:
+            log_q_cat = log_q_top
+            log_p_cat = log_p_top
+
+        p_cat = log_p_cat.exp()
+        diff = torch.where(p_cat > 0.0, p_cat * (log_p_cat - log_q_cat), torch.zeros_like(p_cat))
+        kl_sum += max(0.0, float(diff.sum().item()))
+
+    return kl_sum, n_val
 

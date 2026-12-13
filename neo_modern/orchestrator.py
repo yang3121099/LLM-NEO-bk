@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import gc
+import hashlib
 import io
 import json
+import math
 import os
 import queue
 import shutil
@@ -21,11 +24,17 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, 
 
 import torch
 
-from .data_pipeline import CodeEvalProtocol, run_full_benchmark_suite, write_eval_and_verified_markers
-from .eval_harness import EvalConfig
+from .data_pipeline import (
+    CodeEvalProtocol,
+    run_full_benchmark_suite,
+    verify_eval_outputs,
+    write_eval_and_verified_markers,
+)
+from .eval_harness import EvalConfig, compute_eval_protocol_hash
 from .losses import DistillationObjective, EosKdMode, WeightScope
-from .scaling import ParameterizationMode, ScalingRule
+from .scaling import ParameterizationMode, ScalingRule, compute_amplitude_matched_lr
 from .train_kd import TrainKDConfig, merge_saved_bundle_to_export_dir, run_training
+from .zebralogic_csp import ZEBRALOGIC_CSP_500_SHA256
 
 TierName = Literal["tier0", "tier1", "tier2", "tier3"]
 DEFAULT_HF_PRIVATE_REPO = "yang31210999/gemini-icml2027-ops"
@@ -374,11 +383,37 @@ class ExperimentSpec:
     include_zebralogic: bool = False
     zebralogic_cache_jsonl: Optional[str] = None
     target_modules: Optional[List[str]] = None
+    dataset_tag: str = "qwen3_8b_10k"
+    probe_tag: str = "default"
+    retain_adapter: bool = False
+    disallow_oom_mb_backoff: bool = False
+    require_min_vram_gib: int = 0
+    spec_hash: str = ""
+    target_benchmarks: Optional[List[str]] = None
+    eval_only_model_source: Optional[str] = None
     notes: str = ""
+
+    def __post_init__(self) -> None:
+        if self.retain_adapter or self.retain_lora_adapter:
+            self.retain_adapter = True
+            self.retain_lora_adapter = True
+        if self.target_benchmarks is not None and not isinstance(self.target_benchmarks, list):
+            self.target_benchmarks = list(self.target_benchmarks)
+        if self.target_modules is not None and not isinstance(self.target_modules, list):
+            self.target_modules = list(self.target_modules)
+        if not self.spec_hash:
+            self.spec_hash = compute_spec_hash(self)
+
+
+def compute_spec_hash(spec: ExperimentSpec) -> str:
+    """Compute canonical SHA-256 hash of an `ExperimentSpec` (excluding mutable `spec_hash`)."""
+    d = asdict(spec)
+    d.pop("spec_hash", None)
+    return hashlib.sha256(json.dumps(d, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()[:16]
 
 
 def _lr_tag(lr: float) -> str:
-    return f"{lr:.0e}".replace("+", "").replace("-0", "-")
+    return f"{lr:.6g}".replace(".", "p").replace("+", "")
 
 
 def _effective_rule(param: ParameterizationMode, rule: Optional[ScalingRule]) -> Optional[str]:
@@ -391,37 +426,64 @@ def _effective_rule(param: ParameterizationMode, rule: Optional[ScalingRule]) ->
     return rule or "alpha_2r"
 
 
+def _effective_scaling_value(spec: ExperimentSpec) -> float:
+    eff_rule = _effective_rule(spec.parameterization, spec.scaling_rule)
+    if eff_rule is None:
+        return 1.0
+    if eff_rule == "rslora":
+        return float(spec.ref_scaling) * math.sqrt(float(spec.ref_rank) / float(max(spec.lora_rank, 1)))
+    if eff_rule == "fixed_alpha":
+        return float(spec.ref_scaling) * (float(spec.ref_rank) / float(max(spec.lora_rank, 1)))
+    return float(spec.ref_scaling)
+
+
+def _effective_lr_value(spec: ExperimentSpec) -> float:
+    if spec.amplitude_match_power is not None and spec.parameterization not in ("full", "same_module_dense"):
+        anchor_lr = float(spec.ref_lr if spec.ref_lr is not None else spec.learning_rate)
+        return compute_amplitude_matched_lr(
+            spec.lora_rank,
+            _effective_scaling_value(spec),
+            amplitude_match_power=float(spec.amplitude_match_power),
+            ref_rank=spec.ref_rank,
+            ref_lr=anchor_lr,
+            ref_scaling=spec.ref_scaling,
+        )
+    return float(spec.learning_rate)
+
+
 def _canonical_dedup_key(spec: ExperimentSpec) -> Tuple[Any, ...]:
     """
-    Canonical equivalence key ensuring `r=64` (where `alpha_2r == rslora == fixed_alpha` at s=2.0)
-    and identical Tier-1/Tier-2/Tier-3 anchor runs are NEVER scheduled twice.
+    Canonical equivalence key ensuring mathematically identical configurations
+    (e.g., `r=64` with `s=2.0` across `alpha_2r/rslora/fixed_alpha`) deduplicate cleanly,
+    while distinct Stage-2 dataset_tag, amplitude, seed, protocol, and target sets never collide.
     """
-    eff_rule = _effective_rule(spec.parameterization, spec.scaling_rule)
-    if eff_rule in ("alpha_2r", "rslora", "fixed_alpha") and spec.lora_rank == 64:
-        # All three rules evaluate to exact s(64)=2.0 with lora_alpha=128
-        eff_rule = "anchor_r64_s2"
+    eff_s = _effective_scaling_value(spec)
+    eff_lr = _effective_lr_value(spec)
     eff_param = "lora_anchor_compatible" if (
         spec.parameterization in ("lora", "rslora", "fixed_alpha") and spec.init_lora_weights is None
     ) else spec.parameterization
     return (
+        spec.stage == "stage2_eval_only",
+        spec.eval_only_model_source,
+        spec.dataset_tag,
+        spec.probe_tag,
         spec.teacher_model,
         spec.student_model,
         eff_param,
-        eff_rule,
+        round(eff_s, 8),
         spec.lora_rank if eff_param != "full" else 0,
-        spec.ref_rank,
-        round(spec.ref_scaling, 6),
-        spec.amplitude_match_power,
-        round(spec.ref_lr, 12) if spec.ref_lr is not None else None,
-        round(spec.learning_rate, 12),
+        round(eff_lr, 14),
         spec.objective,
         round(spec.kd_ratio, 6),
+        round(spec.skew_beta, 6),
         spec.eos_kd_mode,
         spec.teacher_chat_prefix_align,
+        spec.teacher_tokenizer_name_or_path,
         spec.offline_mixed_loss_control,
         spec.cutoff_len,
         spec.seed,
         spec.max_steps,
+        round(spec.num_epochs, 6),
         spec.loraplus_lr_ratio,
         spec.init_lora_weights,
         round(spec.on_policy_prob, 6),
@@ -430,9 +492,14 @@ def _canonical_dedup_key(spec: ExperimentSpec) -> Tuple[Any, ...]:
         spec.use_intruder_damping,
         spec.damping_mode if spec.use_intruder_damping else None,
         spec.use_seven_zone_weights,
+        round(spec.seven_zone_format_weight, 6) if spec.use_seven_zone_weights else None,
         spec.token_weight_mode if spec.use_seven_zone_weights else None,
         spec.weight_scope if spec.use_seven_zone_weights else None,
         tuple(spec.target_modules) if spec.target_modules else None,
+        spec.wise_ft_lambdas if spec.stage.startswith("stage2") else None,
+        spec.code_eval_protocol,
+        spec.include_zebralogic,
+        tuple(spec.target_benchmarks) if spec.target_benchmarks else None,
     )
 
 
@@ -855,11 +922,51 @@ def is_train_completed(run_id: str, output_root: str | Path) -> bool:
     return False
 
 
-def is_eval_completed(run_id: str, results_dir: str | Path, output_root: str | Path) -> bool:
-    """Return True only when evaluation outputs (`metrics_<run_id>.json` or `EVAL_DONE.json`) completed."""
+def is_eval_completed(
+    run_id: str,
+    results_dir: str | Path,
+    output_root: str | Path,
+    *,
+    expected_spec_hash: Optional[str] = None,
+    expected_eval_hash: Optional[str] = None,
+    wise_ft_lambdas: str = "1.0",
+) -> bool:
+    """
+    Return True when evaluation completed cleanly.
+    When `expected_spec_hash` or `expected_eval_hash` is supplied (Stage-2 strict verification),
+    requires `EVAL_DONE.json`, `VERIFIED.json`, matching hashes, and every expected variant `metrics_*.json`.
+    """
+    eval_done_p = Path(output_root) / run_id / "EVAL_DONE.json"
+    verified_p = Path(output_root) / run_id / "VERIFIED.json"
+    if expected_spec_hash is not None or expected_eval_hash is not None:
+        if not (eval_done_p.exists() and verified_p.exists()):
+            return False
+        try:
+            ed = json.loads(eval_done_p.read_text(encoding="utf-8"))
+            vf = json.loads(verified_p.read_text(encoding="utf-8"))
+            if ed.get("status") != "completed" or vf.get("status") != "verified":
+                return False
+            prov = ed.get("provenance") or {}
+            if expected_eval_hash is not None:
+                got_eh = ed.get("eval_hash") or prov.get("eval_hash")
+                if got_eh != expected_eval_hash:
+                    return False
+            if expected_spec_hash is not None:
+                if prov.get("spec_hash") != expected_spec_hash:
+                    return False
+            lambdas = [float(x.strip()) for x in wise_ft_lambdas.split(",") if x.strip()]
+            variant_ids = [run_id] if len(lambdas) <= 1 else [f"{run_id}_lam{lam:g}" for lam in lambdas]
+            for vid in variant_ids:
+                mp = Path(results_dir) / f"metrics_{vid}.json"
+                if not mp.exists():
+                    return False
+            return True
+        except Exception:
+            return False
+
     for cand in (
         Path(results_dir) / f"metrics_{run_id}.json",
-        Path(output_root) / run_id / "EVAL_DONE.json",
+        eval_done_p,
     ):
         if cand.exists():
             try:
@@ -890,13 +997,23 @@ def is_run_completed(
     output_root: str | Path,
     *,
     require_eval: bool = True,
+    expected_spec_hash: Optional[str] = None,
+    expected_eval_hash: Optional[str] = None,
+    wise_ft_lambdas: str = "1.0",
 ) -> bool:
     """
     Idempotent lifecycle completion check strictly separating `TRAIN_DONE.json` vs `EVAL_DONE.json`.
     NEVER mistakes a `TRAIN_DONE.json`-only directory as evaluation-completed when `require_eval=True`.
     """
     if require_eval:
-        return is_eval_completed(run_id, results_dir, output_root)
+        return is_eval_completed(
+            run_id,
+            results_dir,
+            output_root,
+            expected_spec_hash=expected_spec_hash,
+            expected_eval_hash=expected_eval_hash,
+            wise_ft_lambdas=wise_ft_lambdas,
+        )
     return is_train_completed(run_id, output_root)
 
 
@@ -1004,15 +1121,21 @@ class PrivateHFSyncClient:
         return api
 
     def list_remote_files(self, prefix: Optional[str] = None) -> Set[str]:
-        api = self.ensure_private()
-        if api is None:
+        try:
+            api = self.ensure_private()
+            if api is None:
+                return set()
+            info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
+            siblings = getattr(info, "siblings", []) or []
+            names = {str(getattr(s, "rfilename", "")) for s in siblings if getattr(s, "rfilename", None)}
+            if prefix:
+                return {n for n in names if n.startswith(prefix)}
+            return names
+        except PermissionError:
+            raise
+        except Exception as exc:
+            warnings.warn(f"[hf-sync] Non-fatal list_remote_files failure: {exc}")
             return set()
-        info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
-        siblings = getattr(info, "siblings", []) or []
-        names = {str(getattr(s, "rfilename", "")) for s in siblings if getattr(s, "rfilename", None)}
-        if prefix:
-            return {n for n in names if n.startswith(prefix)}
-        return names
 
     def file_exists(self, remote_path: str) -> bool:
         try:
@@ -1146,6 +1269,10 @@ def _run_eval_subprocess(
     partial_name: str = "partial_metrics.json",
     code_eval_protocol: CodeEvalProtocol = "P0_default",
     include_zebralogic: bool = False,
+    zebralogic_cache_jsonl: Optional[str] = None,
+    target_benchmarks: Optional[Sequence[str]] = None,
+    owned_ephemeral_export: bool = False,
+    cleanup_model_dir: bool = False,
     provenance_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run benchmark evaluation in a clean subprocess (isolating VRAM and CUDA_VISIBLE_DEVICES)."""
@@ -1168,6 +1295,14 @@ def _run_eval_subprocess(
     ]
     if include_zebralogic:
         cmd.append("--include_zebralogic")
+    if zebralogic_cache_jsonl:
+        cmd.extend(["--zebralogic_cache_jsonl", str(zebralogic_cache_jsonl)])
+    if target_benchmarks:
+        cmd.extend(["--target_benchmarks", ",".join(target_benchmarks)])
+    if owned_ephemeral_export:
+        cmd.append("--owned_ephemeral_export")
+    if cleanup_model_dir:
+        cmd.append("--cleanup_model_dir")
     if provenance_dir is not None:
         cmd.extend(["--provenance_dir", str(provenance_dir)])
     if parent_run_id:
@@ -1187,6 +1322,14 @@ def _run_eval_subprocess(
     return json.loads(metrics_path.read_text(encoding="utf-8")) if metrics_path.exists() else {"status": "completed"}
 
 
+def _manifest_name_for_spec(spec: ExperimentSpec) -> str:
+    if spec.stage == "stage2_eval_only":
+        return "stage2_eval_only"
+    if spec.stage.startswith("stage2"):
+        return "stage2"
+    return "stage1"
+
+
 def _run_train_subprocess(
     spec: ExperimentSpec,
     *,
@@ -1196,16 +1339,24 @@ def _run_train_subprocess(
     results_dir: str | Path,
     cuda_visible_device: int,
     enable_companion_stream: bool,
+    save_every_steps: Optional[int] = None,
+    zebralogic_cache_jsonl: Optional[str] = None,
+    require_probe: bool = False,
 ) -> Dict[str, Any]:
     """Launch a single experiment in an isolated subprocess bound to `CUDA_VISIBLE_DEVICES=cuda_visible_device`."""
+    spec_json = json.dumps(asdict(spec), allow_nan=False)
     cmd = [
         sys.executable,
         "-m",
         "neo_modern.orchestrator",
+        "--manifest",
+        _manifest_name_for_spec(spec),
         "--single_run_id",
         spec.run_id,
         "--tier",
         spec.tier,
+        "--spec_json",
+        spec_json,
         "--dataset_jsonl",
         dataset_jsonl,
         "--output_root",
@@ -1215,7 +1366,14 @@ def _run_train_subprocess(
     ]
     if probe_jsonl:
         cmd.extend(["--probe_jsonl", probe_jsonl])
-    if enable_companion_stream:
+    if save_every_steps is not None:
+        cmd.extend(["--save_every_steps", str(save_every_steps)])
+    eff_zl = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
+    if eff_zl:
+        cmd.extend(["--zebralogic_cache_jsonl", str(eff_zl)])
+    if require_probe:
+        cmd.append("--require_probe")
+    if enable_companion_stream and not (spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff):
         cmd.append("--enable_companion_stream")
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_device)
@@ -1223,7 +1381,161 @@ def _run_train_subprocess(
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or f"returncode={proc.returncode}").strip()
         raise RuntimeError(f"Worker GPU {cuda_visible_device} failed on {spec.run_id}: {err_msg[-800:]}")
+    out_txt = (proc.stdout or "").strip()
+    if out_txt:
+        try:
+            last_brace = out_txt.rfind("{")
+            if last_brace != -1:
+                parsed = json.loads(out_txt[last_brace:])
+                if isinstance(parsed, dict) and parsed.get("run_id") == spec.run_id:
+                    return parsed
+        except Exception:
+            pass
     return {"run_id": spec.run_id, "status": "completed", "gpu_index": cuda_visible_device}
+
+
+def validate_spec_hardware_and_schedule(
+    spec: ExperimentSpec,
+    profile: HardwareProfile,
+    *,
+    enable_companion_stream: bool = False,
+) -> Tuple[BatchSchedule, bool]:
+    """
+    Validate hardware VRAM constraints (e.g. >=130 GiB for 4B Full-KD), enforce `4B LoRA` on 80G
+    (`mb=1`), and disable companion / OOM mb-backoff for On-Policy GKD runs.
+    """
+    min_vram = min((d.vram_gb for d in profile.devices), default=0.0)
+    if spec.require_min_vram_gib > 0 and profile.devices and min_vram < float(spec.require_min_vram_gib):
+        raise RuntimeError(
+            f"Hardware pre-flight rejected {spec.run_id}: requires >= {spec.require_min_vram_gib} GiB VRAM, "
+            f"detected min device VRAM {min_vram:.1f} GiB."
+        )
+    sched = profile.batch_schedule
+    if profile.devices and 48.0 <= min_vram < 90.0 and "4B" in spec.student_model and spec.parameterization != "full":
+        per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
+        sched = BatchSchedule(
+            per_device_batch_size=1,
+            grad_accum_steps=per_rank,
+            world_size=sched.world_size,
+            target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
+            gradient_checkpointing=True,
+            companion_vllm_gpu_mem_util=0.0 if (spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff) else sched.companion_vllm_gpu_mem_util,
+        )
+    eff_companion = bool(enable_companion_stream)
+    if spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff:
+        eff_companion = False
+        sched = BatchSchedule(
+            per_device_batch_size=sched.per_device_batch_size,
+            grad_accum_steps=sched.grad_accum_steps,
+            world_size=sched.world_size,
+            target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
+            gradient_checkpointing=sched.gradient_checkpointing,
+            companion_vllm_gpu_mem_util=0.0,
+        )
+    return sched, eff_companion
+
+
+def _expected_benchmarks_for_spec(
+    spec: ExperimentSpec,
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]],
+) -> Optional[List[str]]:
+    if spec.target_benchmarks:
+        return list(spec.target_benchmarks)
+    if benchmark_suites is not None:
+        return list(benchmark_suites.keys())
+    base = ["mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus"]
+    if spec.include_zebralogic:
+        base.append("zebralogic")
+    return base
+
+
+def _expected_eval_hash_for_spec(spec: ExperimentSpec) -> str:
+    return compute_eval_protocol_hash(
+        spec.code_eval_protocol,
+        include_zebralogic=spec.include_zebralogic,
+        zebralogic_sha256=(ZEBRALOGIC_CSP_500_SHA256 if spec.include_zebralogic else None),
+    )
+
+
+def _run_eval_only_spec(
+    spec: ExperimentSpec,
+    *,
+    output_root: str | Path,
+    results_dir: str | Path,
+    profile: HardwareProfile,
+    gpu_index: Optional[int],
+    hf_client: PrivateHFSyncClient,
+    expected_eval_hash: Optional[str],
+    zebralogic_cache_jsonl: Optional[str],
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]],
+    mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]],
+    vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]],
+) -> Dict[str, Any]:
+    out_dir = Path(output_root) / spec.run_id
+    res_dir = Path(results_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res_dir.mkdir(parents=True, exist_ok=True)
+
+    source = spec.eval_only_model_source or spec.student_model
+    adapter_dir = Path(output_root) / source
+    is_retained_adapter = (adapter_dir / "adapter_meta.json").exists()
+    owned_ephemeral = False
+    eval_model_path: str | Path = source
+    if is_retained_adapter:
+        merged_target = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
+        merge_saved_bundle_to_export_dir(
+            adapter_dir,
+            merged_target,
+            wise_ft_lambdas="1.0",
+            bf16=torch.cuda.is_available(),
+        )
+        eval_model_path = merged_target
+        owned_ephemeral = True
+
+    ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
+    exp_benches = _expected_benchmarks_for_spec(spec, benchmark_suites)
+    eff_zl_cache = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
+    local_partial = res_dir / f"{spec.run_id}_partial_metrics.json"
+    metrics = run_full_benchmark_suite(
+        eval_model_path,
+        spec.run_id,
+        res_dir,
+        eval_cfg=ev_cfg,
+        benchmark_suites=benchmark_suites,
+        limit_per_benchmark=spec.eval_limit,
+        cleanup_model_dir=owned_ephemeral,
+        owned_ephemeral_export=owned_ephemeral,
+        target_benchmarks=spec.target_benchmarks,
+        partial_metrics_path=local_partial,
+        mcq_evaluator=mcq_evaluator,
+        vllm_evaluator=vllm_evaluator,
+        code_eval_protocol=spec.code_eval_protocol,
+        include_zebralogic=spec.include_zebralogic,
+        zebralogic_cache_jsonl=eff_zl_cache,
+        provenance_dir=adapter_dir if is_retained_adapter else None,
+        provenance={"spec_hash": spec.spec_hash, "eval_hash": expected_eval_hash, "eval_only_model_source": source},
+    )
+    m_path = res_dir / f"metrics_{spec.run_id}.json"
+    p_path = Path(metrics["paired_file"]) if metrics.get("paired_file") else None
+    eval_done_f, verified_f = write_eval_and_verified_markers(
+        out_dir,
+        run_id=spec.run_id,
+        metrics_path=m_path,
+        paired_path=p_path,
+        variant_metrics_paths=[m_path],
+        expected_benchmarks=exp_benches,
+        provenance={
+            "spec_hash": spec.spec_hash,
+            "eval_hash": expected_eval_hash,
+            "eval_only_model_source": source,
+            "code_eval_protocol": spec.code_eval_protocol,
+        },
+    )
+    run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
+    for fp in (eval_done_f, verified_f, m_path, p_path):
+        if fp is not None and Path(fp).exists():
+            hf_client.upload_file(fp, f"{run_prefix}/{Path(fp).name}", commit_message=f"neo_modern: eval_only {spec.run_id}/{Path(fp).name}")
+    return {"run_id": spec.run_id, "status": "completed", "metrics": metrics}
 
 
 def run_single_experiment(
@@ -1239,6 +1551,8 @@ def run_single_experiment(
     companion_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None,
     deferred_eval_queue: Optional[List[Tuple[ExperimentSpec, List[Tuple[float, Path]]]]] = None,
     save_every_steps: Optional[int] = None,
+    require_probe: bool = False,
+    zebralogic_cache_jsonl: Optional[str] = None,
     hf_api_factory: Optional[Callable[[], Any]] = None,
     benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
@@ -1246,9 +1560,9 @@ def run_single_experiment(
 ) -> Dict[str, Any]:
     """
     Run one `ExperimentSpec` with lightweight <2MB/run anti-preemption fault tolerance:
-      1. Train-eval split resume for compact LoRA bundles (<=150 MiB, auto-deleted once DONE.json is written).
-      2. Mid-train rolling checkpoints (`resume_state.pt`) and multi-GB Dense/Full checkpoints stay strictly local on disk.
-      3. Per-benchmark incremental flush (`partial_metrics.json`, lightweight metrics/paired/traces only; all HF sync non-fatal).
+      1. Train-eval split resume for compact LoRA bundles (<=150 MiB, auto-deleted once VERIFIED.json is uploaded).
+      2. Sequential per-lambda WiSE-FT export -> eval -> verify -> delete so `/dev/shm` never exceeds 1 model copy.
+      3. Strict `eval_hash` + `spec_hash` verification, hardware preflight guards, and zero silent data gaps.
     """
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
@@ -1258,6 +1572,10 @@ def run_single_experiment(
     hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
     run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
     require_eval = spec.eval_limit != 0
+    is_stage2 = spec.stage.startswith("stage2")
+    eff_zl_cache = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
+    expected_eval_hash = _expected_eval_hash_for_spec(spec) if (is_stage2 or require_eval) else None
+    expected_spec_hash = spec.spec_hash if is_stage2 else None
     remote_done_path = f"{run_prefix}/EVAL_DONE.json" if require_eval else f"{run_prefix}/TRAIN_DONE.json"
     is_lora = spec.parameterization in ("lora", "rslora", "fixed_alpha", "dora")
     remote_train_bundle = (
@@ -1267,16 +1585,61 @@ def run_single_experiment(
     )
     remote_mid_ckpt = f"{hf_client.subdir}/rolling_mid_ckpt/{spec.run_id}_latest.pt"
 
-    # Tier-0 skip check: strictly separates TRAIN_DONE.json vs EVAL_DONE.json
-    if is_run_completed(spec.run_id, res_dir, output_root, require_eval=require_eval) or hf_client.file_exists(remote_done_path):
+    if is_run_completed(
+        spec.run_id,
+        res_dir,
+        output_root,
+        require_eval=require_eval,
+        expected_spec_hash=expected_spec_hash,
+        expected_eval_hash=expected_eval_hash,
+        wise_ft_lambdas=spec.wise_ft_lambdas,
+    ):
         return {"run_id": spec.run_id, "status": "skipped_completed"}
+    if hf_client.file_exists(remote_done_path):
+        if not is_stage2:
+            return {"run_id": spec.run_id, "status": "skipped_completed"}
+        tmp_remote_done = out_dir / ".remote_done_check.json"
+        if hf_client.download_file(remote_done_path, tmp_remote_done):
+            try:
+                rd = json.loads(tmp_remote_done.read_text(encoding="utf-8"))
+                r_prov = rd.get("provenance") or {}
+                r_eh = rd.get("eval_hash") or r_prov.get("eval_hash")
+                if (
+                    rd.get("status") == "completed"
+                    and (expected_eval_hash is None or r_eh == expected_eval_hash)
+                    and (expected_spec_hash is None or r_prov.get("spec_hash") == expected_spec_hash)
+                ):
+                    return {"run_id": spec.run_id, "status": "skipped_completed"}
+            except Exception:
+                pass
+            finally:
+                tmp_remote_done.unlink(missing_ok=True)
 
-    sched = profile.batch_schedule
-    cur_sched = sched
+    if spec.stage == "stage2_eval_only":
+        return _run_eval_only_spec(
+            spec,
+            output_root=output_root,
+            results_dir=res_dir,
+            profile=profile,
+            gpu_index=gpu_index,
+            hf_client=hf_client,
+            expected_eval_hash=expected_eval_hash,
+            zebralogic_cache_jsonl=eff_zl_cache,
+            benchmark_suites=benchmark_suites,
+            mcq_evaluator=mcq_evaluator,
+            vllm_evaluator=vllm_evaluator,
+        )
+
+    cur_sched, eff_companion = validate_spec_hardware_and_schedule(
+        spec, profile, enable_companion_stream=enable_companion_stream
+    )
     merged_base = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
     use_bf16 = torch.cuda.is_available()
+    targets = _export_targets_for_spec(merged_base, spec.wise_ft_lambdas)
+    use_sequential_wise_export = len(targets) > 1
+    exp_benches = _expected_benchmarks_for_spec(spec, benchmark_suites)
 
-    if spec.retain_lora_adapter:
+    if spec.retain_adapter or spec.retain_lora_adapter:
         (out_dir / "retain_adapter.flag").write_text("retain\n", encoding="utf-8")
 
     # Tier-1 check: Did training already finish before a previous preemption?
@@ -1288,11 +1651,23 @@ def run_single_experiment(
             local_archive.unlink(missing_ok=True)
             local_bundle_ready = (out_dir / "adapter_meta.json").exists()
 
+    if local_bundle_ready:
+        try:
+            meta = json.loads((out_dir / "adapter_meta.json").read_text(encoding="utf-8"))
+            if (
+                meta.get("student_model") != spec.student_model
+                or meta.get("parameterization") != spec.parameterization
+                or int(meta.get("lora_rank", spec.lora_rank)) != int(spec.lora_rank)
+            ):
+                local_bundle_ready = False
+        except Exception:
+            local_bundle_ready = False
+
     train_res: Optional[Dict[str, Any]] = None
     reused_train_bundle = False
     if local_bundle_ready:
         reused_train_bundle = True
-        if spec.eval_limit != 0:
+        if spec.eval_limit != 0 and not use_sequential_wise_export:
             merge_saved_bundle_to_export_dir(
                 out_dir,
                 merged_base,
@@ -1300,13 +1675,11 @@ def run_single_experiment(
                 bf16=use_bf16,
             )
     else:
-        # Tier-2 check: Pull mid-train rolling checkpoint from HF if absent locally
         local_resume = out_dir / "resume_state.pt"
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
             hf_client.download_file(remote_mid_ckpt, local_resume)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
-            # Keep multi-GB mid-train optimizer states strictly on local node disk to preserve HF quota.
             return None
 
         for _ in range(4):
@@ -1316,12 +1689,12 @@ def run_single_experiment(
                 dataset_jsonl=dataset_jsonl,
                 probe_jsonl=probe_jsonl,
                 output_dir=str(out_dir),
-                export_dir=str(merged_base) if spec.eval_limit != 0 else None,
+                export_dir=str(merged_base) if (spec.eval_limit != 0 and not use_sequential_wise_export) else None,
                 wise_ft_lambdas=spec.wise_ft_lambdas,
                 run_id=spec.run_id,
                 parameterization=spec.parameterization,
                 scaling_rule=spec.scaling_rule,
-                lora_rank=spec.lora_rank if spec.lora_rank > 0 else 64,
+                lora_rank=spec.lora_rank,
                 ref_rank=spec.ref_rank,
                 ref_scaling=spec.ref_scaling,
                 amplitude_match_power=spec.amplitude_match_power,
@@ -1356,19 +1729,27 @@ def run_single_experiment(
                 save_every_steps=save_every_steps,
                 resume_from_checkpoint="auto",
                 gradient_checkpointing=cur_sched.gradient_checkpointing,
+                require_probe=require_probe,
+                dataset_tag=spec.dataset_tag,
+                probe_tag=spec.probe_tag,
+                disallow_oom_mb_backoff=(spec.disallow_oom_mb_backoff or spec.on_policy_prob > 0.0),
             )
+            should_retry_oom = False
             try:
                 train_res = run_training(cfg, on_checkpoint_saved=_on_mid_ckpt)
                 break
             except Exception as exc:
-                if is_oom_exception(exc) and cur_sched.per_device_batch_size > 1:
-                    cur_sched = backoff_batch_schedule(cur_sched)
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    continue
-                raise
+                allow_backoff = not (spec.disallow_oom_mb_backoff or spec.on_policy_prob > 0.0)
+                if allow_backoff and is_oom_exception(exc) and cur_sched.per_device_batch_size > 1:
+                    should_retry_oom = True
+                else:
+                    raise
+            if should_retry_oom:
+                cur_sched = backoff_batch_schedule(cur_sched)
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-        # Pack & upload compact (<=150 MiB) LoRA adapter bundle BEFORE eval; skip multi-GB full/high-rank bundles on HF.
         weights_file = "adapter_weights.safetensors" if is_lora else "tuned_weights.safetensors"
         bundle_files = [
             out_dir / weights_file,
@@ -1416,12 +1797,11 @@ def run_single_experiment(
             hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: cleanup rolling full ckpt {spec.run_id}")
         return {"run_id": spec.run_id, "status": "completed_train_only", "train": train_res, "reused_train_bundle": reused_train_bundle}
 
-    targets = _export_targets_for_spec(merged_base, spec.wise_ft_lambdas)
-
     def _eval_all(util: float, use_subprocess: bool = False) -> Dict[str, Any]:
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=util)
         last_metrics: Dict[str, Any] = {}
         variant_ids: List[str] = []
+        variant_metrics_paths: List[Path] = []
         last_metrics_path: Optional[Path] = None
         last_paired_path: Optional[Path] = None
         for lam, tpath in targets:
@@ -1431,19 +1811,52 @@ def run_single_experiment(
             remote_sub_metrics = f"{run_prefix}/metrics_{sub_id}.json"
             last_metrics_path = local_metrics_p
 
-            # Skip already evaluated WiSE-FT variant if present locally or remotely
+            # Only skip an already-evaluated WiSE-FT variant if outputs verify and match current eval_hash
+            skip_variant = False
             if local_metrics_p.exists():
-                last_metrics = json.loads(local_metrics_p.read_text(encoding="utf-8"))
-                pf_str = last_metrics.get("paired_file")
-                last_paired_path = Path(pf_str) if pf_str else None
-                shutil.rmtree(tpath, ignore_errors=True)
+                try:
+                    cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
+                    got_eh = cand_m.get("eval_hash") or (cand_m.get("provenance") or {}).get("eval_hash")
+                    if (not is_stage2 or got_eh == expected_eval_hash):
+                        verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches)
+                        last_metrics = cand_m
+                        pf_str = last_metrics.get("paired_file")
+                        last_paired_path = Path(pf_str) if pf_str else None
+                        variant_metrics_paths.append(local_metrics_p)
+                        skip_variant = True
+                except Exception:
+                    skip_variant = False
+            if skip_variant:
+                if tpath.exists() and str(tpath).startswith(str(merged_base)):
+                    shutil.rmtree(tpath, ignore_errors=True)
                 continue
+
             if hf_client.file_exists(remote_sub_metrics) and hf_client.download_file(remote_sub_metrics, local_metrics_p):
-                last_metrics = json.loads(local_metrics_p.read_text(encoding="utf-8"))
-                pf_str = last_metrics.get("paired_file")
-                last_paired_path = Path(pf_str) if pf_str else None
-                shutil.rmtree(tpath, ignore_errors=True)
-                continue
+                try:
+                    cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
+                    got_eh = cand_m.get("eval_hash") or (cand_m.get("provenance") or {}).get("eval_hash")
+                    if not is_stage2 or got_eh == expected_eval_hash:
+                        verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches)
+                        last_metrics = cand_m
+                        pf_str = last_metrics.get("paired_file")
+                        last_paired_path = Path(pf_str) if pf_str else None
+                        variant_metrics_paths.append(local_metrics_p)
+                        if tpath.exists() and str(tpath).startswith(str(merged_base)):
+                            shutil.rmtree(tpath, ignore_errors=True)
+                        continue
+                except Exception:
+                    pass
+
+            # Sequential WiSE-FT export: merge ONLY this lambda immediately before its eval
+            if not tpath.exists():
+                if not (out_dir / "adapter_meta.json").exists():
+                    raise FileNotFoundError(f"Missing {out_dir / 'adapter_meta.json'} needed to export lam={lam} for {spec.run_id}")
+                merge_saved_bundle_to_export_dir(
+                    out_dir,
+                    tpath,
+                    wise_ft_lambdas=str(lam),
+                    bf16=use_bf16,
+                )
 
             partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
             local_partial_p = res_dir / f"{sub_id}_{partial_name}"
@@ -1466,6 +1879,10 @@ def run_single_experiment(
                     partial_name=partial_name,
                     code_eval_protocol=spec.code_eval_protocol,
                     include_zebralogic=spec.include_zebralogic,
+                    zebralogic_cache_jsonl=eff_zl_cache,
+                    target_benchmarks=spec.target_benchmarks,
+                    owned_ephemeral_export=True,
+                    cleanup_model_dir=True,
                     provenance_dir=out_dir,
                 )
             else:
@@ -1477,17 +1894,21 @@ def run_single_experiment(
                     benchmark_suites=benchmark_suites,
                     limit_per_benchmark=spec.eval_limit,
                     cleanup_model_dir=True,
+                    owned_ephemeral_export=True,
+                    target_benchmarks=spec.target_benchmarks,
                     partial_metrics_path=local_partial_p,
                     on_benchmark_complete=_on_bench,
                     mcq_evaluator=mcq_evaluator,
                     vllm_evaluator=vllm_evaluator,
                     code_eval_protocol=spec.code_eval_protocol,
                     include_zebralogic=spec.include_zebralogic,
-                    zebralogic_cache_jsonl=spec.zebralogic_cache_jsonl,
+                    zebralogic_cache_jsonl=eff_zl_cache,
                     provenance_dir=out_dir,
+                    provenance={"spec_hash": spec.spec_hash, "eval_hash": expected_eval_hash},
                 )
             pf_str = last_metrics.get("paired_file")
             last_paired_path = Path(pf_str) if pf_str else None
+            variant_metrics_paths.append(local_metrics_p)
 
             for fp in (
                 res_dir / f"metrics_{sub_id}.json",
@@ -1498,19 +1919,24 @@ def run_single_experiment(
                     hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: archive {sub_id}/{fp.name}")
             hf_client.delete_file(remote_partial_p, commit_message=f"neo_modern: cleanup partial {sub_id}")
 
-        # All WiSE-FT variants completed -> emit authoritative EVAL_DONE.json & VERIFIED.json
-        if last_metrics_path is not None:
+        # All WiSE-FT variants completed -> verify all & emit authoritative parent EVAL_DONE.json & VERIFIED.json
+        if last_metrics_path is not None and variant_metrics_paths:
             eval_done_f, verified_f = write_eval_and_verified_markers(
                 out_dir,
                 run_id=spec.run_id,
                 metrics_path=last_metrics_path,
                 paired_path=last_paired_path,
+                variant_metrics_paths=variant_metrics_paths,
+                expected_benchmarks=exp_benches,
                 provenance={
                     "reused_train_bundle": reused_train_bundle,
                     "variants": variant_ids,
                     "code_eval_protocol": spec.code_eval_protocol,
+                    "spec_hash": spec.spec_hash,
+                    "eval_hash": expected_eval_hash,
                 },
             )
+            marker_upload_ok = True
             for fp in (
                 eval_done_f,
                 verified_f,
@@ -1522,11 +1948,14 @@ def run_single_experiment(
                 out_dir / "dataset_integrity.json",
             ):
                 if fp.exists():
-                    hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: eval_done {spec.run_id}/{fp.name}")
-        hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune post-eval bundle {spec.run_id}")
+                    ok = hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: eval_done {spec.run_id}/{fp.name}")
+                    if fp in (eval_done_f, verified_f) and hf_client.available and not ok:
+                        marker_upload_ok = False
+            if not hf_client.available or marker_upload_ok:
+                hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune post-eval bundle {spec.run_id}")
         return last_metrics
 
-    if enable_companion_stream and companion_executor is not None and cur_sched.companion_vllm_gpu_mem_util > 0.0:
+    if eff_companion and companion_executor is not None and cur_sched.companion_vllm_gpu_mem_util > 0.0:
         def _companion_job() -> None:
             comp_res = execute_companion_with_oom_backoff(
                 lambda u: _eval_all(u, use_subprocess=True),
@@ -1567,25 +1996,40 @@ def run_orchestrator(
     strict_arch_check: bool = True,
     dry_run: bool = False,
     save_every_steps: Optional[int] = None,
+    require_probe: bool = False,
+    zebralogic_cache_jsonl: Optional[str] = None,
+    dataset_map: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
     hf_api_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute a manifest across all visible GPUs (`1 isolated worker process per GPU`, zero NCCL
-    overhead) with idempotent local+HF resume and OOM-safe companion stream saturation.
+    overhead) with idempotent local+HF resume, strict failure propagation, and OOM-safe companion stream saturation.
     """
     profile = detect_hardware_profile(strict_arch_check=strict_arch_check)
     hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
     remote_files = hf_client.list_remote_files(prefix=f"{hf_client.subdir}/runs/") if hf_client.available else set()
-    pending = [
-        s
-        for s in manifest
-        if not is_run_completed(s.run_id, results_dir, output_root, require_eval=(s.eval_limit != 0))
-        and (
-            (f"{hf_client.subdir}/runs/{s.run_id}/EVAL_DONE.json" not in remote_files)
-            if s.eval_limit != 0
-            else (f"{hf_client.subdir}/runs/{s.run_id}/TRAIN_DONE.json" not in remote_files)
-        )
-    ]
+
+    def _is_done_spec(s: ExperimentSpec) -> bool:
+        req_eval = s.eval_limit != 0
+        is_s2 = s.stage.startswith("stage2")
+        exp_eh = _expected_eval_hash_for_spec(s) if (is_s2 and req_eval) else None
+        exp_sh = s.spec_hash if is_s2 else None
+        if is_run_completed(
+            s.run_id,
+            results_dir,
+            output_root,
+            require_eval=req_eval,
+            expected_spec_hash=exp_sh,
+            expected_eval_hash=exp_eh,
+            wise_ft_lambdas=s.wise_ft_lambdas,
+        ):
+            return True
+        if not is_s2:
+            done_name = "EVAL_DONE.json" if req_eval else "TRAIN_DONE.json"
+            return f"{hf_client.subdir}/runs/{s.run_id}/{done_name}" in remote_files
+        return False
+
+    pending = [s for s in manifest if not _is_done_spec(s)]
     if dry_run:
         return {
             "status": "dry_run",
@@ -1595,12 +2039,18 @@ def run_orchestrator(
             "sample_run_ids": [s.run_id for s in pending[:10]],
         }
 
+    def _resolve_paths(s: ExperimentSpec) -> Tuple[str, Optional[str]]:
+        if dataset_map and s.dataset_tag in dataset_map:
+            return dataset_map[s.dataset_tag]
+        return dataset_jsonl, probe_jsonl
+
     num_workers = max(1, profile.gpu_count)
     task_q: queue.Queue[ExperimentSpec] = queue.Queue()
     for spec in pending:
         task_q.put(spec)
 
     results: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
     deferred_evals: List[Tuple[ExperimentSpec, List[Tuple[float, Path]]]] = []
     lock = threading.Lock()
 
@@ -1612,21 +2062,25 @@ def run_orchestrator(
                 except queue.Empty:
                     break
                 try:
+                    eff_ds, eff_pr = _resolve_paths(spec)
                     if profile.gpu_count > 1:
                         res = _run_train_subprocess(
                             spec,
-                            dataset_jsonl=dataset_jsonl,
-                            probe_jsonl=probe_jsonl,
+                            dataset_jsonl=eff_ds,
+                            probe_jsonl=eff_pr,
                             output_root=output_root,
                             results_dir=results_dir,
                             cuda_visible_device=gpu_idx,
                             enable_companion_stream=enable_companion_stream,
+                            save_every_steps=save_every_steps,
+                            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                            require_probe=require_probe,
                         )
                     else:
                         res = run_single_experiment(
                             spec,
-                            dataset_jsonl=dataset_jsonl,
-                            probe_jsonl=probe_jsonl,
+                            dataset_jsonl=eff_ds,
+                            probe_jsonl=eff_pr,
                             output_root=output_root,
                             results_dir=results_dir,
                             profile=profile,
@@ -1635,10 +2089,15 @@ def run_orchestrator(
                             companion_executor=comp_exec,
                             deferred_eval_queue=deferred_evals,
                             save_every_steps=save_every_steps,
+                            require_probe=require_probe,
+                            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
                             hf_api_factory=hf_api_factory,
                         )
                     with lock:
                         results.append(res)
+                except Exception as exc:
+                    with lock:
+                        errors.append({"run_id": spec.run_id, "error": f"{type(exc).__name__}: {exc}"})
                 finally:
                     task_q.task_done()
 
@@ -1650,32 +2109,86 @@ def run_orchestrator(
 
     # Drain any companion eval jobs that backed off due to concurrent VRAM pressure
     for spec, targets in deferred_evals:
-        ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
-        for lam, tpath in targets:
-            if not tpath.exists():
-                continue
-            sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
-            run_full_benchmark_suite(
-                tpath,
-                sub_id,
-                results_dir,
-                eval_cfg=ev_cfg,
-                limit_per_benchmark=spec.eval_limit,
-                cleanup_model_dir=True,
-                code_eval_protocol=spec.code_eval_protocol,
-                include_zebralogic=spec.include_zebralogic,
-                zebralogic_cache_jsonl=spec.zebralogic_cache_jsonl,
-                provenance_dir=Path(output_root) / spec.run_id,
-            )
+        try:
+            ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
+            out_dir = Path(output_root) / spec.run_id
+            use_bf16 = torch.cuda.is_available()
+            variant_metrics_paths: List[Path] = []
+            variant_ids: List[str] = []
+            last_metrics_path: Optional[Path] = None
+            last_paired_path: Optional[Path] = None
+            eff_zl = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
+            is_s2 = spec.stage.startswith("stage2")
+            expected_eh = _expected_eval_hash_for_spec(spec) if is_s2 else None
+            for lam, tpath in targets:
+                sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
+                variant_ids.append(sub_id)
+                if not tpath.exists() and (out_dir / "adapter_meta.json").exists():
+                    merge_saved_bundle_to_export_dir(out_dir, tpath, wise_ft_lambdas=str(lam), bf16=use_bf16)
+                if not tpath.exists():
+                    raise FileNotFoundError(f"Missing export directory {tpath} for deferred eval {sub_id}")
+                m = run_full_benchmark_suite(
+                    tpath,
+                    sub_id,
+                    results_dir,
+                    eval_cfg=ev_cfg,
+                    limit_per_benchmark=spec.eval_limit,
+                    cleanup_model_dir=True,
+                    owned_ephemeral_export=True,
+                    target_benchmarks=spec.target_benchmarks,
+                    code_eval_protocol=spec.code_eval_protocol,
+                    include_zebralogic=spec.include_zebralogic,
+                    zebralogic_cache_jsonl=eff_zl,
+                    provenance_dir=out_dir,
+                    provenance={"spec_hash": spec.spec_hash, "eval_hash": expected_eh},
+                )
+                mp = Path(results_dir) / f"metrics_{sub_id}.json"
+                variant_metrics_paths.append(mp)
+                last_metrics_path = mp
+                last_paired_path = Path(m["paired_file"]) if m.get("paired_file") else None
+            if variant_metrics_paths:
+                write_eval_and_verified_markers(
+                    out_dir,
+                    run_id=spec.run_id,
+                    metrics_path=last_metrics_path,
+                    paired_path=last_paired_path,
+                    variant_metrics_paths=variant_metrics_paths,
+                    expected_benchmarks=_expected_benchmarks_for_spec(spec, None),
+                    provenance={
+                        "variants": variant_ids,
+                        "code_eval_protocol": spec.code_eval_protocol,
+                        "spec_hash": spec.spec_hash,
+                        "eval_hash": expected_eh,
+                    },
+                )
+        except Exception as exc:
+            errors.append({"run_id": spec.run_id, "error": f"deferred_eval: {type(exc).__name__}: {exc}"})
 
-    return {"status": "completed", "executed": len(results), "deferred_drained": len(deferred_evals), "results": results}
+    expected_ids = {s.run_id for s in pending}
+    completed_ids = {r.get("run_id") for r in results if r.get("run_id")}
+    missing_ids = sorted(expected_ids - completed_ids)
+    status = "completed"
+    if errors or missing_ids or (expected_ids and len(results) == 0):
+        status = "failed"
+
+    return {
+        "status": status,
+        "executed": len(results),
+        "expected_pending": len(expected_ids),
+        "missing_run_ids": missing_ids,
+        "errors": errors,
+        "deferred_drained": len(deferred_evals),
+        "results": results,
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Cross-GPU Adaptive Orchestrator for neo_modern")
+    p.add_argument("--manifest", default="stage1", choices=["stage1", "stage2", "stage2_eval_only"])
     p.add_argument("--tier", default="tier0,tier1", help="Comma-separated tiers: tier0,tier1,tier2,tier3")
     p.add_argument("--node_shard", default=None, help="Optional shard i/N (e.g., 0/2)")
     p.add_argument("--single_run_id", default=None, help="Execute only this single run_id in-process")
+    p.add_argument("--spec_json", default=None, help="Serialized JSON ExperimentSpec passed to worker subprocess")
     p.add_argument("--eval_only_dir", default=None, help="Run benchmark evaluation on an already merged directory")
     p.add_argument("--eval_only_run_id", default=None)
     p.add_argument("--eval_parent_run_id", default=None)
@@ -1684,8 +2197,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval_vllm_mem_util", type=float, default=0.85)
     p.add_argument("--code_eval_protocol", default="P0_default", choices=["P0_default", "P1_no_fence_stop", "P2_plain_unopened", "P3_chat_template"])
     p.add_argument("--include_zebralogic", action="store_true")
+    p.add_argument("--zebralogic_cache_jsonl", default=None)
+    p.add_argument("--target_benchmarks", default=None, help="Comma-separated subset of benchmarks")
+    p.add_argument("--owned_ephemeral_export", action="store_true")
+    p.add_argument("--cleanup_model_dir", action="store_true")
     p.add_argument("--provenance_dir", default=None)
     p.add_argument("--save_every_steps", type=int, default=None)
+    p.add_argument("--require_probe", action="store_true")
     p.add_argument("--dataset_jsonl", default="data_cache/train_10k.jsonl")
     p.add_argument("--probe_jsonl", default="data_cache/probe.jsonl")
     p.add_argument("--output_root", default="runs_output")
@@ -1707,16 +2225,20 @@ if __name__ == "__main__":
         if not local_partial.exists() and hf_client.file_exists(remote_partial):
             hf_client.download_file(remote_partial, local_partial)
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util)
+        t_benches = [x.strip() for x in args.target_benchmarks.split(",") if x.strip()] if args.target_benchmarks else None
         out = run_full_benchmark_suite(
             args.eval_only_dir,
             rid,
             args.results_dir,
             eval_cfg=ev_cfg,
             limit_per_benchmark=args.eval_limit,
-            cleanup_model_dir=True,
+            cleanup_model_dir=bool(args.cleanup_model_dir and args.owned_ephemeral_export),
+            owned_ephemeral_export=args.owned_ephemeral_export,
+            target_benchmarks=t_benches,
             partial_metrics_path=local_partial,
             code_eval_protocol=args.code_eval_protocol,
             include_zebralogic=args.include_zebralogic,
+            zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
             provenance_dir=args.provenance_dir,
             on_benchmark_complete=lambda b, _pl, pf: hf_client.upload_file(
                 pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}"
@@ -1725,21 +2247,53 @@ if __name__ == "__main__":
         print(json.dumps(out, indent=2, default=str))
         sys.exit(0)
 
-    tiers = [t.strip() for t in args.tier.split(",") if t.strip()]
-    manifest = build_experiment_manifest(tiers=tiers, node_shard=args.node_shard)  # type: ignore[arg-type]
-    if args.single_run_id:
-        matches = [s for s in manifest if s.run_id == args.single_run_id]
-        if not matches:
-            raise SystemExit(f"run_id {args.single_run_id!r} not found in tiers={tiers}")
+    if args.spec_json:
+        spec_obj = ExperimentSpec(**json.loads(args.spec_json))
+        if args.single_run_id and spec_obj.run_id != args.single_run_id:
+            raise SystemExit(f"--spec_json run_id={spec_obj.run_id!r} != --single_run_id={args.single_run_id!r}")
         prof = detect_hardware_profile(strict_arch_check=not args.no_strict_arch_check)
         res = run_single_experiment(
-            matches[0],
+            spec_obj,
             dataset_jsonl=args.dataset_jsonl,
-            probe_jsonl=args.probe_jsonl if Path(args.probe_jsonl).exists() else None,
+            probe_jsonl=args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
             output_root=args.output_root,
             results_dir=args.results_dir,
             profile=prof,
             save_every_steps=args.save_every_steps,
+            require_probe=args.require_probe,
+            zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
+            enable_companion_stream=False,
+        )
+        print(json.dumps(res, indent=2, default=str))
+        sys.exit(0)
+
+    tiers = [t.strip() for t in args.tier.split(",") if t.strip()]
+    if args.manifest == "stage2":
+        from .stage2_specs import build_stage2_manifest
+
+        manifest = build_stage2_manifest(node_shard=args.node_shard)
+    elif args.manifest == "stage2_eval_only":
+        from .stage2_specs import build_stage2_eval_only_manifest
+
+        manifest = build_stage2_eval_only_manifest(node_shard=args.node_shard)
+    else:
+        manifest = build_experiment_manifest(tiers=tiers, node_shard=args.node_shard)  # type: ignore[arg-type]
+
+    if args.single_run_id:
+        matches = [s for s in manifest if s.run_id == args.single_run_id]
+        if not matches:
+            raise SystemExit(f"run_id {args.single_run_id!r} not found in manifest={args.manifest!r}, tiers={tiers}")
+        prof = detect_hardware_profile(strict_arch_check=not args.no_strict_arch_check)
+        res = run_single_experiment(
+            matches[0],
+            dataset_jsonl=args.dataset_jsonl,
+            probe_jsonl=args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
+            output_root=args.output_root,
+            results_dir=args.results_dir,
+            profile=prof,
+            save_every_steps=args.save_every_steps,
+            require_probe=args.require_probe,
+            zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
             enable_companion_stream=False,
         )
         print(json.dumps(res, indent=2, default=str))
@@ -1748,12 +2302,16 @@ if __name__ == "__main__":
     summary = run_orchestrator(
         manifest,
         dataset_jsonl=args.dataset_jsonl,
-        probe_jsonl=args.probe_jsonl if Path(args.probe_jsonl).exists() else None,
+        probe_jsonl=args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
         output_root=args.output_root,
         results_dir=args.results_dir,
         enable_companion_stream=args.enable_companion_stream,
         strict_arch_check=not args.no_strict_arch_check,
         dry_run=args.dry_run,
         save_every_steps=args.save_every_steps,
+        require_probe=args.require_probe,
+        zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
     )
     print(json.dumps(summary, indent=2, default=str))
+    if summary.get("status") == "failed":
+        sys.exit(1)

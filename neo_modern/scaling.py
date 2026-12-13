@@ -344,6 +344,7 @@ def apply_parameterization(
     spec: Optional[LoRAScalingSpec] = None,
     use_peft_if_available: bool = True,
     cast_lora_to_fp32: bool = True,
+    target_modules: Optional[Sequence[str]] = None,
 ) -> nn.Module:
     """
     Apply LoRA/rsLoRA/fixed_alpha/DoRA, Same-Module Dense-KD, or Full-KD uniformly.
@@ -357,9 +358,13 @@ def apply_parameterization(
 
     if mode == "same_module_dense":
         targets = (
-            spec.target_modules
-            if (spec is not None and isinstance(spec.target_modules, list))
-            else ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+            list(target_modules)
+            if target_modules is not None
+            else (
+                spec.target_modules
+                if (spec is not None and isinstance(spec.target_modules, list))
+                else ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+            )
         )
         configure_same_module_dense_kd(model, targets)
         return model

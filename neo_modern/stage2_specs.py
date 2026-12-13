@@ -1,4 +1,4 @@
-"""Declarative Stage-2 experiment manifest for causal mechanisms, PA-KD, unconfounded GKD, and 4B/cross-arch verification."""
+"""Declarative Stage-2 experiment manifest: exact 102 self-contained training specs + 40 eval-only specs."""
 
 from __future__ import annotations
 
@@ -29,6 +29,21 @@ QWEN35_HYBRID_TARGETS: List[str] = [
     "down_proj",
 ]
 
+_GROUP_ALIASES: Dict[str, str] = {
+    "2a": "batch2a",
+    "batch2a": "batch2a",
+    "pakd": "batch2a",
+    "2b": "batch2b",
+    "batch2b": "batch2b",
+    "amplitude_scaling": "batch2b",
+    "2c": "batch2c",
+    "batch2c": "batch2c",
+    "gkd_decouple": "batch2c",
+    "2d": "batch2d",
+    "batch2d": "batch2d",
+    "scale_arch": "batch2d",
+}
+
 
 def build_stage2_manifest(
     *,
@@ -45,113 +60,279 @@ def build_stage2_manifest(
     zebralogic_cache_jsonl: Optional[str] = None,
 ) -> List[ExperimentSpec]:
     """
-    Build the deterministic Stage-2 experimental manifest across 4 causal groups:
-      - `amplitude_scaling`: Amplitude-matched cross-rank (3 seeds), downward ranks, low-LR Full/Dense, step scaling.
-      - `pakd`: PA-KD (EOS KD mode + teacher chat prefix align) + Orig self-distill format controls.
-      - `gkd_decouple`: Unconfounded On-Policy GKD (data-source vs direction vs CE-dose vs 0.5x data vs offline-mix).
-      - `scale_arch`: 4B Orig + amplitude-matched + low-LR Full-KD, OLMo, Qwen3.5 Gated DeltaNet + ZebraLogic OOD.
+    Build the exact 102 self-contained Stage-2 training specs (`v2.0 eval_hash`, zero dead-node deps):
+      - Batch 2A (`18`): Self-contained anchors (8) + PA-KD ablation (8) + true Self-KD (2)
+      - Batch 2B (`30`): Low-LR grid + 623-step fix (10) + Full/Dense WiSE-FT (10) + u1/u0.5 matched (10)
+      - Batch 2C (`10`): Unconfounded On-Policy GKD (6) + single-variable controls (4), all `disallow_oom_mb_backoff=True`
+      - Batch 2D (`44`): Qwen3-4B (22, incl. 2 H200 Full-KD >=130GiB) + OLMo-2 1B<-7B (15) + Qwen3.5-2B<-9B Gated DeltaNet (7)
     """
-    selected_groups = set(groups) if groups else {"amplitude_scaling", "pakd", "gkd_decouple", "scale_arch"}
+    if groups:
+        selected_groups = {_GROUP_ALIASES.get(g.lower(), g.lower()) for g in groups}
+    else:
+        selected_groups = {"batch2a", "batch2b", "batch2c", "batch2d"}
+
+    seed_list = list(seeds) if seeds else [42, 43, 44]
+    while len(seed_list) < 3:
+        seed_list.append(seed_list[-1] + 1)
+    s42, s43, s44 = seed_list[0], seed_list[1], seed_list[2]
+    all3 = (s42, s43, s44)
+
     specs: List[ExperimentSpec] = []
-    seen_keys = set()
-    seen_ids = set()
+    seen_keys: Dict[Tuple[object, ...], str] = {}
+    seen_ids: set[str] = set()
 
     def _add(spec: ExperimentSpec) -> None:
         key = _canonical_dedup_key(spec)
-        if key in seen_keys:
-            return
         if spec.run_id in seen_ids:
             raise ValueError(f"Duplicate Stage-2 run_id generated: {spec.run_id}")
-        seen_keys.add(key)
+        if key in seen_keys:
+            raise ValueError(
+                f"Duplicate canonical spec hash collision between {spec.run_id!r} and {seen_keys[key]!r}"
+            )
+        seen_keys[key] = spec.run_id
         seen_ids.add(spec.run_id)
         specs.append(spec)
 
-    primary_seed = seeds[0] if seeds else 42
-
-    # --- Group 1: Amplitude-Matched Cross-Rank, Downward Scaling, Low-LR Full/Dense, Step Scaling ---
-    if "amplitude_scaling" in selected_groups:
-        # 1A: Amplitude-matched cross-rank at gamma=1.0 (r*s*eta matched to r=8, s=2.0, lr=2e-5) across 3 seeds
-        for sd in seeds:
-            for rank in (8, 64, 512):
-                for rule_name, param_mode in (("alpha_2r", "lora"), ("rslora", "rslora"), ("fixed_alpha", "fixed_alpha")):
-                    is_headlight = (sd == primary_seed and rule_name == "rslora" and rank in (8, 64))
-                    _add(
-                        ExperimentSpec(
-                            run_id=f"s2_amp_g1_{rule_name}_r{rank}_sd{sd}",
-                            tier="tier1",
-                            stage="stage2_amplitude_scaling",
-                            teacher_model=teacher_qwen3,
-                            student_model=student_qwen3_1p7b,
-                            parameterization=param_mode,  # type: ignore[arg-type]
-                            scaling_rule=rule_name,  # type: ignore[arg-type]
-                            lora_rank=rank,
-                            ref_rank=8,
-                            ref_scaling=2.0,
-                            amplitude_match_power=1.0,
-                            ref_lr=2e-5,
-                            learning_rate=2e-5,
-                            objective="skl",
-                            kd_ratio=0.5,
-                            seed=sd,
-                            retain_lora_adapter=is_headlight,
-                            include_zebralogic=is_headlight,
-                            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                            notes="Gamma=1.0 matched update amplitude r*s*eta = const (ref r=8, s=2, lr=2e-5)",
-                        )
-                    )
-        # 1A-sqrt: gamma=0.5 sqrt-rank match (single primary seed)
-        for rank in (8, 64, 512):
+    # =========================================================================
+    # Batch 2A (18 training tasks)
+    # =========================================================================
+    if "batch2a" in selected_groups:
+        # 2A-Anchors (8): self-contained v2.0 baselines
+        for sd in all3:
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_amp_g05_rslora_r{rank}_sd{primary_seed}",
+                    run_id=f"s2a_qwen3_1p7b_skl_r8_lr{_lr_tag(2e-5)}_s{sd}",
                     tier="tier1",
-                    stage="stage2_amplitude_scaling",
+                    stage="stage2_batch2a",
+                    dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
-                    lora_rank=rank,
-                    ref_rank=8,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=8,
+                    ref_rank=64,
                     ref_scaling=2.0,
-                    amplitude_match_power=0.5,
-                    ref_lr=2e-5,
                     learning_rate=2e-5,
                     objective="skl",
                     kd_ratio=0.5,
-                    seed=primary_seed,
-                    notes="Gamma=0.5 sqrt(r)*s*eta matched cross-rank control",
+                    seed=sd,
+                    retain_adapter=True,
+                    include_zebralogic=(sd == s42),
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    notes="2A anchor: SKL r=8 lr=2e-5",
                 )
             )
+        for sd in all3:
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2a_qwen3_1p7b_seqkd_r8_lr{_lr_tag(2e-5)}_s{sd}",
+                    tier="tier1",
+                    stage="stage2_batch2a",
+                    dataset_tag="qwen3_8b_10k",
+                    teacher_model=teacher_qwen3,
+                    student_model=student_qwen3_1p7b,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=8,
+                    ref_rank=64,
+                    ref_scaling=2.0,
+                    learning_rate=2e-5,
+                    objective="ce",
+                    kd_ratio=0.0,
+                    seed=sd,
+                    include_zebralogic=(sd == s42),
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    notes="2A anchor: SeqKD (CE) r=8 lr=2e-5 with teacher attached for probe val_fkl/CKA",
+                )
+            )
+        _add(
+            ExperimentSpec(
+                run_id=f"s2a_qwen3_1p7b_skl_r64_lr{_lr_tag(2e-4)}_s{s42}",
+                tier="tier1",
+                stage="stage2_batch2a",
+                dataset_tag="qwen3_8b_10k",
+                teacher_model=teacher_qwen3,
+                student_model=student_qwen3_1p7b,
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=64,
+                ref_rank=64,
+                ref_scaling=2.0,
+                learning_rate=2e-4,
+                objective="skl",
+                kd_ratio=0.5,
+                wise_ft_lambdas="0.25,0.5,0.75,1.0",
+                seed=s42,
+                retain_adapter=True,
+                include_zebralogic=True,
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                notes="2A anchor: SKL r=64 lr=2e-4 with WiSE-FT sweep + retained adapter for P0..P3",
+            )
+        )
+        _add(
+            ExperimentSpec(
+                run_id=f"s2a_qwen3_1p7b_seqkd_r64_lr{_lr_tag(2e-4)}_s{s42}",
+                tier="tier1",
+                stage="stage2_batch2a",
+                dataset_tag="qwen3_8b_10k",
+                teacher_model=teacher_qwen3,
+                student_model=student_qwen3_1p7b,
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=64,
+                ref_rank=64,
+                ref_scaling=2.0,
+                learning_rate=2e-4,
+                objective="ce",
+                kd_ratio=0.0,
+                seed=s42,
+                retain_adapter=True,
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                notes="2A anchor: SeqKD r=64 lr=2e-4",
+            )
+        )
 
-        # 1B: Downward rank scaling r in {2, 4, 8} x lr in {2e-6, 5e-6, 1e-5}
-        for rank in (2, 4, 8):
-            for lr in (2e-6, 5e-6, 1e-5):
+        # 2A-PA-KD (8): 2x3 ablation + 2 extra seeds on r=8 full PA-KD
+        for rank, lr in ((8, 2e-5), (64, 2e-4)):
+            for align, eos_mode in ((True, "standard"), (False, "ce_only"), (True, "ce_only")):
+                is_full_pakd = align and eos_mode == "ce_only"
                 _add(
                     ExperimentSpec(
-                        run_id=f"s2_down_alpha2r_r{rank}_lr{_lr_tag(lr)}",
-                        tier="tier1",
-                        stage="stage2_amplitude_scaling",
+                        run_id=f"s2a_qwen3_1p7b_pakd_align{int(align)}_{eos_mode}_r{rank}_lr{_lr_tag(lr)}_s{s42}",
+                        tier="tier2",
+                        stage="stage2_batch2a",
+                        dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization="lora",
                         scaling_rule="alpha_2r",
                         lora_rank=rank,
+                        ref_rank=64,
+                        ref_scaling=2.0,
                         learning_rate=lr,
                         objective="skl",
                         kd_ratio=0.5,
-                        seed=primary_seed,
-                        notes="Downward low-rank regime probe (r=2,4,8)",
+                        eos_kd_mode=eos_mode,  # type: ignore[arg-type]
+                        teacher_chat_prefix_align=align,
+                        seed=s42,
+                        retain_adapter=is_full_pakd,
+                        include_zebralogic=(rank == 8 and is_full_pakd),
+                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                        notes="2A PA-KD ablation",
                     )
                 )
+        for sd in (s43, s44):
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr{_lr_tag(2e-5)}_s{sd}",
+                    tier="tier2",
+                    stage="stage2_batch2a",
+                    dataset_tag="qwen3_8b_10k",
+                    teacher_model=teacher_qwen3,
+                    student_model=student_qwen3_1p7b,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=8,
+                    ref_rank=64,
+                    ref_scaling=2.0,
+                    learning_rate=2e-5,
+                    objective="skl",
+                    kd_ratio=0.5,
+                    eos_kd_mode="ce_only",
+                    teacher_chat_prefix_align=True,
+                    seed=sd,
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    notes="2A PA-KD r=8 multi-seed confirmation",
+                )
+            )
 
-        # 1C: Low-LR Full-KD & Same-Module Dense-KD baselines + WiSE-FT
-        for param_mode, tag in (("full", "fullkd"), ("same_module_dense", "densekd")):
-            for lr in (1e-6, 2e-6, 5e-6, 1e-5):
+        # 2A-Self-KD (2): true student-generated trajectories (no Base chat-template mismatch)
+        for rank, lr in ((8, 2e-5), (64, 2e-4)):
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2a_qwen3_1p7b_selfkd_origtraj_r{rank}_lr{_lr_tag(lr)}_s{s42}",
+                    tier="tier2",
+                    stage="stage2_batch2a",
+                    dataset_tag="self_kd_orig_1p7b_10k",
+                    teacher_model=student_qwen3_1p7b,
+                    student_model=student_qwen3_1p7b,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=rank,
+                    ref_rank=64,
+                    ref_scaling=2.0,
+                    learning_rate=lr,
+                    objective="skl",
+                    kd_ratio=0.5,
+                    eos_kd_mode="ce_only",
+                    teacher_chat_prefix_align=False,
+                    seed=s42,
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    notes="2A true self-generated Self-KD (Base prompt, eos_kd_mode=ce_only)",
+                )
+            )
+
+    # =========================================================================
+    # Batch 2B (30 training tasks)
+    # =========================================================================
+    if "batch2b" in selected_groups:
+        # 2B-LowLR grid (9) + full 623-step r=8 lr=2e-4 (1) = 10
+        for rank in (4, 8, 16):
+            for lr in (2.5e-6, 5e-6, 1e-5):
                 _add(
                     ExperimentSpec(
-                        run_id=f"s2_lowlr_{tag}_lr{_lr_tag(lr)}",
+                        run_id=f"s2b_qwen3_1p7b_skl_lowlr_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                         tier="tier1",
-                        stage="stage2_amplitude_scaling",
+                        stage="stage2_batch2b",
+                        dataset_tag="qwen3_8b_10k",
+                        teacher_model=teacher_qwen3,
+                        student_model=student_qwen3_1p7b,
+                        parameterization="lora",
+                        scaling_rule="alpha_2r",
+                        lora_rank=rank,
+                        ref_rank=64,
+                        ref_scaling=2.0,
+                        learning_rate=lr,
+                        objective="skl",
+                        kd_ratio=0.5,
+                        seed=s42,
+                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                        notes="2B low-LR interior grid",
+                    )
+                )
+        _add(
+            ExperimentSpec(
+                run_id=f"s2b_qwen3_1p7b_skl_full623_r8_lr{_lr_tag(2e-4)}_s{s42}",
+                tier="tier1",
+                stage="stage2_batch2b",
+                dataset_tag="qwen3_8b_10k",
+                teacher_model=teacher_qwen3,
+                student_model=student_qwen3_1p7b,
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=8,
+                ref_rank=64,
+                ref_scaling=2.0,
+                learning_rate=2e-4,
+                objective="skl",
+                kd_ratio=0.5,
+                num_epochs=1.0,
+                max_steps=None,
+                seed=s42,
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                notes="2B full 1-epoch 623-step SKL r=8 lr=2e-4 replacing incomplete Stage-1 log",
+            )
+        )
+
+        # 2B-Full/Dense strong baselines (8 + 2 = 10)
+        for param_mode, tag in (("full", "fullkd"), ("same_module_dense", "densekd")):
+            for lr in (1e-6, 2.5e-6, 5e-6, 1e-5):
+                _add(
+                    ExperimentSpec(
+                        run_id=f"s2b_qwen3_1p7b_{tag}_lr{_lr_tag(lr)}_s{s42}",
+                        tier="tier1",
+                        stage="stage2_batch2b",
+                        dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization=param_mode,  # type: ignore[arg-type]
@@ -161,128 +342,174 @@ def build_stage2_manifest(
                         objective="skl",
                         kd_ratio=0.5,
                         wise_ft_lambdas="0.25,0.5,0.75,1.0",
-                        include_zebralogic=(lr == 2e-6 and param_mode == "full"),
+                        include_zebralogic=(param_mode == "full" and lr == 5e-6),
                         zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                        seed=primary_seed,
-                        notes="Low-LR Full/Dense baseline fixing Stage-1 over-step collapse",
+                        seed=s42,
+                        notes="2B low-LR Full/Dense baseline with sequential WiSE-FT sweep",
                     )
                 )
-
-        # 1D: Step-count scaling (0.25x, 0.5x, 2x of 625-step epoch budget)
-        for rank, lr in ((8, 2e-5), (64, 2e-5)):
-            for step_tag, steps in (("0p25x", 156), ("0p5x", 312), ("2x", 1250)):
-                _add(
-                    ExperimentSpec(
-                        run_id=f"s2_steps_{step_tag}_r{rank}_lr{_lr_tag(lr)}",
-                        tier="tier1",
-                        stage="stage2_amplitude_scaling",
-                        teacher_model=teacher_qwen3,
-                        student_model=student_qwen3_1p7b,
-                        parameterization="rslora",
-                        scaling_rule="rslora",
-                        lora_rank=rank,
-                        learning_rate=lr,
-                        objective="skl",
-                        kd_ratio=0.5,
-                        max_steps=steps,
-                        num_epochs=3.0 if steps > 625 else 1.0,
-                        seed=primary_seed,
-                        notes=f"Step-budget ablation ({step_tag}, {steps} steps)",
-                    )
-                )
-
-    # --- Group 2: PA-KD (Prefix Align + EOS Boundary Decoupling) & Orig Format Controls ---
-    if "pakd" in selected_groups:
-        for rank, lr in ((8, 2e-5), (64, 2e-4)):
-            for eos_mode, align in (
-                ("ce_only", False),
-                ("masked", False),
-                ("standard", True),
-                ("ce_only", True),
-                ("masked", True),
-            ):
-                is_headlight = align and eos_mode == "ce_only"
-                _add(
-                    ExperimentSpec(
-                        run_id=f"s2_pakd_eos-{eos_mode}_align{int(align)}_r{rank}_lr{_lr_tag(lr)}",
-                        tier="tier2",
-                        stage="stage2_pakd",
-                        teacher_model=teacher_qwen3,
-                        student_model=student_qwen3_1p7b,
-                        parameterization="rslora",
-                        scaling_rule="rslora",
-                        lora_rank=rank,
-                        learning_rate=lr,
-                        objective="skl",
-                        kd_ratio=0.5,
-                        eos_kd_mode=eos_mode,  # type: ignore[arg-type]
-                        teacher_chat_prefix_align=align,
-                        seed=primary_seed,
-                        retain_lora_adapter=is_headlight,
-                        include_zebralogic=is_headlight,
-                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                        notes="PA-KD causal isolation of EOS boundary suppression & chat-prefix mismatch",
-                    )
-                )
-
-        # Orig self-distill format controls (teacher == student Orig)
-        for tag, obj, eos_mode, align in (
-            ("ce", "ce", "standard", False),
-            ("skl_std", "skl", "standard", False),
-            ("skl_pakd", "skl", "ce_only", True),
-        ):
+        for sd in (s43, s44):
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_orig_selfdistill_{tag}_r64",
-                    tier="tier2",
-                    stage="stage2_pakd",
-                    teacher_model=None if obj == "ce" else student_qwen3_1p7b,
+                    run_id=f"s2b_qwen3_1p7b_fullkd_lr{_lr_tag(5e-6)}_s{sd}",
+                    tier="tier1",
+                    stage="stage2_batch2b",
+                    dataset_tag="qwen3_8b_10k",
+                    teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
-                    lora_rank=64,
-                    learning_rate=2e-4,
-                    objective=obj,  # type: ignore[arg-type]
-                    kd_ratio=0.0 if obj == "ce" else 0.5,
-                    eos_kd_mode=eos_mode,  # type: ignore[arg-type]
-                    teacher_chat_prefix_align=align,
-                    seed=primary_seed,
-                    notes="Orig self-distill control separating trajectory/format shift from teacher knowledge",
+                    parameterization="full",
+                    scaling_rule=None,
+                    lora_rank=0,
+                    learning_rate=5e-6,
+                    objective="skl",
+                    kd_ratio=0.5,
+                    wise_ft_lambdas="0.25,0.5,0.75,1.0",
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    seed=sd,
+                    notes="2B Full-KD lr=5e-6 extra seed",
                 )
             )
 
-    # --- Group 3: Unconfounded On-Policy GKD (Data-Source vs Direction vs CE-Dose vs Mix Controls) ---
-    if "gkd_decouple" in selected_groups:
-        for rank, lr in ((8, 2e-5), (64, 2e-4)):
-            # Pure offline 0.5 CE + 0.5 SKL baseline
+        # 2B-Amplitude matched (u1: 8 + u0.5: 2 = 10)
+        u1_arms = [
+            (32, 5e-6, (s42,), False),
+            (64, 2.5e-6, all3, True),
+            (128, 1.25e-6, (s42,), False),
+            (512, 3.125e-7, all3, True),
+        ]
+        for rank, lr, rank_seeds, zl_s42 in u1_arms:
+            for sd in rank_seeds:
+                _add(
+                    ExperimentSpec(
+                        run_id=f"s2b_qwen3_1p7b_u1_r{rank}_lr{_lr_tag(lr)}_s{sd}",
+                        tier="tier1",
+                        stage="stage2_batch2b",
+                        dataset_tag="qwen3_8b_10k",
+                        teacher_model=teacher_qwen3,
+                        student_model=student_qwen3_1p7b,
+                        parameterization="lora",
+                        scaling_rule="alpha_2r",
+                        lora_rank=rank,
+                        ref_rank=8,
+                        ref_scaling=2.0,
+                        amplitude_match_power=1.0,
+                        ref_lr=2e-5,
+                        learning_rate=lr,
+                        objective="skl",
+                        kd_ratio=0.5,
+                        include_zebralogic=(zl_s42 and sd == s42),
+                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                        seed=sd,
+                        notes="2B u1 amplitude-matched (ref r=8, s=2, lr=2e-5)",
+                    )
+                )
+        for rank, lr in ((64, 2e-5 / (8.0**0.5)), (512, 2.5e-6)):
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_gkd_offline_skl_r{rank}_lr{_lr_tag(lr)}",
-                    tier="tier2",
-                    stage="stage2_gkd_decouple",
+                    run_id=f"s2b_qwen3_1p7b_u05_r{rank}_lr{_lr_tag(lr)}_s{s42}",
+                    tier="tier1",
+                    stage="stage2_batch2b",
+                    dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
                     lora_rank=rank,
+                    ref_rank=8,
+                    ref_scaling=2.0,
+                    amplitude_match_power=0.5,
+                    ref_lr=2e-5,
+                    learning_rate=lr,
+                    objective="skl",
+                    kd_ratio=0.5,
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    seed=s42,
+                    notes="2B u0.5 sqrt-rank amplitude-matched under fixed alpha_2r s=2.0",
+                )
+            )
+
+    # =========================================================================
+    # Batch 2C (10 training tasks, disallow_oom_mb_backoff=True)
+    # =========================================================================
+    if "batch2c" in selected_groups:
+        # 2C Standard GKD (6): on_policy_prob=0.5, srkl, ce_ratio=0.0
+        gkd_std_arms = [
+            (8, 2e-5, all3, True, True),
+            (64, 2e-5, (s42,), False, False),
+            (8, 2e-4, (s42,), False, False),
+            (64, 2e-4, (s42,), True, True),
+        ]
+        for rank, lr, rank_seeds, ret_s42, zl_s42 in gkd_std_arms:
+            for sd in rank_seeds:
+                _add(
+                    ExperimentSpec(
+                        run_id=f"s2c_qwen3_1p7b_gkd_srkl_ce0_r{rank}_lr{_lr_tag(lr)}_s{sd}",
+                        tier="tier2",
+                        stage="stage2_batch2c",
+                        dataset_tag="qwen3_8b_10k",
+                        teacher_model=teacher_qwen3,
+                        student_model=student_qwen3_1p7b,
+                        parameterization="lora",
+                        scaling_rule="alpha_2r",
+                        lora_rank=rank,
+                        ref_rank=64,
+                        ref_scaling=2.0,
+                        learning_rate=lr,
+                        objective="skl",
+                        on_policy_objective="srkl",
+                        on_policy_loss_type="srkl",
+                        on_policy_prob=0.5,
+                        on_policy_ce_ratio=0.0,
+                        kd_ratio=0.5,
+                        seed=sd,
+                        retain_adapter=(ret_s42 and sd == s42),
+                        disallow_oom_mb_backoff=True,
+                        include_zebralogic=(zl_s42 and sd == s42),
+                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                        notes="2C clean single-node On-Policy GKD (SRKL, ce=0)",
+                    )
+                )
+
+        # 2C Single-variable controls (4): offline_mixed + online_skl_ce05 at (r8@2e-5, r64@2e-4)
+        for rank, lr in ((8, 2e-5), (64, 2e-4)):
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2c_qwen3_1p7b_offline_mixed_srkl_r{rank}_lr{_lr_tag(lr)}_s{s42}",
+                    tier="tier2",
+                    stage="stage2_batch2c",
+                    dataset_tag="qwen3_8b_10k",
+                    teacher_model=teacher_qwen3,
+                    student_model=student_qwen3_1p7b,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=rank,
+                    ref_rank=64,
+                    ref_scaling=2.0,
                     learning_rate=lr,
                     objective="skl",
                     kd_ratio=0.5,
                     on_policy_prob=0.0,
-                    seed=primary_seed,
+                    on_policy_ce_ratio=0.0,
+                    offline_mixed_loss_control=True,
+                    disallow_oom_mb_backoff=True,
+                    seed=s42,
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    notes="2C pure offline alternating (CE+SKL)/SRKL loss control",
                 )
             )
-            # Online GKD matching 0.5 CE + 0.5 SKL strictly (isolates ONLY on-policy rollout data!)
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_gkd_online_skl_ce05_r{rank}_lr{_lr_tag(lr)}",
+                    run_id=f"s2c_qwen3_1p7b_gkd_skl_ce05_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier2",
-                    stage="stage2_gkd_decouple",
+                    stage="stage2_batch2c",
+                    dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
                     lora_rank=rank,
+                    ref_rank=64,
+                    ref_scaling=2.0,
                     learning_rate=lr,
                     objective="skl",
                     on_policy_objective="skl",
@@ -290,148 +517,93 @@ def build_stage2_manifest(
                     on_policy_prob=0.5,
                     on_policy_ce_ratio=0.5,
                     kd_ratio=0.5,
-                    seed=primary_seed,
-                    retain_lora_adapter=(rank == 64),
-                    include_zebralogic=(rank == 64),
+                    retain_adapter=(rank == 64),
+                    disallow_oom_mb_backoff=True,
+                    seed=s42,
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                    notes="Unconfounded GKD: exact same 0.5 CE + 0.5 SKL on 50% student rollout",
-                )
-            )
-            # Online GKD with SRKL & 0.5 CE ratio (isolates ONLY divergence direction!)
-            _add(
-                ExperimentSpec(
-                    run_id=f"s2_gkd_online_srkl_ce05_r{rank}_lr{_lr_tag(lr)}",
-                    tier="tier2",
-                    stage="stage2_gkd_decouple",
-                    teacher_model=teacher_qwen3,
-                    student_model=student_qwen3_1p7b,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
-                    lora_rank=rank,
-                    learning_rate=lr,
-                    objective="skl",
-                    on_policy_objective="srkl",
-                    on_policy_loss_type="srkl",
-                    on_policy_prob=0.5,
-                    on_policy_ce_ratio=0.5,
-                    kd_ratio=0.5,
-                    seed=primary_seed,
-                    notes="Unconfounded GKD: SRKL with matched 0.5 CE ratio",
+                    notes="2C single-variable On-Policy SKL + 0.5 CE control",
                 )
             )
 
-        # Additional r=64 GKD confound controls: CE-dose (kd_ratio=0.75), 0.5x offline data, and offline mixed loss
-        _add(
-            ExperimentSpec(
-                run_id="s2_gkd_ctrl_offline_cedose_kd075_r64",
-                tier="tier2",
-                stage="stage2_gkd_decouple",
-                teacher_model=teacher_qwen3,
-                student_model=student_qwen3_1p7b,
-                parameterization="rslora",
-                scaling_rule="rslora",
-                lora_rank=64,
-                learning_rate=2e-4,
-                objective="skl",
-                kd_ratio=0.75,
-                seed=primary_seed,
-                notes="Offline CE-dose match (0.25 CE + 0.75 SKL) matching GKD total CE weight",
-            )
-        )
-        _add(
-            ExperimentSpec(
-                run_id="s2_gkd_ctrl_offline_0p5x_data_r64",
-                tier="tier2",
-                stage="stage2_gkd_decouple",
-                teacher_model=teacher_qwen3,
-                student_model=student_qwen3_1p7b,
-                parameterization="rslora",
-                scaling_rule="rslora",
-                lora_rank=64,
-                learning_rate=2e-4,
-                objective="skl",
-                kd_ratio=0.5,
-                max_steps=312,
-                seed=primary_seed,
-                notes="Offline 0.5x step/data control matching number of offline teacher batches in 50% GKD",
-            )
-        )
-        _add(
-            ExperimentSpec(
-                run_id="s2_gkd_ctrl_offline_mixed_srkl_r64",
-                tier="tier2",
-                stage="stage2_gkd_decouple",
-                teacher_model=teacher_qwen3,
-                student_model=student_qwen3_1p7b,
-                parameterization="rslora",
-                scaling_rule="rslora",
-                lora_rank=64,
-                learning_rate=2e-4,
-                objective="skl",
-                kd_ratio=0.5,
-                on_policy_prob=0.0,
-                on_policy_ce_ratio=0.0,
-                offline_mixed_loss_control=True,
-                seed=primary_seed,
-                notes="Pure offline control alternating 0.5(CE+SKL) & pure SRKL at p=0.5",
-            )
-        )
-
-    # --- Group 4: 4B Scale, OLMo, Qwen3.5 Gated DeltaNet + Multi-Protocol & ZebraLogic Headlights ---
-    if "scale_arch" in selected_groups:
-        # 4B Orig paired baseline check (WiSE-FT lam=0.0 exports exact clean Orig weights)
-        _add(
-            ExperimentSpec(
-                run_id="s2_4b_orig_paired",
-                tier="tier3",
-                stage="stage2_scale_arch",
-                teacher_model=None,
-                student_model=student_qwen3_4b,
-                parameterization="lora",
-                scaling_rule="alpha_2r",
-                lora_rank=8,
-                learning_rate=1e-12,
-                objective="ce",
-                kd_ratio=0.0,
-                max_steps=1,
-                wise_ft_lambdas="0.0",
-                include_zebralogic=True,
-                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                seed=primary_seed,
-                notes="4B clean Orig paired baseline via WiSE-FT lam=0.0",
-            )
-        )
-        for rank in (8, 16):
+    # =========================================================================
+    # Batch 2D (44 training tasks = 22 Qwen3-4B + 15 OLMo-2 + 7 Qwen3.5)
+    # =========================================================================
+    if "batch2d" in selected_groups:
+        # 2D.1 Qwen3-4B (22)
+        # Low-LR & u1 matched (5)
+        for tag, rank, lr, amp_pow in (
+            ("lowlr", 16, 5e-6, None),
+            ("lowlr", 16, 1e-5, None),
+            ("u1", 8, 4e-5, 1.0),
+            ("std", 8, 2e-5, None),
+            ("u1", 64, 5e-6, 1.0),
+        ):
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_4b_amp_rslora_r{rank}",
+                    run_id=f"s2d1_qwen3_4b_skl_{tag}_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier3",
-                    stage="stage2_scale_arch",
+                    stage="stage2_batch2d",
+                    dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_4b,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
                     lora_rank=rank,
-                    ref_rank=8,
+                    ref_rank=16,
                     ref_scaling=2.0,
-                    amplitude_match_power=1.0,
-                    ref_lr=2e-5,
-                    learning_rate=2e-5,
+                    amplitude_match_power=amp_pow,
+                    ref_lr=2e-5 if amp_pow is not None else None,
+                    learning_rate=lr,
                     objective="skl",
                     kd_ratio=0.5,
-                    retain_lora_adapter=(rank == 8),
-                    include_zebralogic=(rank == 8),
+                    seed=s42,
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                    seed=primary_seed,
-                    notes="Qwen3-4B amplitude-matched low-rank KD",
+                    notes="2D.1 Qwen3-4B low-LR / u1-matched (ref r=16, lr=2e-5)",
                 )
             )
-        for lr in (1e-6, 2e-6, 5e-6):
+        # lr=2e-5 objective cross + 3-seed confirmation (15)
+        q4b_arms = [
+            ("skl", 0.5, 16, all3, True),
+            ("skl", 0.5, 64, all3, True),
+            ("ce", 0.0, 16, all3, True),
+            ("fkl", 0.5, 16, all3, True),
+            ("fkl", 0.5, 64, (s42,), False),
+            ("rkl", 0.5, 16, (s42,), False),
+            ("ce", 0.0, 64, (s42,), False),
+        ]
+        for obj, kd_r, rank, rank_seeds, zl_s42 in q4b_arms:
+            obj_tag = "seqkd" if obj == "ce" else obj
+            for sd in rank_seeds:
+                _add(
+                    ExperimentSpec(
+                        run_id=f"s2d1_qwen3_4b_{obj_tag}_r{rank}_lr{_lr_tag(2e-5)}_s{sd}",
+                        tier="tier3",
+                        stage="stage2_batch2d",
+                        dataset_tag="qwen3_8b_10k",
+                        teacher_model=teacher_qwen3,
+                        student_model=student_qwen3_4b,
+                        parameterization="lora",
+                        scaling_rule="alpha_2r",
+                        lora_rank=rank,
+                        ref_rank=64,
+                        ref_scaling=2.0,
+                        learning_rate=2e-5,
+                        objective=obj,  # type: ignore[arg-type]
+                        kd_ratio=kd_r,
+                        include_zebralogic=(zl_s42 and sd == s42),
+                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                        seed=sd,
+                        notes="2D.1 Qwen3-4B objective x rank comparison",
+                    )
+                )
+        # H200 Full-KD 4B (2)
+        for lr in (5e-6, 2e-5):
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_4b_fullkd_lr{_lr_tag(lr)}",
+                    run_id=f"s2d1_qwen3_4b_fullkd_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier3",
-                    stage="stage2_scale_arch",
+                    stage="stage2_batch2d",
+                    dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_4b,
                     parameterization="full",
@@ -440,93 +612,294 @@ def build_stage2_manifest(
                     learning_rate=lr,
                     objective="skl",
                     kd_ratio=0.5,
-                    seed=primary_seed,
-                    notes="Qwen3-4B low-LR Full-KD baseline",
+                    wise_ft_lambdas="0.25,0.5,0.75,1.0",
+                    require_min_vram_gib=130,
+                    include_zebralogic=(lr == 5e-6),
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    seed=s42,
+                    notes="2D.1 Qwen3-4B Full-KD requiring >=130 GiB VRAM (H200/B200)",
                 )
             )
 
-        # OLMo-2 slice
-        _add(
-            ExperimentSpec(
-                run_id="s2_olmo_skl_r8_lr2e-5",
-                tier="tier3",
-                stage="stage2_scale_arch",
-                teacher_model=teacher_olmo,
-                student_model=student_olmo,
-                parameterization="rslora",
-                scaling_rule="rslora",
-                lora_rank=8,
-                learning_rate=2e-5,
-                objective="skl",
-                kd_ratio=0.5,
-                retain_lora_adapter=True,
-                include_zebralogic=True,
-                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                seed=primary_seed,
-            )
-        )
-        _add(
-            ExperimentSpec(
-                run_id="s2_olmo_pakd_r8_lr2e-5",
-                tier="tier3",
-                stage="stage2_scale_arch",
-                teacher_model=teacher_olmo,
-                student_model=student_olmo,
-                parameterization="rslora",
-                scaling_rule="rslora",
-                lora_rank=8,
-                learning_rate=2e-5,
-                objective="skl",
-                kd_ratio=0.5,
-                eos_kd_mode="ce_only",
-                teacher_chat_prefix_align=True,
-                seed=primary_seed,
-            )
-        )
-
-        # Qwen3.5 Hybrid Gated DeltaNet slice (safe LR + explicit Gated DeltaNet module targets)
-        for rank in (8, 64):
+        # 2D.2 OLMo-2 1B <- 7B (15)
+        for obj, kd_r in (("rkl", 0.5), ("fkl", 0.5), ("skl", 0.5), ("ce", 0.0)):
+            obj_tag = "seqkd" if obj == "ce" else obj
             _add(
                 ExperimentSpec(
-                    run_id=f"s2_qwen35_hybrid_skl_r{rank}_lr2e-5",
+                    run_id=f"s2d2_olmo2_{obj_tag}_r64_lr{_lr_tag(2e-5)}_s{s42}",
                     tier="tier3",
-                    stage="stage2_scale_arch",
-                    teacher_model=teacher_qwen35,
-                    student_model=student_qwen35,
-                    parameterization="rslora",
-                    scaling_rule="rslora",
-                    lora_rank=rank,
+                    stage="stage2_batch2d",
+                    dataset_tag="olmo2_7b_10k",
+                    teacher_model=teacher_olmo,
+                    student_model=student_olmo,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=64,
+                    ref_rank=64,
+                    ref_scaling=2.0,
                     learning_rate=2e-5,
-                    objective="skl",
-                    kd_ratio=0.5,
-                    target_modules=list(QWEN35_HYBRID_TARGETS),
-                    retain_lora_adapter=(rank == 8),
-                    include_zebralogic=(rank == 8),
+                    objective=obj,  # type: ignore[arg-type]
+                    kd_ratio=kd_r,
+                    include_zebralogic=True,
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                    seed=primary_seed,
-                    notes="Qwen3.5 Gated DeltaNet + Full-Attn hybrid low-rank KD at safe lr=2e-5",
+                    seed=s42,
+                    notes="2D.2 OLMo-2 1B<-7B r=64 objective comparison",
                 )
             )
+        for obj in ("rkl", "fkl"):
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2d2_olmo2_{obj}_r64_lr{_lr_tag(7e-5)}_s{s42}",
+                    tier="tier3",
+                    stage="stage2_batch2d",
+                    dataset_tag="olmo2_7b_10k",
+                    teacher_model=teacher_olmo,
+                    student_model=student_olmo,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=64,
+                    ref_rank=64,
+                    ref_scaling=2.0,
+                    learning_rate=7e-5,
+                    objective=obj,  # type: ignore[arg-type]
+                    kd_ratio=0.5,
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    seed=s42,
+                    notes="2D.2 OLMo-2 1B<-7B interior lr=7e-5",
+                )
+            )
+        for obj, rank, rank_seeds, zl_s42 in (
+            ("rkl", 8, all3, True),
+            ("rkl", 64, (s43, s44), False),
+            ("fkl", 64, (s43, s44), False),
+        ):
+            for sd in rank_seeds:
+                _add(
+                    ExperimentSpec(
+                        run_id=f"s2d2_olmo2_{obj}_r{rank}_lr{_lr_tag(2e-5)}_s{sd}",
+                        tier="tier3",
+                        stage="stage2_batch2d",
+                        dataset_tag="olmo2_7b_10k",
+                        teacher_model=teacher_olmo,
+                        student_model=student_olmo,
+                        parameterization="lora",
+                        scaling_rule="alpha_2r",
+                        lora_rank=rank,
+                        ref_rank=64,
+                        ref_scaling=2.0,
+                        learning_rate=2e-5,
+                        objective=obj,  # type: ignore[arg-type]
+                        kd_ratio=0.5,
+                        include_zebralogic=(zl_s42 and sd == s42),
+                        zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                        seed=sd,
+                        notes="2D.2 OLMo-2 1B<-7B cross-rank & 3-seed confirmation",
+                    )
+                )
         _add(
             ExperimentSpec(
-                run_id="s2_qwen35_hybrid_pakd_r8_lr2e-5",
+                run_id=f"s2d2_olmo2_rkl_r256_lr{_lr_tag(2e-5)}_s{s42}",
                 tier="tier3",
-                stage="stage2_scale_arch",
-                teacher_model=teacher_qwen35,
-                student_model=student_qwen35,
-                parameterization="rslora",
-                scaling_rule="rslora",
-                lora_rank=8,
+                stage="stage2_batch2d",
+                dataset_tag="olmo2_7b_10k",
+                teacher_model=teacher_olmo,
+                student_model=student_olmo,
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=256,
+                ref_rank=64,
+                ref_scaling=2.0,
                 learning_rate=2e-5,
-                objective="skl",
+                objective="rkl",
                 kd_ratio=0.5,
-                eos_kd_mode="ce_only",
-                teacher_chat_prefix_align=True,
-                target_modules=list(QWEN35_HYBRID_TARGETS),
-                seed=primary_seed,
-                notes="Qwen3.5 hybrid PA-KD (eos_kd_mode=ce_only + teacher_chat_prefix_align)",
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                seed=s42,
+                notes="2D.2 OLMo-2 1B<-7B r=256 lr=2e-5",
             )
         )
+        _add(
+            ExperimentSpec(
+                run_id=f"s2d2_olmo2_rkl_u1_r256_lr{_lr_tag(5e-6)}_s{s42}",
+                tier="tier3",
+                stage="stage2_batch2d",
+                dataset_tag="olmo2_7b_10k",
+                teacher_model=teacher_olmo,
+                student_model=student_olmo,
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=256,
+                ref_rank=64,
+                ref_scaling=2.0,
+                amplitude_match_power=1.0,
+                ref_lr=2e-5,
+                learning_rate=5e-6,
+                objective="rkl",
+                kd_ratio=0.5,
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                seed=s42,
+                notes="2D.2 OLMo-2 1B<-7B u1-matched r=256 lr=5e-6 (ref r=64, lr=2e-5)",
+            )
+        )
+
+        # 2D.3 Qwen3.5-2B <- 9B Gated DeltaNet hybrid (7)
+        q35_arms = [
+            ("skl", 0.5, 8, 2e-5, False, "standard", False),
+            ("skl", 0.5, 64, 2e-5, False, "standard", True),
+            ("skl", 0.5, 256, 2e-5, False, "standard", False),
+            ("skl", 0.5, 16, 2e-5, True, "ce_only", True),
+            ("ce", 0.0, 64, 2e-5, False, "standard", True),
+            ("fkl", 0.5, 64, 2e-5, False, "standard", False),
+            ("skl", 0.5, 64, 2e-4, False, "standard", True),
+        ]
+        for obj, kd_r, rank, lr, align, eos_mode, ret in q35_arms:
+            tag = "pakd" if (align and eos_mode == "ce_only") else ("seqkd" if obj == "ce" else obj)
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2d3_qwen35_{tag}_r{rank}_lr{_lr_tag(lr)}_s{s42}",
+                    tier="tier3",
+                    stage="stage2_batch2d",
+                    dataset_tag="qwen35_9b_10k",
+                    teacher_model=teacher_qwen35,
+                    student_model=student_qwen35,
+                    parameterization="lora",
+                    scaling_rule="alpha_2r",
+                    lora_rank=rank,
+                    ref_rank=64,
+                    ref_scaling=2.0,
+                    learning_rate=lr,
+                    objective=obj,  # type: ignore[arg-type]
+                    kd_ratio=kd_r,
+                    eos_kd_mode=eos_mode,  # type: ignore[arg-type]
+                    teacher_chat_prefix_align=align,
+                    target_modules=list(QWEN35_HYBRID_TARGETS),
+                    retain_adapter=ret,
+                    zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                    seed=s42,
+                    notes="2D.3 Qwen3.5-2B<-9B Gated DeltaNet full 623-step run",
+                )
+            )
+
+    if node_shard is not None:
+        parts = node_shard.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"node_shard must be 'idx/total', got {node_shard!r}")
+        shard_idx, num_shards = int(parts[0]), int(parts[1])
+        if num_shards <= 0 or not (0 <= shard_idx < num_shards):
+            raise ValueError(f"Invalid node_shard {node_shard!r}: require 0 <= idx < total.")
+        specs = [s for i, s in enumerate(specs) if (i % num_shards) == shard_idx]
+
+    return specs
+
+
+def build_stage2_eval_only_manifest(
+    *,
+    node_shard: Optional[str] = None,
+    seed: int = 42,
+    zebralogic_cache_jsonl: Optional[str] = None,
+) -> List[ExperimentSpec]:
+    """
+    Build the exact 40 standalone Eval-Only Stage-2 tasks (`v2.0 eval_hash`, zero dummy training):
+      - `8`: Full 7-benchmark (6 core + ZebraLogic-CSP-500) baselines on public base/teacher checkpoints
+      - `32`: Dual-code (`humaneval_plus`, `mbpp_plus`) x 4-protocol (`P0..P3`) diagnostics across
+              8 surviving Qwen3.5 + Qwen3-1.7B models
+    """
+    specs: List[ExperimentSpec] = []
+    seen_ids: set[str] = set()
+
+    def _add(spec: ExperimentSpec) -> None:
+        if spec.run_id in seen_ids:
+            raise ValueError(f"Duplicate eval-only run_id: {spec.run_id}")
+        seen_ids.add(spec.run_id)
+        specs.append(spec)
+
+    # 8 Raw HF base/teacher 7-benchmark baselines
+    base_models = [
+        ("qwen3_1p7b_base", "Qwen/Qwen3-1.7B-Base"),
+        ("qwen3_4b_base", "Qwen/Qwen3-4B-Base"),
+        ("qwen3_8b_teacher", "Qwen/Qwen3-8B"),
+        ("olmo2_1b_base", "allenai/OLMo-2-0425-1B"),
+        ("olmo2_7b_teacher", "allenai/OLMo-2-1124-7B-Instruct"),
+        ("qwen35_2b_base", "Qwen/Qwen3.5-2B"),
+        ("qwen35_9b_teacher", "Qwen/Qwen3.5-9B"),
+        ("llama3_pruned_1b_base", "princeton-nlp/Llama-3-pruned-1B"),
+    ]
+    for slug, model_id in base_models:
+        _add(
+            ExperimentSpec(
+                run_id=f"s2eval_base_{slug}_7bench_s{seed}",
+                tier="tier0",
+                stage="stage2_eval_only",
+                teacher_model=None,
+                student_model=model_id,
+                parameterization="full",
+                scaling_rule=None,
+                lora_rank=0,
+                learning_rate=0.0,
+                objective="ce",
+                kd_ratio=0.0,
+                code_eval_protocol="P0_default",
+                include_zebralogic=True,
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+                eval_only_model_source=model_id,
+                seed=seed,
+                notes=f"Eval-only 7-benchmark baseline on raw {model_id}",
+            )
+        )
+
+    # 32 Code 4-protocol P0..P3 diagnostic units (8 models x 4 protocols)
+    p0_p3_sources = [
+        ("qwen35_orig", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-2B"),
+        ("qwen35_teacher", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-9B"),
+        (
+            "qwen35_skl_r64_lr2e-04",
+            f"s2d3_qwen35_skl_r64_lr{_lr_tag(2e-4)}_s{seed}",
+            "Qwen/Qwen3.5-2B",
+        ),
+        (
+            "qwen35_seqkd_r64_lr2e-05",
+            f"s2d3_qwen35_seqkd_r64_lr{_lr_tag(2e-5)}_s{seed}",
+            "Qwen/Qwen3.5-2B",
+        ),
+        ("qwen3_1p7b_orig", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-1.7B-Base"),
+        (
+            "qwen3_1p7b_skl_r64_lr2e-04",
+            f"s2a_qwen3_1p7b_skl_r64_lr{_lr_tag(2e-4)}_s{seed}",
+            "Qwen/Qwen3-1.7B-Base",
+        ),
+        (
+            "qwen3_1p7b_gkd_r64_lr2e-04",
+            f"s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr{_lr_tag(2e-4)}_s{seed}",
+            "Qwen/Qwen3-1.7B-Base",
+        ),
+        (
+            "qwen3_1p7b_pakd_r64_lr2e-04",
+            f"s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr{_lr_tag(2e-4)}_s{seed}",
+            "Qwen/Qwen3-1.7B-Base",
+        ),
+    ]
+    for slug, source, base_stu in p0_p3_sources:
+        for proto in STAGE2_PROTOCOL_DIAGNOSTICS:
+            _add(
+                ExperimentSpec(
+                    run_id=f"s2eval_code_{slug}_{proto}_s{seed}",
+                    tier="tier3",
+                    stage="stage2_eval_only",
+                    teacher_model=None,
+                    student_model=base_stu,
+                    parameterization="full",
+                    scaling_rule=None,
+                    lora_rank=0,
+                    learning_rate=0.0,
+                    objective="ce",
+                    kd_ratio=0.0,
+                    code_eval_protocol=proto,
+                    include_zebralogic=False,
+                    target_benchmarks=["humaneval_plus", "mbpp_plus"],
+                    eval_only_model_source=source,
+                    seed=seed,
+                    notes=f"Eval-only {proto} code protocol diagnostic on {source}",
+                )
+            )
 
     if node_shard is not None:
         parts = node_shard.split("/")
@@ -548,7 +921,7 @@ def build_headlight_protocol_specs(
     """Return multi-protocol (`P0..P3`) & ZebraLogic re-eval plans for retained LoRA adapter runs."""
     plans: List[Dict[str, object]] = []
     for spec in manifest:
-        if spec.retain_lora_adapter:
+        if spec.retain_adapter or spec.retain_lora_adapter:
             plans.append(
                 {
                     "run_id": spec.run_id,

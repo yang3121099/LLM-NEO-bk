@@ -755,22 +755,36 @@ def _file_sha256(path: str | Path) -> str:
 
 def _compute_training_hash(cfg: TrainKDConfig, dataset_sha256: str, total_steps: int) -> str:
     payload = {
+        "spec_hash": cfg.spec_hash,
         "student_model": cfg.student_model,
         "teacher_model": cfg.teacher_model,
+        "dataset_tag": cfg.dataset_tag,
+        "probe_tag": cfg.probe_tag,
         "dataset_sha256": dataset_sha256,
         "parameterization": cfg.parameterization,
         "scaling_rule": cfg.scaling_rule,
         "lora_rank": cfg.lora_rank,
         "ref_rank": cfg.ref_rank,
         "ref_scaling": cfg.ref_scaling,
+        "ref_lr": cfg.ref_lr,
+        "loraplus_lr_ratio": cfg.loraplus_lr_ratio,
+        "init_lora_weights": cfg.init_lora_weights,
+        "target_modules": list(cfg.target_modules) if cfg.target_modules is not None else None,
         "objective": cfg.objective,
         "kd_ratio": cfg.kd_ratio,
         "eos_kd_mode": cfg.eos_kd_mode,
+        "remap_teacher_eos": cfg.remap_teacher_eos,
         "teacher_chat_prefix_align": cfg.teacher_chat_prefix_align,
         "on_policy_prob": cfg.on_policy_prob,
         "on_policy_loss_type": cfg.on_policy_loss_type or cfg.on_policy_objective,
         "on_policy_ce_ratio": cfg.on_policy_ce_ratio,
         "offline_mixed_loss_control": cfg.offline_mixed_loss_control,
+        "use_intruder_damping": cfg.use_intruder_damping,
+        "damping_mode": cfg.damping_mode,
+        "use_seven_zone_weights": cfg.use_seven_zone_weights,
+        "seven_zone_format_weight": cfg.seven_zone_format_weight,
+        "token_weight_mode": cfg.token_weight_mode,
+        "weight_scope": cfg.weight_scope,
         "learning_rate": cfg.learning_rate,
         "amplitude_match_power": cfg.amplitude_match_power,
         "seed": cfg.seed,
@@ -1197,17 +1211,21 @@ def run_training(
 
     if ckpt_candidate is not None:
         resume_ckpt = torch.load(str(ckpt_candidate), map_location="cpu", weights_only=False)
-        if resume_ckpt.get("run_id") not in (None, cfg.run_id):
+        if resume_ckpt.get("run_id") != cfg.run_id:
             raise ValueError(f"Checkpoint run_id {resume_ckpt.get('run_id')!r} != cfg.run_id {cfg.run_id!r}")
-        if resume_ckpt.get("world_size") not in (None, world_size):
+        if resume_ckpt.get("world_size") != world_size:
             raise ValueError(f"Checkpoint world_size {resume_ckpt.get('world_size')} != current {world_size}")
-        if resume_ckpt.get("dataset_sha256") not in (None, dataset_sha256):
-            raise ValueError("Checkpoint dataset_sha256 mismatch; refusing stale cross-dataset resume.")
-        if resume_ckpt.get("training_hash") not in (None, training_hash):
-            raise ValueError("Checkpoint training_hash mismatch; refusing inconsistent resume.")
+        if resume_ckpt.get("dataset_sha256") != dataset_sha256:
+            raise ValueError("Checkpoint dataset_sha256 missing or mismatch; refusing stale cross-dataset resume.")
+        if resume_ckpt.get("training_hash") != training_hash:
+            raise ValueError("Checkpoint training_hash missing or mismatch; refusing inconsistent resume.")
+        if cfg.spec_hash and resume_ckpt.get("spec_hash") != cfg.spec_hash:
+            raise ValueError(
+                f"Checkpoint spec_hash={resume_ckpt.get('spec_hash')!r} missing or != cfg.spec_hash={cfg.spec_hash!r}."
+            )
         saved_eff_bsz = resume_ckpt.get("effective_batch")
         curr_eff_bsz = cfg.per_device_batch_size * cfg.grad_accum_steps
-        if saved_eff_bsz not in (None, curr_eff_bsz):
+        if saved_eff_bsz != curr_eff_bsz:
             raise ValueError(
                 f"Checkpoint effective_batch {saved_eff_bsz} != current {curr_eff_bsz} (mb={cfg.per_device_batch_size}, ga={cfg.grad_accum_steps})."
             )
@@ -1691,6 +1709,7 @@ def run_training(
                 base_stu = student.module if hasattr(student, "module") else student
                 ckpt_payload: Dict[str, Any] = {
                     "run_id": cfg.run_id,
+                    "spec_hash": cfg.spec_hash,
                     "global_step": global_step,
                     "start_epoch": next_epoch,
                     "resume_batch_idx": next_batch_idx,

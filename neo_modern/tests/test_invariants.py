@@ -2729,10 +2729,43 @@ def test_b1_multiprocess_spec_json_failure_exit_and_hardware_preflight(monkeypat
 
     monkeypatch.setattr(orch_mod.subprocess, "run", _fake_subproc_run)
     monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    import json
+    from neo_modern.data_pipeline import _canonical_hash
     ds_f = tmp_path / "ds.jsonl"
     pr_f = tmp_path / "pr.jsonl"
-    ds_f.write_text('{"id":"d1","prompt":"hi","response":"ok"}\n', encoding="utf-8")
-    pr_f.write_text('{"id":"p1","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    ds_rows = [{"id": "d1", "prompt": "hi", "response": "ok"}]
+    pr_rows = [{"id": "p1", "prompt": "hi", "response": "ok"}]
+    ds_f.write_text(json.dumps(ds_rows[0]) + "\n", encoding="utf-8")
+    pr_f.write_text(json.dumps(pr_rows[0]) + "\n", encoding="utf-8")
+    Path(f"{ds_f}.meta.json").write_text(
+        json.dumps(
+            {
+                "dataset_tag": "qwen3_8b_10k",
+                "generator_model": "Qwen/Qwen3-8B",
+                "tokenizer_family": "qwen3",
+                "num_examples": 1,
+                "prompt_ids_sha256": _canonical_hash(["d1"]),
+                "responses_sha256": _canonical_hash(["ok"]),
+                "dataset_sha256": _canonical_hash(ds_rows),
+            }
+        ),
+        encoding="utf-8",
+    )
+    Path(f"{pr_f}.meta.json").write_text(
+        json.dumps(
+            {
+                "probe_tag": "qwen3_probe",
+                "dataset_tag": "qwen3_8b_10k",
+                "generator_model": "Qwen/Qwen3-8B",
+                "tokenizer_family": "qwen3",
+                "num_examples": 1,
+                "prompt_ids_sha256": _canonical_hash(["p1"]),
+                "responses_sha256": _canonical_hash(["ok"]),
+                "dataset_sha256": _canonical_hash(pr_rows),
+            }
+        ),
+        encoding="utf-8",
+    )
     orch_out = run_orchestrator(
         [gkd_spec],
         dataset_jsonl=str(ds_f),
@@ -2774,8 +2807,30 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True)
     (run_dir / "tuned_weights.safetensors").write_bytes(b"weights")
+    spec = ExperimentSpec(
+        run_id=run_id,
+        tier="tier1",
+        stage="stage2_batch2b",
+        teacher_model="toy-tea",
+        student_model="toy-stu",
+        parameterization="full",
+        scaling_rule=None,
+        lora_rank=0,
+        learning_rate=5e-6,
+        objective="skl",
+        wise_ft_lambdas="0.25,0.5,0.75,1.0",
+    )
     (run_dir / "adapter_meta.json").write_text(
-        json.dumps({"student_model": "toy-stu", "parameterization": "full", "lora_rank": 0, "weights_file": "tuned_weights.safetensors", "is_lora": False}),
+        json.dumps(
+            {
+                "student_model": "toy-stu",
+                "parameterization": "full",
+                "lora_rank": 0,
+                "weights_file": "tuned_weights.safetensors",
+                "is_lora": False,
+                "spec_hash": spec.spec_hash,
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -2795,19 +2850,6 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
 
     monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", _fake_merge)
 
-    spec = ExperimentSpec(
-        run_id=run_id,
-        tier="tier1",
-        stage="stage2_batch2b",
-        teacher_model="toy-tea",
-        student_model="toy-stu",
-        parameterization="full",
-        scaling_rule=None,
-        lora_rank=0,
-        learning_rate=5e-6,
-        objective="skl",
-        wise_ft_lambdas="0.25,0.5,0.75,1.0",
-    )
     prof = HardwareProfile(
         cuda_available=False,
         gpu_count=1,
@@ -3352,16 +3394,33 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
         return type("Proc", (), {"returncode": 0, "stdout": f'{{"run_id": "{rid}", "status": "completed"}}', "stderr": ""})()
 
     monkeypatch.setattr(orch_mod.subprocess, "run", _mock_sub_run)
+    import json
+    from neo_modern.data_pipeline import _canonical_hash
     ds_ok = tmp_path / "q3.jsonl"
-    ds_ok.write_text('{"id":"q0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    q3_rows = [{"id": "q0", "prompt": "hi", "response": "ok"}]
+    ds_ok.write_text(json.dumps(q3_rows[0]) + "\n", encoding="utf-8")
+    Path(f"{ds_ok}.meta.json").write_text(
+        json.dumps(
+            {
+                "dataset_tag": "qwen3_8b_10k",
+                "generator_model": "Qwen/Qwen3-8B",
+                "tokenizer_family": "qwen3",
+                "num_examples": 1,
+                "prompt_ids_sha256": _canonical_hash(["q0"]),
+                "responses_sha256": _canonical_hash(["ok"]),
+                "dataset_sha256": _canonical_hash(q3_rows),
+            }
+        ),
+        encoding="utf-8",
+    )
     specs_2a = build_stage2_manifest(batch_groups=["2A"])[:2]
     res_2gpu = run_orchestrator(specs_2a, dataset_jsonl=str(ds_ok), probe_jsonl=None, output_root=tmp_path / "o2", results_dir=tmp_path / "r2")
     assert res_2gpu["status"] == "completed" and set(seen_vis) <= {"5", "7"} and len(seen_vis) == 2
 
-    # 3. Batch 2C locks exact (8,2) across 80G / 96G / 140G and rejects <79G
+    # 3. Batch 2C enforces >=130 GiB (H200/B200) & world_size=1 with locked (8,2); rejects 40G/80G/96G & world_size=2
     for spec_2c in build_stage2_manifest(batch_groups=["2C"]):
-        assert spec_2c.batch_group == "2C" and spec_2c.disallow_oom_mb_backoff is True
-        for vram in (80.0, 96.0, 141.0):
+        assert spec_2c.batch_group == "2C" and spec_2c.disallow_oom_mb_backoff is True and spec_2c.require_min_vram_gib == 130
+        for vram in (141.0, 180.0):
             p_1g = HardwareProfile(
                 cuda_available=True,
                 gpu_count=1,
@@ -3376,22 +3435,38 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
                 batch_schedule=BatchSchedule(4, 4, 1, 16, True, 0.25),
             )
             sc, comp = validate_spec_hardware_and_schedule(spec_2c, p_1g, enable_companion_stream=True)
-            assert (sc.per_device_batch_size, sc.grad_accum_steps) == (8, 2) and comp is False
-        p_40 = HardwareProfile(
+            assert (sc.per_device_batch_size, sc.grad_accum_steps, sc.world_size) == (8, 2, 1) and comp is False
+        for low_vram in (40.0, 80.0, 96.0):
+            p_low = HardwareProfile(
+                cuda_available=True,
+                gpu_count=1,
+                devices=[GPUDeviceSpec(0, f"GPU-{low_vram}", low_vram, 8, 0)],
+                cuda_arch_list=["sm_80"],
+                arch_supported=True,
+                upgrade_hint=None,
+                shm_free_gb=64.0,
+                var_tmp_free_gb=100.0,
+                merged_temp_root=str(tmp_path / "m2c"),
+                shm_fallback_used=False,
+                batch_schedule=BatchSchedule(4, 4, 1, 16, True, 0.0),
+            )
+            with pytest.raises(RuntimeError, match="requires >= 130 GiB"):
+                validate_spec_hardware_and_schedule(spec_2c, p_low, enable_companion_stream=False)
+        p_ws2 = HardwareProfile(
             cuda_available=True,
-            gpu_count=1,
-            devices=[GPUDeviceSpec(0, "A100-40G", 40.0, 8, 0)],
-            cuda_arch_list=["sm_80"],
+            gpu_count=2,
+            devices=[GPUDeviceSpec(0, "H200", 141.0, 9, 0), GPUDeviceSpec(1, "H200", 141.0, 9, 0)],
+            cuda_arch_list=["sm_90"],
             arch_supported=True,
             upgrade_hint=None,
             shm_free_gb=64.0,
             var_tmp_free_gb=100.0,
             merged_temp_root=str(tmp_path / "m2c"),
             shm_fallback_used=False,
-            batch_schedule=BatchSchedule(1, 16, 1, 16, True, 0.0),
+            batch_schedule=BatchSchedule(8, 1, 2, 16, False, 0.0),
         )
-        with pytest.raises(RuntimeError, match="requires >= 80 GiB VRAM"):
-            validate_spec_hardware_and_schedule(spec_2c, p_40, enable_companion_stream=False)
+        with pytest.raises(RuntimeError, match="requires world_size=1"):
+            validate_spec_hardware_and_schedule(spec_2c, p_ws2, enable_companion_stream=False)
 
     # 4. --eval_pending_only refuses missing trained bundle
     with pytest.raises(RuntimeError, match="eval_pending_only"):
@@ -3512,7 +3587,7 @@ def test_round3_eos_minus1e4_rkl_masked_denom_deltanet_and_zebralogic_header(mon
         '{"header": ["Wrong", "Header", "Cols"], "rows": [["1", "Alice", "Red"], ["2", "Bob", "Blue"]]}',
         gold,
     )
-    assert ok_bad_hdr is False and fmt_bad_hdr is True and det_bad_hdr["cell_acc"] == 0.0
+    assert ok_bad_hdr is False and fmt_bad_hdr is False and det_bad_hdr["cell_acc"] == 0.0
 
     ok_only_house, _, det_only_house = extract_and_score_zebralogic(
         '{"header": ["House", "Name", "Color"], "rows": [["1", "Zoe", "Green"], ["2", "Max", "Pink"]]}',
@@ -3589,6 +3664,491 @@ def test_round3_eos_minus1e4_rkl_masked_denom_deltanet_and_zebralogic_header(mon
                 gradient_checkpointing=False,
             )
         )
+
+
+def _write_family_asset_pair(
+    path_ds: Path,
+    path_pr: Optional[Path],
+    *,
+    dataset_tag: str,
+    probe_tag: str,
+    generator_model: str,
+    tokenizer_family: str,
+    rows: List[Dict[str, Any]],
+    probe_rows: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    import json
+    from neo_modern.data_pipeline import _canonical_hash
+
+    path_ds.parent.mkdir(parents=True, exist_ok=True)
+    path_ds.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    ds_meta = {
+        "dataset_tag": dataset_tag,
+        "generator_model": generator_model,
+        "tokenizer_family": tokenizer_family,
+        "num_examples": len(rows),
+        "total_records": len(rows),
+        "prompt_ids_sha256": _canonical_hash([r.get("id") for r in rows]),
+        "responses_sha256": _canonical_hash([str(r.get("response", "")) for r in rows]),
+        "dataset_sha256": _canonical_hash(rows),
+    }
+    Path(f"{path_ds}.meta.json").write_text(json.dumps(ds_meta, indent=2), encoding="utf-8")
+    if path_pr is not None and probe_rows is not None:
+        path_pr.write_text("\n".join(json.dumps(r) for r in probe_rows) + "\n", encoding="utf-8")
+        pr_meta = {
+            "probe_tag": probe_tag,
+            "dataset_tag": dataset_tag,
+            "generator_model": generator_model,
+            "tokenizer_family": tokenizer_family,
+            "num_examples": len(probe_rows),
+            "total_records": len(probe_rows),
+            "prompt_ids_sha256": _canonical_hash([r.get("id") for r in probe_rows]),
+            "responses_sha256": _canonical_hash([str(r.get("response", "")) for r in probe_rows]),
+            "dataset_sha256": _canonical_hash(probe_rows),
+        }
+        Path(f"{path_pr}.meta.json").write_text(json.dumps(pr_meta, indent=2), encoding="utf-8")
+
+
+def test_round4_full_102_plus_40_registry_and_self_kd_shared_probe_simulation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-4 P0-1: Full 102+40 asset validation with shared qwen3_probe for Self-KD, anti-copy guard, empty/missing meta rejection, and prepare_family_assets."""
+    import json
+    import neo_modern.orchestrator as orch_mod
+    import neo_modern.stage2_packer as packer_mod
+    from neo_modern.data_pipeline import infer_tokenizer_family, validate_dataset_identity
+    from neo_modern.stage2_packer import run_stage2_packer
+    from neo_modern.stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
+
+    s2_all = build_stage2_manifest()
+    e2_all = build_stage2_eval_only_manifest()
+    assert len(s2_all) == 102 and len(e2_all) == 40
+    h200_only = [s for s in s2_all if s.require_min_vram_gib >= 130]
+    assert len(h200_only) == 12  # 10 Batch-2C + 2 Qwen3-4B Full-KD
+
+    q3_rows = [{"id": f"id_{i}", "prompt": f"Solve {i}", "response": f"teacher_ans_{i}"} for i in range(4)]
+    q3_probe = [{"id": f"qp_{i}", "prompt": f"Probe {i}", "response": f"q3_ref_{i}"} for i in range(2)]
+    skd_rows = [{"id": f"id_{i}", "prompt": f"Solve {i}", "response": f"self_base_ans_{i}"} for i in range(4)]
+    olmo_rows = [{"id": f"ol_{i}", "prompt": f"Olmo {i}", "response": f"olmo_ans_{i}"} for i in range(4)]
+    olmo_probe = [{"id": f"op_{i}", "prompt": f"OProbe {i}", "response": f"olmo_ref_{i}"} for i in range(2)]
+    q35_rows = [{"id": f"q35_{i}", "prompt": f"Q35 {i}", "response": f"q35_ans_{i}"} for i in range(4)]
+    q35_probe = [{"id": f"q35p_{i}", "prompt": f"Q35Probe {i}", "response": f"q35_ref_{i}"} for i in range(2)]
+
+    cache = tmp_path / "data_cache"
+    _write_family_asset_pair(
+        cache / "qwen3_8b_10k.jsonl",
+        cache / "qwen3_probe.jsonl",
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-8B",
+        tokenizer_family="qwen3",
+        rows=q3_rows,
+        probe_rows=q3_probe,
+    )
+    _write_family_asset_pair(
+        cache / "self_kd_orig_1p7b_10k.jsonl",
+        None,
+        dataset_tag="self_kd_orig_1p7b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-1.7B-Base",
+        tokenizer_family="qwen3",
+        rows=skd_rows,
+    )
+    _write_family_asset_pair(
+        cache / "olmo2_7b_10k.jsonl",
+        cache / "olmo2_probe.jsonl",
+        dataset_tag="olmo2_7b_10k",
+        probe_tag="olmo2_probe",
+        generator_model="allenai/OLMo-2-1124-7B-Instruct",
+        tokenizer_family="olmo2",
+        rows=olmo_rows,
+        probe_rows=olmo_probe,
+    )
+    _write_family_asset_pair(
+        cache / "qwen35_9b_10k.jsonl",
+        cache / "qwen35_probe.jsonl",
+        dataset_tag="qwen35_9b_10k",
+        probe_tag="qwen35_probe",
+        generator_model="Qwen/Qwen3.5-9B",
+        tokenizer_family="qwen35",
+        rows=q35_rows,
+        probe_rows=q35_probe,
+    )
+
+    dmap = packer_mod.build_default_dataset_map(
+        str(cache / "qwen3_8b_10k.jsonl"), str(cache / "qwen3_probe.jsonl"), cache_root=cache
+    )
+    for sp in s2_all:
+        ds_p, pr_p = dmap[sp.dataset_tag]
+        exp_gen = sp.student_model if sp.dataset_tag == "self_kd_orig_1p7b_10k" else sp.teacher_model
+        res_v = validate_dataset_identity(
+            ds_p,
+            pr_p,
+            expected_dataset_tag=sp.dataset_tag,
+            expected_probe_tag=sp.probe_tag,
+            expected_generator_model=exp_gen,
+            expected_tokenizer_family=infer_tokenizer_family(sp.student_model),
+            source_prompt_jsonl=dmap["qwen3_8b_10k"][0] if sp.dataset_tag == "self_kd_orig_1p7b_10k" else None,
+            expected_count=4,
+            require_probe=True,
+            allow_missing_meta_for_default=False,
+        )
+        assert res_v["valid"] is True
+
+    # Anti-copy trap: copied teacher responses in Self-KD MUST fail!
+    bad_skd = tmp_path / "bad_skd.jsonl"
+    _write_family_asset_pair(
+        bad_skd,
+        None,
+        dataset_tag="self_kd_orig_1p7b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-1.7B-Base",
+        tokenizer_family="qwen3",
+        rows=q3_rows,
+    )
+    with pytest.raises(ValueError, match="refusing copied teacher responses for Self-KD"):
+        validate_dataset_identity(
+            bad_skd,
+            cache / "qwen3_probe.jsonl",
+            expected_dataset_tag="self_kd_orig_1p7b_10k",
+            expected_probe_tag="qwen3_probe",
+            expected_generator_model="Qwen/Qwen3-1.7B-Base",
+            source_prompt_jsonl=cache / "qwen3_8b_10k.jsonl",
+            require_probe=True,
+        )
+
+    # Empty {} or missing .meta.json MUST fail even on default qwen3_8b_10k and probe!
+    empty_meta_ds = tmp_path / "empty_meta.jsonl"
+    _write_family_asset_pair(
+        empty_meta_ds,
+        None,
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-8B",
+        tokenizer_family="qwen3",
+        rows=q3_rows,
+    )
+    Path(f"{empty_meta_ds}.meta.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Empty or invalid sidecar"):
+        validate_dataset_identity(empty_meta_ds, expected_dataset_tag="qwen3_8b_10k", require_probe=False)
+    Path(f"{empty_meta_ds}.meta.json").unlink()
+    with pytest.raises(ValueError, match="Missing sidecar .meta.json"):
+        validate_dataset_identity(empty_meta_ds, expected_dataset_tag="qwen3_8b_10k", require_probe=False)
+
+    # Cross-family probe mix MUST fail (OLMo dataset + Qwen3 probe)
+    with pytest.raises(ValueError, match="probe_tag='qwen3_probe' != expected 'olmo2_probe'"):
+        validate_dataset_identity(
+            cache / "olmo2_7b_10k.jsonl",
+            cache / "qwen3_probe.jsonl",
+            expected_dataset_tag="olmo2_7b_10k",
+            expected_probe_tag="olmo2_probe",
+            expected_generator_model="allenai/OLMo-2-1124-7B-Instruct",
+            require_probe=True,
+        )
+
+    # prepare_family_assets_if_missing invokes isolated subprocess generation for missing OLMo/Qwen3.5 assets
+    prep_cache = tmp_path / "prep_cache"
+    _write_family_asset_pair(
+        prep_cache / "qwen3_8b_10k.jsonl",
+        prep_cache / "qwen3_probe.jsonl",
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-8B",
+        tokenizer_family="qwen3",
+        rows=q3_rows,
+        probe_rows=q3_probe,
+    )
+    gen_calls: List[Tuple[str, Optional[str], Optional[str]]] = []
+
+    def _fake_gen_sub(mode, *, model, output_path, source_train_jsonl=None, dataset_tag=None, probe_tag=None, train_output_jsonl=None, probe_output_jsonl=None, expected_count=None, **kw):
+        gen_calls.append((mode, dataset_tag, probe_tag))
+        if dataset_tag == "olmo2_7b_10k":
+            _write_family_asset_pair(
+                Path(train_output_jsonl),
+                Path(probe_output_jsonl),
+                dataset_tag="olmo2_7b_10k",
+                probe_tag="olmo2_probe",
+                generator_model=model,
+                tokenizer_family="olmo2",
+                rows=olmo_rows,
+                probe_rows=olmo_probe,
+            )
+        elif dataset_tag == "qwen35_9b_10k":
+            _write_family_asset_pair(
+                Path(train_output_jsonl),
+                Path(probe_output_jsonl),
+                dataset_tag="qwen35_9b_10k",
+                probe_tag="qwen35_probe",
+                generator_model=model,
+                tokenizer_family="qwen35",
+                rows=q35_rows,
+                probe_rows=q35_probe,
+            )
+        return {"status": "completed"}
+
+    monkeypatch.setattr(packer_mod, "generate_trajectories_subprocess", _fake_gen_sub)
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    monkeypatch.setattr(packer_mod, "run_orchestrator", lambda manifest, **kw: {"status": "completed", "executed": len(manifest)})
+    out_p = run_stage2_packer(
+        dataset_jsonl=str(prep_cache / "qwen3_8b_10k.jsonl"),
+        probe_jsonl=str(prep_cache / "qwen3_probe.jsonl"),
+        output_root=tmp_path / "p_out",
+        results_dir=tmp_path / "p_res",
+        batch_groups=["2D.2", "2D.3"],
+        strict_arch_check=False,
+        prepare_family_assets_if_missing=True,
+        expected_dataset_count=4,
+    )
+    assert out_p["status"] == "completed"
+    assert ("teacher", "olmo2_7b_10k", "olmo2_probe") in gen_calls
+    assert ("teacher", "qwen35_9b_10k", "qwen35_probe") in gen_calls
+
+
+def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-4 P0-2 / P0-3 / P0-5 / ZebraLogic: split core6 hash, exact bench verify, blind freeze barrier, VERIFIED tamper reject, and resume_state spec_hash check."""
+    import hashlib
+    import json
+    import shutil
+    from neo_modern.data_pipeline import extract_and_score_zebralogic, run_full_benchmark_suite, verify_eval_outputs
+    from neo_modern.eval_harness import compute_core6_eval_protocol_hash, compute_eval_protocol_hash, compute_zebralogic_eval_hash
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        ExperimentSpec,
+        HardwareProfile,
+        is_eval_completed,
+        is_run_verified,
+        run_orchestrator,
+        run_single_experiment,
+        validate_blind_freeze_json,
+    )
+    from neo_modern.train_kd import TrainKDConfig, run_training
+
+    # 1. core6_eval_hash MUST match across 6-bench vs 7-bench under P0_default, while full eval_hash differs & protocol/max_tokens change core6
+    c6_no_zl = compute_core6_eval_protocol_hash("P0_default")
+    c6_p1 = compute_core6_eval_protocol_hash("P1_no_fence_stop")
+    c6_1024 = compute_core6_eval_protocol_hash("P0_default", max_tokens=1024)
+    assert c6_no_zl != c6_p1 and c6_no_zl != c6_1024
+    assert compute_zebralogic_eval_hash(include_zebralogic=False) is None
+    assert compute_zebralogic_eval_hash(include_zebralogic=True, zebralogic_sha256="abc") is not None
+    assert compute_eval_protocol_hash("P0_default", include_zebralogic=False) != compute_eval_protocol_hash("P0_default", include_zebralogic=True, zebralogic_sha256="abc")
+
+    suites6 = {
+        "mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}],
+        "arc_challenge": [{"id": "a1", "question": "Q", "choices": [" A", " B"], "answer_idx": 1}],
+        "gsm8k": [{"id": "g1", "question": "1+1", "answer": "2"}],
+        "math500": [{"id": "mt1", "question": "2+2", "answer": "4"}],
+        "humaneval_plus": [{"id": "he1", "question": "def f(x):\n", "entry_point": "f", "test_code": "def check(fn):\n    assert fn(1)==2\n"}],
+        "mbpp_plus": [{"id": "mb1", "question": "def g(x):\n", "entry_point": "g", "test_code": "assert g(2)==4\n"}],
+    }
+    suites7 = {
+        **suites6,
+        "zebralogic": [
+            {
+                "id": "z1",
+                "difficulty_tier": "easy",
+                "size": "2*2",
+                "question": "Solve",
+                "solution": {"header": ["House", "Color"], "rows": [["1", "Red"], ["2", "Blue"]]},
+            }
+        ],
+    }
+
+    def _mock_mcq(_mp, ms):
+        out_s, out_p = {}, []
+        for bn, its in ms.items():
+            out_s[bn] = {"accuracy": 1.0, "n_items": len(its)}
+            for it in its:
+                out_p.append({"benchmark": bn, "id": it["id"], "correct": 1.0, "num_tokens": 1, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "0"})
+        return out_s, out_p
+
+    def _mock_vllm(_mp, items, _cfg, **kw):
+        bid = items[0]["id"]
+        if bid == "g1":
+            return {"accuracy": 1.0, "n_items": 1}, [{"id": "g1", "text": "#### 2", "num_tokens": 3, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "2", "correct": 1.0}]
+        if bid == "mt1":
+            return {"accuracy": 1.0, "n_items": 1}, [{"id": "mt1", "text": r"\boxed{4}", "num_tokens": 3, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "4", "correct": 1.0}]
+        if bid == "he1":
+            return {}, [{"id": "he1", "text": "```python\ndef f(x):\n    return x+1\n```", "num_tokens": 5, "finish_reason": "stop", "stop_reason": None}]
+        if bid == "mb1":
+            return {}, [{"id": "mb1", "text": "```python\ndef g(x):\n    return x*2\n```", "num_tokens": 5, "finish_reason": "stop", "stop_reason": None}]
+        return {}, [{"id": "z1", "text": '{"header":["House","Color"],"rows":[["1","Red"],["2","Blue"]]}', "num_tokens": 10, "finish_reason": "stop", "stop_reason": None}]
+
+    res_e = tmp_path / "eval_hashes"
+    m6 = run_full_benchmark_suite(tmp_path, "run_6b", res_e, benchmark_suites=suites6, include_zebralogic=False, mcq_evaluator=_mock_mcq, vllm_evaluator=_mock_vllm)
+    m7 = run_full_benchmark_suite(tmp_path, "run_7b", res_e, benchmark_suites=suites7, include_zebralogic=True, mcq_evaluator=_mock_mcq, vllm_evaluator=_mock_vllm)
+    assert m6["core6_eval_hash"] == m7["core6_eval_hash"] == c6_no_zl
+    assert m6["zebralogic_eval_hash"] is None and m7["zebralogic_eval_hash"] is not None
+    assert m6["eval_hash"] != m7["eval_hash"]
+    assert m6["include_zebralogic"] is False and m7["include_zebralogic"] is True
+    assert set(m6["target_benchmarks"]) == set(suites6.keys())
+    with pytest.raises(ValueError, match="benchmark set mismatch"):
+        verify_eval_outputs(res_e / "metrics_run_6b.json", expected_benchmarks=["mmlu", "arc_challenge"])
+
+    # 2. Mutual exclusion + Blind Freeze Barrier for 2D.1 / 2D.2 under --eval_pending_only + positive train_only -> freeze -> eval_pending_only flow
+    s2_2d1 = ExperimentSpec(
+        run_id="s2d1_test_blind_s42",
+        tier="tier3",
+        stage="stage2_batch2d",
+        batch_group="2D.1",
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        teacher_model="toy-tea",
+        student_model="toy-stu",
+        parameterization="lora",
+        scaling_rule="alpha_2r",
+        lora_rank=4,
+        learning_rate=2e-5,
+        objective="skl",
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", train_only_no_eval=True, eval_pending_only=True)
+
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    prof_1 = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_b"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
+    monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: prof_1)
+
+    with pytest.raises(RuntimeError, match="Blind evaluation barrier"):
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=True)
+
+    freeze_f = tmp_path / "freeze.json"
+    freeze_body = {
+        "candidate_run_ids": [s2_2d1.run_id],
+        "candidates": {s2_2d1.run_id: {"run_id": s2_2d1.run_id, "min_u1": 1e-4}},
+        "rankings": {"min_u1": [s2_2d1.run_id]},
+    }
+    freeze_sha = hashlib.sha256(json.dumps(freeze_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    freeze_f.write_text(json.dumps({**freeze_body, "sha256": "deadbeef"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+
+    freeze_f.write_text(json.dumps({**freeze_body, "sha256": freeze_sha}), encoding="utf-8")
+    run_o = tmp_path / "blind_out"
+    (run_o / s2_2d1.run_id).mkdir(parents=True)
+    (run_o / s2_2d1.run_id / "adapter_weights.safetensors").write_bytes(b"w")
+    (run_o / s2_2d1.run_id / "adapter_meta.json").write_text(
+        json.dumps({"student_model": "toy-stu", "parameterization": "lora", "lora_rank": 4, "weights_file": "adapter_weights.safetensors", "spec_hash": s2_2d1.spec_hash}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
+
+    (run_o / s2_2d1.run_id / "TRAIN_DONE.json").write_text(
+        json.dumps({"status": "train_completed", "target_steps": 100, "completed_steps": 50, "provenance": {"spec_hash": s2_2d1.spec_hash}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
+
+    # Positive E2E: real TRAIN_DONE (completed == target) + valid freeze -> eval_pending_only succeeds & writes VERIFIED.json
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    tr_ds = tmp_path / "e2e_q3.jsonl"
+    tr_rows = [{"id": f"e{i}", "prompt": f"p{i}", "response": f"a{i}"} for i in range(4)]
+    _write_family_asset_pair(
+        tr_ds,
+        None,
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="toy-tea",
+        tokenizer_family="generic",
+        rows=tr_rows,
+    )
+    e2e_out = tmp_path / "e2e_out"
+    e2e_res = tmp_path / "e2e_res"
+    phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True)
+    assert phase1["status"] == "completed" and (e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").exists()
+    assert not (e2e_out / s2_2d1.run_id / "EVAL_DONE.json").exists()
+    monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
+    phase2 = run_single_experiment(
+        s2_2d1,
+        dataset_jsonl=str(tr_ds),
+        probe_jsonl=None,
+        output_root=e2e_out,
+        results_dir=e2e_res,
+        profile=prof_1,
+        eval_pending_only=True,
+        require_blind_freeze_json=str(freeze_f),
+        benchmark_suites={"mmlu": suites6["mmlu"]},
+        mcq_evaluator=_mock_mcq,
+    )
+    assert phase2["status"] == "completed" and phase2["reused_train_bundle"] is True
+    assert is_run_verified(s2_2d1.run_id, e2e_out) is True
+
+    # 3. is_eval_completed MUST reject empty paired_sha256 or missing variant spec_hash
+    res_tamper = tmp_path / "res_t"
+    out_tamper = tmp_path / "out_t"
+    res_tamper.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(res_e / "metrics_run_6b.json", res_tamper / f"metrics_{s2_2d1.run_id}.json")
+    m_obj = json.loads((res_tamper / f"metrics_{s2_2d1.run_id}.json").read_text(encoding="utf-8"))
+    m_obj["provenance"].pop("spec_hash", None)
+    (res_tamper / f"metrics_{s2_2d1.run_id}.json").write_text(json.dumps(m_obj), encoding="utf-8")
+    (out_tamper / s2_2d1.run_id).mkdir(parents=True)
+    eh_s2 = orch_mod._expected_eval_hash_for_spec(s2_2d1)
+    (out_tamper / s2_2d1.run_id / "EVAL_DONE.json").write_text(
+        json.dumps({"status": "completed", "eval_hash": eh_s2, "provenance": {"spec_hash": s2_2d1.spec_hash, "eval_hash": eh_s2}}),
+        encoding="utf-8",
+    )
+    (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
+        json.dumps({"status": "verified", "eval_hash": eh_s2, "variants": [{"metrics_file": str(res_tamper / f"metrics_{s2_2d1.run_id}.json"), "paired_sha256": ""}]}),
+        encoding="utf-8",
+    )
+    assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2) is False
+
+    # 4. resume_state.pt MUST reject missing or mismatched spec_hash!
+    r_ds = tmp_path / "r_ds.jsonl"
+    r_ds.write_text("\n".join(json.dumps({"prompt": f"p{i}", "response": f"a{i}"}) for i in range(4)) + "\n", encoding="utf-8")
+    r_out = tmp_path / "r_ckpt_out"
+    with pytest.raises(RuntimeError, match="ABORT"):
+        run_training(
+            TrainKDConfig(
+                student_model="toy-stu",
+                teacher_model="toy-tea",
+                dataset_jsonl=str(r_ds),
+                output_dir=str(r_out),
+                run_id="r_sh",
+                spec_hash="hash_a",
+                lora_rank=4,
+                per_device_batch_size=1,
+                grad_accum_steps=1,
+                num_epochs=1.0,
+                save_every_steps=1,
+                bf16=False,
+                gradient_checkpointing=False,
+            ),
+            on_checkpoint_saved=lambda _p, _s: (_ for _ in ()).throw(RuntimeError("ABORT")),
+        )
+    ckpt = torch.load(str(r_out / "resume_state.pt"), map_location="cpu", weights_only=False)
+    assert ckpt.get("spec_hash") == "hash_a"
+    ckpt.pop("spec_hash", None)
+    torch.save(ckpt, str(r_out / "resume_state.pt"))
+    with pytest.raises(ValueError, match="spec_hash"):
+        run_training(
+            TrainKDConfig(
+                student_model="toy-stu",
+                teacher_model="toy-tea",
+                dataset_jsonl=str(r_ds),
+                output_dir=str(r_out),
+                run_id="r_sh",
+                spec_hash="hash_a",
+                lora_rank=4,
+                per_device_batch_size=1,
+                grad_accum_steps=1,
+                num_epochs=1.0,
+                resume_from_checkpoint="auto",
+                bf16=False,
+                gradient_checkpointing=False,
+            )
+        )
+
+    # 5. ZebraLogic empty rows / wrong col count MUST return format_valid=False
+    gold_z = {"header": ["House", "Color"], "rows": [["1", "Red"], ["2", "Blue"]]}
+    ok_emp, fmt_emp, _ = extract_and_score_zebralogic('{"header": ["House", "Color"], "rows": []}', gold_z)
+    ok_col, fmt_col, _ = extract_and_score_zebralogic('{"header": ["House", "Color"], "rows": [["1"], ["2"]]}', gold_z)
+    assert ok_emp is False and fmt_emp is False
+    assert ok_col is False and fmt_col is False
+
 
 
 

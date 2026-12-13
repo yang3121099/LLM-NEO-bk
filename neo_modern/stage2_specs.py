@@ -144,6 +144,8 @@ def build_stage2_manifest(
     seen_ids: set[str] = set()
 
     def _add(spec: ExperimentSpec) -> None:
+        if spec.probe_tag == "default":
+            raise ValueError(f"Stage-2 training spec {spec.run_id!r} must set explicit family probe_tag.")
         key = _canonical_dedup_key(spec)
         if spec.run_id in seen_ids:
             raise ValueError(f"Duplicate Stage-2 run_id generated: {spec.run_id}")
@@ -167,6 +169,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2a",
                     batch_group="2A",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -192,6 +195,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2a",
                     batch_group="2A",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -216,6 +220,7 @@ def build_stage2_manifest(
                 stage="stage2_batch2a",
                 batch_group="2A",
                 dataset_tag="qwen3_8b_10k",
+                probe_tag="qwen3_probe",
                 teacher_model=teacher_qwen3,
                 student_model=student_qwen3_1p7b,
                 parameterization="lora",
@@ -241,6 +246,7 @@ def build_stage2_manifest(
                 stage="stage2_batch2a",
                 batch_group="2A",
                 dataset_tag="qwen3_8b_10k",
+                probe_tag="qwen3_probe",
                 teacher_model=teacher_qwen3,
                 student_model=student_qwen3_1p7b,
                 parameterization="lora",
@@ -268,6 +274,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2a",
                         batch_group="2A",
                         dataset_tag="qwen3_8b_10k",
+                        probe_tag="qwen3_probe",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization="lora",
@@ -295,6 +302,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2a",
                     batch_group="2A",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -322,6 +330,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2a",
                     batch_group="2A",
                     dataset_tag="self_kd_orig_1p7b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=student_qwen3_1p7b,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -353,6 +362,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2b",
                         batch_group="2B",
                         dataset_tag="qwen3_8b_10k",
+                        probe_tag="qwen3_probe",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization="lora",
@@ -375,6 +385,7 @@ def build_stage2_manifest(
                 stage="stage2_batch2b",
                 batch_group="2B",
                 dataset_tag="qwen3_8b_10k",
+                probe_tag="qwen3_probe",
                 teacher_model=teacher_qwen3,
                 student_model=student_qwen3_1p7b,
                 parameterization="lora",
@@ -402,6 +413,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2b",
                         batch_group="2B",
                         dataset_tag="qwen3_8b_10k",
+                        probe_tag="qwen3_probe",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization=param_mode,  # type: ignore[arg-type]
@@ -425,6 +437,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2b",
                     batch_group="2B",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="full",
@@ -455,6 +468,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2b",
                         batch_group="2B",
                         dataset_tag="qwen3_8b_10k",
+                        probe_tag="qwen3_probe",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization="lora",
@@ -481,6 +495,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2b",
                     batch_group="2B",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -500,7 +515,7 @@ def build_stage2_manifest(
             )
 
     # =========================================================================
-    # Batch 2C (10 training tasks, locked (8,2) on >=80 GiB, disallow_oom_mb_backoff=True)
+    # Batch 2C (10 training tasks, H200/B200 >=130 GiB, world_size=1, locked (8,2), disallow_oom_mb_backoff=True)
     # =========================================================================
     if "2C" in selected_bg:
         gkd_std_arms = [
@@ -518,6 +533,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2c",
                         batch_group="2C",
                         dataset_tag="qwen3_8b_10k",
+                        probe_tag="qwen3_probe",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
                         parameterization="lora",
@@ -535,9 +551,10 @@ def build_stage2_manifest(
                         seed=sd,
                         retain_adapter=(ret_s42 and sd == s42),
                         disallow_oom_mb_backoff=True,
+                        require_min_vram_gib=130,
                         include_zebralogic=(zl_s42 and sd == s42),
                         zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                        notes="2C clean single-node On-Policy GKD (SRKL, ce=0)",
+                        notes="2C clean single-node H200/B200 On-Policy GKD (SRKL, ce=0)",
                     )
                 )
 
@@ -549,6 +566,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2c",
                     batch_group="2C",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -563,9 +581,10 @@ def build_stage2_manifest(
                     on_policy_ce_ratio=0.0,
                     offline_mixed_loss_control=True,
                     disallow_oom_mb_backoff=True,
+                    require_min_vram_gib=130,
                     seed=s42,
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                    notes="2C pure offline alternating (CE+SKL)/SRKL loss control",
+                    notes="2C pure offline alternating (CE+SKL)/SRKL loss control (H200/B200 >=130 GiB)",
                 )
             )
             _add(
@@ -575,6 +594,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2c",
                     batch_group="2C",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
                     parameterization="lora",
@@ -591,9 +611,10 @@ def build_stage2_manifest(
                     kd_ratio=0.5,
                     retain_adapter=(rank == 64),
                     disallow_oom_mb_backoff=True,
+                    require_min_vram_gib=130,
                     seed=s42,
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
-                    notes="2C single-variable On-Policy SKL + 0.5 CE control",
+                    notes="2C single-variable On-Policy SKL + 0.5 CE control (H200/B200 >=130 GiB)",
                 )
             )
 
@@ -615,6 +636,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2d",
                     batch_group="2D.1",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_4b,
                     parameterization="lora",
@@ -651,6 +673,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2d",
                         batch_group="2D.1",
                         dataset_tag="qwen3_8b_10k",
+                        probe_tag="qwen3_probe",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_4b,
                         parameterization="lora",
@@ -675,6 +698,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2d",
                     batch_group="2D.1",
                     dataset_tag="qwen3_8b_10k",
+                    probe_tag="qwen3_probe",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_4b,
                     parameterization="full",
@@ -705,6 +729,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2d",
                     batch_group="2D.2",
                     dataset_tag="olmo2_7b_10k",
+                    probe_tag="olmo2_probe",
                     teacher_model=teacher_olmo,
                     student_model=student_olmo,
                     parameterization="lora",
@@ -729,6 +754,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2d",
                     batch_group="2D.2",
                     dataset_tag="olmo2_7b_10k",
+                    probe_tag="olmo2_probe",
                     teacher_model=teacher_olmo,
                     student_model=student_olmo,
                     parameterization="lora",
@@ -757,6 +783,7 @@ def build_stage2_manifest(
                         stage="stage2_batch2d",
                         batch_group="2D.2",
                         dataset_tag="olmo2_7b_10k",
+                        probe_tag="olmo2_probe",
                         teacher_model=teacher_olmo,
                         student_model=student_olmo,
                         parameterization="lora",
@@ -780,6 +807,7 @@ def build_stage2_manifest(
                 stage="stage2_batch2d",
                 batch_group="2D.2",
                 dataset_tag="olmo2_7b_10k",
+                probe_tag="olmo2_probe",
                 teacher_model=teacher_olmo,
                 student_model=student_olmo,
                 parameterization="lora",
@@ -802,6 +830,7 @@ def build_stage2_manifest(
                 stage="stage2_batch2d",
                 batch_group="2D.2",
                 dataset_tag="olmo2_7b_10k",
+                probe_tag="olmo2_probe",
                 teacher_model=teacher_olmo,
                 student_model=student_olmo,
                 parameterization="lora",
@@ -842,6 +871,7 @@ def build_stage2_manifest(
                     stage="stage2_batch2d",
                     batch_group="2D.3",
                     dataset_tag="qwen35_9b_10k",
+                    probe_tag="qwen35_probe",
                     teacher_model=teacher_qwen35,
                     student_model=student_qwen35,
                     parameterization="lora",

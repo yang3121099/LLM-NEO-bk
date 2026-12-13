@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from .data_pipeline import (
     generate_trajectories_subprocess,
+    infer_tokenizer_family,
     validate_dataset_identity,
 )
 from .orchestrator import (
@@ -330,23 +331,29 @@ def run_stage2_packer(
     require_probe: bool = True,
     train_only_no_eval: bool = False,
     eval_pending_only: bool = False,
+    require_blind_freeze_json: Optional[str] = None,
+    skip_blind_freeze_barrier: bool = False,
     clean_interval_sec: float = DEFAULT_CLEAN_INTERVAL_SEC,
     save_every_steps: Optional[int] = None,
     zebralogic_cache_jsonl: Optional[str] = None,
     dataset_map: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
     auto_generate_self_kd: bool = True,
+    prepare_family_assets_if_missing: bool = False,
+    expected_dataset_count: Optional[int] = None,
     hf_api_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """
     Launch hardened Stage-2 dual-stream work-stealing packer:
       - Configures `TMPDIR=/dev/shm/neo_tmp`
       - Supports exact subpackage filtering (`2A,2B,2C,2D.1,2D.2,2D.3`), `--run_id_regex`,
-        `--train_only_no_eval`, and `--eval_pending_only`
-      - Routes per-`dataset_tag` trajectories & generates missing `self_kd_orig_1p7b_10k` in an
-        isolated child Python process (100% OS VRAM reclamation on exit!)
+        `--train_only_no_eval`, and `--eval_pending_only` with `--require_blind_freeze_json`
+      - Routes per-`dataset_tag` + `probe_tag` trajectories & optionally prepares missing family
+        or `self_kd_orig_1p7b_10k` assets in isolated child Python processes (100% OS VRAM reclamation!)
       - Starts 45s periodic `Stage2ArtifactCleaner` synchronized with `inflight_run_ids`
       - Executes `run_orchestrator` across physical GPUs.
     """
+    if train_only_no_eval and eval_pending_only:
+        raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
     tmpdir = configure_shm_tmpdir()
     if manifest_kind == "stage2_eval_only":
         manifest: List[ExperimentSpec] = build_stage2_eval_only_manifest(
@@ -373,9 +380,48 @@ def run_stage2_packer(
         eff_map.update(dataset_map)
 
     if not dry_run and manifest_kind != "stage2_eval_only" and not eval_pending_only:
+        if prepare_family_assets_if_missing:
+            teacher_by_tag: Dict[str, Tuple[str, str]] = {}
+            for s in manifest:
+                if s.dataset_tag != "self_kd_orig_1p7b_10k" and s.teacher_model and s.dataset_tag not in teacher_by_tag:
+                    teacher_by_tag[s.dataset_tag] = (s.teacher_model, s.probe_tag)
+            for ds_tag, (t_model, p_tag) in teacher_by_tag.items():
+                ds_p_str, pr_p_str = eff_map[ds_tag]
+                ds_path = Path(ds_p_str)
+                pr_path = Path(pr_p_str) if pr_p_str else None
+                need_fam = not ds_path.is_file() or (eff_require_probe and (pr_path is None or not pr_path.is_file()))
+                if not need_fam:
+                    try:
+                        validate_dataset_identity(
+                            ds_path,
+                            pr_path,
+                            expected_dataset_tag=ds_tag,
+                            expected_probe_tag=p_tag,
+                            expected_generator_model=t_model,
+                            expected_tokenizer_family=infer_tokenizer_family(t_model),
+                            expected_count=expected_dataset_count,
+                            require_probe=eff_require_probe,
+                            allow_missing_meta_for_default=False,
+                        )
+                    except Exception:
+                        need_fam = True
+                if need_fam:
+                    generate_trajectories_subprocess(
+                        "teacher",
+                        model=t_model,
+                        output_path=ds_path.parent,
+                        dataset_tag=ds_tag,
+                        probe_tag=p_tag,
+                        train_output_jsonl=ds_path,
+                        probe_output_jsonl=pr_path,
+                        expected_count=expected_dataset_count,
+                        total_samples=expected_dataset_count or 10000,
+                    )
+
         needs_self_kd = any(s.dataset_tag == "self_kd_orig_1p7b_10k" for s in manifest)
         if needs_self_kd:
             self_ds_path = Path(eff_map["self_kd_orig_1p7b_10k"][0])
+            src_q3_path = Path(eff_map.get("qwen3_8b_10k", (dataset_jsonl, probe_jsonl))[0])
             need_gen = not self_ds_path.is_file()
             if not need_gen:
                 try:
@@ -383,8 +429,11 @@ def run_stage2_packer(
                         self_ds_path,
                         eff_map["self_kd_orig_1p7b_10k"][1],
                         expected_dataset_tag="self_kd_orig_1p7b_10k",
+                        expected_probe_tag="qwen3_probe",
                         expected_generator_model="Qwen/Qwen3-1.7B-Base",
-                        source_prompt_jsonl=dataset_jsonl if Path(dataset_jsonl).is_file() else None,
+                        expected_tokenizer_family="qwen3",
+                        source_prompt_jsonl=src_q3_path if src_q3_path.is_file() else None,
+                        expected_count=expected_dataset_count,
                         require_probe=False,
                         allow_missing_meta_for_default=False,
                     )
@@ -396,31 +445,37 @@ def run_stage2_packer(
             if need_gen:
                 if not auto_generate_self_kd:
                     raise FileNotFoundError(f"Missing or invalid Self-KD trajectory cache: {self_ds_path}")
-                if not Path(dataset_jsonl).is_file():
-                    raise FileNotFoundError(f"Cannot generate Self-KD without source dataset: {dataset_jsonl}")
+                if not src_q3_path.is_file():
+                    raise FileNotFoundError(f"Cannot generate Self-KD without source dataset: {src_q3_path}")
                 generate_trajectories_subprocess(
                     "self_kd",
                     model="Qwen/Qwen3-1.7B-Base",
                     output_path=self_ds_path,
-                    source_train_jsonl=dataset_jsonl,
+                    source_train_jsonl=src_q3_path,
                     dataset_tag="self_kd_orig_1p7b_10k",
+                    expected_count=expected_dataset_count,
                 )
 
         # Upfront verification of ALL required family trajectories & probes before starting workers
-        checked_tags: Set[str] = set()
+        checked_tags: Set[Tuple[str, str]] = set()
+        src_q3_path = Path(eff_map.get("qwen3_8b_10k", (dataset_jsonl, probe_jsonl))[0])
         for s in manifest:
-            if s.dataset_tag not in checked_tags:
-                checked_tags.add(s.dataset_tag)
+            ck = (s.dataset_tag, s.probe_tag)
+            if ck not in checked_tags:
+                checked_tags.add(ck)
                 ds_p, pr_p = eff_map[s.dataset_tag]
                 exp_gen = s.student_model if s.dataset_tag == "self_kd_orig_1p7b_10k" else s.teacher_model
                 validate_dataset_identity(
                     ds_p,
                     pr_p,
                     expected_dataset_tag=s.dataset_tag,
+                    expected_probe_tag=s.probe_tag,
                     expected_generator_model=exp_gen,
-                    source_prompt_jsonl=dataset_jsonl if s.dataset_tag == "self_kd_orig_1p7b_10k" else None,
+                    expected_tokenizer_family=infer_tokenizer_family(s.student_model),
+                    source_prompt_jsonl=(src_q3_path if s.dataset_tag == "self_kd_orig_1p7b_10k" else None),
+                    expected_count=expected_dataset_count,
                     require_probe=eff_require_probe,
-                    allow_missing_meta_for_default=(s.dataset_tag == "qwen3_8b_10k"),
+                    allow_missing_meta_for_default=False,
                 )
 
     retained_ids = {s.run_id for s in manifest if (s.retain_adapter or s.retain_lora_adapter)}
@@ -455,6 +510,8 @@ def run_stage2_packer(
             dataset_map=eff_map,
             train_only_no_eval=train_only_no_eval,
             eval_pending_only=eval_pending_only,
+            require_blind_freeze_json=require_blind_freeze_json,
+            skip_blind_freeze_barrier=skip_blind_freeze_barrier,
             hf_api_factory=hf_api_factory,
         )
         return {
@@ -483,6 +540,8 @@ def run_stage2_packer(
             dataset_map=eff_map,
             train_only_no_eval=train_only_no_eval,
             eval_pending_only=eval_pending_only,
+            require_blind_freeze_json=require_blind_freeze_json,
+            skip_blind_freeze_barrier=skip_blind_freeze_barrier,
             inflight_run_ids=inflight_ids,
             inflight_lock=inflight_lock,
             hf_api_factory=hf_api_factory,
@@ -518,6 +577,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--clean_interval_sec", type=float, default=DEFAULT_CLEAN_INTERVAL_SEC)
     p.add_argument("--train_only_no_eval", action="store_true")
     p.add_argument("--eval_pending_only", action="store_true")
+    p.add_argument("--require_blind_freeze_json", default=None)
+    p.add_argument("--skip_blind_freeze_barrier", action="store_true")
+    p.add_argument("--prepare_family_assets_if_missing", action="store_true")
+    p.add_argument("--expected_dataset_count", type=int, default=None)
+    p.add_argument("--strict_10k_count", action="store_true")
     p.add_argument("--disable_companion_stream", action="store_true")
     p.add_argument("--no_require_probe", action="store_true")
     p.add_argument("--no_strict_arch_check", action="store_true")
@@ -527,9 +591,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 if __name__ == "__main__":
     args = build_arg_parser().parse_args()
+    if args.train_only_no_eval and args.eval_pending_only:
+        raise SystemExit("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
     groups_arg = [x.strip() for x in args.groups.split(",") if x.strip()] if args.groups else None
     bg_arg = [x.strip() for x in args.batch_groups.split(",") if x.strip()] if args.batch_groups else None
     seeds_arg = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    exp_count = 10000 if args.strict_10k_count else args.expected_dataset_count
     ds_map = None
     if args.dataset_map_json:
         raw_map = json.loads(Path(args.dataset_map_json).read_text(encoding="utf-8"))
@@ -551,10 +618,14 @@ if __name__ == "__main__":
         require_probe=not args.no_require_probe,
         train_only_no_eval=args.train_only_no_eval,
         eval_pending_only=args.eval_pending_only,
+        require_blind_freeze_json=args.require_blind_freeze_json,
+        skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
         clean_interval_sec=args.clean_interval_sec,
         save_every_steps=args.save_every_steps,
         zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
         dataset_map=ds_map,
+        prepare_family_assets_if_missing=args.prepare_family_assets_if_missing,
+        expected_dataset_count=exp_count,
     )
     print(json.dumps(res, indent=2, default=str))
     if res.get("status") == "failed":

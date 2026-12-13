@@ -25,7 +25,9 @@ import torch
 from .eval_harness import (
     EVAL_HARNESS_VERSION,
     EvalConfig,
+    compute_core6_eval_protocol_hash,
     compute_eval_protocol_hash,
+    compute_zebralogic_eval_hash,
     extract_boxed_answer,
     extract_gsm8k_answer,
     format_gsm8k_prompt,
@@ -577,8 +579,9 @@ def extract_and_score_zebralogic(
         return False, False, {"reason": "parse_failed", "cell_correct": 0, "cell_total": total_attr_cells, "cell_acc": 0.0}
 
     pred_rows_raw = pred.get("rows", [])
-    if not isinstance(pred_rows_raw, list) or len(pred_rows_raw) != len(gold_rows):
-        return False, True, {
+    if not isinstance(pred_rows_raw, list) or len(pred_rows_raw) == 0 or len(pred_rows_raw) != len(gold_rows):
+        return False, False, {
+            "parse_success": True,
             "reason": "row_count_mismatch",
             "pred_rows": len(pred_rows_raw) if isinstance(pred_rows_raw, list) else -1,
             "cell_correct": 0,
@@ -593,7 +596,8 @@ def extract_and_score_zebralogic(
         or len(set(pred_header)) != len(gold_header)
         or set(pred_header) != set(gold_header)
     ):
-        return False, True, {
+        return False, False, {
+            "parse_success": True,
             "reason": "header_mismatch",
             "pred_header": pred_header,
             "cell_correct": 0,
@@ -605,7 +609,13 @@ def extract_and_score_zebralogic(
     norm_pred_rows: List[List[str]] = []
     for prow in pred_rows_raw:
         if not isinstance(prow, list) or len(prow) != len(gold_header):
-            return False, True, {"reason": "col_count_mismatch", "cell_correct": 0, "cell_total": total_attr_cells, "cell_acc": 0.0}
+            return False, False, {
+                "parse_success": True,
+                "reason": "col_count_mismatch",
+                "cell_correct": 0,
+                "cell_total": total_attr_cells,
+                "cell_acc": 0.0,
+            }
         cells = [_norm_cell(c) for c in prow]
         cells = [cells[idx] for idx in col_perm]
         norm_pred_rows.append(cells)
@@ -712,11 +722,28 @@ def _strip_empty_think_prefix(text: str) -> str:
     return re.sub(r"^\s*<think>\s*</think>\s*", "", text)
 
 
+def infer_tokenizer_family(model_or_tag: Optional[str]) -> str:
+    """Infer coarse model/tokenizer family (`qwen3`, `olmo2`, `qwen35`, `llama3`, or generic) from name/tag."""
+    low = (model_or_tag or "").lower()
+    if "olmo" in low:
+        return "olmo2"
+    if "qwen3.5" in low or "qwen3_5" in low or "qwen35" in low:
+        return "qwen35"
+    if "qwen3" in low or "self_kd_orig_1p7b" in low or "qwen" in low:
+        return "qwen3"
+    if "llama" in low:
+        return "llama3"
+    return "generic"
+
+
 def generate_teacher_trajectories_vllm(
     output_dir: str | Path,
     *,
     teacher_model: str = "Qwen/Qwen3-8B",
     dataset_tag: Optional[str] = None,
+    probe_tag: Optional[str] = None,
+    train_output_jsonl: Optional[str | Path] = None,
+    probe_output_jsonl: Optional[str | Path] = None,
     total_samples: int = 10000,
     probe_samples: int = 64,
     cutoff_len: int = 4096,
@@ -843,8 +870,10 @@ def generate_teacher_trajectories_vllm(
         train_records, tokenizer, cutoff_len=cutoff_len, truncation_policy="drop"
     )
 
-    train_jsonl_path = out_path / "train_10k.jsonl"
-    probe_jsonl_path = out_path / "probe.jsonl"
+    train_jsonl_path = Path(train_output_jsonl) if train_output_jsonl else (out_path / "train_10k.jsonl")
+    probe_jsonl_path = Path(probe_output_jsonl) if probe_output_jsonl else (out_path / "probe.jsonl")
+    train_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    probe_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     with open(train_jsonl_path, "w", encoding="utf-8") as fh:
         for r in train_records:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -853,30 +882,46 @@ def generate_teacher_trajectories_vllm(
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     dataset_sha256 = _canonical_hash(train_records)
+    responses_sha256 = _canonical_hash([str(r.get("response", "")) for r in train_records])
+    probe_dataset_sha256 = _canonical_hash(probe_records)
+    probe_responses_sha256 = _canonical_hash([str(r.get("response", "")) for r in probe_records])
+    tok_family = infer_tokenizer_family(teacher_model)
     eff_tag = dataset_tag or (
-        "olmo2_7b_10k" if "olmo" in teacher_model.lower() else (
-            "qwen35_9b_10k" if "qwen3.5" in teacher_model.lower() else "qwen3_8b_10k"
+        "olmo2_7b_10k" if tok_family == "olmo2" else (
+            "qwen35_9b_10k" if tok_family == "qwen35" else "qwen3_8b_10k"
         )
+    )
+    eff_probe_tag = probe_tag or (
+        f"{tok_family}_probe" if tok_family in ("qwen3", "olmo2", "qwen35") else "default_probe"
     )
     train_meta = {
         "dataset_tag": eff_tag,
         "generator_model": teacher_model,
+        "tokenizer_family": tok_family,
+        "num_examples": len(train_records),
         "total_records": len(train_records),
         "prompt_ids_sha256": _canonical_hash([r.get("id") for r in train_records]),
+        "responses_sha256": responses_sha256,
         "dataset_sha256": dataset_sha256,
     }
     probe_meta = {
+        "probe_tag": eff_probe_tag,
         "dataset_tag": eff_tag,
         "generator_model": teacher_model,
+        "tokenizer_family": tok_family,
+        "num_examples": len(probe_records),
         "total_records": len(probe_records),
         "prompt_ids_sha256": _canonical_hash([r.get("id") for r in probe_records]),
-        "dataset_sha256": _canonical_hash(probe_records),
+        "responses_sha256": probe_responses_sha256,
+        "dataset_sha256": probe_dataset_sha256,
     }
     Path(f"{train_jsonl_path}.meta.json").write_text(json.dumps(train_meta, indent=2, ensure_ascii=False), encoding="utf-8")
     Path(f"{probe_jsonl_path}.meta.json").write_text(json.dumps(probe_meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     integrity_payload = {
         "dataset_tag": eff_tag,
+        "probe_tag": eff_probe_tag,
+        "tokenizer_family": tok_family,
         "teacher_model": teacher_model,
         "enable_thinking": False,
         "seed": seed,
@@ -884,6 +929,7 @@ def generate_teacher_trajectories_vllm(
         "total_train_records": len(train_records),
         "total_probe_records": len(probe_records),
         "dataset_sha256": dataset_sha256,
+        "responses_sha256": responses_sha256,
         "teacher_natural_eos_rate": natural_eos_hits / max(len(all_records), 1),
         "token_integrity": asdict(tok_integrity),
         "dedup_removed_by_domain": removed_by_domain,
@@ -1001,10 +1047,14 @@ def generate_self_kd_trajectories(
     manifest = {
         "dataset_tag": dataset_tag,
         "generator_model": student_model,
+        "tokenizer_family": infer_tokenizer_family(student_model),
         "source_train_jsonl": str(src_path),
         "output_jsonl": str(out_f),
+        "num_examples": len(out_records),
         "total_records": len(out_records),
         "prompt_ids_sha256": prompt_ids_hash,
+        "source_prompts_sha256": _canonical_hash([str(r.get("prompt", "")) for r in src_rows]),
+        "source_responses_sha256": _canonical_hash([str(r.get("response", "")) for r in src_rows]),
         "responses_sha256": responses_hash,
         "dataset_sha256": dataset_sha256,
         "use_chat_template": use_chat_template,
@@ -1020,15 +1070,18 @@ def validate_dataset_identity(
     probe_jsonl: Optional[str | Path] = None,
     *,
     expected_dataset_tag: str,
+    expected_probe_tag: Optional[str] = None,
     expected_generator_model: Optional[str] = None,
+    expected_tokenizer_family: Optional[str] = None,
     source_prompt_jsonl: Optional[str | Path] = None,
     expected_count: Optional[int] = None,
     require_probe: bool = False,
-    allow_missing_meta_for_default: bool = True,
+    allow_missing_meta_for_default: bool = False,
 ) -> Dict[str, Any]:
     """
     Strictly verify a trajectory JSONL & optional probe JSONL match expected `dataset_tag`,
-    generator teacher model, unique prompt IDs, and line counts before launching GPU workers.
+    `probe_tag`, generator teacher model, tokenizer family, SHA-256 content hashes, unique prompt IDs,
+    and line counts before launching GPU workers. Refuses missing or empty `.meta.json`!
     """
     ds_p = Path(dataset_jsonl)
     if not ds_p.is_file() or ds_p.stat().st_size == 0:
@@ -1042,53 +1095,117 @@ def validate_dataset_identity(
     if all(i is not None and str(i) != "" for i in row_ids) and len(set(row_ids)) != len(row_ids):
         raise ValueError(f"Dataset {ds_p} has duplicate row IDs.")
 
+    actual_dataset_sha256 = _canonical_hash(rows)
+    actual_responses_sha256 = _canonical_hash([str(r.get("response", "")) for r in rows])
+    actual_prompts_sha256 = _canonical_hash([str(r.get("prompt", "")) for r in rows])
+    eff_family = expected_tokenizer_family or infer_tokenizer_family(expected_generator_model or expected_dataset_tag)
+
     meta_p = Path(f"{ds_p}.meta.json")
     if not meta_p.exists():
         meta_p = Path(f"{ds_p}.manifest.json")
-    meta: Optional[Dict[str, Any]] = None
-    if meta_p.is_file():
+    if not meta_p.is_file():
+        if allow_missing_meta_for_default and expected_dataset_tag == "qwen3_8b_10k":
+            meta: Optional[Dict[str, Any]] = None
+        else:
+            raise ValueError(
+                f"Missing sidecar .meta.json for dataset_tag={expected_dataset_tag!r} at {ds_p}; "
+                "refusing unverified trajectory file."
+            )
+    else:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
-        if meta.get("dataset_tag") and meta.get("dataset_tag") != expected_dataset_tag:
+        if not isinstance(meta, dict) or not meta:
+            raise ValueError(f"Empty or invalid sidecar {meta_p.name} for dataset {ds_p}; refusing unverified file.")
+
+    if meta is not None:
+        if meta.get("dataset_tag") != expected_dataset_tag:
             raise ValueError(
                 f"Dataset {ds_p} metadata dataset_tag={meta.get('dataset_tag')!r} != expected {expected_dataset_tag!r}"
             )
-        if expected_generator_model and meta.get("generator_model") and meta.get("generator_model") != expected_generator_model:
+        if expected_generator_model and meta.get("generator_model") != expected_generator_model:
             raise ValueError(
                 f"Dataset {ds_p} generator_model={meta.get('generator_model')!r} != expected {expected_generator_model!r}"
             )
-        if meta.get("total_records") is not None and int(meta["total_records"]) != len(rows):
+        if eff_family != "generic" and meta.get("tokenizer_family") and meta.get("tokenizer_family") != eff_family:
             raise ValueError(
-                f"Dataset {ds_p} row count {len(rows)} != metadata total_records={meta['total_records']}"
+                f"Dataset {ds_p} tokenizer_family={meta.get('tokenizer_family')!r} != expected {eff_family!r}"
             )
+        meta_count = meta.get("num_examples") if meta.get("num_examples") is not None else meta.get("total_records")
+        if meta_count is None or int(meta_count) != len(rows):
+            raise ValueError(
+                f"Dataset {ds_p} row count {len(rows)} != metadata num_examples/total_records={meta_count!r}"
+            )
+        if not meta.get("dataset_sha256") or meta.get("dataset_sha256") != actual_dataset_sha256:
+            raise ValueError(f"Dataset {ds_p} dataset_sha256 missing or mismatch vs {meta_p.name}")
+        if not meta.get("responses_sha256") or meta.get("responses_sha256") != actual_responses_sha256:
+            raise ValueError(f"Dataset {ds_p} responses_sha256 missing or mismatch vs {meta_p.name}")
         if meta.get("prompt_ids_sha256") and all(i is not None for i in row_ids):
             actual_p_hash = _canonical_hash(row_ids)
             if actual_p_hash != meta["prompt_ids_sha256"]:
                 raise ValueError(f"Dataset {ds_p} prompt_ids_sha256 mismatch vs {meta_p.name}")
-    elif expected_dataset_tag != "qwen3_8b_10k" and not allow_missing_meta_for_default:
-        raise ValueError(
-            f"Missing sidecar .meta.json for dataset_tag={expected_dataset_tag!r} at {ds_p}; "
-            "refusing unverified trajectory file."
-        )
 
-    if source_prompt_jsonl is not None and Path(source_prompt_jsonl).is_file():
-        src_rows = [json.loads(ln) for ln in Path(source_prompt_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if source_prompt_jsonl is not None:
+        src_p = Path(source_prompt_jsonl)
+        if not src_p.is_file():
+            raise FileNotFoundError(f"Missing source_prompt_jsonl {src_p} for {expected_dataset_tag!r}")
+        src_rows = [json.loads(ln) for ln in src_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if len(src_rows) != len(rows) or _canonical_hash([r.get("id") for r in src_rows]) != _canonical_hash(row_ids):
             raise ValueError(
                 f"Dataset {ds_p} prompt IDs do not match source_prompt_jsonl {source_prompt_jsonl}"
             )
+        src_prompts_sha = _canonical_hash([str(r.get("prompt", "")) for r in src_rows])
+        if src_prompts_sha != actual_prompts_sha256:
+            raise ValueError(
+                f"Dataset {ds_p} prompt texts do not match source_prompt_jsonl {source_prompt_jsonl}"
+            )
+        has_src_resp = any(bool(str(r.get("response", "")).strip()) for r in src_rows)
+        if has_src_resp:
+            src_resp_sha = _canonical_hash([str(r.get("response", "")) for r in src_rows])
+            if src_resp_sha == actual_responses_sha256:
+                raise ValueError(
+                    f"Dataset {ds_p} responses_sha256 matches teacher {source_prompt_jsonl}; refusing copied teacher responses for Self-KD."
+                )
 
+    probe_meta: Optional[Dict[str, Any]] = None
     if require_probe:
         if not probe_jsonl or not Path(probe_jsonl).is_file() or Path(probe_jsonl).stat().st_size == 0:
             raise FileNotFoundError(f"Missing or empty probe_jsonl for dataset_tag={expected_dataset_tag!r}: {probe_jsonl!r}")
-        p_meta_p = Path(f"{probe_jsonl}.meta.json")
-        if p_meta_p.is_file():
-            pm = json.loads(p_meta_p.read_text(encoding="utf-8"))
-            if pm.get("dataset_tag") and pm.get("dataset_tag") != expected_dataset_tag:
-                raise ValueError(
-                    f"Probe {probe_jsonl} dataset_tag={pm.get('dataset_tag')!r} != expected {expected_dataset_tag!r}"
-                )
+        pr_p = Path(probe_jsonl)
+        p_rows = [json.loads(ln) for ln in pr_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not p_rows:
+            raise ValueError(f"Probe {pr_p} contains 0 rows.")
+        p_meta_p = Path(f"{pr_p}.meta.json")
+        if not p_meta_p.is_file():
+            raise ValueError(f"Missing sidecar .meta.json for probe {pr_p}; refusing unverified probe file.")
+        probe_meta = json.loads(p_meta_p.read_text(encoding="utf-8"))
+        if not isinstance(probe_meta, dict) or not probe_meta:
+            raise ValueError(f"Empty or invalid probe sidecar {p_meta_p.name} at {pr_p}.")
+        if expected_probe_tag and probe_meta.get("probe_tag") != expected_probe_tag:
+            raise ValueError(
+                f"Probe {pr_p} probe_tag={probe_meta.get('probe_tag')!r} != expected {expected_probe_tag!r}"
+            )
+        if eff_family != "generic" and probe_meta.get("tokenizer_family") and probe_meta.get("tokenizer_family") != eff_family:
+            raise ValueError(
+                f"Probe {pr_p} tokenizer_family={probe_meta.get('tokenizer_family')!r} != expected {eff_family!r}"
+            )
+        p_count = probe_meta.get("num_examples") if probe_meta.get("num_examples") is not None else probe_meta.get("total_records")
+        if p_count is None or int(p_count) != len(p_rows):
+            raise ValueError(
+                f"Probe {pr_p} row count {len(p_rows)} != metadata num_examples/total_records={p_count!r}"
+            )
+        if not probe_meta.get("dataset_sha256") or probe_meta.get("dataset_sha256") != _canonical_hash(p_rows):
+            raise ValueError(f"Probe {pr_p} dataset_sha256 missing or mismatch vs {p_meta_p.name}")
+        p_resp_sha = _canonical_hash([str(r.get("response", "")) for r in p_rows])
+        if not probe_meta.get("responses_sha256") or probe_meta.get("responses_sha256") != p_resp_sha:
+            raise ValueError(f"Probe {pr_p} responses_sha256 missing or mismatch vs {p_meta_p.name}")
 
-    return {"valid": True, "dataset_tag": expected_dataset_tag, "rows": len(rows), "meta": meta}
+    return {
+        "valid": True,
+        "dataset_tag": expected_dataset_tag,
+        "probe_tag": expected_probe_tag,
+        "rows": len(rows),
+        "meta": meta,
+        "probe_meta": probe_meta,
+    }
 
 
 def generate_trajectories_subprocess(
@@ -1098,6 +1215,10 @@ def generate_trajectories_subprocess(
     output_path: str | Path,
     source_train_jsonl: Optional[str | Path] = None,
     dataset_tag: Optional[str] = None,
+    probe_tag: Optional[str] = None,
+    train_output_jsonl: Optional[str | Path] = None,
+    probe_output_jsonl: Optional[str | Path] = None,
+    expected_count: Optional[int] = None,
     total_samples: int = 10000,
     probe_samples: int = 64,
     tensor_parallel_size: int = 1,
@@ -1127,6 +1248,14 @@ def generate_trajectories_subprocess(
         cmd.extend(["--source_train_jsonl", str(source_train_jsonl)])
     if dataset_tag is not None:
         cmd.extend(["--dataset_tag", dataset_tag])
+    if probe_tag is not None:
+        cmd.extend(["--probe_tag", probe_tag])
+    if train_output_jsonl is not None:
+        cmd.extend(["--train_out_jsonl", str(train_output_jsonl)])
+    if probe_output_jsonl is not None:
+        cmd.extend(["--probe_out_jsonl", str(probe_output_jsonl)])
+    if expected_count is not None:
+        cmd.extend(["--expected_count", str(expected_count)])
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
     out_txt = (proc.stdout or "").strip()
     if out_txt:
@@ -1781,6 +1910,10 @@ def _run_shared_vllm_incremental(
             else:
                 prompt_inputs = prompts
             outputs = llm.generate(prompt_inputs, sampling)
+            if len(outputs) != len(items):
+                raise RuntimeError(
+                    f"vLLM eval generation count mismatch for {bname}: got {len(outputs)} != expected {len(items)}"
+                )
             raw_list: List[Dict[str, Any]] = []
             for item, out in zip(items, outputs):
                 comp = out.outputs[0]
@@ -2082,9 +2215,14 @@ def verify_eval_outputs(
         raise ValueError(f"Metrics file {mp} contains no benchmarks.")
 
     if expected_benchmarks is not None:
-        missing_b = [b for b in expected_benchmarks if b not in benches]
-        if missing_b:
-            raise ValueError(f"Metrics file {mp} missing expected benchmarks: {missing_b}")
+        exp_set = set(expected_benchmarks)
+        got_set = set(benches.keys())
+        missing_b = [b for b in expected_benchmarks if b not in got_set]
+        extra_b = [b for b in benches if b not in exp_set]
+        if missing_b or extra_b:
+            raise ValueError(
+                f"Metrics file {mp} benchmark set mismatch: missing={missing_b}, extra={extra_b}"
+            )
 
     for bname, binfo in benches.items():
         if int(binfo.get("n_items", 0)) <= 0:
@@ -2162,15 +2300,29 @@ def write_eval_and_verified_markers(
     eval_done = rdir / "EVAL_DONE.json"
     verified_file = rdir / "VERIFIED.json"
     eval_hash = None
+    core6_eval_hash = None
+    zebralogic_eval_hash = None
     if verified_details:
         first_m = json.loads(Path(verified_details[0]["metrics_file"]).read_text(encoding="utf-8"))
-        eval_hash = first_m.get("eval_hash") or (first_m.get("provenance") or {}).get("eval_hash")
+        first_prov = first_m.get("provenance") or {}
+        eval_hash = first_m.get("eval_hash") or first_prov.get("eval_hash")
+        core6_eval_hash = first_m.get("core6_eval_hash") or first_prov.get("core6_eval_hash")
+        zebralogic_eval_hash = first_m.get("zebralogic_eval_hash") or first_prov.get("zebralogic_eval_hash")
+    prov_out = dict(provenance or {})
+    if core6_eval_hash and "core6_eval_hash" not in prov_out:
+        prov_out["core6_eval_hash"] = core6_eval_hash
+    if zebralogic_eval_hash is not None and "zebralogic_eval_hash" not in prov_out:
+        prov_out["zebralogic_eval_hash"] = zebralogic_eval_hash
+    if eval_hash and "eval_hash" not in prov_out:
+        prov_out["eval_hash"] = eval_hash
 
     if not verified_ok:
         failed_payload = {
             "run_id": run_id,
             "status": "verification_failed",
             "eval_harness_version": EVAL_HARNESS_VERSION,
+            "core6_eval_hash": core6_eval_hash,
+            "zebralogic_eval_hash": zebralogic_eval_hash,
             "eval_hash": eval_hash,
             "error": err_msg or "no_metrics_provided",
         }
@@ -2183,11 +2335,13 @@ def write_eval_and_verified_markers(
         "run_id": run_id,
         "status": "completed",
         "eval_harness_version": EVAL_HARNESS_VERSION,
+        "core6_eval_hash": core6_eval_hash,
+        "zebralogic_eval_hash": zebralogic_eval_hash,
         "eval_hash": eval_hash,
         "metrics_file": str(metrics_path or to_verify[-1]),
         "paired_file": str(paired_path) if paired_path else verified_details[-1]["paired_file"],
         "verified_variants": [d["metrics_file"] for d in verified_details],
-        "provenance": provenance or {},
+        "provenance": prov_out,
     }
     tmp_e = Path(f"{eval_done}.tmp")
     tmp_e.write_text(json.dumps(eval_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2197,6 +2351,8 @@ def write_eval_and_verified_markers(
         "run_id": run_id,
         "status": "verified",
         "eval_harness_version": EVAL_HARNESS_VERSION,
+        "core6_eval_hash": core6_eval_hash,
+        "zebralogic_eval_hash": zebralogic_eval_hash,
         "eval_hash": eval_hash,
         "variants": verified_details,
     }
@@ -2255,14 +2411,34 @@ def run_full_benchmark_suite(
                 for k, v in td["provenance"].items():
                     merged_prov.setdefault(k, v)
 
+    core6_eval_hash = compute_core6_eval_protocol_hash(
+        code_eval_protocol=code_eval_protocol,
+        stop_sequences=cfg.stop_sequences,
+        max_tokens=cfg.max_tokens,
+        temperature=cfg.temperature,
+        top_p=cfg.top_p,
+    )
+    zebralogic_eval_hash = compute_zebralogic_eval_hash(
+        include_zebralogic=include_zebralogic,
+        zebralogic_sha256=(ZEBRALOGIC_CSP_500_SHA256 if include_zebralogic else None),
+        max_tokens=cfg.max_tokens,
+        temperature=cfg.temperature,
+        top_p=cfg.top_p,
+    )
     eval_hash = compute_eval_protocol_hash(
         code_eval_protocol=code_eval_protocol,
         include_zebralogic=include_zebralogic,
         zebralogic_sha256=(ZEBRALOGIC_CSP_500_SHA256 if include_zebralogic else None),
         stop_sequences=cfg.stop_sequences,
+        max_tokens=cfg.max_tokens,
+        temperature=cfg.temperature,
+        top_p=cfg.top_p,
     )
     merged_prov["eval_harness_version"] = EVAL_HARNESS_VERSION
     merged_prov["code_eval_protocol"] = code_eval_protocol
+    merged_prov["include_zebralogic"] = bool(include_zebralogic)
+    merged_prov["core6_eval_hash"] = core6_eval_hash
+    merged_prov["zebralogic_eval_hash"] = zebralogic_eval_hash
     merged_prov["eval_hash"] = eval_hash
 
     partial_file = Path(partial_metrics_path) if partial_metrics_path else (out_dir / f"partial_metrics_{run_id}.json")
@@ -2290,6 +2466,8 @@ def run_full_benchmark_suite(
             "protocol": cfg.protocol,
             "code_eval_protocol": code_eval_protocol,
             "eval_harness_version": EVAL_HARNESS_VERSION,
+            "core6_eval_hash": core6_eval_hash,
+            "zebralogic_eval_hash": zebralogic_eval_hash,
             "eval_hash": eval_hash,
             "benchmarks": summaries,
             "paired_by_benchmark": paired_by_bench,
@@ -2460,12 +2638,19 @@ def run_full_benchmark_suite(
         macro_avg = sum(core_accs) / len(core_accs) if core_accs else (sum(all_accs) / len(all_accs) if all_accs else 0.0)
         paired_path = _write_paired_records_compressed(all_paired, out_dir / f"paired_{run_id}")
 
+        expected_benches = [k for k, v in benchmark_suites.items() if v and (allowed_benches is None or k in allowed_benches)]
+        merged_prov["target_benchmarks"] = list(expected_benches)
+        merged_prov["include_zebralogic"] = bool(include_zebralogic or ("zebralogic" in summaries))
         metrics_payload: Dict[str, Any] = {
             "run_id": run_id,
             "status": "completed",
             "protocol": cfg.protocol,
             "code_eval_protocol": code_eval_protocol,
+            "include_zebralogic": bool(include_zebralogic or ("zebralogic" in summaries)),
+            "target_benchmarks": list(expected_benches),
             "eval_harness_version": EVAL_HARNESS_VERSION,
+            "core6_eval_hash": core6_eval_hash,
+            "zebralogic_eval_hash": zebralogic_eval_hash,
             "eval_hash": eval_hash,
             "max_tokens": cfg.max_tokens,
             "macro_avg": macro_avg,
@@ -2480,7 +2665,6 @@ def run_full_benchmark_suite(
         tmp_mp.write_text(json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(str(tmp_mp), str(metrics_path))
 
-        expected_benches = [k for k, v in benchmark_suites.items() if v and (allowed_benches is None or k in allowed_benches)]
         verify_eval_outputs(metrics_path, expected_benchmarks=expected_benches)
         eval_verified = True
 
@@ -2509,6 +2693,10 @@ if __name__ == "__main__":
     p.add_argument("--output_path", required=True)
     p.add_argument("--source_train_jsonl", default=None)
     p.add_argument("--dataset_tag", default=None)
+    p.add_argument("--probe_tag", default=None)
+    p.add_argument("--train_out_jsonl", default=None)
+    p.add_argument("--probe_out_jsonl", default=None)
+    p.add_argument("--expected_count", type=int, default=None)
     p.add_argument("--total_samples", type=int, default=10000)
     p.add_argument("--probe_samples", type=int, default=64)
     p.add_argument("--tensor_parallel_size", type=int, default=1)
@@ -2521,6 +2709,7 @@ if __name__ == "__main__":
             cli_args.output_path,
             student_model=cli_args.model,
             dataset_tag=cli_args.dataset_tag or "self_kd_orig_1p7b_10k",
+            expected_count=cli_args.expected_count,
             tensor_parallel_size=cli_args.tensor_parallel_size,
         )
     else:
@@ -2528,6 +2717,9 @@ if __name__ == "__main__":
             cli_args.output_path,
             teacher_model=cli_args.model,
             dataset_tag=cli_args.dataset_tag,
+            probe_tag=cli_args.probe_tag,
+            train_output_jsonl=cli_args.train_out_jsonl,
+            probe_output_jsonl=cli_args.probe_out_jsonl,
             total_samples=cli_args.total_samples,
             probe_samples=cli_args.probe_samples,
             tensor_parallel_size=cli_args.tensor_parallel_size,

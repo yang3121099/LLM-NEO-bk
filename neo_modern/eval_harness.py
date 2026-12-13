@@ -20,26 +20,86 @@ EvalProtocol = Literal["plain_fewshot", "chat_template"]
 _GROUPED_SCALAR_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 
 
+def compute_core6_eval_protocol_hash(
+    code_eval_protocol: str = "P0_default",
+    *,
+    stop_sequences: Optional[Sequence[str]] = None,
+    max_tokens: int = 2048,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+) -> str:
+    """
+    Compute SHA-256 fingerprint over ONLY the 6 core benchmarks (MMLU, ARC-C, GSM8K, MATH-500,
+    HumanEval+, MBPP+), decoding params, and `code_eval_protocol`, independent of ZebraLogic inclusion.
+    """
+    here = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for fname in ("eval_harness.py", "data_pipeline.py"):
+        fpath = here / fname
+        if fpath.exists():
+            h.update(fname.encode("utf-8"))
+            h.update(fpath.read_bytes())
+    cfg_payload = (
+        f"{EVAL_HARNESS_VERSION}|core6|{code_eval_protocol}|"
+        f"max_tokens={int(max_tokens)}|temp={float(temperature):.6g}|top_p={float(top_p):.6g}|"
+        f"stops={list(stop_sequences or ())}"
+    )
+    h.update(cfg_payload.encode("utf-8"))
+    return h.hexdigest()
+
+
+def compute_zebralogic_eval_hash(
+    *,
+    include_zebralogic: bool = True,
+    zebralogic_sha256: Optional[str] = None,
+    max_tokens: int = 2048,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+) -> Optional[str]:
+    """Compute SHA-256 fingerprint for ZebraLogic-CSP-500 evaluator + asset hash (None when omitted)."""
+    if not include_zebralogic:
+        return None
+    here = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    z_path = here / "zebralogic_csp.py"
+    if z_path.exists():
+        h.update(b"zebralogic_csp.py")
+        h.update(z_path.read_bytes())
+    cfg_payload = (
+        f"{EVAL_HARNESS_VERSION}|zebralogic|zl_sha={zebralogic_sha256 or ''}|"
+        f"max_tokens={int(max_tokens)}|temp={float(temperature):.6g}|top_p={float(top_p):.6g}"
+    )
+    h.update(cfg_payload.encode("utf-8"))
+    return h.hexdigest()
+
+
 def compute_eval_protocol_hash(
     code_eval_protocol: str = "P0_default",
     *,
     include_zebralogic: bool = False,
     zebralogic_sha256: Optional[str] = None,
     stop_sequences: Optional[Sequence[str]] = None,
+    max_tokens: int = 2048,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
 ) -> str:
-    """Compute SHA-256 fingerprint over evaluator source code + active decoding/scoring protocol config."""
-    here = Path(__file__).resolve().parent
-    h = hashlib.sha256()
-    for fname in ("eval_harness.py", "data_pipeline.py", "zebralogic_csp.py"):
-        fpath = here / fname
-        if fpath.exists():
-            h.update(fname.encode("utf-8"))
-            h.update(fpath.read_bytes())
-    cfg_payload = (
-        f"{EVAL_HARNESS_VERSION}|{code_eval_protocol}|zl={int(include_zebralogic)}|"
-        f"zl_sha={zebralogic_sha256 or ''}|stops={list(stop_sequences or ())}"
+    """Compute full-suite SHA-256 fingerprint combining `core6_eval_hash` and optional `zebralogic_eval_hash`."""
+    core6 = compute_core6_eval_protocol_hash(
+        code_eval_protocol=code_eval_protocol,
+        stop_sequences=stop_sequences,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
     )
-    h.update(cfg_payload.encode("utf-8"))
+    zl_h = compute_zebralogic_eval_hash(
+        include_zebralogic=include_zebralogic,
+        zebralogic_sha256=zebralogic_sha256,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+    )
+    h = hashlib.sha256()
+    h.update(f"core6={core6}|zl={int(include_zebralogic)}|zl_h={zl_h or ''}".encode("utf-8"))
     return h.hexdigest()
 
 

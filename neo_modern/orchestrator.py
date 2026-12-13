@@ -26,12 +26,18 @@ import torch
 
 from .data_pipeline import (
     CodeEvalProtocol,
+    infer_tokenizer_family,
     run_full_benchmark_suite,
     validate_dataset_identity,
     verify_eval_outputs,
     write_eval_and_verified_markers,
 )
-from .eval_harness import EvalConfig, compute_eval_protocol_hash
+from .eval_harness import (
+    EvalConfig,
+    compute_core6_eval_protocol_hash,
+    compute_eval_protocol_hash,
+    compute_zebralogic_eval_hash,
+)
 from .losses import DistillationObjective, EosKdMode, WeightScope
 from .scaling import ParameterizationMode, ScalingRule, compute_amplitude_matched_lr
 from .train_kd import TrainKDConfig, merge_saved_bundle_to_export_dir, run_training
@@ -922,18 +928,24 @@ def is_train_completed(
     output_root: str | Path,
     *,
     expected_spec_hash: Optional[str] = None,
+    require_steps_and_weights: bool = False,
 ) -> bool:
-    """Return True only when `TRAIN_DONE.json` exists with completed train status (and matching spec_hash if strict)."""
+    """Return True only when `TRAIN_DONE.json` exists with completed steps == target_steps (and matching spec_hash + weights)."""
     rdir = Path(output_root) / run_id
     cand = rdir / "TRAIN_DONE.json"
     if cand.exists():
         try:
             data = json.loads(cand.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("status") in ("train_completed", "completed"):
-                if expected_spec_hash is not None:
-                    prov = data.get("provenance") or {}
-                    got_sh = prov.get("spec_hash")
-                    if got_sh != expected_spec_hash:
+                prov = data.get("provenance") or {}
+                if expected_spec_hash is not None or require_steps_and_weights:
+                    if expected_spec_hash is not None:
+                        got_sh = prov.get("spec_hash")
+                        if not got_sh or got_sh != expected_spec_hash:
+                            return False
+                    t_steps = int(data.get("target_steps") or prov.get("target_steps") or 0)
+                    c_steps = int(data.get("completed_steps", data.get("steps", -1)))
+                    if t_steps <= 0 or c_steps != t_steps:
                         return False
                     meta_p = rdir / "adapter_meta.json"
                     if not meta_p.is_file():
@@ -961,8 +973,9 @@ def is_eval_completed(
     """
     Return True when evaluation completed cleanly.
     When `expected_spec_hash` or `expected_eval_hash` is supplied (Stage-2 strict verification),
-    requires `EVAL_DONE.json`, `VERIFIED.json`, matching hashes, EVERY expected variant `metrics_*.json`
-    + compressed `paired_*.jsonl.zst/.gz` verified via `verify_eval_outputs`, and `paired_sha256` match.
+    requires `EVAL_DONE.json`, `VERIFIED.json`, non-empty matching hashes across markers and every
+    variant `metrics_*.json`, compressed `paired_*.jsonl.zst/.gz` verified via `verify_eval_outputs`,
+    and exact non-empty `paired_sha256` match for every variant.
     """
     eval_done_p = Path(output_root) / run_id / "EVAL_DONE.json"
     verified_p = Path(output_root) / run_id / "VERIFIED.json"
@@ -978,14 +991,17 @@ def is_eval_completed(
             if expected_eval_hash is not None:
                 got_eh = ed.get("eval_hash") or prov.get("eval_hash")
                 v_eh = vf.get("eval_hash")
-                if got_eh != expected_eval_hash or (v_eh is not None and v_eh != expected_eval_hash):
+                if not got_eh or got_eh != expected_eval_hash or not v_eh or v_eh != expected_eval_hash:
                     return False
-            if expected_spec_hash is not None:
+            if expected_spec_hash:
                 if prov.get("spec_hash") != expected_spec_hash:
                     return False
+            vf_variants = vf.get("variants")
+            if not isinstance(vf_variants, list) or not vf_variants:
+                return False
             vf_sha_by_metrics = {
                 str(v.get("metrics_file")): str(v.get("paired_sha256", ""))
-                for v in (vf.get("variants") or [])
+                for v in vf_variants
                 if isinstance(v, dict)
             }
             lambdas = [float(x.strip()) for x in wise_ft_lambdas.split(",") if x.strip()]
@@ -995,9 +1011,18 @@ def is_eval_completed(
                 if not mp.exists():
                     return False
                 v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks)
-                rec_sha = vf_sha_by_metrics.get(str(mp))
-                if rec_sha and rec_sha != v_res["paired_sha256"]:
+                rec_sha = vf_sha_by_metrics.get(str(mp), "")
+                if not rec_sha or rec_sha != v_res["paired_sha256"]:
                     return False
+                cand_m = json.loads(mp.read_text(encoding="utf-8"))
+                m_prov = cand_m.get("provenance") or {}
+                if expected_eval_hash is not None:
+                    m_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
+                    if not m_eh or m_eh != expected_eval_hash:
+                        return False
+                if expected_spec_hash:
+                    if m_prov.get("spec_hash") != expected_spec_hash:
+                        return False
             return True
         except Exception:
             return False
@@ -1397,6 +1422,8 @@ def _run_train_subprocess(
     require_probe: bool = False,
     train_only_no_eval: bool = False,
     eval_pending_only: bool = False,
+    require_blind_freeze_json: Optional[str] = None,
+    skip_blind_freeze_barrier: bool = False,
 ) -> Dict[str, Any]:
     """Launch a single experiment in an isolated subprocess bound to physical `CUDA_VISIBLE_DEVICES=cuda_visible_device`."""
     spec_json = json.dumps(asdict(spec), allow_nan=False)
@@ -1432,6 +1459,10 @@ def _run_train_subprocess(
         cmd.append("--train_only_no_eval")
     if eval_pending_only:
         cmd.append("--eval_pending_only")
+    if require_blind_freeze_json:
+        cmd.extend(["--require_blind_freeze_json", str(require_blind_freeze_json)])
+    if skip_blind_freeze_barrier:
+        cmd.append("--skip_blind_freeze_barrier")
     if enable_companion_stream and not (spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff):
         cmd.append("--enable_companion_stream")
     env = dict(os.environ)
@@ -1472,19 +1503,22 @@ def validate_spec_hardware_and_schedule(
     sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
-        # Batch 2C requires >=80 GiB VRAM (physical A100-80G ~79.15 GiB) and locks exact (mb=8, ga=2)
-        if profile.devices and min_vram < 79.0:
+        # Batch 2C is locked to single-GPU H200/B200 (>=130 GiB, world_size=1) with exact (mb=8, ga=2)
+        if profile.devices and min_vram < 130.0:
             raise RuntimeError(
-                f"Batch 2C GKD {spec.run_id} requires >= 80 GiB VRAM GPU for locked (mb=8, ga=2), "
+                f"Batch 2C GKD {spec.run_id} requires >= 130 GiB VRAM GPU (H200/B200) for locked (mb=8, ga=2), "
                 f"detected {min_vram:.1f} GiB."
             )
-        mb_2c = max(1, 8 // max(1, sched.world_size))
-        ga_2c = max(1, sched.target_micro_sequences_per_step // (mb_2c * max(1, sched.world_size)))
+        if sched.world_size != 1:
+            raise RuntimeError(
+                f"Batch 2C GKD {spec.run_id} requires world_size=1 so exact micro-batch grouping (8,2) never changes; "
+                f"detected world_size={sched.world_size}."
+            )
         sched = BatchSchedule(
-            per_device_batch_size=mb_2c,
-            grad_accum_steps=ga_2c,
-            world_size=sched.world_size,
-            target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
+            per_device_batch_size=8,
+            grad_accum_steps=2,
+            world_size=1,
+            target_micro_sequences_per_step=16,
             gradient_checkpointing=False,
             companion_vllm_gpu_mem_util=0.0,
         )
@@ -1528,12 +1562,79 @@ def _expected_benchmarks_for_spec(
     return base
 
 
+def _expected_core6_eval_hash_for_spec(spec: ExperimentSpec) -> str:
+    return compute_core6_eval_protocol_hash(spec.code_eval_protocol)
+
+
+def _expected_zebralogic_eval_hash_for_spec(spec: ExperimentSpec) -> Optional[str]:
+    return compute_zebralogic_eval_hash(
+        include_zebralogic=spec.include_zebralogic,
+        zebralogic_sha256=(ZEBRALOGIC_CSP_500_SHA256 if spec.include_zebralogic else None),
+    )
+
+
 def _expected_eval_hash_for_spec(spec: ExperimentSpec) -> str:
     return compute_eval_protocol_hash(
         spec.code_eval_protocol,
         include_zebralogic=spec.include_zebralogic,
         zebralogic_sha256=(ZEBRALOGIC_CSP_500_SHA256 if spec.include_zebralogic else None),
     )
+
+
+def validate_blind_freeze_json(
+    freeze_path: str | Path,
+    specs: Sequence[ExperimentSpec],
+) -> Dict[str, Any]:
+    """
+    Verify pre-registered blind early-selection freeze JSON (from `compile_master_results --freeze_blind_rankings`)
+    matches its SHA-256 checksum, has finite selector entries, and covers all pending 2D.1/2D.2 candidates.
+    """
+    fp = Path(freeze_path)
+    if not fp.is_file() or fp.stat().st_size == 0:
+        raise FileNotFoundError(f"Missing blind freeze JSON at {fp}; refusing unblinded 2D.1/2D.2 evaluation.")
+    frozen = json.loads(fp.read_text(encoding="utf-8"))
+    if not isinstance(frozen, dict):
+        raise ValueError(f"Invalid blind freeze JSON payload at {fp}: expected object.")
+
+    saved_hash = str(frozen.get("sha256") or "")
+    if not saved_hash:
+        raise ValueError(f"Blind freeze JSON {fp} missing mandatory `sha256` integrity field.")
+    body = {k: v for k, v in frozen.items() if k != "sha256"}
+    recomp_hash = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    if saved_hash != recomp_hash:
+        raise ValueError(f"Blind freeze JSON {fp} SHA-256 mismatch: saved={saved_hash!r} != recomputed={recomp_hash!r}")
+
+    cands_dict = frozen.get("candidates")
+    if isinstance(cands_dict, dict):
+        for rid, feats in cands_dict.items():
+            if not isinstance(feats, dict):
+                raise ValueError(f"Blind freeze JSON {fp} candidate {rid!r} malformed.")
+            for fk, fv in feats.items():
+                if fk == "run_id":
+                    continue
+                if isinstance(fv, (int, float)) and not math.isfinite(float(fv)):
+                    raise ValueError(f"Blind freeze JSON {fp} contains non-finite feature {fk}={fv} for {rid!r}")
+
+    cand_ids: Set[str] = set(str(x) for x in (frozen.get("candidate_run_ids") or ()))
+    if isinstance(cands_dict, dict):
+        cand_ids.update(str(k) for k in cands_dict.keys())
+    if not cand_ids:
+        raise ValueError(f"Blind freeze JSON {fp} contains 0 candidate_run_ids.")
+
+    rankings = frozen.get("rankings")
+    if not isinstance(rankings, dict) or not rankings:
+        raise ValueError(f"Blind freeze JSON {fp} missing `rankings`.")
+    for sel_key, ranked_ids in rankings.items():
+        if not isinstance(ranked_ids, list) or set(ranked_ids) != cand_ids:
+            raise ValueError(f"Blind freeze JSON {fp} ranking {sel_key!r} does not match candidate_run_ids.")
+
+    needed = {s.run_id for s in specs if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"}
+    missing = sorted(needed - cand_ids)
+    if missing:
+        raise ValueError(f"Blind freeze JSON {fp} does not cover pending 2D.1/2D.2 runs: {missing}")
+    return frozen
 
 
 def _run_eval_only_spec(
@@ -1647,6 +1748,8 @@ def run_single_experiment(
     zebralogic_cache_jsonl: Optional[str] = None,
     train_only_no_eval: bool = False,
     eval_pending_only: bool = False,
+    require_blind_freeze_json: Optional[str] = None,
+    skip_blind_freeze_barrier: bool = False,
     hf_api_factory: Optional[Callable[[], Any]] = None,
     benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
@@ -1656,6 +1759,8 @@ def run_single_experiment(
     Run one `ExperimentSpec` with anti-preemption fault tolerance, strict stale-marker isolation,
     sequential WiSE-FT per-lambda export->eval->verify->delete, and blind-freeze two-phase support.
     """
+    if train_only_no_eval and eval_pending_only:
+        raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1666,6 +1771,8 @@ def run_single_experiment(
     require_eval = (spec.eval_limit != 0) and (not train_only_no_eval)
     is_stage2 = spec.stage.startswith("stage2")
     eff_zl_cache = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
+    expected_core6_hash = _expected_core6_eval_hash_for_spec(spec) if (is_stage2 or require_eval) else None
+    expected_zl_hash = _expected_zebralogic_eval_hash_for_spec(spec) if (is_stage2 or require_eval) else None
     expected_eval_hash = _expected_eval_hash_for_spec(spec) if (is_stage2 or require_eval) else None
     expected_spec_hash = spec.spec_hash if is_stage2 else None
     exp_benches = _expected_benchmarks_for_spec(spec, benchmark_suites)
@@ -1716,6 +1823,14 @@ def run_single_experiment(
             vllm_evaluator=vllm_evaluator,
         )
 
+    if eval_pending_only and spec.batch_group in ("2D.1", "2D.2") and not skip_blind_freeze_barrier:
+        if not require_blind_freeze_json:
+            raise RuntimeError(
+                f"{spec.run_id}: blind barrier requires --require_blind_freeze_json for {spec.batch_group} under --eval_pending_only "
+                "(or explicit --skip_blind_freeze_barrier)."
+            )
+        validate_blind_freeze_json(require_blind_freeze_json, [spec])
+
     cur_sched, eff_companion = validate_spec_hardware_and_schedule(
         spec, profile, enable_companion_stream=enable_companion_stream
     )
@@ -1740,26 +1855,38 @@ def run_single_experiment(
     if local_bundle_ready:
         try:
             meta = json.loads((out_dir / "adapter_meta.json").read_text(encoding="utf-8"))
-            meta_sh = meta.get("spec_hash", "")
+            meta_sh = str(meta.get("spec_hash") or "")
             if (
                 meta.get("student_model") != spec.student_model
                 or meta.get("parameterization") != spec.parameterization
                 or int(meta.get("lora_rank", spec.lora_rank)) != int(spec.lora_rank)
-                or (is_stage2 and meta_sh and meta_sh != spec.spec_hash)
+                or (is_stage2 and meta_sh != spec.spec_hash)
             ):
                 local_bundle_ready = False
             elif (out_dir / "TRAIN_DONE.json").is_file():
                 td = json.loads((out_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
-                td_sh = (td.get("provenance") or {}).get("spec_hash", "")
-                if is_stage2 and td_sh and td_sh != spec.spec_hash:
+                td_sh = str((td.get("provenance") or {}).get("spec_hash") or "")
+                t_steps = int(td.get("target_steps") or (td.get("provenance") or {}).get("target_steps") or 0)
+                c_steps = int(td.get("completed_steps", td.get("steps", -1)))
+                if is_stage2 and td_sh != spec.spec_hash:
+                    local_bundle_ready = False
+                if t_steps <= 0 or c_steps != t_steps:
                     local_bundle_ready = False
         except Exception:
             local_bundle_ready = False
 
-    if eval_pending_only and not local_bundle_ready:
-        raise RuntimeError(
-            f"{spec.run_id}: --eval_pending_only set, but trained bundle/weights missing or spec_hash mismatched at {out_dir}"
+    if eval_pending_only:
+        train_ok = is_train_completed(
+            spec.run_id,
+            output_root,
+            expected_spec_hash=(spec.spec_hash if is_stage2 else None),
+            require_steps_and_weights=True,
         )
+        if not (local_bundle_ready and train_ok):
+            raise RuntimeError(
+                f"{spec.run_id}: --eval_pending_only requires valid TRAIN_DONE.json (completed_steps == target_steps, "
+                f"matching spec_hash) and trained weights at {out_dir}."
+            )
 
     train_res: Optional[Dict[str, Any]] = None
     reused_train_bundle = False
@@ -1912,10 +2039,10 @@ def run_single_experiment(
                     cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
                     m_prov = cand_m.get("provenance") or {}
                     got_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
-                    got_sh = m_prov.get("spec_hash")
+                    got_sh = str(m_prov.get("spec_hash") or "")
                     if (
                         not is_stage2
-                        or (got_eh == expected_eval_hash and (not got_sh or got_sh == expected_spec_hash))
+                        or (got_eh == expected_eval_hash and got_sh == expected_spec_hash)
                     ):
                         verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches)
                         last_metrics = cand_m
@@ -1935,10 +2062,10 @@ def run_single_experiment(
                     cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
                     m_prov = cand_m.get("provenance") or {}
                     got_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
-                    got_sh = m_prov.get("spec_hash")
+                    got_sh = str(m_prov.get("spec_hash") or "")
                     if (
                         not is_stage2
-                        or (got_eh == expected_eval_hash and (not got_sh or got_sh == expected_spec_hash))
+                        or (got_eh == expected_eval_hash and got_sh == expected_spec_hash)
                     ):
                         verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches)
                         last_metrics = cand_m
@@ -2008,7 +2135,12 @@ def run_single_experiment(
                     include_zebralogic=spec.include_zebralogic,
                     zebralogic_cache_jsonl=eff_zl_cache,
                     provenance_dir=out_dir,
-                    provenance={"spec_hash": spec.spec_hash, "eval_hash": expected_eval_hash},
+                    provenance={
+                        "spec_hash": spec.spec_hash,
+                        "core6_eval_hash": expected_core6_hash,
+                        "zebralogic_eval_hash": expected_zl_hash,
+                        "eval_hash": expected_eval_hash,
+                    },
                 )
             pf_str = last_metrics.get("paired_file")
             last_paired_path = Path(pf_str) if pf_str else None
@@ -2037,6 +2169,8 @@ def run_single_experiment(
                     "variants": variant_ids,
                     "code_eval_protocol": spec.code_eval_protocol,
                     "spec_hash": spec.spec_hash,
+                    "core6_eval_hash": expected_core6_hash,
+                    "zebralogic_eval_hash": expected_zl_hash,
                     "eval_hash": expected_eval_hash,
                 },
             )
@@ -2118,6 +2252,8 @@ def run_orchestrator(
     dataset_map: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
     train_only_no_eval: bool = False,
     eval_pending_only: bool = False,
+    require_blind_freeze_json: Optional[str] = None,
+    skip_blind_freeze_barrier: bool = False,
     inflight_run_ids: Optional[Set[str]] = None,
     inflight_lock: Optional[threading.Lock] = None,
     hf_api_factory: Optional[Callable[[], Any]] = None,
@@ -2128,6 +2264,8 @@ def run_orchestrator(
     """
     if not manifest:
         raise ValueError("Empty manifest passed to run_orchestrator (e.g. from empty filter/group).")
+    if train_only_no_eval and eval_pending_only:
+        raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
 
     profile = detect_hardware_profile(strict_arch_check=strict_arch_check)
     phys_gpus = resolve_physical_cuda_devices(profile.gpu_count)
@@ -2181,24 +2319,56 @@ def run_orchestrator(
             )
         return dataset_jsonl, probe_jsonl
 
-    # Pre-flight dataset & probe identity verification across all pending Stage-2 training specs
+    # Pre-flight dataset & probe identity verification OR blind freeze / TRAIN_DONE barrier
     if pending and not eval_pending_only:
-        checked_tags: Set[Tuple[str, str, Optional[str]]] = set()
+        checked_tags: Set[Tuple[str, str, str, Optional[str]]] = set()
         for s in pending:
             if s.stage.startswith("stage2") and s.stage != "stage2_eval_only":
                 ds_p, pr_p = _resolve_paths(s)
-                key = (s.dataset_tag, ds_p, pr_p)
+                key = (s.dataset_tag, s.probe_tag, ds_p, pr_p)
                 if key not in checked_tags:
                     checked_tags.add(key)
                     exp_gen = s.student_model if s.dataset_tag == "self_kd_orig_1p7b_10k" else s.teacher_model
+                    src_for_self = None
+                    if s.dataset_tag == "self_kd_orig_1p7b_10k":
+                        if eff_dataset_map and "qwen3_8b_10k" in eff_dataset_map:
+                            src_for_self = eff_dataset_map["qwen3_8b_10k"][0]
+                        elif Path(dataset_jsonl).is_file():
+                            src_for_self = dataset_jsonl
                     validate_dataset_identity(
                         ds_p,
                         pr_p,
                         expected_dataset_tag=s.dataset_tag,
+                        expected_probe_tag=s.probe_tag,
                         expected_generator_model=exp_gen,
-                        source_prompt_jsonl=dataset_jsonl if s.dataset_tag == "self_kd_orig_1p7b_10k" else None,
+                        expected_tokenizer_family=infer_tokenizer_family(s.student_model),
+                        source_prompt_jsonl=src_for_self,
                         require_probe=require_probe,
-                        allow_missing_meta_for_default=(s.dataset_tag == "qwen3_8b_10k"),
+                        allow_missing_meta_for_default=False,
+                    )
+    elif pending and eval_pending_only:
+        blind_pending = [
+            s for s in pending if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"
+        ]
+        if blind_pending and not skip_blind_freeze_barrier:
+            if not require_blind_freeze_json:
+                raise RuntimeError(
+                    "Blind evaluation barrier: evaluating 2D.1/2D.2 under --eval_pending_only requires "
+                    "--require_blind_freeze_json <path> (or explicit --skip_blind_freeze_barrier)."
+                )
+            validate_blind_freeze_json(require_blind_freeze_json, blind_pending)
+        for s in pending:
+            if s.stage != "stage2_eval_only":
+                is_s2 = s.stage.startswith("stage2")
+                if not is_train_completed(
+                    s.run_id,
+                    output_root,
+                    expected_spec_hash=(s.spec_hash if is_s2 else None),
+                    require_steps_and_weights=True,
+                ):
+                    raise RuntimeError(
+                        f"{s.run_id}: --eval_pending_only rejected because TRAIN_DONE.json is missing, "
+                        f"incomplete (completed_steps != target_steps), or spec_hash mismatched."
                     )
 
     num_workers = max(1, profile.gpu_count)
@@ -2239,6 +2409,8 @@ def run_orchestrator(
                             require_probe=require_probe,
                             train_only_no_eval=train_only_no_eval,
                             eval_pending_only=eval_pending_only,
+                            require_blind_freeze_json=require_blind_freeze_json,
+                            skip_blind_freeze_barrier=skip_blind_freeze_barrier,
                         )
                     else:
                         res = run_single_experiment(
@@ -2257,6 +2429,8 @@ def run_orchestrator(
                             zebralogic_cache_jsonl=zebralogic_cache_jsonl,
                             train_only_no_eval=train_only_no_eval,
                             eval_pending_only=eval_pending_only,
+                            require_blind_freeze_json=require_blind_freeze_json,
+                            skip_blind_freeze_barrier=skip_blind_freeze_barrier,
                             hf_api_factory=hf_api_factory,
                         )
                     consec_failures = 0
@@ -2292,6 +2466,8 @@ def run_orchestrator(
             last_paired_path: Optional[Path] = None
             eff_zl = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
             is_s2 = spec.stage.startswith("stage2")
+            expected_c6 = _expected_core6_eval_hash_for_spec(spec) if is_s2 else None
+            expected_zl_h = _expected_zebralogic_eval_hash_for_spec(spec) if is_s2 else None
             expected_eh = _expected_eval_hash_for_spec(spec) if is_s2 else None
             for lam, tpath in targets:
                 sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
@@ -2313,7 +2489,12 @@ def run_orchestrator(
                     include_zebralogic=spec.include_zebralogic,
                     zebralogic_cache_jsonl=eff_zl,
                     provenance_dir=out_dir,
-                    provenance={"spec_hash": spec.spec_hash, "eval_hash": expected_eh},
+                    provenance={
+                        "spec_hash": spec.spec_hash,
+                        "core6_eval_hash": expected_c6,
+                        "zebralogic_eval_hash": expected_zl_h,
+                        "eval_hash": expected_eh,
+                    },
                 )
                 mp = Path(results_dir) / f"metrics_{sub_id}.json"
                 variant_metrics_paths.append(mp)
@@ -2331,6 +2512,8 @@ def run_orchestrator(
                         "variants": variant_ids,
                         "code_eval_protocol": spec.code_eval_protocol,
                         "spec_hash": spec.spec_hash,
+                        "core6_eval_hash": expected_c6,
+                        "zebralogic_eval_hash": expected_zl_h,
                         "eval_hash": expected_eh,
                     },
                 )
@@ -2366,6 +2549,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--spec_json", default=None, help="Serialized JSON ExperimentSpec passed to worker subprocess")
     p.add_argument("--train_only_no_eval", action="store_true", help="Train up to TRAIN_DONE.json and defer eval until blind rankings freeze")
     p.add_argument("--eval_pending_only", action="store_true", help="Evaluate previously trained bundles only (refuse retraining)")
+    p.add_argument("--require_blind_freeze_json", default=None, help="Frozen blind rankings JSON required before --eval_pending_only on 2D.1/2D.2")
+    p.add_argument("--skip_blind_freeze_barrier", action="store_true", help="Explicit override to bypass blind freeze check for non-blind subsets")
     p.add_argument("--eval_only_dir", default=None, help="Run benchmark evaluation on an already merged directory")
     p.add_argument("--eval_only_run_id", default=None)
     p.add_argument("--eval_parent_run_id", default=None)
@@ -2393,6 +2578,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 if __name__ == "__main__":
     args = build_arg_parser().parse_args()
+    if args.train_only_no_eval and args.eval_pending_only:
+        raise SystemExit("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
     if args.eval_only_dir:
         rid = args.eval_only_run_id or Path(args.eval_only_dir).name
         parent_rid = args.eval_parent_run_id or rid
@@ -2447,6 +2634,8 @@ if __name__ == "__main__":
             zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
             train_only_no_eval=args.train_only_no_eval,
             eval_pending_only=args.eval_pending_only,
+            require_blind_freeze_json=args.require_blind_freeze_json,
+            skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
             enable_companion_stream=False,
         )
         print(json.dumps(res, indent=2, default=str))
@@ -2469,9 +2658,22 @@ if __name__ == "__main__":
         matches = [s for s in manifest if s.run_id == args.single_run_id]
         if not matches:
             raise SystemExit(f"run_id {args.single_run_id!r} not found in manifest={args.manifest!r}, tiers={tiers}")
+        s_one = matches[0]
+        if s_one.stage.startswith("stage2") and s_one.stage != "stage2_eval_only" and not args.eval_pending_only:
+            exp_gen = s_one.student_model if s_one.dataset_tag == "self_kd_orig_1p7b_10k" else s_one.teacher_model
+            validate_dataset_identity(
+                args.dataset_jsonl,
+                args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
+                expected_dataset_tag=s_one.dataset_tag,
+                expected_probe_tag=s_one.probe_tag,
+                expected_generator_model=exp_gen,
+                expected_tokenizer_family=infer_tokenizer_family(s_one.student_model),
+                require_probe=args.require_probe,
+                allow_missing_meta_for_default=False,
+            )
         prof = detect_hardware_profile(strict_arch_check=not args.no_strict_arch_check)
         res = run_single_experiment(
-            matches[0],
+            s_one,
             dataset_jsonl=args.dataset_jsonl,
             probe_jsonl=args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
             output_root=args.output_root,
@@ -2482,6 +2684,8 @@ if __name__ == "__main__":
             zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
             train_only_no_eval=args.train_only_no_eval,
             eval_pending_only=args.eval_pending_only,
+            require_blind_freeze_json=args.require_blind_freeze_json,
+            skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
             enable_companion_stream=False,
         )
         print(json.dumps(res, indent=2, default=str))
@@ -2501,6 +2705,8 @@ if __name__ == "__main__":
         zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
         train_only_no_eval=args.train_only_no_eval,
         eval_pending_only=args.eval_pending_only,
+        require_blind_freeze_json=args.require_blind_freeze_json,
+        skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
     )
     print(json.dumps(summary, indent=2, default=str))
     if summary.get("status") == "failed":

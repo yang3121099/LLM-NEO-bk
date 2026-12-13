@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import gc
 import gzip
@@ -414,13 +415,13 @@ def load_zebralogic_suite(
     seed: int = 42,
     raw_rows: Optional[Sequence[Dict[str, Any]]] = None,
     verify_sha256: bool = True,
+    allow_custom_zebralogic_sha: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Load the offline unique-solution-certified `ZebraLogic-CSP-500` benchmark (ZERO silent network fallback).
-    Validates SHA-256 against `ZEBRALOGIC_CSP_500_SHA256`, unique IDs, and non-masked solutions.
+    Enforces SHA-256 against `ZEBRALOGIC_CSP_500_SHA256` on ALL file paths unless `allow_custom_zebralogic_sha=True`.
     """
     rows: List[Dict[str, Any]] = []
-    from_bundled_asset = False
     if raw_rows is not None:
         rows = [dict(r) for r in raw_rows]
     else:
@@ -430,17 +431,18 @@ def load_zebralogic_suite(
                 f"Offline labeled ZebraLogic-CSP-500 cache not found: {src_path}. "
                 "Network fallback is disabled to prevent unlabelled benchmarks."
             )
-        from_bundled_asset = src_path.resolve() == ZEBRALOGIC_CSP_500_ASSET_PATH.resolve()
-        if verify_sha256 and from_bundled_asset:
+        if verify_sha256 and not allow_custom_zebralogic_sha:
             actual_sha = compute_file_sha256(src_path)
             if actual_sha != ZEBRALOGIC_CSP_500_SHA256:
                 raise ValueError(
-                    f"ZebraLogic-CSP-500 SHA-256 mismatch: {actual_sha} != {ZEBRALOGIC_CSP_500_SHA256}"
+                    f"ZebraLogic-CSP-500 SHA-256 mismatch at {src_path}: {actual_sha} != {ZEBRALOGIC_CSP_500_SHA256}"
                 )
         with open(src_path, "r", encoding="utf-8") as fh:
             for ln in fh:
                 if ln.strip():
                     rows.append(json.loads(ln))
+        if not allow_custom_zebralogic_sha and len(rows) != 500:
+            raise ValueError(f"ZebraLogic-CSP-500 file {src_path} must contain exactly 500 items, got {len(rows)}")
 
     by_tier: Dict[str, List[Dict[str, Any]]] = {"easy": [], "medium": [], "hard": []}
     for idx, row in enumerate(rows):
@@ -488,7 +490,7 @@ def load_zebralogic_suite(
 
     _validate_zebralogic_items(
         selected,
-        require_500=(raw_rows is None and from_bundled_asset and (limit is None or limit >= 500)),
+        require_500=(raw_rows is None and (limit is None or limit >= 500)),
     )
     return selected
 
@@ -559,18 +561,20 @@ def extract_and_score_zebralogic(
 ) -> Tuple[bool, bool, Dict[str, Any]]:
     """
     Score a ZebraLogic completion against `gold_solution = {'header': [...], 'rows': [[...], ...]}`.
-    Returns `(exact_match_ok, format_parsed_ok, details)` including `cell_correct`, `cell_total`, `cell_acc`.
+    Strictly enforces matching column header names/uniqueness & row shape; excludes fixed column 0
+    (`House`) from `cell_acc` so only solved attribute cells contribute.
     """
     gold_header = [_norm_cell(h) for h in gold_solution.get("header", [])]
     gold_rows_raw = gold_solution.get("rows", [])
-    if not gold_rows_raw:
+    if not gold_rows_raw or not gold_header:
         return False, False, {"reason": "empty_gold_rows", "cell_correct": 0, "cell_total": 0, "cell_acc": 0.0}
     gold_rows = [[_norm_cell(c) for c in row] for row in gold_rows_raw]
-    total_cells = sum(len(r) for r in gold_rows)
+    attr_start = 1 if gold_header[0] == "house" and len(gold_header) > 1 else 0
+    total_attr_cells = sum(len(r) - attr_start for r in gold_rows)
 
     pred = _parse_zebralogic_prediction(completion)
     if pred is None:
-        return False, False, {"reason": "parse_failed", "cell_correct": 0, "cell_total": total_cells, "cell_acc": 0.0}
+        return False, False, {"reason": "parse_failed", "cell_correct": 0, "cell_total": total_attr_cells, "cell_acc": 0.0}
 
     pred_rows_raw = pred.get("rows", [])
     if not isinstance(pred_rows_raw, list) or len(pred_rows_raw) != len(gold_rows):
@@ -578,37 +582,46 @@ def extract_and_score_zebralogic(
             "reason": "row_count_mismatch",
             "pred_rows": len(pred_rows_raw) if isinstance(pred_rows_raw, list) else -1,
             "cell_correct": 0,
-            "cell_total": total_cells,
+            "cell_total": total_attr_cells,
             "cell_acc": 0.0,
         }
 
     pred_header = [_norm_cell(h) for h in pred.get("header", [])] if isinstance(pred.get("header"), list) else []
-    col_perm: Optional[List[int]] = None
-    if gold_header and pred_header and len(pred_header) == len(gold_header):
-        if set(pred_header) == set(gold_header):
-            col_perm = [pred_header.index(h) for h in gold_header]
+    if (
+        not pred_header
+        or len(pred_header) != len(gold_header)
+        or len(set(pred_header)) != len(gold_header)
+        or set(pred_header) != set(gold_header)
+    ):
+        return False, True, {
+            "reason": "header_mismatch",
+            "pred_header": pred_header,
+            "cell_correct": 0,
+            "cell_total": total_attr_cells,
+            "cell_acc": 0.0,
+        }
+    col_perm = [pred_header.index(h) for h in gold_header]
 
     norm_pred_rows: List[List[str]] = []
     for prow in pred_rows_raw:
-        if not isinstance(prow, list) or len(prow) != len(gold_rows[0]):
-            return False, True, {"reason": "col_count_mismatch", "cell_correct": 0, "cell_total": total_cells, "cell_acc": 0.0}
+        if not isinstance(prow, list) or len(prow) != len(gold_header):
+            return False, True, {"reason": "col_count_mismatch", "cell_correct": 0, "cell_total": total_attr_cells, "cell_acc": 0.0}
         cells = [_norm_cell(c) for c in prow]
-        if col_perm is not None:
-            cells = [cells[idx] for idx in col_perm]
+        cells = [cells[idx] for idx in col_perm]
         norm_pred_rows.append(cells)
 
-    cell_hits = sum(
+    attr_hits = sum(
         1
         for gr, pr in zip(gold_rows, norm_pred_rows)
-        for gc, pc in zip(gr, pr)
+        for gc, pc in zip(gr[attr_start:], pr[attr_start:])
         if gc == pc
     )
-    exact = cell_hits == total_cells
-    return exact, True, {
-        "reason": "exact_match" if exact else "cell_mismatch",
-        "cell_correct": cell_hits,
-        "cell_total": total_cells,
-        "cell_acc": cell_hits / float(max(total_cells, 1)),
+    full_exact = all(gr == pr for gr, pr in zip(gold_rows, norm_pred_rows))
+    return full_exact, True, {
+        "reason": "exact_match" if full_exact else "cell_mismatch",
+        "cell_correct": attr_hits,
+        "cell_total": total_attr_cells,
+        "cell_acc": attr_hits / float(max(total_attr_cells, 1)),
     }
 
 
@@ -703,6 +716,7 @@ def generate_teacher_trajectories_vllm(
     output_dir: str | Path,
     *,
     teacher_model: str = "Qwen/Qwen3-8B",
+    dataset_tag: Optional[str] = None,
     total_samples: int = 10000,
     probe_samples: int = 64,
     cutoff_len: int = 4096,
@@ -792,6 +806,8 @@ def generate_teacher_trajectories_vllm(
         sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens)
 
     outputs = llm.generate(formatted_prompts, sampling_params)
+    if len(outputs) != len(sampled):
+        raise RuntimeError(f"vLLM generation count mismatch: got {len(outputs)} != expected {len(sampled)}")
     all_records: List[Dict[str, Any]] = []
     natural_eos_hits = 0
     for row, out in zip(sampled, outputs):
@@ -811,6 +827,10 @@ def generate_teacher_trajectories_vllm(
                 "teacher_num_tokens": len(comp.token_ids),
             }
         )
+    del llm, outputs
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     probe_records = all_records[: min(probe_samples, len(all_records))]
     train_records = all_records[len(probe_records) : len(probe_records) + total_samples]
@@ -833,7 +853,30 @@ def generate_teacher_trajectories_vllm(
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     dataset_sha256 = _canonical_hash(train_records)
+    eff_tag = dataset_tag or (
+        "olmo2_7b_10k" if "olmo" in teacher_model.lower() else (
+            "qwen35_9b_10k" if "qwen3.5" in teacher_model.lower() else "qwen3_8b_10k"
+        )
+    )
+    train_meta = {
+        "dataset_tag": eff_tag,
+        "generator_model": teacher_model,
+        "total_records": len(train_records),
+        "prompt_ids_sha256": _canonical_hash([r.get("id") for r in train_records]),
+        "dataset_sha256": dataset_sha256,
+    }
+    probe_meta = {
+        "dataset_tag": eff_tag,
+        "generator_model": teacher_model,
+        "total_records": len(probe_records),
+        "prompt_ids_sha256": _canonical_hash([r.get("id") for r in probe_records]),
+        "dataset_sha256": _canonical_hash(probe_records),
+    }
+    Path(f"{train_jsonl_path}.meta.json").write_text(json.dumps(train_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    Path(f"{probe_jsonl_path}.meta.json").write_text(json.dumps(probe_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
     integrity_payload = {
+        "dataset_tag": eff_tag,
         "teacher_model": teacher_model,
         "enable_thinking": False,
         "seed": seed,
@@ -859,6 +902,8 @@ def generate_self_kd_trajectories(
     output_jsonl: str | Path,
     *,
     student_model: str = "Qwen/Qwen3-1.7B-Base",
+    dataset_tag: str = "self_kd_orig_1p7b_10k",
+    expected_count: Optional[int] = None,
     cutoff_len: int = 4096,
     max_new_tokens: int = 3072,
     temperature: float = 0.2,
@@ -871,7 +916,7 @@ def generate_self_kd_trajectories(
 ) -> Dict[str, Any]:
     """
     Generate true Self-KD trajectories from the student's OWN initial weights (`student_model`)
-    paired 1-to-1 with the exact prompt IDs of `source_train_jsonl`.
+    paired 1-to-1 with the exact prompt IDs of `source_train_jsonl`, releasing all vLLM memory on return.
     """
     src_path = Path(source_train_jsonl)
     if not src_path.is_file():
@@ -879,6 +924,11 @@ def generate_self_kd_trajectories(
     src_rows = [json.loads(ln) for ln in src_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not src_rows:
         raise ValueError(f"Source prompt JSONL is empty: {src_path}")
+    if expected_count is not None and len(src_rows) != expected_count:
+        raise ValueError(f"Source prompt JSONL count {len(src_rows)} != expected_count {expected_count}")
+    src_ids = [r.get("id") for r in src_rows]
+    if any(i is None or str(i) == "" for i in src_ids) or len(set(src_ids)) != len(src_ids):
+        raise ValueError(f"Source prompt JSONL {src_path} contains missing or duplicate IDs.")
 
     if tokenizer_factory is not None:
         tokenizer = tokenizer_factory(student_model)
@@ -913,6 +963,8 @@ def generate_self_kd_trajectories(
         sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens)
 
     outputs = llm.generate(prompts, sampling_params)
+    if len(outputs) != len(src_rows):
+        raise RuntimeError(f"Self-KD generation count mismatch: got {len(outputs)} != expected {len(src_rows)}")
     out_records: List[Dict[str, Any]] = []
     nat_eos = 0
     for row, out in zip(src_rows, outputs):
@@ -932,6 +984,10 @@ def generate_self_kd_trajectories(
                 "teacher_num_tokens": len(comp.token_ids),
             }
         )
+    del llm, outputs
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     out_f = Path(output_jsonl)
     out_f.parent.mkdir(parents=True, exist_ok=True)
@@ -939,21 +995,148 @@ def generate_self_kd_trajectories(
     tmp_f.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in out_records) + "\n", encoding="utf-8")
     os.replace(str(tmp_f), str(out_f))
 
-    prompt_ids_hash = _canonical_hash([r.get("id") for r in src_rows])
+    prompt_ids_hash = _canonical_hash(src_ids)
     responses_hash = _canonical_hash([r["response"] for r in out_records])
+    dataset_sha256 = _canonical_hash(out_records)
     manifest = {
+        "dataset_tag": dataset_tag,
         "generator_model": student_model,
         "source_train_jsonl": str(src_path),
         "output_jsonl": str(out_f),
         "total_records": len(out_records),
         "prompt_ids_sha256": prompt_ids_hash,
         "responses_sha256": responses_hash,
+        "dataset_sha256": dataset_sha256,
         "use_chat_template": use_chat_template,
         "native_eos_rate": nat_eos / max(len(out_records), 1),
     }
-    man_f = Path(f"{out_f}.manifest.json")
-    man_f.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    Path(f"{out_f}.manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    Path(f"{out_f}.meta.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     return manifest
+
+
+def validate_dataset_identity(
+    dataset_jsonl: str | Path,
+    probe_jsonl: Optional[str | Path] = None,
+    *,
+    expected_dataset_tag: str,
+    expected_generator_model: Optional[str] = None,
+    source_prompt_jsonl: Optional[str | Path] = None,
+    expected_count: Optional[int] = None,
+    require_probe: bool = False,
+    allow_missing_meta_for_default: bool = True,
+) -> Dict[str, Any]:
+    """
+    Strictly verify a trajectory JSONL & optional probe JSONL match expected `dataset_tag`,
+    generator teacher model, unique prompt IDs, and line counts before launching GPU workers.
+    """
+    ds_p = Path(dataset_jsonl)
+    if not ds_p.is_file() or ds_p.stat().st_size == 0:
+        raise FileNotFoundError(f"Missing or empty dataset_jsonl for dataset_tag={expected_dataset_tag!r}: {ds_p}")
+    rows = [json.loads(ln) for ln in ds_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not rows:
+        raise ValueError(f"Dataset {ds_p} contains 0 rows.")
+    if expected_count is not None and len(rows) != expected_count:
+        raise ValueError(f"Dataset {ds_p} row count {len(rows)} != expected {expected_count}.")
+    row_ids = [r.get("id") for r in rows]
+    if all(i is not None and str(i) != "" for i in row_ids) and len(set(row_ids)) != len(row_ids):
+        raise ValueError(f"Dataset {ds_p} has duplicate row IDs.")
+
+    meta_p = Path(f"{ds_p}.meta.json")
+    if not meta_p.exists():
+        meta_p = Path(f"{ds_p}.manifest.json")
+    meta: Optional[Dict[str, Any]] = None
+    if meta_p.is_file():
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if meta.get("dataset_tag") and meta.get("dataset_tag") != expected_dataset_tag:
+            raise ValueError(
+                f"Dataset {ds_p} metadata dataset_tag={meta.get('dataset_tag')!r} != expected {expected_dataset_tag!r}"
+            )
+        if expected_generator_model and meta.get("generator_model") and meta.get("generator_model") != expected_generator_model:
+            raise ValueError(
+                f"Dataset {ds_p} generator_model={meta.get('generator_model')!r} != expected {expected_generator_model!r}"
+            )
+        if meta.get("total_records") is not None and int(meta["total_records"]) != len(rows):
+            raise ValueError(
+                f"Dataset {ds_p} row count {len(rows)} != metadata total_records={meta['total_records']}"
+            )
+        if meta.get("prompt_ids_sha256") and all(i is not None for i in row_ids):
+            actual_p_hash = _canonical_hash(row_ids)
+            if actual_p_hash != meta["prompt_ids_sha256"]:
+                raise ValueError(f"Dataset {ds_p} prompt_ids_sha256 mismatch vs {meta_p.name}")
+    elif expected_dataset_tag != "qwen3_8b_10k" and not allow_missing_meta_for_default:
+        raise ValueError(
+            f"Missing sidecar .meta.json for dataset_tag={expected_dataset_tag!r} at {ds_p}; "
+            "refusing unverified trajectory file."
+        )
+
+    if source_prompt_jsonl is not None and Path(source_prompt_jsonl).is_file():
+        src_rows = [json.loads(ln) for ln in Path(source_prompt_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(src_rows) != len(rows) or _canonical_hash([r.get("id") for r in src_rows]) != _canonical_hash(row_ids):
+            raise ValueError(
+                f"Dataset {ds_p} prompt IDs do not match source_prompt_jsonl {source_prompt_jsonl}"
+            )
+
+    if require_probe:
+        if not probe_jsonl or not Path(probe_jsonl).is_file() or Path(probe_jsonl).stat().st_size == 0:
+            raise FileNotFoundError(f"Missing or empty probe_jsonl for dataset_tag={expected_dataset_tag!r}: {probe_jsonl!r}")
+        p_meta_p = Path(f"{probe_jsonl}.meta.json")
+        if p_meta_p.is_file():
+            pm = json.loads(p_meta_p.read_text(encoding="utf-8"))
+            if pm.get("dataset_tag") and pm.get("dataset_tag") != expected_dataset_tag:
+                raise ValueError(
+                    f"Probe {probe_jsonl} dataset_tag={pm.get('dataset_tag')!r} != expected {expected_dataset_tag!r}"
+                )
+
+    return {"valid": True, "dataset_tag": expected_dataset_tag, "rows": len(rows), "meta": meta}
+
+
+def generate_trajectories_subprocess(
+    mode: Literal["self_kd", "teacher"],
+    *,
+    model: str,
+    output_path: str | Path,
+    source_train_jsonl: Optional[str | Path] = None,
+    dataset_tag: Optional[str] = None,
+    total_samples: int = 10000,
+    probe_samples: int = 64,
+    tensor_parallel_size: int = 1,
+) -> Dict[str, Any]:
+    """
+    Execute vLLM trajectory generation inside a fresh child Python process so 100% of CUDA/vLLM
+    GPU memory is reclaimed by the OS immediately on exit before training workers start.
+    """
+    cmd = [
+        sys.executable,
+        "-m",
+        "neo_modern.data_pipeline",
+        "--mode",
+        mode,
+        "--model",
+        model,
+        "--output_path",
+        str(output_path),
+        "--total_samples",
+        str(total_samples),
+        "--probe_samples",
+        str(probe_samples),
+        "--tensor_parallel_size",
+        str(tensor_parallel_size),
+    ]
+    if source_train_jsonl is not None:
+        cmd.extend(["--source_train_jsonl", str(source_train_jsonl)])
+    if dataset_tag is not None:
+        cmd.extend(["--dataset_tag", dataset_tag])
+    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    out_txt = (proc.stdout or "").strip()
+    if out_txt:
+        brace = out_txt.rfind("{")
+        if brace != -1:
+            try:
+                return json.loads(out_txt[brace:])
+            except Exception:
+                pass
+    return {"status": "completed", "mode": mode, "output_path": str(output_path)}
 
 
 MBPP_FEWSHOT_PREFIX = (
@@ -2090,7 +2273,7 @@ def run_full_benchmark_suite(
         cand_partial = json.loads(partial_file.read_text(encoding="utf-8"))
         # Only resume partial metrics when protocol & eval_hash match
         prev_hash = cand_partial.get("eval_hash")
-        if prev_hash in (None, eval_hash) and cand_partial.get("code_eval_protocol", code_eval_protocol) == code_eval_protocol:
+        if prev_hash == eval_hash and cand_partial.get("code_eval_protocol", code_eval_protocol) == code_eval_protocol:
             init_partial = cand_partial
 
     summaries: Dict[str, Dict[str, Any]] = dict(init_partial.get("benchmarks", {}))
@@ -2317,3 +2500,36 @@ def run_full_benchmark_suite(
     finally:
         if cleanup_model_dir and owned_ephemeral_export and eval_verified and model_dir.exists():
             shutil.rmtree(model_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="Subprocess-isolated Trajectory Generator for neo_modern")
+    p.add_argument("--mode", required=True, choices=["self_kd", "teacher"])
+    p.add_argument("--model", required=True)
+    p.add_argument("--output_path", required=True)
+    p.add_argument("--source_train_jsonl", default=None)
+    p.add_argument("--dataset_tag", default=None)
+    p.add_argument("--total_samples", type=int, default=10000)
+    p.add_argument("--probe_samples", type=int, default=64)
+    p.add_argument("--tensor_parallel_size", type=int, default=1)
+    cli_args = p.parse_args()
+    if cli_args.mode == "self_kd":
+        if not cli_args.source_train_jsonl:
+            raise SystemExit("--source_train_jsonl is required for --mode self_kd")
+        res = generate_self_kd_trajectories(
+            cli_args.source_train_jsonl,
+            cli_args.output_path,
+            student_model=cli_args.model,
+            dataset_tag=cli_args.dataset_tag or "self_kd_orig_1p7b_10k",
+            tensor_parallel_size=cli_args.tensor_parallel_size,
+        )
+    else:
+        res = generate_teacher_trajectories_vllm(
+            cli_args.output_path,
+            teacher_model=cli_args.model,
+            dataset_tag=cli_args.dataset_tag,
+            total_samples=cli_args.total_samples,
+            probe_samples=cli_args.probe_samples,
+            tensor_parallel_size=cli_args.tensor_parallel_size,
+        )
+    print(json.dumps(res, indent=2, ensure_ascii=False))

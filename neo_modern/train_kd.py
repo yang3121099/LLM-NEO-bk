@@ -26,6 +26,7 @@ from .losses import (
     EosKdMode,
     VocabPolicy,
     WeightScope,
+    _terminal_eos_mask,
     build_on_policy_rollout_batch_with_stats,
     compute_chunked_kd_loss,
     compute_offline_topk_kd_loss,
@@ -656,6 +657,8 @@ class TrainKDConfig:
     dataset_tag: str = "qwen3_8b_10k"
     probe_tag: str = "default"
     disallow_oom_mb_backoff: bool = False
+    remap_teacher_eos: bool = True
+    spec_hash: str = ""
 
 
 def _validate_config(cfg: TrainKDConfig) -> None:
@@ -710,7 +713,7 @@ def _count_step_kd_tokens(
     eos_token_id: Optional[int],
     ignore_index: int = -100,
 ) -> torch.Tensor:
-    """Count exact shifted non-EOS KD tokens across all micro-batches in an optimizer step (and all DDP ranks)."""
+    """Count exact shifted non-terminal-EOS KD tokens across micro-batches matching `_terminal_eos_mask`."""
     local_count = 0
     for mb in micro_batches:
         lbl = mb["labels"]
@@ -718,7 +721,8 @@ def _count_step_kd_tokens(
             shifted = lbl[:, 1:]
             mask = shifted.ne(ignore_index)
             if eos_token_id is not None:
-                mask = mask & shifted.ne(int(eos_token_id))
+                term_eos = _terminal_eos_mask(shifted, mask, int(eos_token_id))
+                mask = mask & (~term_eos)
             local_count += int(mask.sum().item())
     t = torch.tensor(float(local_count), dtype=torch.float32, device=device)
     if dist.is_available() and dist.is_initialized():
@@ -817,6 +821,7 @@ def save_trainable_bundle(
         "wise_ft_lambdas": cfg.wise_ft_lambdas,
         "weights_file": w_name,
         "is_lora": is_lora,
+        "spec_hash": cfg.spec_hash,
     }
     meta_path = out_dir / "adapter_meta.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -972,13 +977,14 @@ def run_training(
         tokenizer.pad_token = tokenizer.eos_token
 
     teacher_tokenizer = tokenizer
-    if cfg.teacher_chat_prefix_align and (cfg.teacher_tokenizer_name_or_path or cfg.teacher_model):
-        t_tok_path = cfg.teacher_tokenizer_name_or_path or cfg.teacher_model
-        if t_tok_path and t_tok_path != cfg.student_model:
-            teacher_tokenizer = AutoTokenizer.from_pretrained(t_tok_path)
-            if teacher_tokenizer.pad_token_id is None and getattr(teacher_tokenizer, "eos_token_id", None) is not None:
-                teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
+    t_tok_path = cfg.teacher_tokenizer_name_or_path or cfg.teacher_model
+    if t_tok_path and t_tok_path != cfg.student_model:
+        teacher_tokenizer = AutoTokenizer.from_pretrained(t_tok_path)
+        if teacher_tokenizer.pad_token_id is None and getattr(teacher_tokenizer, "eos_token_id", None) is not None:
+            teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
     teacher_pad_id = getattr(teacher_tokenizer, "pad_token_id", tokenizer.pad_token_id)
+    raw_teacher_eos_id = getattr(teacher_tokenizer, "eos_token_id", tokenizer.eos_token_id)
+    eff_teacher_eos_id = raw_teacher_eos_id if cfg.remap_teacher_eos else None
 
     def _load_jsonl(path: str) -> List[Dict[str, Any]]:
         rows = []
@@ -1131,12 +1137,16 @@ def run_training(
     training_hash = _compute_training_hash(cfg, dataset_sha256, total_steps)
     provenance_summary: Dict[str, Any] = {
         "run_id": cfg.run_id,
+        "spec_hash": cfg.spec_hash,
         "git_rev": git_rev,
         "eval_harness_version": EVAL_HARNESS_VERSION,
         "dataset_tag": cfg.dataset_tag,
         "probe_tag": cfg.probe_tag,
         "dataset_sha256": dataset_sha256,
         "training_hash": training_hash,
+        "student_eos_token_id": tokenizer.eos_token_id,
+        "teacher_eos_token_id": raw_teacher_eos_id,
+        "remap_teacher_eos": cfg.remap_teacher_eos,
         "world_size": world_size,
         "target_steps": total_steps,
         "effective_lr": effective_lr,
@@ -1213,9 +1223,9 @@ def run_training(
         start_epoch = int(resume_ckpt["start_epoch"])
         saved_mb = int(resume_ckpt.get("saved_micro_batch_size", cfg.per_device_batch_size))
         saved_ga = int(resume_ckpt.get("saved_grad_accum_steps", cfg.grad_accum_steps))
-        if cfg.on_policy_prob > 0.0 and (saved_mb, saved_ga) != (cfg.per_device_batch_size, cfg.grad_accum_steps):
+        if (cfg.on_policy_prob > 0.0 or cfg.disallow_oom_mb_backoff) and (saved_mb, saved_ga) != (cfg.per_device_batch_size, cfg.grad_accum_steps):
             raise ValueError(
-                f"On-Policy GKD forbids cross-(mb,ga) resume from ({saved_mb},{saved_ga}) to ({cfg.per_device_batch_size},{cfg.grad_accum_steps})."
+                f"On-Policy/locked GKD forbids cross-(mb,ga) resume from ({saved_mb},{saved_ga}) to ({cfg.per_device_batch_size},{cfg.grad_accum_steps})."
             )
         resume_epoch_samples = int(
             resume_ckpt.get("epoch_samples_consumed", int(resume_ckpt.get("resume_batch_idx", 0)) * saved_mb)
@@ -1266,7 +1276,7 @@ def run_training(
             base_snapshot=base_snapshot,
             orig_probe_topk=orig_probe_topk,
             student_eos_token_id=tokenizer.eos_token_id,
-            teacher_eos_token_id=getattr(teacher_tokenizer, "eos_token_id", tokenizer.eos_token_id),
+            teacher_eos_token_id=eff_teacher_eos_id,
             use_bf16=use_amp_bf16,
         )
         with open(probe_log_path, "a", encoding="utf-8") as pf:
@@ -1384,7 +1394,7 @@ def run_training(
             ce_coeff_tok_sum = 0.0
             skl_coeff_tok_sum = 0.0
             srkl_coeff_tok_sum = 0.0
-            t_eos_id = getattr(teacher_tokenizer, "eos_token_id", tokenizer.eos_token_id)
+            t_eos_id = eff_teacher_eos_id
             amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp_bf16 else contextlib.nullcontext()
 
             for mb_idx, (mb_dev, is_on_policy) in enumerate(processed_buffer):
@@ -1550,18 +1560,20 @@ def run_training(
                         for n, p in base_stu.named_parameters()
                         if p.requires_grad and any(f".{dk}." in n or n.endswith(f".{dk}") or dk in n for dk in deltanet_keys)
                     ]
-                    if dn_params:
-                        dn_nz = sum(
-                            1
-                            for p in dn_params
-                            if p.grad is not None and torch.isfinite(p.grad).all().item() and float(p.grad.abs().sum().item()) > 0.0
+                    if not dn_params:
+                        raise RuntimeError("Expected Gated DeltaNet trainable parameters, found 0")
+                    provenance_summary["gated_deltanet_matched_modules"] = len(dn_params)
+                    dn_nz = sum(
+                        1
+                        for p in dn_params
+                        if p.grad is not None and torch.isfinite(p.grad).all().item() and float(p.grad.abs().sum().item()) > 0.0
+                    )
+                    dn_cov = dn_nz / float(len(dn_params))
+                    provenance_summary["gated_deltanet_grad_coverage_frac"] = dn_cov
+                    if dn_cov <= 0.0:
+                        raise RuntimeError(
+                            "Qwen3.5 Gated DeltaNet gradient coverage is 0.0 at step 0; target_modules failed to receive gradients."
                         )
-                        dn_cov = dn_nz / float(len(dn_params))
-                        provenance_summary["gated_deltanet_grad_coverage_frac"] = dn_cov
-                        if dn_cov <= 0.0:
-                            raise RuntimeError(
-                                "Qwen3.5 Gated DeltaNet gradient coverage is 0.0 at step 0; target_modules failed to receive gradients."
-                            )
 
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
             optimizer.step()
@@ -1846,6 +1858,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset_tag", default="qwen3_8b_10k")
     p.add_argument("--probe_tag", default="default")
     p.add_argument("--disallow_oom_mb_backoff", action="store_true")
+    p.add_argument("--no_remap_teacher_eos", action="store_true")
+    p.add_argument("--spec_hash", default="")
     return p
 
 
@@ -1914,5 +1928,7 @@ if __name__ == "__main__":
         dataset_tag=args.dataset_tag,
         probe_tag=args.probe_tag,
         disallow_oom_mb_backoff=args.disallow_oom_mb_backoff,
+        remap_teacher_eos=not args.no_remap_teacher_eos,
+        spec_hash=args.spec_hash,
     )
     run_training(cfg)

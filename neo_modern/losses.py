@@ -143,7 +143,8 @@ def remap_teacher_eos_logits(
         return teacher_logits
     out = teacher_logits.clone()
     out[..., s_id] = torch.logaddexp(out[..., s_id].float(), out[..., t_id].float()).to(out.dtype)
-    out[..., t_id] = torch.finfo(out.dtype).min
+    # Use -1e4 instead of finfo.min / -inf so pure RKL/SRKL (q * (log_q - log_p)) stays finite
+    out[..., t_id] = -1.0e4
     return out
 
 
@@ -285,16 +286,19 @@ def compute_chunked_kd_loss(
                 f"Per-example KD alignment mismatch: student={logit_mask.sum(dim=1).tolist()} vs "
                 f"teacher={t_logit_mask.sum(dim=1).tolist()}"
             )
-    s_valid = student_logits.reshape(-1, v_s)[flat_logit_mask]
+    s_flat = student_logits.reshape(-1, v_s)
+    logit_coords = torch.nonzero(flat_logit_mask, as_tuple=False).squeeze(-1)
     y_valid = labels.reshape(-1)[flat_label_mask]
     if teacher_logits is not None and t_logit_mask is not None:
-        t_valid = teacher_logits.reshape(-1, teacher_logits.size(-1))[t_logit_mask.reshape(-1)].detach()
-        if t_valid.size(0) != valid_tokens:
+        t_flat: Optional[torch.Tensor] = teacher_logits.reshape(-1, teacher_logits.size(-1)).detach()
+        t_coords: Optional[torch.Tensor] = torch.nonzero(t_logit_mask.reshape(-1), as_tuple=False).squeeze(-1)
+        if int(t_coords.numel()) != valid_tokens:
             raise ValueError(
-                f"Teacher-student response length mismatch: student={valid_tokens} vs teacher={t_valid.size(0)}."
+                f"Teacher-student response length mismatch: student={valid_tokens} vs teacher={int(t_coords.numel())}."
             )
     else:
-        t_valid = None
+        t_flat = None
+        t_coords = None
 
     w_valid = token_weights.reshape(-1)[flat_label_mask].detach().float() if token_weights is not None else None
     if eos_kd_mode != "standard":
@@ -309,9 +313,9 @@ def compute_chunked_kd_loss(
         eos_valid = None
         kd_tokens = valid_tokens
 
-    if t_valid is not None and vocab_policy == "strict" and v_s != t_valid.size(-1):
+    if t_flat is not None and vocab_policy == "strict" and v_s != t_flat.size(-1):
         raise ValueError(
-            f"Vocab size mismatch: student={v_s} vs teacher={t_valid.size(-1)}. "
+            f"Vocab size mismatch: student={v_s} vs teacher={t_flat.size(-1)}. "
             "Use SeqKD or explicitly pass vocab_policy='truncate_shared' for shared-prefix tokenizers."
         )
 
@@ -326,7 +330,7 @@ def compute_chunked_kd_loss(
 
     for start in range(0, valid_tokens, chunk_size):
         end = min(start + chunk_size, valid_tokens)
-        s_chunk = s_valid[start:end].float()
+        s_chunk = s_flat[logit_coords[start:end]].float()
         y_chunk = y_valid[start:end]
         w_chunk = w_valid[start:end] if w_valid is not None else None
 
@@ -340,9 +344,9 @@ def compute_chunked_kd_loss(
             with torch.no_grad():
                 ce_log_sum = ce_log_sum + F.cross_entropy(s_chunk, y_chunk, reduction="sum")
 
-        if kd_weight > 0.0 and t_valid is not None:
+        if kd_weight > 0.0 and t_flat is not None and t_coords is not None:
             t_chunk = remap_teacher_eos_logits(
-                t_valid[start:end].float(),
+                t_flat[t_coords[start:end]].float(),
                 student_eos_token_id=student_eos_token_id,
                 teacher_eos_token_id=teacher_eos_token_id,
             )

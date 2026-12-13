@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+import re
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .data_pipeline import CodeEvalProtocol
 from .orchestrator import ExperimentSpec, _canonical_dedup_key, _lr_tag
@@ -29,25 +30,87 @@ QWEN35_HYBRID_TARGETS: List[str] = [
     "down_proj",
 ]
 
-_GROUP_ALIASES: Dict[str, str] = {
-    "2a": "batch2a",
-    "batch2a": "batch2a",
-    "pakd": "batch2a",
-    "2b": "batch2b",
-    "batch2b": "batch2b",
-    "amplitude_scaling": "batch2b",
-    "2c": "batch2c",
-    "batch2c": "batch2c",
-    "gkd_decouple": "batch2c",
-    "2d": "batch2d",
-    "batch2d": "batch2d",
-    "scale_arch": "batch2d",
+ALL_STAGE2_BATCH_GROUPS: Tuple[str, ...] = ("2A", "2B", "2C", "2D.1", "2D.2", "2D.3")
+
+_GROUP_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "2a": ("2A",),
+    "batch2a": ("2A",),
+    "pakd": ("2A",),
+    "2b": ("2B",),
+    "batch2b": ("2B",),
+    "amplitude_scaling": ("2B",),
+    "2c": ("2C",),
+    "batch2c": ("2C",),
+    "gkd_decouple": ("2C",),
+    "2d": ("2D.1", "2D.2", "2D.3"),
+    "batch2d": ("2D.1", "2D.2", "2D.3"),
+    "scale_arch": ("2D.1", "2D.2", "2D.3"),
+    "2d.1": ("2D.1",),
+    "2d1": ("2D.1",),
+    "4b": ("2D.1",),
+    "2d.2": ("2D.2",),
+    "2d2": ("2D.2",),
+    "olmo": ("2D.2",),
+    "olmo2": ("2D.2",),
+    "2d.3": ("2D.3",),
+    "2d3": ("2D.3",),
+    "qwen35": ("2D.3",),
 }
+
+
+def resolve_stage2_batch_groups(
+    groups: Optional[Sequence[str]] = None,
+    batch_groups: Optional[Sequence[str]] = None,
+) -> Set[str]:
+    """Expand subpackage/prefix aliases (e.g. `2D` -> `2D.1,2D.2,2D.3`) and reject unknown groups."""
+    raw: List[str] = []
+    if groups:
+        raw.extend(groups)
+    if batch_groups:
+        raw.extend(batch_groups)
+    if not raw:
+        return set(ALL_STAGE2_BATCH_GROUPS)
+    selected: Set[str] = set()
+    for item in raw:
+        key = str(item).strip().lower()
+        if key not in _GROUP_ALIASES:
+            raise ValueError(
+                f"Unknown Stage-2 batch_group {item!r}; valid values: {list(ALL_STAGE2_BATCH_GROUPS)} or '2D'."
+            )
+        selected.update(_GROUP_ALIASES[key])
+    return selected
+
+
+def _apply_final_filters(
+    specs: List[ExperimentSpec],
+    *,
+    run_id_regex: Optional[str] = None,
+    node_shard: Optional[str] = None,
+) -> List[ExperimentSpec]:
+    filtered = list(specs)
+    if run_id_regex is not None:
+        pat = re.compile(run_id_regex)
+        filtered = [s for s in filtered if pat.search(s.run_id)]
+    if node_shard is not None:
+        parts = node_shard.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"node_shard must be 'idx/total', got {node_shard!r}")
+        shard_idx, num_shards = int(parts[0]), int(parts[1])
+        if num_shards <= 0 or not (0 <= shard_idx < num_shards):
+            raise ValueError(f"Invalid node_shard {node_shard!r}: require 0 <= idx < total.")
+        filtered = [s for i, s in enumerate(filtered) if (i % num_shards) == shard_idx]
+    if not filtered:
+        raise ValueError(
+            f"Empty manifest after filtering (run_id_regex={run_id_regex!r}, node_shard={node_shard!r})."
+        )
+    return filtered
 
 
 def build_stage2_manifest(
     *,
     groups: Optional[Sequence[str]] = None,
+    batch_groups: Optional[Sequence[str]] = None,
+    run_id_regex: Optional[str] = None,
     seeds: Sequence[int] = (42, 43, 44),
     node_shard: Optional[str] = None,
     teacher_qwen3: str = "Qwen/Qwen3-8B",
@@ -61,15 +124,14 @@ def build_stage2_manifest(
 ) -> List[ExperimentSpec]:
     """
     Build the exact 102 self-contained Stage-2 training specs (`v2.0 eval_hash`, zero dead-node deps):
-      - Batch 2A (`18`): Self-contained anchors (8) + PA-KD ablation (8) + true Self-KD (2)
-      - Batch 2B (`30`): Low-LR grid + 623-step fix (10) + Full/Dense WiSE-FT (10) + u1/u0.5 matched (10)
-      - Batch 2C (`10`): Unconfounded On-Policy GKD (6) + single-variable controls (4), all `disallow_oom_mb_backoff=True`
-      - Batch 2D (`44`): Qwen3-4B (22, incl. 2 H200 Full-KD >=130GiB) + OLMo-2 1B<-7B (15) + Qwen3.5-2B<-9B Gated DeltaNet (7)
+      - `2A` (`18`): Self-contained anchors (8) + PA-KD ablation (8) + true Self-KD (2)
+      - `2B` (`30`): Low-LR grid + 623-step fix (10) + Full/Dense WiSE-FT (10) + u1/u0.5 matched (10)
+      - `2C` (`10`): Unconfounded On-Policy GKD (6) + single-variable controls (4), all locked `(8,2)` & `disallow_oom_mb_backoff=True`
+      - `2D.1` (`22`): Qwen3-4B (incl. 2 H200 Full-KD >=130GiB)
+      - `2D.2` (`15`): OLMo-2 1B<-7B
+      - `2D.3` (`7`): Qwen3.5-2B<-9B Gated DeltaNet
     """
-    if groups:
-        selected_groups = {_GROUP_ALIASES.get(g.lower(), g.lower()) for g in groups}
-    else:
-        selected_groups = {"batch2a", "batch2b", "batch2c", "batch2d"}
+    selected_bg = resolve_stage2_batch_groups(groups=groups, batch_groups=batch_groups)
 
     seed_list = list(seeds) if seeds else [42, 43, 44]
     while len(seed_list) < 3:
@@ -96,14 +158,14 @@ def build_stage2_manifest(
     # =========================================================================
     # Batch 2A (18 training tasks)
     # =========================================================================
-    if "batch2a" in selected_groups:
-        # 2A-Anchors (8): self-contained v2.0 baselines
+    if "2A" in selected_bg:
         for sd in all3:
             _add(
                 ExperimentSpec(
                     run_id=f"s2a_qwen3_1p7b_skl_r8_lr{_lr_tag(2e-5)}_s{sd}",
                     tier="tier1",
                     stage="stage2_batch2a",
+                    batch_group="2A",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -128,6 +190,7 @@ def build_stage2_manifest(
                     run_id=f"s2a_qwen3_1p7b_seqkd_r8_lr{_lr_tag(2e-5)}_s{sd}",
                     tier="tier1",
                     stage="stage2_batch2a",
+                    batch_group="2A",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -140,6 +203,7 @@ def build_stage2_manifest(
                     objective="ce",
                     kd_ratio=0.0,
                     seed=sd,
+                    retain_adapter=True,
                     include_zebralogic=(sd == s42),
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
                     notes="2A anchor: SeqKD (CE) r=8 lr=2e-5 with teacher attached for probe val_fkl/CKA",
@@ -150,6 +214,7 @@ def build_stage2_manifest(
                 run_id=f"s2a_qwen3_1p7b_skl_r64_lr{_lr_tag(2e-4)}_s{s42}",
                 tier="tier1",
                 stage="stage2_batch2a",
+                batch_group="2A",
                 dataset_tag="qwen3_8b_10k",
                 teacher_model=teacher_qwen3,
                 student_model=student_qwen3_1p7b,
@@ -174,6 +239,7 @@ def build_stage2_manifest(
                 run_id=f"s2a_qwen3_1p7b_seqkd_r64_lr{_lr_tag(2e-4)}_s{s42}",
                 tier="tier1",
                 stage="stage2_batch2a",
+                batch_group="2A",
                 dataset_tag="qwen3_8b_10k",
                 teacher_model=teacher_qwen3,
                 student_model=student_qwen3_1p7b,
@@ -192,7 +258,6 @@ def build_stage2_manifest(
             )
         )
 
-        # 2A-PA-KD (8): 2x3 ablation + 2 extra seeds on r=8 full PA-KD
         for rank, lr in ((8, 2e-5), (64, 2e-4)):
             for align, eos_mode in ((True, "standard"), (False, "ce_only"), (True, "ce_only")):
                 is_full_pakd = align and eos_mode == "ce_only"
@@ -201,6 +266,7 @@ def build_stage2_manifest(
                         run_id=f"s2a_qwen3_1p7b_pakd_align{int(align)}_{eos_mode}_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                         tier="tier2",
                         stage="stage2_batch2a",
+                        batch_group="2A",
                         dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
@@ -227,6 +293,7 @@ def build_stage2_manifest(
                     run_id=f"s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr{_lr_tag(2e-5)}_s{sd}",
                     tier="tier2",
                     stage="stage2_batch2a",
+                    batch_group="2A",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -241,18 +308,19 @@ def build_stage2_manifest(
                     eos_kd_mode="ce_only",
                     teacher_chat_prefix_align=True,
                     seed=sd,
+                    retain_adapter=True,
                     zebralogic_cache_jsonl=zebralogic_cache_jsonl,
                     notes="2A PA-KD r=8 multi-seed confirmation",
                 )
             )
 
-        # 2A-Self-KD (2): true student-generated trajectories (no Base chat-template mismatch)
         for rank, lr in ((8, 2e-5), (64, 2e-4)):
             _add(
                 ExperimentSpec(
                     run_id=f"s2a_qwen3_1p7b_selfkd_origtraj_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier2",
                     stage="stage2_batch2a",
+                    batch_group="2A",
                     dataset_tag="self_kd_orig_1p7b_10k",
                     teacher_model=student_qwen3_1p7b,
                     student_model=student_qwen3_1p7b,
@@ -275,8 +343,7 @@ def build_stage2_manifest(
     # =========================================================================
     # Batch 2B (30 training tasks)
     # =========================================================================
-    if "batch2b" in selected_groups:
-        # 2B-LowLR grid (9) + full 623-step r=8 lr=2e-4 (1) = 10
+    if "2B" in selected_bg:
         for rank in (4, 8, 16):
             for lr in (2.5e-6, 5e-6, 1e-5):
                 _add(
@@ -284,6 +351,7 @@ def build_stage2_manifest(
                         run_id=f"s2b_qwen3_1p7b_skl_lowlr_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                         tier="tier1",
                         stage="stage2_batch2b",
+                        batch_group="2B",
                         dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
@@ -305,6 +373,7 @@ def build_stage2_manifest(
                 run_id=f"s2b_qwen3_1p7b_skl_full623_r8_lr{_lr_tag(2e-4)}_s{s42}",
                 tier="tier1",
                 stage="stage2_batch2b",
+                batch_group="2B",
                 dataset_tag="qwen3_8b_10k",
                 teacher_model=teacher_qwen3,
                 student_model=student_qwen3_1p7b,
@@ -324,7 +393,6 @@ def build_stage2_manifest(
             )
         )
 
-        # 2B-Full/Dense strong baselines (8 + 2 = 10)
         for param_mode, tag in (("full", "fullkd"), ("same_module_dense", "densekd")):
             for lr in (1e-6, 2.5e-6, 5e-6, 1e-5):
                 _add(
@@ -332,6 +400,7 @@ def build_stage2_manifest(
                         run_id=f"s2b_qwen3_1p7b_{tag}_lr{_lr_tag(lr)}_s{s42}",
                         tier="tier1",
                         stage="stage2_batch2b",
+                        batch_group="2B",
                         dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
@@ -354,6 +423,7 @@ def build_stage2_manifest(
                     run_id=f"s2b_qwen3_1p7b_fullkd_lr{_lr_tag(5e-6)}_s{sd}",
                     tier="tier1",
                     stage="stage2_batch2b",
+                    batch_group="2B",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -370,7 +440,6 @@ def build_stage2_manifest(
                 )
             )
 
-        # 2B-Amplitude matched (u1: 8 + u0.5: 2 = 10)
         u1_arms = [
             (32, 5e-6, (s42,), False),
             (64, 2.5e-6, all3, True),
@@ -384,6 +453,7 @@ def build_stage2_manifest(
                         run_id=f"s2b_qwen3_1p7b_u1_r{rank}_lr{_lr_tag(lr)}_s{sd}",
                         tier="tier1",
                         stage="stage2_batch2b",
+                        batch_group="2B",
                         dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
@@ -409,6 +479,7 @@ def build_stage2_manifest(
                     run_id=f"s2b_qwen3_1p7b_u05_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier1",
                     stage="stage2_batch2b",
+                    batch_group="2B",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -429,10 +500,9 @@ def build_stage2_manifest(
             )
 
     # =========================================================================
-    # Batch 2C (10 training tasks, disallow_oom_mb_backoff=True)
+    # Batch 2C (10 training tasks, locked (8,2) on >=80 GiB, disallow_oom_mb_backoff=True)
     # =========================================================================
-    if "batch2c" in selected_groups:
-        # 2C Standard GKD (6): on_policy_prob=0.5, srkl, ce_ratio=0.0
+    if "2C" in selected_bg:
         gkd_std_arms = [
             (8, 2e-5, all3, True, True),
             (64, 2e-5, (s42,), False, False),
@@ -446,6 +516,7 @@ def build_stage2_manifest(
                         run_id=f"s2c_qwen3_1p7b_gkd_srkl_ce0_r{rank}_lr{_lr_tag(lr)}_s{sd}",
                         tier="tier2",
                         stage="stage2_batch2c",
+                        batch_group="2C",
                         dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_1p7b,
@@ -470,13 +541,13 @@ def build_stage2_manifest(
                     )
                 )
 
-        # 2C Single-variable controls (4): offline_mixed + online_skl_ce05 at (r8@2e-5, r64@2e-4)
         for rank, lr in ((8, 2e-5), (64, 2e-4)):
             _add(
                 ExperimentSpec(
                     run_id=f"s2c_qwen3_1p7b_offline_mixed_srkl_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier2",
                     stage="stage2_batch2c",
+                    batch_group="2C",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -502,6 +573,7 @@ def build_stage2_manifest(
                     run_id=f"s2c_qwen3_1p7b_gkd_skl_ce05_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier2",
                     stage="stage2_batch2c",
+                    batch_group="2C",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_1p7b,
@@ -526,11 +598,9 @@ def build_stage2_manifest(
             )
 
     # =========================================================================
-    # Batch 2D (44 training tasks = 22 Qwen3-4B + 15 OLMo-2 + 7 Qwen3.5)
+    # Batch 2D.1 Qwen3-4B (22 training tasks)
     # =========================================================================
-    if "batch2d" in selected_groups:
-        # 2D.1 Qwen3-4B (22)
-        # Low-LR & u1 matched (5)
+    if "2D.1" in selected_bg:
         for tag, rank, lr, amp_pow in (
             ("lowlr", 16, 5e-6, None),
             ("lowlr", 16, 1e-5, None),
@@ -543,6 +613,7 @@ def build_stage2_manifest(
                     run_id=f"s2d1_qwen3_4b_skl_{tag}_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier3",
                     stage="stage2_batch2d",
+                    batch_group="2D.1",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_4b,
@@ -561,7 +632,6 @@ def build_stage2_manifest(
                     notes="2D.1 Qwen3-4B low-LR / u1-matched (ref r=16, lr=2e-5)",
                 )
             )
-        # lr=2e-5 objective cross + 3-seed confirmation (15)
         q4b_arms = [
             ("skl", 0.5, 16, all3, True),
             ("skl", 0.5, 64, all3, True),
@@ -579,6 +649,7 @@ def build_stage2_manifest(
                         run_id=f"s2d1_qwen3_4b_{obj_tag}_r{rank}_lr{_lr_tag(2e-5)}_s{sd}",
                         tier="tier3",
                         stage="stage2_batch2d",
+                        batch_group="2D.1",
                         dataset_tag="qwen3_8b_10k",
                         teacher_model=teacher_qwen3,
                         student_model=student_qwen3_4b,
@@ -596,13 +667,13 @@ def build_stage2_manifest(
                         notes="2D.1 Qwen3-4B objective x rank comparison",
                     )
                 )
-        # H200 Full-KD 4B (2)
         for lr in (5e-6, 2e-5):
             _add(
                 ExperimentSpec(
                     run_id=f"s2d1_qwen3_4b_fullkd_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier3",
                     stage="stage2_batch2d",
+                    batch_group="2D.1",
                     dataset_tag="qwen3_8b_10k",
                     teacher_model=teacher_qwen3,
                     student_model=student_qwen3_4b,
@@ -621,7 +692,10 @@ def build_stage2_manifest(
                 )
             )
 
-        # 2D.2 OLMo-2 1B <- 7B (15)
+    # =========================================================================
+    # Batch 2D.2 OLMo-2 1B <- 7B (15 training tasks)
+    # =========================================================================
+    if "2D.2" in selected_bg:
         for obj, kd_r in (("rkl", 0.5), ("fkl", 0.5), ("skl", 0.5), ("ce", 0.0)):
             obj_tag = "seqkd" if obj == "ce" else obj
             _add(
@@ -629,6 +703,7 @@ def build_stage2_manifest(
                     run_id=f"s2d2_olmo2_{obj_tag}_r64_lr{_lr_tag(2e-5)}_s{s42}",
                     tier="tier3",
                     stage="stage2_batch2d",
+                    batch_group="2D.2",
                     dataset_tag="olmo2_7b_10k",
                     teacher_model=teacher_olmo,
                     student_model=student_olmo,
@@ -652,6 +727,7 @@ def build_stage2_manifest(
                     run_id=f"s2d2_olmo2_{obj}_r64_lr{_lr_tag(7e-5)}_s{s42}",
                     tier="tier3",
                     stage="stage2_batch2d",
+                    batch_group="2D.2",
                     dataset_tag="olmo2_7b_10k",
                     teacher_model=teacher_olmo,
                     student_model=student_olmo,
@@ -679,6 +755,7 @@ def build_stage2_manifest(
                         run_id=f"s2d2_olmo2_{obj}_r{rank}_lr{_lr_tag(2e-5)}_s{sd}",
                         tier="tier3",
                         stage="stage2_batch2d",
+                        batch_group="2D.2",
                         dataset_tag="olmo2_7b_10k",
                         teacher_model=teacher_olmo,
                         student_model=student_olmo,
@@ -701,6 +778,7 @@ def build_stage2_manifest(
                 run_id=f"s2d2_olmo2_rkl_r256_lr{_lr_tag(2e-5)}_s{s42}",
                 tier="tier3",
                 stage="stage2_batch2d",
+                batch_group="2D.2",
                 dataset_tag="olmo2_7b_10k",
                 teacher_model=teacher_olmo,
                 student_model=student_olmo,
@@ -722,6 +800,7 @@ def build_stage2_manifest(
                 run_id=f"s2d2_olmo2_rkl_u1_r256_lr{_lr_tag(5e-6)}_s{s42}",
                 tier="tier3",
                 stage="stage2_batch2d",
+                batch_group="2D.2",
                 dataset_tag="olmo2_7b_10k",
                 teacher_model=teacher_olmo,
                 student_model=student_olmo,
@@ -741,7 +820,10 @@ def build_stage2_manifest(
             )
         )
 
-        # 2D.3 Qwen3.5-2B <- 9B Gated DeltaNet hybrid (7)
+    # =========================================================================
+    # Batch 2D.3 Qwen3.5-2B <- 9B Gated DeltaNet hybrid (7 training tasks)
+    # =========================================================================
+    if "2D.3" in selected_bg:
         q35_arms = [
             ("skl", 0.5, 8, 2e-5, False, "standard", False),
             ("skl", 0.5, 64, 2e-5, False, "standard", True),
@@ -758,6 +840,7 @@ def build_stage2_manifest(
                     run_id=f"s2d3_qwen35_{tag}_r{rank}_lr{_lr_tag(lr)}_s{s42}",
                     tier="tier3",
                     stage="stage2_batch2d",
+                    batch_group="2D.3",
                     dataset_tag="qwen35_9b_10k",
                     teacher_model=teacher_qwen35,
                     student_model=student_qwen35,
@@ -779,30 +862,26 @@ def build_stage2_manifest(
                 )
             )
 
-    if node_shard is not None:
-        parts = node_shard.split("/")
-        if len(parts) != 2:
-            raise ValueError(f"node_shard must be 'idx/total', got {node_shard!r}")
-        shard_idx, num_shards = int(parts[0]), int(parts[1])
-        if num_shards <= 0 or not (0 <= shard_idx < num_shards):
-            raise ValueError(f"Invalid node_shard {node_shard!r}: require 0 <= idx < total.")
-        specs = [s for i, s in enumerate(specs) if (i % num_shards) == shard_idx]
-
-    return specs
+    return _apply_final_filters(specs, run_id_regex=run_id_regex, node_shard=node_shard)
 
 
 def build_stage2_eval_only_manifest(
     *,
+    groups: Optional[Sequence[str]] = None,
+    batch_groups: Optional[Sequence[str]] = None,
+    run_id_regex: Optional[str] = None,
     node_shard: Optional[str] = None,
     seed: int = 42,
     zebralogic_cache_jsonl: Optional[str] = None,
 ) -> List[ExperimentSpec]:
     """
-    Build the exact 40 standalone Eval-Only Stage-2 tasks (`v2.0 eval_hash`, zero dummy training):
+    Build the exact 40 standalone Eval-Only Stage-2 tasks (`v2.0 eval_hash`, bound by `batch_group`
+    so each retained-adapter unit executes on the node that trained its family):
       - `8`: Full 7-benchmark (6 core + ZebraLogic-CSP-500) baselines on public base/teacher checkpoints
       - `32`: Dual-code (`humaneval_plus`, `mbpp_plus`) x 4-protocol (`P0..P3`) diagnostics across
-              8 surviving Qwen3.5 + Qwen3-1.7B models
+              3 public + 5 fine-tuned Qwen3.5 / Qwen3-1.7B models
     """
+    selected_bg = resolve_stage2_batch_groups(groups=groups, batch_groups=batch_groups)
     specs: List[ExperimentSpec] = []
     seen_ids: set[str] = set()
 
@@ -810,25 +889,26 @@ def build_stage2_eval_only_manifest(
         if spec.run_id in seen_ids:
             raise ValueError(f"Duplicate eval-only run_id: {spec.run_id}")
         seen_ids.add(spec.run_id)
-        specs.append(spec)
+        if spec.batch_group in selected_bg:
+            specs.append(spec)
 
-    # 8 Raw HF base/teacher 7-benchmark baselines
     base_models = [
-        ("qwen3_1p7b_base", "Qwen/Qwen3-1.7B-Base"),
-        ("qwen3_4b_base", "Qwen/Qwen3-4B-Base"),
-        ("qwen3_8b_teacher", "Qwen/Qwen3-8B"),
-        ("olmo2_1b_base", "allenai/OLMo-2-0425-1B"),
-        ("olmo2_7b_teacher", "allenai/OLMo-2-1124-7B-Instruct"),
-        ("qwen35_2b_base", "Qwen/Qwen3.5-2B"),
-        ("qwen35_9b_teacher", "Qwen/Qwen3.5-9B"),
-        ("llama3_pruned_1b_base", "princeton-nlp/Llama-3-pruned-1B"),
+        ("qwen3_1p7b_base", "Qwen/Qwen3-1.7B-Base", "2A"),
+        ("qwen3_4b_base", "Qwen/Qwen3-4B-Base", "2D.1"),
+        ("qwen3_8b_teacher", "Qwen/Qwen3-8B", "2A"),
+        ("olmo2_1b_base", "allenai/OLMo-2-0425-1B", "2D.2"),
+        ("olmo2_7b_teacher", "allenai/OLMo-2-1124-7B-Instruct", "2D.2"),
+        ("qwen35_2b_base", "Qwen/Qwen3.5-2B", "2D.3"),
+        ("qwen35_9b_teacher", "Qwen/Qwen3.5-9B", "2D.3"),
+        ("llama3_pruned_1b_base", "princeton-nlp/Llama-3-pruned-1B", "2A"),
     ]
-    for slug, model_id in base_models:
+    for slug, model_id, bg in base_models:
         _add(
             ExperimentSpec(
                 run_id=f"s2eval_base_{slug}_7bench_s{seed}",
                 tier="tier0",
                 stage="stage2_eval_only",
+                batch_group=bg,
                 teacher_model=None,
                 student_model=model_id,
                 parameterization="full",
@@ -846,44 +926,49 @@ def build_stage2_eval_only_manifest(
             )
         )
 
-    # 32 Code 4-protocol P0..P3 diagnostic units (8 models x 4 protocols)
     p0_p3_sources = [
-        ("qwen35_orig", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-2B"),
-        ("qwen35_teacher", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-9B"),
+        ("qwen35_orig", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-2B", "2D.3"),
+        ("qwen35_teacher", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-9B", "2D.3"),
         (
             "qwen35_skl_r64_lr2e-04",
             f"s2d3_qwen35_skl_r64_lr{_lr_tag(2e-4)}_s{seed}",
             "Qwen/Qwen3.5-2B",
+            "2D.3",
         ),
         (
             "qwen35_seqkd_r64_lr2e-05",
             f"s2d3_qwen35_seqkd_r64_lr{_lr_tag(2e-5)}_s{seed}",
             "Qwen/Qwen3.5-2B",
+            "2D.3",
         ),
-        ("qwen3_1p7b_orig", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-1.7B-Base"),
+        ("qwen3_1p7b_orig", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-1.7B-Base", "2A"),
         (
             "qwen3_1p7b_skl_r64_lr2e-04",
             f"s2a_qwen3_1p7b_skl_r64_lr{_lr_tag(2e-4)}_s{seed}",
             "Qwen/Qwen3-1.7B-Base",
+            "2A",
         ),
         (
             "qwen3_1p7b_gkd_r64_lr2e-04",
             f"s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr{_lr_tag(2e-4)}_s{seed}",
             "Qwen/Qwen3-1.7B-Base",
+            "2C",
         ),
         (
             "qwen3_1p7b_pakd_r64_lr2e-04",
             f"s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr{_lr_tag(2e-4)}_s{seed}",
             "Qwen/Qwen3-1.7B-Base",
+            "2A",
         ),
     ]
-    for slug, source, base_stu in p0_p3_sources:
+    for slug, source, base_stu, bg in p0_p3_sources:
         for proto in STAGE2_PROTOCOL_DIAGNOSTICS:
             _add(
                 ExperimentSpec(
                     run_id=f"s2eval_code_{slug}_{proto}_s{seed}",
                     tier="tier3",
                     stage="stage2_eval_only",
+                    batch_group=bg,
                     teacher_model=None,
                     student_model=base_stu,
                     parameterization="full",
@@ -901,16 +986,7 @@ def build_stage2_eval_only_manifest(
                 )
             )
 
-    if node_shard is not None:
-        parts = node_shard.split("/")
-        if len(parts) != 2:
-            raise ValueError(f"node_shard must be 'idx/total', got {node_shard!r}")
-        shard_idx, num_shards = int(parts[0]), int(parts[1])
-        if num_shards <= 0 or not (0 <= shard_idx < num_shards):
-            raise ValueError(f"Invalid node_shard {node_shard!r}: require 0 <= idx < total.")
-        specs = [s for i, s in enumerate(specs) if (i % num_shards) == shard_idx]
-
-    return specs
+    return _apply_final_filters(specs, run_id_regex=run_id_regex, node_shard=node_shard)
 
 
 def build_headlight_protocol_specs(
@@ -926,6 +1002,7 @@ def build_headlight_protocol_specs(
                 {
                     "run_id": spec.run_id,
                     "student_model": spec.student_model,
+                    "batch_group": spec.batch_group,
                     "protocols": list(protocols),
                     "include_zebralogic": True,
                 }

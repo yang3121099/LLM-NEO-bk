@@ -1091,15 +1091,16 @@ def cache_orig_probe_topk(
             else:
                 valid_mask = torch.ones(row_logits.size(1) - 1, dtype=torch.bool, device=device)
 
-            s_valid = row_logits[0, :-1, :][valid_mask]
-            del row_logits, out
-            n_val = s_valid.size(0)
-            vocab_n = s_valid.size(-1)
+            valid_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+            n_val = int(valid_pos.numel())
+            vocab_n = row_logits.size(-1)
             k_eff = min(top_k, vocab_n)
 
             for start in range(0, n_val, token_chunk_size):
                 end = min(start + token_chunk_size, n_val)
-                chunk_f32 = s_valid[start:end].float()
+                idx = valid_pos[start:end]
+                # Gather only <=128 positions per chunk (zero full-row valid copy!)
+                chunk_f32 = row_logits[0, idx, :].float()
                 log_p = torch.log_softmax(chunk_f32, dim=-1)
                 top_v, top_i = torch.topk(log_p, k=k_eff, dim=-1)
                 if k_eff < vocab_n:
@@ -1110,7 +1111,7 @@ def cache_orig_probe_topk(
                 idx_chunks.append(top_i.cpu())
                 val_chunks.append(top_v.to(torch.float32).cpu())
                 tail_chunks.append(tail_lp.cpu())
-            del s_valid
+            del row_logits, out
 
         if idx_chunks:
             cached.append(
@@ -1151,9 +1152,8 @@ def compute_chunked_orig_drift_kl(
     """
     if student_logits.size(1) < 2 or labels.size(1) < 2:
         return 0.0, 0
-    valid_mask = labels[:, 1:].ne(ignore_index)
-    s_valid = student_logits[:, :-1, :][valid_mask]
-    n_val = int(s_valid.size(0))
+    valid_coords = torch.nonzero(labels[:, 1:].ne(ignore_index), as_tuple=False)
+    n_val = int(valid_coords.size(0))
     if n_val == 0:
         return 0.0, 0
     exp_n = int(cached_entry.get("num_valid", -1))
@@ -1163,15 +1163,17 @@ def compute_chunked_orig_drift_kl(
     idx_cpu: torch.Tensor = cached_entry["valid_topk_indices"]
     val_cpu: torch.Tensor = cached_entry["valid_topk_logprobs"]
     tail_cpu: torch.Tensor = cached_entry["valid_tail_logprob"]
-    vocab_size = s_valid.size(-1)
+    vocab_size = student_logits.size(-1)
     top_k = idx_cpu.size(-1)
     include_tail = top_k < vocab_size
-    device = s_valid.device
+    device = student_logits.device
 
     kl_sum = 0.0
     for start in range(0, n_val, token_chunk_size):
         end = min(start + token_chunk_size, n_val)
-        s_chunk = s_valid[start:end].float()
+        rc = valid_coords[start:end]
+        # Gather only <=128 positions per chunk (zero full-batch boolean copy!)
+        s_chunk = student_logits[rc[:, 0], rc[:, 1], :].float()
         log_q_full = torch.log_softmax(s_chunk, dim=-1)
         idx_c = idx_cpu[start:end].to(device=device, dtype=torch.long)
         log_q_top = torch.gather(log_q_full, dim=-1, index=idx_c)

@@ -2729,10 +2729,14 @@ def test_b1_multiprocess_spec_json_failure_exit_and_hardware_preflight(monkeypat
 
     monkeypatch.setattr(orch_mod.subprocess, "run", _fake_subproc_run)
     monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    ds_f = tmp_path / "ds.jsonl"
+    pr_f = tmp_path / "pr.jsonl"
+    ds_f.write_text('{"id":"d1","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    pr_f.write_text('{"id":"p1","prompt":"hi","response":"ok"}\n', encoding="utf-8")
     orch_out = run_orchestrator(
         [gkd_spec],
-        dataset_jsonl="ds.jsonl",
-        probe_jsonl="pr.jsonl",
+        dataset_jsonl=str(ds_f),
+        probe_jsonl=str(pr_f),
         output_root=tmp_path / "runs",
         results_dir=tmp_path / "res",
         require_probe=True,
@@ -2769,6 +2773,7 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
     run_id = "b2_wise_seq_test_s42"
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True)
+    (run_dir / "tuned_weights.safetensors").write_bytes(b"weights")
     (run_dir / "adapter_meta.json").write_text(
         json.dumps({"student_model": "toy-stu", "parameterization": "full", "lora_rank": 0, "weights_file": "tuned_weights.safetensors", "is_lora": False}),
         encoding="utf-8",
@@ -3288,6 +3293,303 @@ def test_gate_qwen35_gated_deltanet_grad_coverage(monkeypatch: pytest.MonkeyPatc
     assert run_res["provenance"]["gated_deltanet_grad_coverage_frac"] == pytest.approx(0.5)
     td = json.loads((out_d / "TRAIN_DONE.json").read_text(encoding="utf-8"))
     assert td["provenance"]["gated_deltanet_grad_coverage_frac"] == pytest.approx(0.5)
+
+
+def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Round-3 Group 1: 2D subpackages, empty manifest error, CUDA_VISIBLE_DEVICES=5,7, locked 2C (8,2), & train_only->eval_pending."""
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        GPUDeviceSpec,
+        HardwareProfile,
+        resolve_physical_cuda_devices,
+        run_orchestrator,
+        run_single_experiment,
+        validate_spec_hardware_and_schedule,
+    )
+    from neo_modern.stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
+
+    # 1. Exact subpackage filtering + prefix '2D' + unknown/empty rejections
+    assert len(build_stage2_manifest(batch_groups=["2D"])) == 44
+    assert len(build_stage2_manifest(batch_groups=["2D.1"])) == 22
+    assert len(build_stage2_manifest(batch_groups=["2D.2"])) == 15
+    assert len(build_stage2_manifest(batch_groups=["2D.3"])) == 7
+    e_2a = build_stage2_eval_only_manifest(batch_groups=["2A"])
+    assert all(s.batch_group == "2A" for s in e_2a)
+    assert not any("gkd" in (s.eval_only_model_source or "") for s in e_2a)
+
+    with pytest.raises(ValueError, match="Unknown Stage-2 batch_group"):
+        build_stage2_manifest(batch_groups=["2Z"])
+    with pytest.raises(ValueError, match="Empty manifest after filtering"):
+        build_stage2_manifest(run_id_regex="^DOES_NOT_EXIST$")
+    with pytest.raises(ValueError, match="Empty manifest passed to run_orchestrator"):
+        run_orchestrator([], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r")
+
+    # 2. Physical CUDA_VISIBLE_DEVICES='5,7' preserved when dispatching multi-GPU subprocesses
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,7")
+    assert resolve_physical_cuda_devices(2) == ["5", "7"]
+    devs = [GPUDeviceSpec(0, "NVIDIA A100-SXM4-80GB", 80.0, 8, 0), GPUDeviceSpec(1, "NVIDIA A100-SXM4-80GB", 80.0, 8, 0)]
+    prof_2gpu = HardwareProfile(
+        cuda_available=True,
+        gpu_count=2,
+        devices=devs,
+        cuda_arch_list=["sm_80"],
+        arch_supported=True,
+        upgrade_hint=None,
+        shm_free_gb=64.0,
+        var_tmp_free_gb=200.0,
+        merged_temp_root=str(tmp_path / "m"),
+        shm_fallback_used=False,
+        batch_schedule=BatchSchedule(4, 2, 2, 16, True, 0.2),
+    )
+    monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: prof_2gpu)
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    seen_vis: List[str] = []
+
+    def _mock_sub_run(cmd, env=None, capture_output=True, text=True):
+        seen_vis.append(str((env or {}).get("CUDA_VISIBLE_DEVICES")))
+        rid = cmd[cmd.index("--single_run_id") + 1]
+        return type("Proc", (), {"returncode": 0, "stdout": f'{{"run_id": "{rid}", "status": "completed"}}', "stderr": ""})()
+
+    monkeypatch.setattr(orch_mod.subprocess, "run", _mock_sub_run)
+    ds_ok = tmp_path / "q3.jsonl"
+    ds_ok.write_text('{"id":"q0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    specs_2a = build_stage2_manifest(batch_groups=["2A"])[:2]
+    res_2gpu = run_orchestrator(specs_2a, dataset_jsonl=str(ds_ok), probe_jsonl=None, output_root=tmp_path / "o2", results_dir=tmp_path / "r2")
+    assert res_2gpu["status"] == "completed" and set(seen_vis) <= {"5", "7"} and len(seen_vis) == 2
+
+    # 3. Batch 2C locks exact (8,2) across 80G / 96G / 140G and rejects <79G
+    for spec_2c in build_stage2_manifest(batch_groups=["2C"]):
+        assert spec_2c.batch_group == "2C" and spec_2c.disallow_oom_mb_backoff is True
+        for vram in (80.0, 96.0, 141.0):
+            p_1g = HardwareProfile(
+                cuda_available=True,
+                gpu_count=1,
+                devices=[GPUDeviceSpec(0, f"GPU-{vram}", vram, 9, 0)],
+                cuda_arch_list=["sm_90"],
+                arch_supported=True,
+                upgrade_hint=None,
+                shm_free_gb=64.0,
+                var_tmp_free_gb=100.0,
+                merged_temp_root=str(tmp_path / "m2c"),
+                shm_fallback_used=False,
+                batch_schedule=BatchSchedule(4, 4, 1, 16, True, 0.25),
+            )
+            sc, comp = validate_spec_hardware_and_schedule(spec_2c, p_1g, enable_companion_stream=True)
+            assert (sc.per_device_batch_size, sc.grad_accum_steps) == (8, 2) and comp is False
+        p_40 = HardwareProfile(
+            cuda_available=True,
+            gpu_count=1,
+            devices=[GPUDeviceSpec(0, "A100-40G", 40.0, 8, 0)],
+            cuda_arch_list=["sm_80"],
+            arch_supported=True,
+            upgrade_hint=None,
+            shm_free_gb=64.0,
+            var_tmp_free_gb=100.0,
+            merged_temp_root=str(tmp_path / "m2c"),
+            shm_fallback_used=False,
+            batch_schedule=BatchSchedule(1, 16, 1, 16, True, 0.0),
+        )
+        with pytest.raises(RuntimeError, match="requires >= 80 GiB VRAM"):
+            validate_spec_hardware_and_schedule(spec_2c, p_40, enable_companion_stream=False)
+
+    # 4. --eval_pending_only refuses missing trained bundle
+    with pytest.raises(RuntimeError, match="eval_pending_only"):
+        run_single_experiment(
+            specs_2a[0],
+            dataset_jsonl=str(ds_ok),
+            probe_jsonl=None,
+            output_root=tmp_path / "miss_out",
+            results_dir=tmp_path / "miss_res",
+            profile=prof_2gpu,
+            eval_pending_only=True,
+        )
+
+
+def test_round3_dataset_anti_mix_stale_markers_and_retain_protection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Round-3 Group 2 & 3: Anti-mix routing, spec_hash tamper check, corrupt paired reject, retain 512MiB + SeqKD/PA-KD retain."""
+    import json
+    from dataclasses import asdict
+    from neo_modern.data_pipeline import validate_dataset_identity
+    from neo_modern.orchestrator import ExperimentSpec, is_eval_completed, run_orchestrator, run_single_experiment
+    from neo_modern.stage2_packer import build_default_dataset_map
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    # 1. Default dataset_map MUST NOT map OLMo/Qwen3.5 probes onto Qwen3 probe
+    dmap = build_default_dataset_map(str(tmp_path / "q3.jsonl"), str(tmp_path / "q3_probe.jsonl"), cache_root=tmp_path)
+    assert dmap["olmo2_7b_10k"][1].endswith("olmo2_probe.jsonl")
+    assert dmap["qwen35_9b_10k"][1].endswith("qwen35_probe.jsonl")
+
+    # Direct orchestrator MUST refuse OLMo-2 run when OLMo trajectories are missing or mismatched
+    s2_olmo = build_stage2_manifest(batch_groups=["2D.2"])[:1]
+    (tmp_path / "q3.jsonl").write_text('{"id":"1","prompt":"p","response":"r"}\n', encoding="utf-8")
+    (tmp_path / "q3_probe.jsonl").write_text('{"id":"p1","prompt":"p","response":"r"}\n', encoding="utf-8")
+    import neo_modern.orchestrator as orch_mod
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    with pytest.raises(FileNotFoundError, match="olmo2_7b_10k"):
+        run_orchestrator(s2_olmo, dataset_jsonl=str(tmp_path / "q3.jsonl"), probe_jsonl=str(tmp_path / "q3_probe.jsonl"), output_root=tmp_path / "o", results_dir=tmp_path / "r")
+
+    # Even if file exists at olmo path, mismatched .meta.json (Qwen3-8B) MUST be rejected!
+    olmo_ds = tmp_path / "olmo2_7b_10k.jsonl"
+    olmo_ds.write_text('{"id":"1","prompt":"p","response":"r"}\n', encoding="utf-8")
+    Path(f"{olmo_ds}.meta.json").write_text(json.dumps({"dataset_tag": "qwen3_8b_10k", "generator_model": "Qwen/Qwen3-8B", "total_records": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="dataset_tag='qwen3_8b_10k' != expected 'olmo2_7b_10k'"):
+        validate_dataset_identity(olmo_ds, expected_dataset_tag="olmo2_7b_10k", expected_generator_model="allenai/OLMo-2-1124-7B-Instruct", allow_missing_meta_for_default=False)
+
+    # 2. spec_hash ignores notes/tier/zebralogic_cache_jsonl & rejects tampered LR with old spec_hash
+    s2a = build_stage2_manifest(batch_groups=["2A"])
+    base_s = s2a[0]
+    d_mod = asdict(base_s)
+    d_mod["notes"] = "changed note"
+    d_mod["tier"] = "tier3"
+    assert ExperimentSpec(**d_mod).spec_hash == base_s.spec_hash
+    d_bad = asdict(base_s)
+    d_bad["learning_rate"] = 9.99e-4
+    with pytest.raises(ValueError, match="Spec hash mismatch"):
+        ExperimentSpec(**d_bad)
+
+    # 3. SeqKD r8 (s42,43,44) and PA-KD r8 (s42,43,44) all retain_adapter=True
+    ret_ids = {s.run_id for s in s2a if s.retain_adapter}
+    for sd in (42, 43, 44):
+        assert f"s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s{sd}" in ret_ids
+        assert f"s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s{sd}" in ret_ids
+
+    # 4. Corrupt/missing paired rejects is_eval_completed even if EVAL_DONE + VERIFIED claim success
+    out_r = tmp_path / "corrupt_out"
+    res_r = tmp_path / "corrupt_res"
+    (out_r / base_s.run_id).mkdir(parents=True)
+    res_r.mkdir()
+    eh = orch_mod._expected_eval_hash_for_spec(base_s)
+    (out_r / base_s.run_id / "EVAL_DONE.json").write_text(
+        json.dumps({"status": "completed", "eval_hash": eh, "provenance": {"spec_hash": base_s.spec_hash, "eval_hash": eh}}),
+        encoding="utf-8",
+    )
+    (out_r / base_s.run_id / "VERIFIED.json").write_text(json.dumps({"status": "verified", "eval_hash": eh}), encoding="utf-8")
+    (res_r / f"metrics_{base_s.run_id}.json").write_text("{}", encoding="utf-8")
+    assert is_eval_completed(base_s.run_id, res_r, out_r, expected_spec_hash=base_s.spec_hash, expected_eval_hash=eh) is False
+
+
+def test_round3_eos_minus1e4_rkl_masked_denom_deltanet_and_zebralogic_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Round-3 Group 4: `-1e4` RKL zero-NaN, decoupled teacher tokenizer, masked `_count_step_kd_tokens`, DeltaNet empty assert, & ZebraLogic strict header/non-House cell_acc."""
+    from neo_modern.data_pipeline import extract_and_score_zebralogic, load_zebralogic_suite
+    from neo_modern.losses import compute_chunked_kd_loss, remap_teacher_eos_logits
+    from neo_modern.stage2_specs import QWEN35_HYBRID_TARGETS
+    from neo_modern.train_kd import TrainKDConfig, _count_step_kd_tokens, run_training
+
+    # 1. remap_teacher_eos_logits uses -1e4 -> pure RKL with t_eos != s_eos produces finite loss & finite grads (zero NaN!)
+    t_logits = torch.tensor([[[1.0, 2.0, 0.5, 4.0], [0.2, 0.1, 3.0, 1.5], [0.0, 0.0, 0.0, 0.0]]])
+    remapped = remap_teacher_eos_logits(t_logits, student_eos_token_id=1, teacher_eos_token_id=3)
+    assert remapped[0, 0, 3].item() == pytest.approx(-1.0e4)
+    s_logits = torch.zeros(1, 3, 4, requires_grad=True)
+    rkl_out = compute_chunked_kd_loss(
+        s_logits,
+        torch.tensor([[0, 2, 1]]),
+        teacher_logits=t_logits,
+        objective="rkl",
+        kd_ratio=1.0,
+        student_eos_token_id=1,
+        teacher_eos_token_id=3,
+    )
+    assert torch.isfinite(rkl_out.loss)
+    rkl_out.loss.backward()
+    assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all().item()
+
+    # 2. _count_step_kd_tokens matches terminal-only masking: [0, EOS=1, 2, EOS=1] -> shifted has 3 valid tokens, 2 non-terminal-EOS KD tokens!
+    cnt = _count_step_kd_tokens([{"labels": torch.tensor([[0, 1, 2, 1]])}], torch.device("cpu"), eos_token_id=1)
+    assert int(cnt.item()) == 2
+
+    # 3. External ZebraLogic cache rejects wrong SHA-256 by default
+    ext_zl = tmp_path / "ext_500.jsonl"
+    ext_zl.write_text("\n".join(f'{{"id":"e{i}","size":"2*3","question":"q{i}","solution":{{"header":["House","Color"],"rows":[["1","Red"],["2","Blue"]]}}}}' for i in range(500)) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_zebralogic_suite(cache_jsonl=ext_zl)
+    allowed_items = load_zebralogic_suite(limit=10, cache_jsonl=ext_zl, allow_custom_zebralogic_sha=True)
+    assert len(allowed_items) == 10
+
+    # 4. ZebraLogic scoring rejects empty/wrong header & excludes House col from cell_acc
+    gold = {"header": ["House", "Name", "Color"], "rows": [["1", "Alice", "Red"], ["2", "Bob", "Blue"]]}
+    ok_bad_hdr, fmt_bad_hdr, det_bad_hdr = extract_and_score_zebralogic(
+        '{"header": ["Wrong", "Header", "Cols"], "rows": [["1", "Alice", "Red"], ["2", "Bob", "Blue"]]}',
+        gold,
+    )
+    assert ok_bad_hdr is False and fmt_bad_hdr is True and det_bad_hdr["cell_acc"] == 0.0
+
+    ok_only_house, _, det_only_house = extract_and_score_zebralogic(
+        '{"header": ["House", "Name", "Color"], "rows": [["1", "Zoe", "Green"], ["2", "Max", "Pink"]]}',
+        gold,
+    )
+    assert ok_only_house is False and det_only_house["cell_acc"] == 0.0 and det_only_house["cell_total"] == 4
+
+    # 5. Qwen3.5 missing Gated DeltaNet modules raises explicit RuntimeError + decoupled teacher_tokenizer EOS loading
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    import transformers as tr_mod
+
+    orig_tok_fn = tr_mod.AutoTokenizer.from_pretrained
+
+    class StuTokDiff:
+        eos_token_id = 1
+        pad_token_id = 0
+        def encode(self, txt, add_special_tokens=True):
+            return [2, 3, 4]
+
+    class TeaTokDiff:
+        eos_token_id = 9
+        pad_token_id = 0
+        def encode(self, txt, add_special_tokens=True):
+            return [2, 3, 4]
+
+    monkeypatch.setattr(
+        tr_mod.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda path, **kw: TeaTokDiff() if "tea" in str(path) else StuTokDiff()),
+    )
+    ds_eos = tmp_path / "eos_decouple.jsonl"
+    ds_eos.write_text('{"prompt":"p","response":"r"}\n', encoding="utf-8")
+    res_eos = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_eos),
+            output_dir=str(tmp_path / "eos_out"),
+            run_id="eos_decouple_run",
+            parameterization="lora",
+            scaling_rule="alpha_2r",
+            lora_rank=4,
+            teacher_chat_prefix_align=False,
+            remap_teacher_eos=True,
+            per_device_batch_size=1,
+            grad_accum_steps=1,
+            num_epochs=1.0,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    assert res_eos["provenance"]["student_eos_token_id"] == 1
+    assert res_eos["provenance"]["teacher_eos_token_id"] == 9
+
+    monkeypatch.setattr(tr_mod.AutoTokenizer, "from_pretrained", orig_tok_fn)
+    ds_dn = tmp_path / "dn.jsonl"
+    ds_dn.write_text('{"prompt":"p","response":"r"}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Expected Gated DeltaNet trainable parameters, found 0"):
+        run_training(
+            TrainKDConfig(
+                student_model="toy-stu",
+                teacher_model="toy-tea",
+                dataset_jsonl=str(ds_dn),
+                output_dir=str(tmp_path / "dn_out"),
+                run_id="dn_err",
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=4,
+                target_modules=list(QWEN35_HYBRID_TARGETS),
+                per_device_batch_size=1,
+                grad_accum_steps=1,
+                num_epochs=1.0,
+                bf16=False,
+                gradient_checkpointing=False,
+            )
+        )
+
 
 
 

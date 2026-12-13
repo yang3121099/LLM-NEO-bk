@@ -21,6 +21,7 @@ from .data_pipeline import (
 )
 from .eval_harness import compute_model_dir_weights_sha256
 from .orchestrator import (
+    DEFAULT_HF_PRIVATE_REPO,
     BatchSchedule,
     ExperimentSpec,
     _expected_benchmarks_for_spec,
@@ -29,6 +30,7 @@ from .orchestrator import (
     detect_hardware_profile,
     is_eval_completed,
     is_run_verified,
+    resolve_hf_sync_client,
     run_orchestrator,
 )
 from .stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
@@ -381,6 +383,8 @@ def run_stage2_packer(
     auto_generate_self_kd: bool = True,
     prepare_family_assets_if_missing: bool = False,
     expected_dataset_count: Optional[int] = None,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
     hf_api_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """
@@ -395,6 +399,7 @@ def run_stage2_packer(
     """
     if train_only_no_eval and eval_pending_only:
         raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
+    resolve_hf_sync_client(hf_sync=hf_sync, hf_repo_id=hf_repo_id, hf_api_factory=hf_api_factory)
     tmpdir = configure_shm_tmpdir()
     if manifest_kind == "stage2_eval_only":
         manifest: List[ExperimentSpec] = build_stage2_eval_only_manifest(
@@ -559,6 +564,8 @@ def run_stage2_packer(
             eval_pending_only=eval_pending_only,
             require_blind_freeze_json=require_blind_freeze_json,
             skip_blind_freeze_barrier=skip_blind_freeze_barrier,
+            hf_sync=hf_sync,
+            hf_repo_id=hf_repo_id,
             hf_api_factory=hf_api_factory,
         )
         return {
@@ -591,6 +598,8 @@ def run_stage2_packer(
             skip_blind_freeze_barrier=skip_blind_freeze_barrier,
             inflight_run_ids=inflight_ids,
             inflight_lock=inflight_lock,
+            hf_sync=hf_sync,
+            hf_repo_id=hf_repo_id,
             hf_api_factory=hf_api_factory,
         )
     finally:
@@ -632,6 +641,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--disable_companion_stream", action="store_true")
     p.add_argument("--no_require_probe", action="store_true")
     p.add_argument("--no_strict_arch_check", action="store_true")
+    p.add_argument("--no_hf_sync", action="store_true", help="Disable HuggingFace remote sync/backups (required when HF_HUB_OFFLINE=1)")
+    p.add_argument("--hf_repo_id", default=DEFAULT_HF_PRIVATE_REPO, help="Private HF repo ID (pass empty string '' to disable)")
     p.add_argument("--dry_run", action="store_true")
     return p
 
@@ -681,6 +692,8 @@ if __name__ == "__main__":
         dataset_map=ds_map,
         prepare_family_assets_if_missing=args.prepare_family_assets_if_missing,
         expected_dataset_count=exp_count,
+        hf_sync=not args.no_hf_sync,
+        hf_repo_id=args.hf_repo_id,
     )
     print(json.dumps(res, indent=2, default=str))
     if res.get("status") == "failed":

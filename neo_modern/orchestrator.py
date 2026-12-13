@@ -1442,9 +1442,12 @@ class PrivateHFSyncClient:
         except FileNotFoundError:
             return False
         except Exception as exc:
-            cls_l = type(exc).__name__.lower()
-            msg_l = str(exc).lower()
-            if ("notfound" in cls_l) or ("404" in msg_l):
+            cls_name = type(exc).__name__
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if (
+                cls_name in ("EntryNotFoundError", "RepositoryNotFoundError", "RevisionNotFoundError")
+                or status_code == 404
+            ):
                 return False
             raise RuntimeError(f"[hf-sync] file_exists check failed for {remote_path}: {exc}") from exc
 
@@ -1546,6 +1549,62 @@ def sync_run_to_private_hf(
     return {"synced": True, "repo_id": repo_id, "uploaded": uploaded}
 
 
+def _is_hf_hub_offline() -> bool:
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
+class _NoopHFSyncClient:
+    """Inert HF sync stub used when `--no_hf_sync` or empty `hf_repo_id` is configured."""
+
+    def __init__(self, subdir: str = DEFAULT_HF_SUBDIR) -> None:
+        self.repo_id = ""
+        self.subdir = subdir
+
+    @property
+    def available(self) -> bool:
+        return False
+
+    def ensure_private(self) -> Any:
+        return None
+
+    def list_remote_files(self, prefix: Optional[str] = None) -> Set[str]:
+        return set()
+
+    def file_exists(self, remote_path: str) -> bool:
+        return False
+
+    def upload_file(self, local_path: str | Path, remote_path: str, commit_message: str) -> bool:
+        return False
+
+    def download_file(self, remote_path: str, local_path: str | Path) -> bool:
+        return False
+
+    def delete_file(self, remote_path: str, commit_message: str = "") -> bool:
+        return False
+
+
+def resolve_hf_sync_client(
+    *,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
+    subdir: str = DEFAULT_HF_SUBDIR,
+    hf_api_factory: Optional[Callable[[], Any]] = None,
+) -> Any:
+    """
+    Instantiate `PrivateHFSyncClient` or return inert `_NoopHFSyncClient` when disabled (`hf_sync=False`
+    or empty `hf_repo_id`). Raises `ValueError` immediately when remote sync is enabled while
+    `HF_HUB_OFFLINE` is set to `1`/`true`/`yes`.
+    """
+    repo_clean = "" if hf_repo_id is None else str(hf_repo_id).strip()
+    if (not hf_sync) or (not repo_clean):
+        return _NoopHFSyncClient(subdir=subdir)
+    if _is_hf_hub_offline():
+        raise ValueError(
+            "Cannot enable HF remote sync while HF_HUB_OFFLINE=1; pass --no_hf_sync for offline mode or unset HF_HUB_OFFLINE"
+        )
+    return PrivateHFSyncClient(repo_id=repo_clean, subdir=subdir, hf_api_factory=hf_api_factory)
+
+
 def _export_targets_for_spec(base_export_dir: Path, wise_ft_lambdas: str) -> List[Tuple[float, Path]]:
     lambdas = [float(x.strip()) for x in wise_ft_lambdas.split(",") if x.strip()]
     if len(lambdas) == 1:
@@ -1582,6 +1641,8 @@ def _run_eval_subprocess(
     owned_ephemeral_export: bool = False,
     cleanup_model_dir: bool = False,
     provenance_dir: Optional[Path] = None,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
 ) -> Dict[str, Any]:
     """Run benchmark evaluation in a clean subprocess (isolating VRAM and CUDA_VISIBLE_DEVICES)."""
     cmd = [
@@ -1601,6 +1662,10 @@ def _run_eval_subprocess(
         "--code_eval_protocol",
         code_eval_protocol,
     ]
+    if not hf_sync:
+        cmd.append("--no_hf_sync")
+    if hf_repo_id is not None and hf_repo_id != DEFAULT_HF_PRIVATE_REPO:
+        cmd.extend(["--hf_repo_id", str(hf_repo_id)])
     if include_zebralogic:
         cmd.append("--include_zebralogic")
     if zebralogic_cache_jsonl:
@@ -1654,6 +1719,8 @@ def _run_train_subprocess(
     eval_pending_only: bool = False,
     require_blind_freeze_json: Optional[str] = None,
     skip_blind_freeze_barrier: bool = False,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
 ) -> Dict[str, Any]:
     """Launch a single experiment in an isolated subprocess bound to physical `CUDA_VISIBLE_DEVICES=cuda_visible_device`."""
     spec_json = json.dumps(asdict(spec), allow_nan=False)
@@ -1693,6 +1760,10 @@ def _run_train_subprocess(
         cmd.extend(["--require_blind_freeze_json", str(require_blind_freeze_json)])
     if skip_blind_freeze_barrier:
         cmd.append("--skip_blind_freeze_barrier")
+    if not hf_sync:
+        cmd.append("--no_hf_sync")
+    if hf_repo_id is not None and hf_repo_id != DEFAULT_HF_PRIVATE_REPO:
+        cmd.extend(["--hf_repo_id", str(hf_repo_id)])
     if enable_companion_stream and not (spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff):
         cmd.append("--enable_companion_stream")
     env = dict(os.environ)
@@ -2126,6 +2197,8 @@ def run_single_experiment(
     eval_pending_only: bool = False,
     require_blind_freeze_json: Optional[str] = None,
     skip_blind_freeze_barrier: bool = False,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
     hf_api_factory: Optional[Callable[[], Any]] = None,
     benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
@@ -2137,12 +2210,12 @@ def run_single_experiment(
     """
     if train_only_no_eval and eval_pending_only:
         raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
+    hf_client = resolve_hf_sync_client(hf_sync=hf_sync, hf_repo_id=hf_repo_id, hf_api_factory=hf_api_factory)
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     res_dir.mkdir(parents=True, exist_ok=True)
 
-    hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
     run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
     require_eval = (spec.eval_limit != 0) and (not train_only_no_eval)
     is_stage2 = spec.stage.startswith("stage2")
@@ -2590,6 +2663,8 @@ def run_single_experiment(
                     owned_ephemeral_export=True,
                     cleanup_model_dir=True,
                     provenance_dir=out_dir,
+                    hf_sync=hf_sync,
+                    hf_repo_id=hf_repo_id,
                 )
             else:
                 last_metrics = run_full_benchmark_suite(
@@ -2745,6 +2820,8 @@ def run_orchestrator(
     skip_blind_freeze_barrier: bool = False,
     inflight_run_ids: Optional[Set[str]] = None,
     inflight_lock: Optional[threading.Lock] = None,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
     hf_api_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """
@@ -2756,9 +2833,9 @@ def run_orchestrator(
     if train_only_no_eval and eval_pending_only:
         raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
 
+    hf_client = resolve_hf_sync_client(hf_sync=hf_sync, hf_repo_id=hf_repo_id, hf_api_factory=hf_api_factory)
     profile = detect_hardware_profile(strict_arch_check=strict_arch_check)
     phys_gpus = resolve_physical_cuda_devices(profile.gpu_count)
-    hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
     remote_files = hf_client.list_remote_files(prefix=f"{hf_client.subdir}/runs/") if hf_client.available else set()
 
     def _is_done_spec(s: ExperimentSpec) -> bool:
@@ -2911,6 +2988,8 @@ def run_orchestrator(
                             eval_pending_only=eval_pending_only,
                             require_blind_freeze_json=require_blind_freeze_json,
                             skip_blind_freeze_barrier=skip_blind_freeze_barrier,
+                            hf_sync=hf_sync,
+                            hf_repo_id=hf_repo_id,
                         )
                     else:
                         res = run_single_experiment(
@@ -2931,6 +3010,8 @@ def run_orchestrator(
                             eval_pending_only=eval_pending_only,
                             require_blind_freeze_json=require_blind_freeze_json,
                             skip_blind_freeze_barrier=skip_blind_freeze_barrier,
+                            hf_sync=hf_sync,
+                            hf_repo_id=hf_repo_id,
                             hf_api_factory=hf_api_factory,
                         )
                     consec_failures = 0
@@ -3083,6 +3164,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable_companion_stream", action="store_true")
     p.add_argument("--dry_run", action="store_true")
     p.add_argument("--no_strict_arch_check", action="store_true")
+    p.add_argument("--no_hf_sync", action="store_true", help="Disable HuggingFace remote sync/backups (required when HF_HUB_OFFLINE=1)")
+    p.add_argument("--hf_repo_id", default=DEFAULT_HF_PRIVATE_REPO, help="Private HF repo ID (pass empty string '' to disable)")
     return p
 
 
@@ -3090,10 +3173,12 @@ if __name__ == "__main__":
     args = build_arg_parser().parse_args()
     if args.train_only_no_eval and args.eval_pending_only:
         raise SystemExit("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
+    eff_hf_sync = not args.no_hf_sync
+    eff_hf_repo = args.hf_repo_id
+    hf_client = resolve_hf_sync_client(hf_sync=eff_hf_sync, hf_repo_id=eff_hf_repo)
     if args.eval_only_dir:
         rid = args.eval_only_run_id or Path(args.eval_only_dir).name
         parent_rid = args.eval_parent_run_id or rid
-        hf_client = PrivateHFSyncClient()
         remote_partial = f"{hf_client.subdir}/runs/{parent_rid}/{args.eval_partial_name}"
         local_partial = Path(args.results_dir) / f"{rid}_{args.eval_partial_name}"
         if not local_partial.exists() and hf_client.file_exists(remote_partial):
@@ -3147,6 +3232,8 @@ if __name__ == "__main__":
             require_blind_freeze_json=args.require_blind_freeze_json,
             skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
             enable_companion_stream=False,
+            hf_sync=eff_hf_sync,
+            hf_repo_id=eff_hf_repo,
         )
         print(json.dumps(res, indent=2, default=str))
         sys.exit(0)
@@ -3203,6 +3290,8 @@ if __name__ == "__main__":
             require_blind_freeze_json=args.require_blind_freeze_json,
             skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
             enable_companion_stream=False,
+            hf_sync=eff_hf_sync,
+            hf_repo_id=eff_hf_repo,
         )
         print(json.dumps(res, indent=2, default=str))
         sys.exit(0)
@@ -3223,6 +3312,8 @@ if __name__ == "__main__":
         eval_pending_only=args.eval_pending_only,
         require_blind_freeze_json=args.require_blind_freeze_json,
         skip_blind_freeze_barrier=args.skip_blind_freeze_barrier,
+        hf_sync=eff_hf_sync,
+        hf_repo_id=eff_hf_repo,
     )
     print(json.dumps(summary, indent=2, default=str))
     if summary.get("status") == "failed":

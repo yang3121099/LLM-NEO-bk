@@ -1386,6 +1386,7 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
     from neo_modern.data_pipeline import run_full_benchmark_suite
     from neo_modern.orchestrator import ExperimentSpec, GPUDeviceSpec, detect_hardware_profile, run_single_experiment
 
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     _install_toy_transformers_for_resume(monkeypatch, tmp_path)
 
     class FakeStatefulHF:
@@ -2774,6 +2775,7 @@ def test_b1_multiprocess_spec_json_failure_exit_and_hardware_preflight(monkeypat
         results_dir=tmp_path / "res",
         require_probe=True,
         zebralogic_cache_jsonl="zl.jsonl",
+        hf_sync=False,
     )
     assert orch_out["status"] == "failed"
     assert len(orch_out["errors"]) == 1 and "simulated worker crash" in orch_out["errors"][0]["error"]
@@ -2914,6 +2916,7 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
         output_root=out_root,
         results_dir=res_dir,
         profile=prof,
+        hf_sync=False,
         benchmark_suites={"mmlu": [{"id": "q1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}]},
         mcq_evaluator=lambda _m, _s: ({"mmlu": {"accuracy": 1.0, "n_items": 1}}, [{"benchmark": "mmlu", "id": "q1", "correct": 1.0}]),
     )
@@ -3405,7 +3408,7 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
     with pytest.raises(ValueError, match="Empty manifest after filtering"):
         build_stage2_manifest(run_id_regex="^DOES_NOT_EXIST$")
     with pytest.raises(ValueError, match="Empty manifest passed to run_orchestrator"):
-        run_orchestrator([], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r")
+        run_orchestrator([], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", hf_sync=False)
 
     # 2. Physical CUDA_VISIBLE_DEVICES='5,7' preserved when dispatching multi-GPU subprocesses
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,7")
@@ -3454,7 +3457,7 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
         encoding="utf-8",
     )
     specs_2a = build_stage2_manifest(batch_groups=["2A"])[:2]
-    res_2gpu = run_orchestrator(specs_2a, dataset_jsonl=str(ds_ok), probe_jsonl=None, output_root=tmp_path / "o2", results_dir=tmp_path / "r2")
+    res_2gpu = run_orchestrator(specs_2a, dataset_jsonl=str(ds_ok), probe_jsonl=None, output_root=tmp_path / "o2", results_dir=tmp_path / "r2", hf_sync=False)
     assert res_2gpu["status"] == "completed" and set(seen_vis) <= {"5", "7"} and len(seen_vis) == 2
 
     # 3. Batch 2C enforces strictly 1 physical >=130 GiB GPU (H200/B200) & world_size=1 with locked (8,2); rejects 40G/80G/96G, 2-GPU & world_size=2
@@ -3519,6 +3522,7 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
             results_dir=tmp_path / "miss_res",
             profile=prof_2gpu,
             eval_pending_only=True,
+            hf_sync=False,
         )
 
 
@@ -3543,7 +3547,7 @@ def test_round3_dataset_anti_mix_stale_markers_and_retain_protection(monkeypatch
     import neo_modern.orchestrator as orch_mod
     monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
     with pytest.raises(FileNotFoundError, match="olmo2_7b_10k"):
-        run_orchestrator(s2_olmo, dataset_jsonl=str(tmp_path / "q3.jsonl"), probe_jsonl=str(tmp_path / "q3_probe.jsonl"), output_root=tmp_path / "o", results_dir=tmp_path / "r")
+        run_orchestrator(s2_olmo, dataset_jsonl=str(tmp_path / "q3.jsonl"), probe_jsonl=str(tmp_path / "q3_probe.jsonl"), output_root=tmp_path / "o", results_dir=tmp_path / "r", hf_sync=False)
 
     # Even if file exists at olmo path, mismatched .meta.json (Qwen3-8B) MUST be rejected!
     olmo_ds = tmp_path / "olmo2_7b_10k.jsonl"
@@ -3939,6 +3943,7 @@ def test_round4_full_102_plus_40_registry_and_self_kd_shared_probe_simulation(
         strict_arch_check=False,
         prepare_family_assets_if_missing=True,
         expected_dataset_count=4,
+        hf_sync=False,
     )
     assert out_p["status"] == "completed"
     assert ("teacher", "olmo2_7b_10k", "olmo2_probe") in gen_calls
@@ -4037,6 +4042,7 @@ def test_round4_full_102_plus_40_registry_and_self_kd_shared_probe_simulation(
             "--expected_dataset_count",
             "4",
             "--no_strict_arch_check",
+            "--no_hf_sync",
         ],
     )
     runpy.run_module("neo_modern.stage2_packer", run_name="__main__")
@@ -4157,11 +4163,11 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         rows=tr_rows,
     )
     with pytest.raises(RuntimeError, match="must run with --train_only_no_eval first"):
-        run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=False)
+        run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=False, hf_sync=False)
     with pytest.raises(RuntimeError, match="must run with --train_only_no_eval first"):
-        run_single_experiment(s2_2d1, dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", profile=prof_1)
+        run_single_experiment(s2_2d1, dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", profile=prof_1, hf_sync=False)
     with pytest.raises(RuntimeError, match="must run with --train_only_no_eval first"):
-        run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=True)
+        run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=True, hf_sync=False)
 
     # Build canonical full 22-candidate 6-selector freeze JSON & test adversarial bypass rejections
     def _sign_freeze(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -4243,7 +4249,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
-        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f), hf_sync=False)
 
     # Cross-file is_train_completed check: TRAIN_DONE says 1==1 while train_manifest says 623 -> MUST reject!
     (run_o / s2_2d1.run_id / "TRAIN_DONE.json").write_text(
@@ -4256,12 +4262,12 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     )
     assert orch_mod.is_train_completed(s2_2d1.run_id, run_o, expected_spec_hash=s2_2d1.spec_hash, require_steps_and_weights=True) is False
     with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
-        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f), hf_sync=False)
 
     # Positive E2E: train_only_no_eval -> valid signed 22-candidate freeze (matching live TRAIN_DONE hashes) -> eval_pending_only succeeds & writes VERIFIED.json
     e2e_out = tmp_path / "e2e_out"
     e2e_res = tmp_path / "e2e_res"
-    phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True)
+    phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True, hf_sync=False)
     assert phase1["status"] == "completed" and (e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").exists()
     assert not (e2e_out / s2_2d1.run_id / "EVAL_DONE.json").exists()
     td_e2e = json.loads((e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
@@ -4281,6 +4287,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         profile=prof_1,
         eval_pending_only=True,
         require_blind_freeze_json=str(freeze_f),
+        hf_sync=False,
         benchmark_suites={"mmlu": suites6["mmlu"]},
         mcq_evaluator=_mock_mcq,
     )
@@ -4430,7 +4437,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         return type("Proc", (), {"returncode": 0, "stdout": f'{{"run_id": "{rid}", "status": "completed"}}', "stderr": ""})()
 
     monkeypatch.setattr(orch_mod.subprocess, "run", _mock_2c_sub)
-    res_2c_2g = run_orchestrator(build_stage2_manifest(batch_groups=["2C"])[:2], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o2c", results_dir=tmp_path / "r2c")
+    res_2c_2g = run_orchestrator(build_stage2_manifest(batch_groups=["2C"])[:2], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o2c", results_dir=tmp_path / "r2c", hf_sync=False)
     assert res_2c_2g["status"] == "completed" and set(seen_2c_vis) == {"2", "5"}
     monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: prof_1)
 
@@ -4602,7 +4609,7 @@ def test_round5_weights_sha256_partial_invalidation_and_retrain_cleanup(
     stale_sum_p.write_text('{"stale": true}', encoding="utf-8")
     monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
     prof_1 = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_ret"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
-    run_single_experiment(sp_ret, dataset_jsonl=str(ds_ret), probe_jsonl=None, output_root=o_ret, results_dir=r_ret, profile=prof_1, train_only_no_eval=True)
+    run_single_experiment(sp_ret, dataset_jsonl=str(ds_ret), probe_jsonl=None, output_root=o_ret, results_dir=r_ret, profile=prof_1, train_only_no_eval=True, hf_sync=False)
     assert not stale_p.exists() and not stale_sum_p.exists()
     assert is_train_completed(sp_ret.run_id, o_ret, expected_spec_hash=sp_ret.spec_hash, require_steps_and_weights=True) is True
 
@@ -4658,6 +4665,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         output_root=o_dir,
         results_dir=r_dir,
         profile=prof,
+        hf_sync=False,
         benchmark_suites=suites1,
         mcq_evaluator=ok_mcq,
     )
@@ -4699,6 +4707,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         output_root=o_dir,
         results_dir=r_dir,
         profile=prof,
+        hf_sync=False,
         benchmark_suites=suites1,
         mcq_evaluator=ok_mcq,
     )
@@ -4778,6 +4787,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         output_root=o_dir,
         results_dir=r_dir,
         profile=prof,
+        hf_sync=False,
         benchmark_suites=suites1,
         mcq_evaluator=ok_mcq,
     )
@@ -4816,6 +4826,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         results_dir=r_2d1,
         profile=prof,
         skip_blind_freeze_barrier=True,
+        hf_sync=False,
         benchmark_suites=suites1,
         mcq_evaluator=ok_mcq,
     )
@@ -4848,6 +4859,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         validate_blind_freeze_json(f_path, [s2d1_0], output_root=o_2d1)
 
     # P1-1: retrain deletes collector `_summary_<run_id>_partial_metrics.json`, WEIGHTS_REAPED, AND remote stale markers/metrics
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     r_p1 = tmp_path / "r6_p1_res"
     o_p1 = tmp_path / "r6_p1_out"
     r_p1.mkdir(parents=True)
@@ -4923,7 +4935,7 @@ def test_round7_r7_p0_b_reap_bypass_and_top_level_strictness(
     sp = next(s for s in build_stage2_manifest(batch_groups=["2B"]) if s.parameterization == "lora")
     o_dir = tmp_path / "r7_out"
     r_dir = tmp_path / "r7_res"
-    run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
+    run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, hf_sync=False, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
 
     eh = orch_mod._expected_eval_hash_for_spec(sp)
     c6 = orch_mod._expected_core6_eval_hash_for_spec(sp)
@@ -4988,7 +5000,7 @@ def test_round7_r7_p0_b_reap_bypass_and_top_level_strictness(
         am_p.write_text(json.dumps(am_mut), encoding="utf-8")
         assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
         with pytest.raises(RuntimeError, match="eval_pending_only"):
-            run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, eval_pending_only=True, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
+            run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, eval_pending_only=True, hf_sync=False, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
     am_p.write_text(am_orig, encoding="utf-8")
     # Even with original adapter_meta.json, presence of BOTH w_p and WEIGHTS_REAPED.json is contradictory -> False!
     assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
@@ -5007,7 +5019,8 @@ def test_round7_r7_p0_b_reap_bypass_and_top_level_strictness(
         write_eval_and_verified_markers(vdir_fail, run_id=sp.run_id, metrics_path=mp_no3, expected_benchmarks=["mmlu"])
     assert not (vdir_fail / "VERIFIED.json").exists()
 
-    # 5. PrivateHFSyncClient.file_exists raises RuntimeError on non-404 network/auth failures, returns False on 404
+    # 5. PrivateHFSyncClient.file_exists raises RuntimeError on non-404 network/auth failures, returns False on structured 404
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.setattr(PrivateHFSyncClient, "_get_api", orig_get_api)
 
     class _ErrApi:
@@ -5033,15 +5046,126 @@ def test_round7_r7_p0_b_reap_bypass_and_top_level_strictness(
             hf_api_factory=lambda: _ErrApi(),
         )
 
+    class EntryNotFoundError(Exception):
+        pass
+
     class _NotFoundApi:
         def repo_info(self, **kw):
             return type("Info", (), {"private": True})()
 
         def file_exists(self, **kw):
-            raise RuntimeError("404 Client Error: EntryNotFoundError")
+            raise EntryNotFoundError("not found")
 
     cli_nf = PrivateHFSyncClient(hf_api_factory=lambda: _NotFoundApi())
     assert cli_nf.file_exists("missing/path.json") is False
+
+
+def test_round8_hf_offline_mutual_exclusion_and_structured_404(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-8: HF_HUB_OFFLINE=1 + hf_sync mutual exclusion (incl. dry_run & CLI), --no_hf_sync never instantiates PrivateHFSyncClient, structured 404 file_exists, & frozen core6_eval_hash."""
+    import runpy
+    import sys
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.eval_harness import compute_core6_eval_protocol_hash
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        HardwareProfile,
+        PrivateHFSyncClient,
+        run_orchestrator,
+        run_single_experiment,
+    )
+    from neo_modern.stage2_packer import run_stage2_packer
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    # 1. core6_eval_hash MUST remain untouched!
+    assert compute_core6_eval_protocol_hash("P0_default") == "bc4005e786aa9e9668b0f8db3416c361da3bece898d346091b834e1a88471a18"
+
+    # 2. Structured 404 check: substring '404' in Timeout/Connection error MUST raise, while EntryNotFound / RepositoryNotFound / RevisionNotFound / response.status_code==404 / FileNotFoundError return False!
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    class _ReqId404TimeoutApi:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def file_exists(self, **kw):
+            raise RuntimeError("Upstream connection reset on request_id=404e78a")
+
+    cli_404_id = PrivateHFSyncClient(hf_api_factory=lambda: _ReqId404TimeoutApi())
+    with pytest.raises(RuntimeError, match="file_exists check failed"):
+        cli_404_id.file_exists("some/path.json")
+
+    class RepositoryNotFoundError(Exception):
+        pass
+
+    class RevisionNotFoundError(Exception):
+        pass
+
+    class _Structured404HttpErr(Exception):
+        def __init__(self, status_code: int) -> None:
+            self.response = type("Resp", (), {"status_code": status_code})()
+
+    for exc_factory in (
+        lambda: FileNotFoundError("no such file"),
+        lambda: RepositoryNotFoundError("repo missing"),
+        lambda: RevisionNotFoundError("rev missing"),
+        lambda: _Structured404HttpErr(404),
+    ):
+        class _Api404:
+            def repo_info(self, **kw):
+                return type("Info", (), {"private": True})()
+
+            def file_exists(self, **kw):
+                raise exc_factory()
+
+        assert PrivateHFSyncClient(hf_api_factory=lambda: _Api404()).file_exists("x.json") is False
+
+    # Non-404 status code (e.g. 503) MUST raise RuntimeError
+    class _Api503:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def file_exists(self, **kw):
+            raise _Structured404HttpErr(503)
+
+    with pytest.raises(RuntimeError, match="file_exists check failed"):
+        PrivateHFSyncClient(hf_api_factory=lambda: _Api503()).file_exists("x.json")
+
+    # 3. HF_HUB_OFFLINE in (1, true, yes) + remote HF sync enabled MUST immediately fail even in --dry_run!
+    prof = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_r8"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
+    monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: prof)
+    s_2a = build_stage2_manifest(batch_groups=["2A"])[:1]
+
+    for offline_val in ("1", "true", "yes"):
+        monkeypatch.setenv("HF_HUB_OFFLINE", offline_val)
+        with pytest.raises(ValueError, match="Cannot enable HF remote sync while HF_HUB_OFFLINE=1"):
+            run_orchestrator(s_2a, dataset_jsonl="d.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", dry_run=True)
+        with pytest.raises(ValueError, match="Cannot enable HF remote sync while HF_HUB_OFFLINE=1"):
+            run_stage2_packer(dataset_jsonl="d.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", batch_groups=["2A"], dry_run=True)
+        with pytest.raises(ValueError, match="Cannot enable HF remote sync while HF_HUB_OFFLINE=1"):
+            run_single_experiment(s_2a[0], dataset_jsonl="d.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", profile=prof)
+
+    # CLI dry-run MUST also reject immediately before running!
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(sys, "argv", ["stage2_packer", "--batch_groups", "2A", "--dry_run", "--no_strict_arch_check"])
+    with pytest.raises(ValueError, match="Cannot enable HF remote sync while HF_HUB_OFFLINE=1"):
+        runpy.run_module("neo_modern.stage2_packer", run_name="__main__")
+    monkeypatch.setattr(sys, "argv", ["orchestrator", "--manifest", "stage2", "--batch_groups", "2A", "--dry_run", "--no_strict_arch_check"])
+    with pytest.raises(ValueError, match="Cannot enable HF remote sync while HF_HUB_OFFLINE=1"):
+        runpy.run_module("neo_modern.orchestrator", run_name="__main__")
+
+    # 4. --no_hf_sync (hf_sync=False) or empty hf_repo_id MUST NEVER instantiate or call PrivateHFSyncClient!
+    def _forbid_hf_init(self, *a, **kw):
+        raise AssertionError("PrivateHFSyncClient MUST NOT be instantiated when --no_hf_sync or empty hf_repo_id is set!")
+
+    monkeypatch.setattr(PrivateHFSyncClient, "__init__", _forbid_hf_init)
+    dry1 = run_orchestrator(s_2a, dataset_jsonl="d.jsonl", probe_jsonl=None, output_root=tmp_path / "o_nohf", results_dir=tmp_path / "r_nohf", dry_run=True, hf_sync=False)
+    dry2 = run_orchestrator(s_2a, dataset_jsonl="d.jsonl", probe_jsonl=None, output_root=tmp_path / "o_emptyrepo", results_dir=tmp_path / "r_emptyrepo", dry_run=True, hf_repo_id="")
+    dry3 = run_stage2_packer(dataset_jsonl="d.jsonl", probe_jsonl=None, output_root=tmp_path / "o_pnohf", results_dir=tmp_path / "r_pnohf", batch_groups=["2A"], dry_run=True, hf_sync=False, auto_generate_self_kd=False, strict_arch_check=False)
+    assert dry1["status"] == "dry_run" and dry2["status"] == "dry_run" and dry3["status"] == "dry_run"
+    monkeypatch.setattr(sys, "argv", ["stage2_packer", "--batch_groups", "2A", "--dry_run", "--no_strict_arch_check", "--no_hf_sync"])
+    runpy.run_module("neo_modern.stage2_packer", run_name="__main__")
+
 
 
 

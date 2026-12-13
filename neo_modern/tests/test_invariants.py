@@ -3903,6 +3903,107 @@ def test_round4_full_102_plus_40_registry_and_self_kd_shared_probe_simulation(
     assert ("teacher", "olmo2_7b_10k", "olmo2_probe") in gen_calls
     assert ("teacher", "qwen35_9b_10k", "qwen35_probe") in gen_calls
 
+    # Cold-start EMPTY cache CLI E2E regression: probe_jsonl does NOT exist yet -> CLI MUST preserve target path & dispatch 70 A100 runs!
+    import runpy
+    import sys
+
+    empty_cache = tmp_path / "empty_cold_cache"
+    empty_cache.mkdir()
+    cold_q3_ds = empty_cache / "qwen3_8b_10k.jsonl"
+    cold_q3_pr = empty_cache / "qwen3_probe.jsonl"
+    cold_calls: List[Tuple[str, Optional[str], Optional[str], Optional[str]]] = []
+
+    def _cold_gen_sub(mode, *, model, output_path, source_train_jsonl=None, dataset_tag=None, probe_tag=None, train_output_jsonl=None, probe_output_jsonl=None, expected_count=None, **kw):
+        cold_calls.append((mode, dataset_tag, probe_tag, str(probe_output_jsonl) if probe_output_jsonl else None))
+        if mode == "self_kd":
+            _write_family_asset_pair(
+                Path(output_path),
+                None,
+                dataset_tag="self_kd_orig_1p7b_10k",
+                probe_tag="qwen3_probe",
+                generator_model=model,
+                tokenizer_family="qwen3",
+                rows=skd_rows,
+            )
+        elif dataset_tag == "qwen3_8b_10k":
+            assert probe_output_jsonl is not None, "Cold-start CLI wiped non-existent probe_jsonl to None!"
+            _write_family_asset_pair(
+                Path(train_output_jsonl),
+                Path(probe_output_jsonl),
+                dataset_tag="qwen3_8b_10k",
+                probe_tag="qwen3_probe",
+                generator_model=model,
+                tokenizer_family="qwen3",
+                rows=q3_rows,
+                probe_rows=q3_probe,
+            )
+        elif dataset_tag == "olmo2_7b_10k":
+            _write_family_asset_pair(
+                Path(train_output_jsonl),
+                Path(probe_output_jsonl),
+                dataset_tag="olmo2_7b_10k",
+                probe_tag="olmo2_probe",
+                generator_model=model,
+                tokenizer_family="olmo2",
+                rows=olmo_rows,
+                probe_rows=olmo_probe,
+            )
+        elif dataset_tag == "qwen35_9b_10k":
+            _write_family_asset_pair(
+                Path(train_output_jsonl),
+                Path(probe_output_jsonl),
+                dataset_tag="qwen35_9b_10k",
+                probe_tag="qwen35_probe",
+                generator_model=model,
+                tokenizer_family="qwen35",
+                rows=q35_rows,
+                probe_rows=q35_probe,
+            )
+        return {"status": "completed"}
+
+    import neo_modern.data_pipeline as dp_mod
+    monkeypatch.setattr(dp_mod, "generate_trajectories_subprocess", _cold_gen_sub)
+    monkeypatch.setattr(packer_mod, "generate_trajectories_subprocess", _cold_gen_sub)
+    dispatched_counts: List[int] = []
+    monkeypatch.setattr(
+        orch_mod,
+        "run_orchestrator",
+        lambda manifest, **kw: (dispatched_counts.append(len(manifest)) or {"status": "completed", "executed": len(manifest)}),
+    )
+    monkeypatch.setattr(
+        packer_mod,
+        "run_orchestrator",
+        lambda manifest, **kw: (dispatched_counts.append(len(manifest)) or {"status": "completed", "executed": len(manifest)}),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage2_packer",
+            "--manifest",
+            "stage2",
+            "--batch_groups",
+            "2A,2B,2D.2,2D.3",
+            "--dataset_jsonl",
+            str(cold_q3_ds),
+            "--probe_jsonl",
+            str(cold_q3_pr),
+            "--output_root",
+            str(tmp_path / "cold_out"),
+            "--results_dir",
+            str(tmp_path / "cold_res"),
+            "--prepare_family_assets_if_missing",
+            "--expected_dataset_count",
+            "4",
+            "--no_strict_arch_check",
+        ],
+    )
+    runpy.run_module("neo_modern.stage2_packer", run_name="__main__")
+    assert cold_q3_ds.is_file() and cold_q3_pr.is_file()
+    assert (empty_cache / "self_kd_orig_1p7b_10k.jsonl").is_file()
+    assert dispatched_counts == [70]
+    assert any(c[1] == "qwen3_8b_10k" and c[3] == str(cold_q3_pr) for c in cold_calls)
+
 
 def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3987,22 +4088,13 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     with pytest.raises(ValueError, match="benchmark set mismatch"):
         verify_eval_outputs(res_e / "metrics_run_6b.json", expected_benchmarks=["mmlu", "arc_challenge"])
 
-    # 2. Mutual exclusion + Blind Freeze Barrier for 2D.1 / 2D.2 under --eval_pending_only + positive train_only -> freeze -> eval_pending_only flow
-    s2_2d1 = ExperimentSpec(
-        run_id="s2d1_test_blind_s42",
-        tier="tier3",
-        stage="stage2_batch2d",
-        batch_group="2D.1",
-        dataset_tag="qwen3_8b_10k",
-        probe_tag="qwen3_probe",
-        teacher_model="toy-tea",
-        student_model="toy-stu",
-        parameterization="lora",
-        scaling_rule="alpha_2r",
-        lora_rank=4,
-        learning_rate=2e-5,
-        objective="skl",
-    )
+    # 2. Mutual exclusion + Default & Pending Blind Freeze Barrier + Strict 6-Selector Full Registry Freeze + Cross-File TRAIN_DONE
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    real_2d1_all = build_stage2_manifest(batch_groups=["2D.1"])
+    assert len(real_2d1_all) == 22
+    s2_2d1 = real_2d1_all[0]
+
     with pytest.raises(ValueError, match="mutually exclusive"):
         run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", train_only_no_eval=True, eval_pending_only=True)
 
@@ -4010,39 +4102,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     prof_1 = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_b"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
     monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: prof_1)
 
-    with pytest.raises(RuntimeError, match="Blind evaluation barrier"):
-        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=True)
-
-    freeze_f = tmp_path / "freeze.json"
-    freeze_body = {
-        "candidate_run_ids": [s2_2d1.run_id],
-        "candidates": {s2_2d1.run_id: {"run_id": s2_2d1.run_id, "min_u1": 1e-4}},
-        "rankings": {"min_u1": [s2_2d1.run_id]},
-    }
-    freeze_sha = hashlib.sha256(json.dumps(freeze_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
-    freeze_f.write_text(json.dumps({**freeze_body, "sha256": "deadbeef"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        validate_blind_freeze_json(freeze_f, [s2_2d1])
-
-    freeze_f.write_text(json.dumps({**freeze_body, "sha256": freeze_sha}), encoding="utf-8")
-    run_o = tmp_path / "blind_out"
-    (run_o / s2_2d1.run_id).mkdir(parents=True)
-    (run_o / s2_2d1.run_id / "adapter_weights.safetensors").write_bytes(b"w")
-    (run_o / s2_2d1.run_id / "adapter_meta.json").write_text(
-        json.dumps({"student_model": "toy-stu", "parameterization": "lora", "lora_rank": 4, "weights_file": "adapter_weights.safetensors", "spec_hash": s2_2d1.spec_hash}),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
-        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
-
-    (run_o / s2_2d1.run_id / "TRAIN_DONE.json").write_text(
-        json.dumps({"status": "train_completed", "target_steps": 100, "completed_steps": 50, "provenance": {"spec_hash": s2_2d1.spec_hash}}),
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
-        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
-
-    # Positive E2E: real TRAIN_DONE (completed == target) + valid freeze -> eval_pending_only succeeds & writes VERIFIED.json
+    # Default mode (train_only_no_eval=False, even with valid dataset) MUST reject unblinded 2D.1!
     _install_toy_transformers_for_resume(monkeypatch, tmp_path)
     tr_ds = tmp_path / "e2e_q3.jsonl"
     tr_rows = [{"id": f"e{i}", "prompt": f"p{i}", "response": f"a{i}"} for i in range(4)]
@@ -4051,10 +4111,87 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         None,
         dataset_tag="qwen3_8b_10k",
         probe_tag="qwen3_probe",
-        generator_model="toy-tea",
-        tokenizer_family="generic",
+        generator_model="Qwen/Qwen3-8B",
+        tokenizer_family="qwen3",
         rows=tr_rows,
     )
+    with pytest.raises(RuntimeError, match="must run with --train_only_no_eval first"):
+        run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=False)
+    with pytest.raises(RuntimeError, match="must run with --train_only_no_eval first"):
+        run_single_experiment(s2_2d1, dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", profile=prof_1)
+    with pytest.raises(RuntimeError, match="must run with --train_only_no_eval first"):
+        run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o", results_dir=tmp_path / "r", eval_pending_only=True)
+
+    # Build canonical full 22-candidate 6-selector freeze JSON & test adversarial bypass rejections
+    def _sign_freeze(body: Dict[str, Any]) -> Dict[str, Any]:
+        h = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+        return {**body, "sha256": h}
+
+    sel_keys = ("min_u1", "min_effective_lr", "min_func_drift_kl", "min_val_fkl", "max_cka_d25", "min_cka_d100")
+    all_ids_22 = [sp.run_id for sp in real_2d1_all]
+    full_cands = {rid: {"run_id": rid, **{sk: float(idx + 1) * 1e-4 for sk in sel_keys}} for idx, rid in enumerate(all_ids_22)}
+    full_rankings = {sk: list(all_ids_22) for sk in sel_keys}
+    full_spec_hashes = {sp.run_id: sp.spec_hash for sp in real_2d1_all}
+
+    freeze_f = tmp_path / "freeze.json"
+    # (a) Tampered SHA rejected
+    freeze_f.write_text(json.dumps({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "sha256": "deadbeef"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    # (b) Incomplete 21/22 registry rejected
+    ids_21 = all_ids_22[:-1]
+    cands_21 = {k: v for k, v in full_cands.items() if k != all_ids_22[-1]}
+    ranks_21 = {sk: list(ids_21) for sk in sel_keys}
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_21, "candidates": cands_21, "rankings": ranks_21})), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete for registry group '2D.1'"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    # (c) Duplicate ID in ranking rejected
+    dup_ranks = dict(full_rankings)
+    dup_ranks["min_u1"] = [all_ids_22[0]] + list(all_ids_22[:-1])
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": dup_ranks})), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate-free permutation"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    # (d) Missing 1 of 6 pre-registered selectors rejected
+    five_ranks = {sk: list(all_ids_22) for sk in sel_keys[:-1]}
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": five_ranks})), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required pre-registered selectors"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    # (e) Mismatched candidate_spec_hashes rejected
+    bad_sh = dict(full_spec_hashes)
+    bad_sh[s2_2d1.run_id] = "tampered_hash"
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": bad_sh})), encoding="utf-8")
+    with pytest.raises(ValueError, match="spec_hash mismatch"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+
+    # Valid complete signed freeze
+    freeze_f.write_text(
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes})),
+        encoding="utf-8",
+    )
+    run_o = tmp_path / "blind_out"
+    (run_o / s2_2d1.run_id).mkdir(parents=True)
+    (run_o / s2_2d1.run_id / "adapter_weights.safetensors").write_bytes(b"w")
+    (run_o / s2_2d1.run_id / "adapter_meta.json").write_text(
+        json.dumps({"student_model": s2_2d1.student_model, "parameterization": "lora", "lora_rank": s2_2d1.lora_rank, "weights_file": "adapter_weights.safetensors", "spec_hash": s2_2d1.spec_hash}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
+
+    # Cross-file is_train_completed check: TRAIN_DONE says 1==1 while train_manifest says 623 -> MUST reject!
+    (run_o / s2_2d1.run_id / "TRAIN_DONE.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "train_completed", "target_steps": 1, "completed_steps": 1, "provenance": {"spec_hash": s2_2d1.spec_hash}}),
+        encoding="utf-8",
+    )
+    (run_o / s2_2d1.run_id / "train_manifest.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "target_steps": 623, "spec_hash": s2_2d1.spec_hash}),
+        encoding="utf-8",
+    )
+    assert orch_mod.is_train_completed(s2_2d1.run_id, run_o, expected_spec_hash=s2_2d1.spec_hash, require_steps_and_weights=True) is False
+    with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
+        run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
+
+    # Positive E2E: train_only_no_eval -> valid signed 22-candidate freeze -> eval_pending_only succeeds & writes VERIFIED.json
     e2e_out = tmp_path / "e2e_out"
     e2e_res = tmp_path / "e2e_res"
     phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True)
@@ -4076,25 +4213,78 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     assert phase2["status"] == "completed" and phase2["reused_train_bundle"] is True
     assert is_run_verified(s2_2d1.run_id, e2e_out) is True
 
-    # 3. is_eval_completed MUST reject empty paired_sha256 or missing variant spec_hash
+    # 3. partial provenance binding (spec_hash / core6_eval_hash) & VERIFIED.run_id / core6_eval_hash enforcement
+    part_dir = tmp_path / "part_bind"
+    old_partial_p = part_dir / "partial_metrics_bind_run.json"
+    part_dir.mkdir(parents=True)
+    old_partial_p.write_text(
+        json.dumps(
+            {
+                "run_id": "bind_run",
+                "status": "in_progress",
+                "spec_hash": "old_spec_hash",
+                "training_hash": "old_train_hash",
+                "code_eval_protocol": "P0_default",
+                "core6_eval_hash": c6_no_zl,
+                "eval_hash": m6["eval_hash"],
+                "benchmarks": {"mmlu": {"accuracy": 0.0, "n_items": 1}},
+                "paired_by_benchmark": {"mmlu": [{"benchmark": "mmlu", "id": "stale-old-item", "correct": 0.0}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fresh_m = run_full_benchmark_suite(
+        tmp_path,
+        "bind_run",
+        part_dir,
+        benchmark_suites={"mmlu": suites6["mmlu"]},
+        partial_metrics_path=old_partial_p,
+        mcq_evaluator=_mock_mcq,
+        provenance={"spec_hash": "new_spec_hash", "training_hash": "new_train_hash"},
+    )
+    assert fresh_m["benchmarks"]["mmlu"]["accuracy"] == pytest.approx(1.0)
+    from neo_modern.data_pipeline import _read_paired_records_compressed
+    fresh_paired = _read_paired_records_compressed(Path(fresh_m["paired_file"]))
+    assert [r["id"] for r in fresh_paired] == ["m1"]
+
     res_tamper = tmp_path / "res_t"
     out_tamper = tmp_path / "out_t"
     res_tamper.mkdir(parents=True, exist_ok=True)
     shutil.copy2(res_e / "metrics_run_6b.json", res_tamper / f"metrics_{s2_2d1.run_id}.json")
     m_obj = json.loads((res_tamper / f"metrics_{s2_2d1.run_id}.json").read_text(encoding="utf-8"))
-    m_obj["provenance"].pop("spec_hash", None)
-    (res_tamper / f"metrics_{s2_2d1.run_id}.json").write_text(json.dumps(m_obj), encoding="utf-8")
     (out_tamper / s2_2d1.run_id).mkdir(parents=True)
     eh_s2 = orch_mod._expected_eval_hash_for_spec(s2_2d1)
+    c6_s2 = orch_mod._expected_core6_eval_hash_for_spec(s2_2d1)
+    mp_t_path = res_tamper / f"metrics_{s2_2d1.run_id}.json"
+    # First write valid variant spec_hash and valid paired_sha256, but strip VERIFIED.run_id / core6_eval_hash -> MUST reject!
+    m_obj["provenance"]["spec_hash"] = s2_2d1.spec_hash
+    mp_t_path.write_text(json.dumps(m_obj), encoding="utf-8")
+    p_sha_valid = verify_eval_outputs(mp_t_path)["paired_sha256"]
     (out_tamper / s2_2d1.run_id / "EVAL_DONE.json").write_text(
-        json.dumps({"status": "completed", "eval_hash": eh_s2, "provenance": {"spec_hash": s2_2d1.spec_hash, "eval_hash": eh_s2}}),
+        json.dumps({"run_id": s2_2d1.run_id, "status": "completed", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "provenance": {"spec_hash": s2_2d1.spec_hash, "eval_hash": eh_s2, "core6_eval_hash": c6_s2}}),
         encoding="utf-8",
     )
     (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
-        json.dumps({"status": "verified", "eval_hash": eh_s2, "variants": [{"metrics_file": str(res_tamper / f"metrics_{s2_2d1.run_id}.json"), "paired_sha256": ""}]}),
+        json.dumps({"status": "verified", "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid}]}),
         encoding="utf-8",
     )
-    assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2) is False
+    assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
+    # Strip paired_sha256 -> MUST reject!
+    (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "verified", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": ""}]}),
+        encoding="utf-8",
+    )
+    assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
+
+    # 2C env WORLD_SIZE=2 and empty devices=[] MUST reject!
+    s2_2c = build_stage2_manifest(batch_groups=["2C"])[0]
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    p_1g_h200 = HardwareProfile(True, 1, [orch_mod.GPUDeviceSpec(0, "H200", 141.0, 9, 0)], ["sm_90"], True, None, 64.0, 100.0, str(tmp_path / "m2c_e"), False, BatchSchedule(8, 2, 1, 16, False, 0.0))
+    with pytest.raises(RuntimeError, match="WORLD_SIZE=1"):
+        orch_mod.validate_spec_hardware_and_schedule(s2_2c, p_1g_h200)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    with pytest.raises(RuntimeError, match="requires >= 130 GiB"):
+        orch_mod.validate_spec_hardware_and_schedule(s2_2c, prof_1)  # empty devices=[] MUST fail!
 
     # 4. resume_state.pt MUST reject missing or mismatched spec_hash!
     r_ds = tmp_path / "r_ds.jsonl"

@@ -930,7 +930,10 @@ def is_train_completed(
     expected_spec_hash: Optional[str] = None,
     require_steps_and_weights: bool = False,
 ) -> bool:
-    """Return True only when `TRAIN_DONE.json` exists with completed steps == target_steps (and matching spec_hash + weights)."""
+    """
+    Return True only when `TRAIN_DONE.json` AND `train_manifest.json` exist with matching
+    `target_steps == completed_steps > 0`, matching `spec_hash` across both files, and weights file.
+    """
     rdir = Path(output_root) / run_id
     cand = rdir / "TRAIN_DONE.json"
     if cand.exists():
@@ -939,14 +942,26 @@ def is_train_completed(
             if isinstance(data, dict) and data.get("status") in ("train_completed", "completed"):
                 prov = data.get("provenance") or {}
                 if expected_spec_hash is not None or require_steps_and_weights:
-                    if expected_spec_hash is not None:
-                        got_sh = prov.get("spec_hash")
-                        if not got_sh or got_sh != expected_spec_hash:
-                            return False
+                    if data.get("run_id") not in (None, run_id):
+                        return False
                     t_steps = int(data.get("target_steps") or prov.get("target_steps") or 0)
                     c_steps = int(data.get("completed_steps", data.get("steps", -1)))
                     if t_steps <= 0 or c_steps != t_steps:
                         return False
+                    tm_p = rdir / "train_manifest.json"
+                    if not tm_p.is_file():
+                        return False
+                    tm = json.loads(tm_p.read_text(encoding="utf-8"))
+                    if tm.get("run_id") not in (None, run_id):
+                        return False
+                    tm_target = int(tm.get("target_steps") or 0)
+                    if tm_target <= 0 or tm_target != t_steps:
+                        return False
+                    if expected_spec_hash is not None:
+                        got_sh = prov.get("spec_hash")
+                        tm_sh = tm.get("spec_hash")
+                        if not got_sh or got_sh != expected_spec_hash or not tm_sh or tm_sh != expected_spec_hash:
+                            return False
                     meta_p = rdir / "adapter_meta.json"
                     if not meta_p.is_file():
                         return False
@@ -967,19 +982,20 @@ def is_eval_completed(
     *,
     expected_spec_hash: Optional[str] = None,
     expected_eval_hash: Optional[str] = None,
+    expected_core6_eval_hash: Optional[str] = None,
     wise_ft_lambdas: str = "1.0",
     expected_benchmarks: Optional[Sequence[str]] = None,
 ) -> bool:
     """
     Return True when evaluation completed cleanly.
     When `expected_spec_hash` or `expected_eval_hash` is supplied (Stage-2 strict verification),
-    requires `EVAL_DONE.json`, `VERIFIED.json`, non-empty matching hashes across markers and every
-    variant `metrics_*.json`, compressed `paired_*.jsonl.zst/.gz` verified via `verify_eval_outputs`,
-    and exact non-empty `paired_sha256` match for every variant.
+    requires `EVAL_DONE.json` & `VERIFIED.json` with `run_id == run_id`, non-empty matching
+    `eval_hash` and `core6_eval_hash`, `spec_hash` match across markers and every variant
+    `metrics_*.json`, verified `paired_*.jsonl.zst/.gz`, and non-empty `paired_sha256` per variant.
     """
     eval_done_p = Path(output_root) / run_id / "EVAL_DONE.json"
     verified_p = Path(output_root) / run_id / "VERIFIED.json"
-    if expected_spec_hash is not None or expected_eval_hash is not None:
+    if expected_spec_hash is not None or expected_eval_hash is not None or expected_core6_eval_hash is not None:
         if not (eval_done_p.exists() and verified_p.exists()):
             return False
         try:
@@ -987,7 +1003,15 @@ def is_eval_completed(
             vf = json.loads(verified_p.read_text(encoding="utf-8"))
             if ed.get("status") != "completed" or vf.get("status") != "verified":
                 return False
+            if ed.get("run_id") != run_id or vf.get("run_id") != run_id:
+                return False
             prov = ed.get("provenance") or {}
+            ed_c6 = ed.get("core6_eval_hash") or prov.get("core6_eval_hash")
+            vf_c6 = vf.get("core6_eval_hash")
+            if not ed_c6 or not vf_c6 or ed_c6 != vf_c6:
+                return False
+            if expected_core6_eval_hash is not None and vf_c6 != expected_core6_eval_hash:
+                return False
             if expected_eval_hash is not None:
                 got_eh = ed.get("eval_hash") or prov.get("eval_hash")
                 v_eh = vf.get("eval_hash")
@@ -1016,6 +1040,9 @@ def is_eval_completed(
                     return False
                 cand_m = json.loads(mp.read_text(encoding="utf-8"))
                 m_prov = cand_m.get("provenance") or {}
+                m_c6 = cand_m.get("core6_eval_hash") or m_prov.get("core6_eval_hash")
+                if not m_c6 or (expected_core6_eval_hash is not None and m_c6 != expected_core6_eval_hash):
+                    return False
                 if expected_eval_hash is not None:
                     m_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
                     if not m_eh or m_eh != expected_eval_hash:
@@ -1062,6 +1089,7 @@ def is_run_completed(
     require_eval: bool = True,
     expected_spec_hash: Optional[str] = None,
     expected_eval_hash: Optional[str] = None,
+    expected_core6_eval_hash: Optional[str] = None,
     wise_ft_lambdas: str = "1.0",
     expected_benchmarks: Optional[Sequence[str]] = None,
 ) -> bool:
@@ -1076,6 +1104,7 @@ def is_run_completed(
             output_root,
             expected_spec_hash=expected_spec_hash,
             expected_eval_hash=expected_eval_hash,
+            expected_core6_eval_hash=expected_core6_eval_hash,
             wise_ft_lambdas=wise_ft_lambdas,
             expected_benchmarks=expected_benchmarks,
         )
@@ -1495,24 +1524,28 @@ def validate_spec_hardware_and_schedule(
     Batch 2C GKD+controls; `mb=1` for 4B LoRA on 80G), and disable companion / OOM backoff for 2C.
     """
     min_vram = min((d.vram_gb for d in profile.devices), default=0.0)
-    if spec.require_min_vram_gib > 0 and profile.devices and min_vram < float(spec.require_min_vram_gib):
+    if spec.require_min_vram_gib > 0 and ((not profile.devices) or min_vram < float(spec.require_min_vram_gib)):
         raise RuntimeError(
             f"Hardware pre-flight rejected {spec.run_id}: requires >= {spec.require_min_vram_gib} GiB VRAM, "
-            f"detected min device VRAM {min_vram:.1f} GiB."
+            f"detected min device VRAM {min_vram:.1f} GiB (devices={len(profile.devices)})."
         )
     sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
         # Batch 2C is locked to single-GPU H200/B200 (>=130 GiB, world_size=1) with exact (mb=8, ga=2)
-        if profile.devices and min_vram < 130.0:
+        if (not profile.devices) or min_vram < 130.0:
             raise RuntimeError(
                 f"Batch 2C GKD {spec.run_id} requires >= 130 GiB VRAM GPU (H200/B200) for locked (mb=8, ga=2), "
-                f"detected {min_vram:.1f} GiB."
+                f"detected {min_vram:.1f} GiB (devices={len(profile.devices)})."
             )
-        if sched.world_size != 1:
+        env_ws = int(os.environ.get("WORLD_SIZE", "1") or "1")
+        raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if raw_vis is not None and not [t for t in raw_vis.split(",") if t.strip()]:
+            raise RuntimeError(f"Batch 2C GKD {spec.run_id} rejected empty CUDA_VISIBLE_DEVICES={raw_vis!r}.")
+        if sched.world_size != 1 or env_ws != 1:
             raise RuntimeError(
-                f"Batch 2C GKD {spec.run_id} requires world_size=1 so exact micro-batch grouping (8,2) never changes; "
-                f"detected world_size={sched.world_size}."
+                f"Batch 2C GKD {spec.run_id} requires world_size=1 & WORLD_SIZE=1 so exact micro-batch grouping (8,2) "
+                f"never changes; detected sched.world_size={sched.world_size}, env WORLD_SIZE={env_ws}."
             )
         sched = BatchSchedule(
             per_device_batch_size=8,
@@ -1581,13 +1614,27 @@ def _expected_eval_hash_for_spec(spec: ExperimentSpec) -> str:
     )
 
 
+BLIND_FREEZE_SELECTORS: Tuple[str, ...] = (
+    "min_u1",
+    "min_effective_lr",
+    "min_func_drift_kl",
+    "min_val_fkl",
+    "max_cka_d25",
+    "min_cka_d100",
+)
+
+
 def validate_blind_freeze_json(
     freeze_path: str | Path,
     specs: Sequence[ExperimentSpec],
 ) -> Dict[str, Any]:
     """
-    Verify pre-registered blind early-selection freeze JSON (from `compile_master_results --freeze_blind_rankings`)
-    matches its SHA-256 checksum, has finite selector entries, and covers all pending 2D.1/2D.2 candidates.
+    Verify pre-registered blind early-selection freeze JSON (from `compile_master_results --freeze_blind_rankings`):
+      - SHA-256 integrity matches canonical body
+      - All 6 pre-registered selectors present in BOTH `rankings` and every candidate's finite features
+      - Exact unique ranking length == len(candidate_run_ids) (zero duplicates)
+      - Covers 100% of the official `2D.1` (22) / `2D.2` (15) registry candidates touched by `specs`
+      - Matches `candidate_spec_hashes` when present.
     """
     fp = Path(freeze_path)
     if not fp.is_file() or fp.stat().st_size == 0:
@@ -1606,34 +1653,72 @@ def validate_blind_freeze_json(
     if saved_hash != recomp_hash:
         raise ValueError(f"Blind freeze JSON {fp} SHA-256 mismatch: saved={saved_hash!r} != recomputed={recomp_hash!r}")
 
-    cands_dict = frozen.get("candidates")
-    if isinstance(cands_dict, dict):
-        for rid, feats in cands_dict.items():
-            if not isinstance(feats, dict):
-                raise ValueError(f"Blind freeze JSON {fp} candidate {rid!r} malformed.")
-            for fk, fv in feats.items():
-                if fk == "run_id":
-                    continue
-                if isinstance(fv, (int, float)) and not math.isfinite(float(fv)):
-                    raise ValueError(f"Blind freeze JSON {fp} contains non-finite feature {fk}={fv} for {rid!r}")
+    cand_list = frozen.get("candidate_run_ids")
+    if not isinstance(cand_list, list) or not cand_list or len(set(cand_list)) != len(cand_list):
+        raise ValueError(f"Blind freeze JSON {fp} missing or duplicate `candidate_run_ids`.")
+    cand_ids: Set[str] = {str(x) for x in cand_list}
 
-    cand_ids: Set[str] = set(str(x) for x in (frozen.get("candidate_run_ids") or ()))
-    if isinstance(cands_dict, dict):
-        cand_ids.update(str(k) for k in cands_dict.keys())
-    if not cand_ids:
-        raise ValueError(f"Blind freeze JSON {fp} contains 0 candidate_run_ids.")
+    cands_dict = frozen.get("candidates")
+    if not isinstance(cands_dict, dict) or set(cands_dict.keys()) != cand_ids:
+        raise ValueError(f"Blind freeze JSON {fp} `candidates` keys do not strictly match `candidate_run_ids`.")
+    for rid, feats in cands_dict.items():
+        if not isinstance(feats, dict):
+            raise ValueError(f"Blind freeze JSON {fp} candidate {rid!r} malformed.")
+        for sel_k in BLIND_FREEZE_SELECTORS:
+            if sel_k not in feats:
+                raise ValueError(f"Blind freeze JSON {fp} candidate {rid!r} missing required selector feature {sel_k!r}.")
+            fv = feats[sel_k]
+            if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)):
+                raise ValueError(f"Blind freeze JSON {fp} contains non-finite feature {sel_k}={fv} for {rid!r}")
 
     rankings = frozen.get("rankings")
-    if not isinstance(rankings, dict) or not rankings:
-        raise ValueError(f"Blind freeze JSON {fp} missing `rankings`.")
+    if not isinstance(rankings, dict) or not set(BLIND_FREEZE_SELECTORS).issubset(set(rankings.keys())):
+        missing_sel = sorted(set(BLIND_FREEZE_SELECTORS) - set(rankings.keys() if isinstance(rankings, dict) else ()))
+        raise ValueError(f"Blind freeze JSON {fp} missing required pre-registered selectors: {missing_sel}")
     for sel_key, ranked_ids in rankings.items():
-        if not isinstance(ranked_ids, list) or set(ranked_ids) != cand_ids:
-            raise ValueError(f"Blind freeze JSON {fp} ranking {sel_key!r} does not match candidate_run_ids.")
+        if (
+            not isinstance(ranked_ids, list)
+            or len(ranked_ids) != len(cand_ids)
+            or len(set(ranked_ids)) != len(cand_ids)
+            or set(ranked_ids) != cand_ids
+        ):
+            raise ValueError(
+                f"Blind freeze JSON {fp} ranking {sel_key!r} must be a duplicate-free permutation of all {len(cand_ids)} candidates."
+            )
 
-    needed = {s.run_id for s in specs if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"}
+    blind_specs = [s for s in specs if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"]
+    needed = {s.run_id for s in blind_specs}
     missing = sorted(needed - cand_ids)
     if missing:
         raise ValueError(f"Blind freeze JSON {fp} does not cover pending 2D.1/2D.2 runs: {missing}")
+
+    from .stage2_specs import build_stage2_manifest
+
+    touched_groups = sorted({s.batch_group for s in blind_specs})
+    cand_spec_hashes = frozen.get("candidate_spec_hashes") if isinstance(frozen.get("candidate_spec_hashes"), dict) else None
+    for grp in touched_groups:
+        full_grp_specs = build_stage2_manifest(batch_groups=[grp])
+        full_grp_ids = {gs.run_id for gs in full_grp_specs}
+        missing_grp = sorted(full_grp_ids - cand_ids)
+        if missing_grp:
+            raise ValueError(
+                f"Blind freeze JSON {fp} incomplete for registry group {grp!r} "
+                f"(missing {len(missing_grp)}/{len(full_grp_ids)} candidates, e.g. {missing_grp[:5]})."
+            )
+        if cand_spec_hashes is not None:
+            for gs in full_grp_specs:
+                if cand_spec_hashes.get(gs.run_id) != gs.spec_hash:
+                    raise ValueError(
+                        f"Blind freeze JSON {fp} spec_hash mismatch for {gs.run_id!r}: "
+                        f"{cand_spec_hashes.get(gs.run_id)!r} != {gs.spec_hash!r}"
+                    )
+    if cand_spec_hashes is not None:
+        for bs in blind_specs:
+            if cand_spec_hashes.get(bs.run_id) != bs.spec_hash:
+                raise ValueError(
+                    f"Blind freeze JSON {fp} spec_hash mismatch for {bs.run_id!r}: "
+                    f"{cand_spec_hashes.get(bs.run_id)!r} != {bs.spec_hash!r}"
+                )
     return frozen
 
 
@@ -1719,6 +1804,8 @@ def _run_eval_only_spec(
         expected_benchmarks=exp_benches,
         provenance={
             "spec_hash": spec.spec_hash,
+            "core6_eval_hash": _expected_core6_eval_hash_for_spec(spec),
+            "zebralogic_eval_hash": _expected_zebralogic_eval_hash_for_spec(spec),
             "eval_hash": expected_eval_hash,
             "eval_only_model_source": source,
             "code_eval_protocol": spec.code_eval_protocol,
@@ -1792,6 +1879,7 @@ def run_single_experiment(
         require_eval=require_eval,
         expected_spec_hash=expected_spec_hash,
         expected_eval_hash=expected_eval_hash,
+        expected_core6_eval_hash=expected_core6_hash,
         wise_ft_lambdas=spec.wise_ft_lambdas,
         expected_benchmarks=exp_benches if benchmark_suites is None else None,
     ):
@@ -1823,11 +1911,11 @@ def run_single_experiment(
             vllm_evaluator=vllm_evaluator,
         )
 
-    if eval_pending_only and spec.batch_group in ("2D.1", "2D.2") and not skip_blind_freeze_barrier:
+    if spec.batch_group in ("2D.1", "2D.2") and (not train_only_no_eval) and (not skip_blind_freeze_barrier):
         if not require_blind_freeze_json:
             raise RuntimeError(
-                f"{spec.run_id}: blind barrier requires --require_blind_freeze_json for {spec.batch_group} under --eval_pending_only "
-                "(or explicit --skip_blind_freeze_barrier)."
+                f"{spec.run_id}: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind rankings "
+                "before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
             )
         validate_blind_freeze_json(require_blind_freeze_json, [spec])
 
@@ -1863,30 +1951,22 @@ def run_single_experiment(
                 or (is_stage2 and meta_sh != spec.spec_hash)
             ):
                 local_bundle_ready = False
-            elif (out_dir / "TRAIN_DONE.json").is_file():
-                td = json.loads((out_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
-                td_sh = str((td.get("provenance") or {}).get("spec_hash") or "")
-                t_steps = int(td.get("target_steps") or (td.get("provenance") or {}).get("target_steps") or 0)
-                c_steps = int(td.get("completed_steps", td.get("steps", -1)))
-                if is_stage2 and td_sh != spec.spec_hash:
-                    local_bundle_ready = False
-                if t_steps <= 0 or c_steps != t_steps:
+            elif eval_pending_only or (out_dir / "TRAIN_DONE.json").is_file() or (is_stage2 and spec.batch_group in ("2D.1", "2D.2")):
+                if not is_train_completed(
+                    spec.run_id,
+                    output_root,
+                    expected_spec_hash=(spec.spec_hash if is_stage2 else None),
+                    require_steps_and_weights=True,
+                ):
                     local_bundle_ready = False
         except Exception:
             local_bundle_ready = False
 
-    if eval_pending_only:
-        train_ok = is_train_completed(
-            spec.run_id,
-            output_root,
-            expected_spec_hash=(spec.spec_hash if is_stage2 else None),
-            require_steps_and_weights=True,
+    if eval_pending_only and not local_bundle_ready:
+        raise RuntimeError(
+            f"{spec.run_id}: --eval_pending_only requires valid TRAIN_DONE.json + train_manifest.json "
+            f"(completed_steps == target_steps > 0, matching spec_hash) and trained weights at {out_dir}."
         )
-        if not (local_bundle_ready and train_ok):
-            raise RuntimeError(
-                f"{spec.run_id}: --eval_pending_only requires valid TRAIN_DONE.json (completed_steps == target_steps, "
-                f"matching spec_hash) and trained weights at {out_dir}."
-            )
 
     train_res: Optional[Dict[str, Any]] = None
     reused_train_bundle = False
@@ -2275,6 +2355,7 @@ def run_orchestrator(
     def _is_done_spec(s: ExperimentSpec) -> bool:
         req_eval = (s.eval_limit != 0) and (not train_only_no_eval)
         is_s2 = s.stage.startswith("stage2")
+        exp_c6 = _expected_core6_eval_hash_for_spec(s) if (is_s2 and req_eval) else None
         exp_eh = _expected_eval_hash_for_spec(s) if (is_s2 and req_eval) else None
         exp_sh = s.spec_hash if is_s2 else None
         exp_b = _expected_benchmarks_for_spec(s, None) if req_eval else None
@@ -2285,6 +2366,7 @@ def run_orchestrator(
             require_eval=req_eval,
             expected_spec_hash=exp_sh,
             expected_eval_hash=exp_eh,
+            expected_core6_eval_hash=exp_c6,
             wise_ft_lambdas=s.wise_ft_lambdas,
             expected_benchmarks=exp_b,
         ):
@@ -2319,7 +2401,7 @@ def run_orchestrator(
             )
         return dataset_jsonl, probe_jsonl
 
-    # Pre-flight dataset & probe identity verification OR blind freeze / TRAIN_DONE barrier
+    # Pre-flight dataset & probe identity verification + default/pending 2D.1/2D.2 blind freeze barrier
     if pending and not eval_pending_only:
         checked_tags: Set[Tuple[str, str, str, Optional[str]]] = set()
         for s in pending:
@@ -2346,17 +2428,20 @@ def run_orchestrator(
                         require_probe=require_probe,
                         allow_missing_meta_for_default=False,
                     )
-    elif pending and eval_pending_only:
+
+    if pending:
         blind_pending = [
             s for s in pending if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"
         ]
-        if blind_pending and not skip_blind_freeze_barrier:
+        if blind_pending and (not train_only_no_eval) and (not skip_blind_freeze_barrier):
             if not require_blind_freeze_json:
                 raise RuntimeError(
-                    "Blind evaluation barrier: evaluating 2D.1/2D.2 under --eval_pending_only requires "
-                    "--require_blind_freeze_json <path> (or explicit --skip_blind_freeze_barrier)."
+                    "Blind evaluation barrier: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind "
+                    "rankings before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
                 )
             validate_blind_freeze_json(require_blind_freeze_json, blind_pending)
+
+    if pending and eval_pending_only:
         for s in pending:
             if s.stage != "stage2_eval_only":
                 is_s2 = s.stage.startswith("stage2")
@@ -2367,7 +2452,7 @@ def run_orchestrator(
                     require_steps_and_weights=True,
                 ):
                     raise RuntimeError(
-                        f"{s.run_id}: --eval_pending_only rejected because TRAIN_DONE.json is missing, "
+                        f"{s.run_id}: --eval_pending_only rejected because TRAIN_DONE.json / train_manifest.json is missing, "
                         f"incomplete (completed_steps != target_steps), or spec_hash mismatched."
                     )
 
@@ -2661,6 +2746,11 @@ if __name__ == "__main__":
         s_one = matches[0]
         if s_one.stage.startswith("stage2") and s_one.stage != "stage2_eval_only" and not args.eval_pending_only:
             exp_gen = s_one.student_model if s_one.dataset_tag == "self_kd_orig_1p7b_10k" else s_one.teacher_model
+            src_for_self = None
+            if s_one.dataset_tag == "self_kd_orig_1p7b_10k":
+                cand_src = Path(args.dataset_jsonl).parent / "qwen3_8b_10k.jsonl"
+                if cand_src.is_file():
+                    src_for_self = str(cand_src)
             validate_dataset_identity(
                 args.dataset_jsonl,
                 args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
@@ -2668,6 +2758,7 @@ if __name__ == "__main__":
                 expected_probe_tag=s_one.probe_tag,
                 expected_generator_model=exp_gen,
                 expected_tokenizer_family=infer_tokenizer_family(s_one.student_model),
+                source_prompt_jsonl=src_for_self,
                 require_probe=args.require_probe,
                 allow_missing_meta_for_default=False,
             )

@@ -23,6 +23,7 @@ from .orchestrator import (
     BatchSchedule,
     ExperimentSpec,
     _expected_benchmarks_for_spec,
+    _expected_core6_eval_hash_for_spec,
     _expected_eval_hash_for_spec,
     detect_hardware_profile,
     is_eval_completed,
@@ -181,6 +182,7 @@ class Stage2ArtifactCleaner:
                     self.results_dir,
                     self.output_root,
                     expected_spec_hash=spec.spec_hash,
+                    expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(spec),
                     expected_eval_hash=_expected_eval_hash_for_spec(spec),
                     wise_ft_lambdas=spec.wise_ft_lambdas,
                     expected_benchmarks=_expected_benchmarks_for_spec(spec, None),
@@ -375,7 +377,11 @@ def run_stage2_packer(
         )
         eff_require_probe = require_probe
 
-    eff_map = dict(build_default_dataset_map(dataset_jsonl, probe_jsonl, Path(dataset_jsonl).parent))
+    eff_probe_jsonl = probe_jsonl
+    if not eff_probe_jsonl and eff_require_probe and prepare_family_assets_if_missing:
+        eff_probe_jsonl = str(Path(dataset_jsonl).parent / "qwen3_probe.jsonl")
+
+    eff_map = dict(build_default_dataset_map(dataset_jsonl, eff_probe_jsonl, Path(dataset_jsonl).parent))
     if dataset_map:
         eff_map.update(dataset_map)
 
@@ -415,6 +421,7 @@ def run_stage2_packer(
                         train_output_jsonl=ds_path,
                         probe_output_jsonl=pr_path,
                         expected_count=expected_dataset_count,
+                        seed=42,
                         total_samples=expected_dataset_count or 10000,
                     )
 
@@ -454,6 +461,7 @@ def run_stage2_packer(
                     source_train_jsonl=src_q3_path,
                     dataset_tag="self_kd_orig_1p7b_10k",
                     expected_count=expected_dataset_count,
+                    seed=42,
                 )
 
         # Upfront verification of ALL required family trajectories & probes before starting workers
@@ -498,7 +506,7 @@ def run_stage2_packer(
         orch_res = run_orchestrator(
             manifest,
             dataset_jsonl=dataset_jsonl,
-            probe_jsonl=probe_jsonl,
+            probe_jsonl=eff_probe_jsonl,
             output_root=out_root_p,
             results_dir=results_dir,
             enable_companion_stream=enable_companion_stream,
@@ -528,7 +536,7 @@ def run_stage2_packer(
         orch_res = run_orchestrator(
             manifest,
             dataset_jsonl=dataset_jsonl,
-            probe_jsonl=probe_jsonl,
+            probe_jsonl=eff_probe_jsonl,
             output_root=out_root_p,
             results_dir=results_dir,
             enable_companion_stream=enable_companion_stream,
@@ -601,9 +609,17 @@ if __name__ == "__main__":
     if args.dataset_map_json:
         raw_map = json.loads(Path(args.dataset_map_json).read_text(encoding="utf-8"))
         ds_map = {str(k): (str(v[0]), str(v[1]) if len(v) > 1 and v[1] else None) for k, v in raw_map.items()}
+    eff_cli_probe = (
+        args.probe_jsonl
+        if (
+            args.probe_jsonl
+            and (Path(args.probe_jsonl).exists() or args.prepare_family_assets_if_missing or not args.no_require_probe)
+        )
+        else None
+    )
     res = run_stage2_packer(
         dataset_jsonl=args.dataset_jsonl,
-        probe_jsonl=args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
+        probe_jsonl=eff_cli_probe,
         output_root=args.output_root,
         results_dir=args.results_dir,
         manifest_kind=args.manifest,

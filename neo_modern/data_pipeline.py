@@ -830,7 +830,7 @@ def generate_teacher_trajectories_vllm(
             gpu_memory_utilization=gpu_memory_utilization,
             max_model_len=cutoff_len,
         )
-        sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens)
+        sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens, seed=seed)
 
     outputs = llm.generate(formatted_prompts, sampling_params)
     if len(outputs) != len(sampled):
@@ -954,6 +954,7 @@ def generate_self_kd_trajectories(
     max_new_tokens: int = 3072,
     temperature: float = 0.2,
     top_p: float = 0.95,
+    seed: int = 42,
     tensor_parallel_size: int = 1,
     gpu_memory_utilization: float = 0.85,
     use_chat_template: bool = False,
@@ -1006,7 +1007,7 @@ def generate_self_kd_trajectories(
             gpu_memory_utilization=gpu_memory_utilization,
             max_model_len=cutoff_len,
         )
-        sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens)
+        sampling_params = SamplingParams(temperature=temperature, top_p=top_p, max_tokens=max_new_tokens, seed=seed)
 
     outputs = llm.generate(prompts, sampling_params)
     if len(outputs) != len(src_rows):
@@ -1048,6 +1049,7 @@ def generate_self_kd_trajectories(
         "dataset_tag": dataset_tag,
         "generator_model": student_model,
         "tokenizer_family": infer_tokenizer_family(student_model),
+        "seed": seed,
         "source_train_jsonl": str(src_path),
         "output_jsonl": str(out_f),
         "num_examples": len(out_records),
@@ -1092,8 +1094,11 @@ def validate_dataset_identity(
     if expected_count is not None and len(rows) != expected_count:
         raise ValueError(f"Dataset {ds_p} row count {len(rows)} != expected {expected_count}.")
     row_ids = [r.get("id") for r in rows]
-    if all(i is not None and str(i) != "" for i in row_ids) and len(set(row_ids)) != len(row_ids):
+    non_empty_ids = [i for i in row_ids if i is not None and str(i) != ""]
+    if len(set(non_empty_ids)) != len(non_empty_ids):
         raise ValueError(f"Dataset {ds_p} has duplicate row IDs.")
+    if non_empty_ids and len(non_empty_ids) != len(rows):
+        raise ValueError(f"Dataset {ds_p} has missing row IDs on {len(rows) - len(non_empty_ids)} rows.")
 
     actual_dataset_sha256 = _canonical_hash(rows)
     actual_responses_sha256 = _canonical_hash([str(r.get("response", "")) for r in rows])
@@ -1101,8 +1106,6 @@ def validate_dataset_identity(
     eff_family = expected_tokenizer_family or infer_tokenizer_family(expected_generator_model or expected_dataset_tag)
 
     meta_p = Path(f"{ds_p}.meta.json")
-    if not meta_p.exists():
-        meta_p = Path(f"{ds_p}.manifest.json")
     if not meta_p.is_file():
         if allow_missing_meta_for_default and expected_dataset_tag == "qwen3_8b_10k":
             meta: Optional[Dict[str, Any]] = None
@@ -1219,6 +1222,7 @@ def generate_trajectories_subprocess(
     train_output_jsonl: Optional[str | Path] = None,
     probe_output_jsonl: Optional[str | Path] = None,
     expected_count: Optional[int] = None,
+    seed: int = 42,
     total_samples: int = 10000,
     probe_samples: int = 64,
     tensor_parallel_size: int = 1,
@@ -1237,6 +1241,8 @@ def generate_trajectories_subprocess(
         model,
         "--output_path",
         str(output_path),
+        "--seed",
+        str(seed),
         "--total_samples",
         str(total_samples),
         "--probe_samples",
@@ -2441,15 +2447,39 @@ def run_full_benchmark_suite(
     merged_prov["zebralogic_eval_hash"] = zebralogic_eval_hash
     merged_prov["eval_hash"] = eval_hash
 
+    eff_spec_hash = merged_prov.get("spec_hash")
+    eff_training_hash = merged_prov.get("training_hash") or (
+        merged_prov.get("train_manifest") or {}
+    ).get("training_hash")
+    eff_model_id = str(model_dir)
+    if eff_spec_hash:
+        merged_prov.setdefault("spec_hash", eff_spec_hash)
+    if eff_training_hash:
+        merged_prov.setdefault("training_hash", eff_training_hash)
+
     partial_file = Path(partial_metrics_path) if partial_metrics_path else (out_dir / f"partial_metrics_{run_id}.json")
     init_partial: Dict[str, Any] = {}
     if partial_metrics is not None:
         init_partial = dict(partial_metrics)
     elif partial_file.exists():
         cand_partial = json.loads(partial_file.read_text(encoding="utf-8"))
-        # Only resume partial metrics when protocol & eval_hash match
+        # Strictly verify eval_hash, core6_eval_hash, run_id, AND training provenance (spec_hash / training_hash)
         prev_hash = cand_partial.get("eval_hash")
-        if prev_hash == eval_hash and cand_partial.get("code_eval_protocol", code_eval_protocol) == code_eval_protocol:
+        prev_c6 = cand_partial.get("core6_eval_hash")
+        prev_run_id = cand_partial.get("run_id")
+        prev_spec_hash = cand_partial.get("spec_hash")
+        prev_train_hash = cand_partial.get("training_hash")
+        spec_match = (eff_spec_hash is None) or (bool(prev_spec_hash) and prev_spec_hash == eff_spec_hash)
+        train_match = (eff_training_hash is None) or (bool(prev_train_hash) and prev_train_hash == eff_training_hash)
+        c6_match = (prev_c6 == core6_eval_hash) if (eff_spec_hash or prev_c6 is not None) else True
+        if (
+            prev_hash == eval_hash
+            and cand_partial.get("code_eval_protocol", code_eval_protocol) == code_eval_protocol
+            and (not prev_run_id or prev_run_id == run_id)
+            and c6_match
+            and spec_match
+            and train_match
+        ):
             init_partial = cand_partial
 
     summaries: Dict[str, Dict[str, Any]] = dict(init_partial.get("benchmarks", {}))
@@ -2463,6 +2493,9 @@ def run_full_benchmark_suite(
         payload = {
             "run_id": run_id,
             "status": "in_progress",
+            "model_id": eff_model_id,
+            "spec_hash": eff_spec_hash,
+            "training_hash": eff_training_hash,
             "protocol": cfg.protocol,
             "code_eval_protocol": code_eval_protocol,
             "eval_harness_version": EVAL_HARNESS_VERSION,
@@ -2697,6 +2730,7 @@ if __name__ == "__main__":
     p.add_argument("--train_out_jsonl", default=None)
     p.add_argument("--probe_out_jsonl", default=None)
     p.add_argument("--expected_count", type=int, default=None)
+    p.add_argument("--seed", type=int, default=42)
     p.add_argument("--total_samples", type=int, default=10000)
     p.add_argument("--probe_samples", type=int, default=64)
     p.add_argument("--tensor_parallel_size", type=int, default=1)
@@ -2710,6 +2744,7 @@ if __name__ == "__main__":
             student_model=cli_args.model,
             dataset_tag=cli_args.dataset_tag or "self_kd_orig_1p7b_10k",
             expected_count=cli_args.expected_count,
+            seed=cli_args.seed,
             tensor_parallel_size=cli_args.tensor_parallel_size,
         )
     else:
@@ -2720,8 +2755,9 @@ if __name__ == "__main__":
             probe_tag=cli_args.probe_tag,
             train_output_jsonl=cli_args.train_out_jsonl,
             probe_output_jsonl=cli_args.probe_out_jsonl,
-            total_samples=cli_args.total_samples,
+            total_samples=(cli_args.expected_count or cli_args.total_samples),
             probe_samples=cli_args.probe_samples,
+            seed=cli_args.seed,
             tensor_parallel_size=cli_args.tensor_parallel_size,
         )
     print(json.dumps(res, indent=2, ensure_ascii=False))

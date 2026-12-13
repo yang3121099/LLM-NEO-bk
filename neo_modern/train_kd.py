@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
-from .eval_harness import EVAL_HARNESS_VERSION
+from .eval_harness import EVAL_HARNESS_VERSION, compute_model_dir_weights_sha256
 from .losses import (
     DistillationObjective,
     EosKdMode,
@@ -821,6 +821,7 @@ def save_trainable_bundle(
     tmp_w = w_path.with_suffix(".safetensors.tmp")
     save_file(tensors, str(tmp_w))
     os.replace(str(tmp_w), str(w_path))
+    weights_sha256 = compute_model_dir_weights_sha256(w_path)
 
     meta = {
         "run_id": cfg.run_id,
@@ -834,9 +835,18 @@ def save_trainable_bundle(
         "target_modules": cfg.target_modules,
         "wise_ft_lambdas": cfg.wise_ft_lambdas,
         "weights_file": w_name,
+        "weights_sha256": weights_sha256,
+        "training_hash": _compute_training_hash(
+            cfg,
+            _file_sha256(cfg.dataset_jsonl) if Path(cfg.dataset_jsonl).is_file() else "",
+            0,
+        )
+        if False
+        else None,
         "is_lora": is_lora,
         "spec_hash": cfg.spec_hash,
     }
+    meta.pop("training_hash", None)
     meta_path = out_dir / "adapter_meta.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return w_path
@@ -1748,8 +1758,16 @@ def run_training(
             f"Training ended at global_step={global_step} != target_steps={total_steps}; refusing to emit TRAIN_DONE.json."
         )
 
+    saved_weights_sha256: Optional[str] = None
     if is_main:
-        save_trainable_bundle(student, out_dir, cfg)
+        saved_w_path = save_trainable_bundle(student, out_dir, cfg)
+        saved_weights_sha256 = compute_model_dir_weights_sha256(saved_w_path)
+        if (out_dir / "adapter_meta.json").is_file():
+            m_upd = json.loads((out_dir / "adapter_meta.json").read_text(encoding="utf-8"))
+            m_upd["training_hash"] = training_hash
+            m_upd["dataset_sha256"] = dataset_sha256
+            m_upd["weights_sha256"] = saved_weights_sha256
+            (out_dir / "adapter_meta.json").write_text(json.dumps(m_upd, indent=2), encoding="utf-8")
 
     if is_main and cfg.export_dir:
         base_stu = student.module if hasattr(student, "module") else student
@@ -1785,6 +1803,8 @@ def run_training(
     final_provenance["completed_steps"] = global_step
     final_provenance["effective_supervised_tokens"] = effective_supervised_tokens
     final_provenance["samples_consumed"] = total_samples_consumed
+    if saved_weights_sha256 is not None:
+        final_provenance["weights_sha256"] = saved_weights_sha256
 
     if is_main:
         train_done_payload = {
@@ -1794,6 +1814,9 @@ def run_training(
             "completed_steps": global_step,
             "steps": global_step,
             "effective_supervised_tokens": effective_supervised_tokens,
+            "weights_sha256": saved_weights_sha256,
+            "training_hash": training_hash,
+            "dataset_sha256": dataset_sha256,
             "integrity": asdict(integrity),
             "provenance": final_provenance,
         }

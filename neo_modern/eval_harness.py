@@ -103,6 +103,51 @@ def compute_eval_protocol_hash(
     return h.hexdigest()
 
 
+_MODEL_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt")
+_MODEL_CONFIG_NAMES = ("config.json", "adapter_config.json")
+
+
+def compute_model_dir_weights_sha256(model_dir_or_id: str | Path) -> str:
+    """
+    Compute deterministic streaming SHA-256 over actual model weight/config artifacts:
+      - If `model_dir_or_id` is a file: hashes filename, size, and raw bytes.
+      - If it is a directory containing `.safetensors / .bin / .pt / config.json / adapter_config.json`:
+        streams sorted relative paths + sizes + bytes.
+      - If it is an empty test mock directory without weight/config files: returns constant `empty_model_dir` hash.
+      - If it does not exist locally (e.g. HF Hub repo ID): hashes `"hf_repo:" + str(model_dir_or_id)`.
+    """
+    p = Path(model_dir_or_id)
+    h = hashlib.sha256()
+    if p.is_file():
+        h.update(f"file:{p.name}:{p.stat().st_size}\0".encode("utf-8"))
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    if p.is_dir():
+        matched: List[Tuple[str, Path]] = []
+        for f in p.rglob("*"):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() in _MODEL_WEIGHT_SUFFIXES or f.name in _MODEL_CONFIG_NAMES:
+                matched.append((f.relative_to(p).as_posix(), f))
+        if not matched:
+            h.update(b"empty_model_dir")
+            return h.hexdigest()
+        matched.sort(key=lambda kv: kv[0])
+        for rel_pos, f in matched:
+            st = f.stat()
+            h.update(f"{rel_pos}\0{st.st_size}\0".encode("utf-8"))
+            with open(f, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        return h.hexdigest()
+
+    h.update(f"hf_repo:{model_dir_or_id}".encode("utf-8"))
+    return h.hexdigest()
+
+
 def strip_thousands_commas(text: str) -> str:
     """
     Strip commas ONLY on well-formed standalone thousands-grouped scalars (`1,000`, `-1,234,567.89`).

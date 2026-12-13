@@ -36,6 +36,7 @@ from .eval_harness import (
     EvalConfig,
     compute_core6_eval_protocol_hash,
     compute_eval_protocol_hash,
+    compute_model_dir_weights_sha256,
     compute_zebralogic_eval_hash,
 )
 from .losses import DistillationObjective, EosKdMode, WeightScope
@@ -962,13 +963,28 @@ def is_train_completed(
                         tm_sh = tm.get("spec_hash")
                         if not got_sh or got_sh != expected_spec_hash or not tm_sh or tm_sh != expected_spec_hash:
                             return False
+                    tm_th = tm.get("training_hash")
+                    td_th = data.get("training_hash") or prov.get("training_hash")
+                    if (tm_th or td_th) and (not tm_th or tm_th != td_th):
+                        return False
+                    tm_ds = tm.get("dataset_sha256")
+                    td_ds = data.get("dataset_sha256") or prov.get("dataset_sha256")
+                    if (tm_ds or td_ds) and (not tm_ds or tm_ds != td_ds):
+                        return False
                     meta_p = rdir / "adapter_meta.json"
                     if not meta_p.is_file():
                         return False
                     meta = json.loads(meta_p.read_text(encoding="utf-8"))
                     w_name = meta.get("weights_file", "")
-                    if not w_name or not (rdir / w_name).is_file():
+                    w_fp = rdir / w_name
+                    if not w_name or not w_fp.is_file():
                         return False
+                    td_w_sha = data.get("weights_sha256") or prov.get("weights_sha256")
+                    meta_w_sha = meta.get("weights_sha256")
+                    if td_w_sha or meta_w_sha:
+                        actual_w_sha = compute_model_dir_weights_sha256(w_fp)
+                        if not td_w_sha or not meta_w_sha or td_w_sha != meta_w_sha or td_w_sha != actual_w_sha:
+                            return False
                 return True
         except Exception:
             pass
@@ -1028,20 +1044,30 @@ def is_eval_completed(
                 for v in vf_variants
                 if isinstance(v, dict)
             }
+            td_w_sha: Optional[str] = None
+            td_th: Optional[str] = None
+            td_p = Path(output_root) / run_id / "TRAIN_DONE.json"
+            if td_p.is_file():
+                td_j = json.loads(td_p.read_text(encoding="utf-8"))
+                td_prov = td_j.get("provenance") or {}
+                td_w_sha = td_j.get("weights_sha256") or td_prov.get("weights_sha256")
+                td_th = td_j.get("training_hash") or td_prov.get("training_hash")
             lambdas = [float(x.strip()) for x in wise_ft_lambdas.split(",") if x.strip()]
             variant_ids = [run_id] if len(lambdas) <= 1 else [f"{run_id}_lam{lam:g}" for lam in lambdas]
             for vid in variant_ids:
                 mp = Path(results_dir) / f"metrics_{vid}.json"
                 if not mp.exists():
                     return False
-                v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks)
+                v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks, expected_run_id=vid)
                 rec_sha = vf_sha_by_metrics.get(str(mp), "")
                 if not rec_sha or rec_sha != v_res["paired_sha256"]:
                     return False
                 cand_m = json.loads(mp.read_text(encoding="utf-8"))
+                if cand_m.get("run_id") != vid:
+                    return False
                 m_prov = cand_m.get("provenance") or {}
                 m_c6 = cand_m.get("core6_eval_hash") or m_prov.get("core6_eval_hash")
-                if not m_c6 or (expected_core6_eval_hash is not None and m_c6 != expected_core6_eval_hash):
+                if not m_c6 or m_c6 != vf_c6 or (expected_core6_eval_hash is not None and m_c6 != expected_core6_eval_hash):
                     return False
                 if expected_eval_hash is not None:
                     m_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
@@ -1050,6 +1076,10 @@ def is_eval_completed(
                 if expected_spec_hash:
                     if m_prov.get("spec_hash") != expected_spec_hash:
                         return False
+                if td_w_sha and m_prov.get("source_weights_sha256") and m_prov.get("source_weights_sha256") != td_w_sha:
+                    return False
+                if td_th and m_prov.get("training_hash") and m_prov.get("training_hash") != td_th:
+                    return False
             return True
         except Exception:
             return False
@@ -1532,16 +1562,21 @@ def validate_spec_hardware_and_schedule(
     sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
-        # Batch 2C is locked to single-GPU H200/B200 (>=130 GiB, world_size=1) with exact (mb=8, ga=2)
-        if (not profile.devices) or min_vram < 130.0:
+        # Batch 2C is locked to strictly 1 physical GPU (>=130 GiB H200/B200, world_size=1) with exact (mb=8, ga=2)
+        if len(profile.devices) != 1 or min_vram < 130.0:
             raise RuntimeError(
-                f"Batch 2C GKD {spec.run_id} requires >= 130 GiB VRAM GPU (H200/B200) for locked (mb=8, ga=2), "
-                f"detected {min_vram:.1f} GiB (devices={len(profile.devices)})."
+                f"Batch 2C GKD {spec.run_id} requires strictly 1 physical >=130 GiB GPU (H200/B200) for locked (mb=8, ga=2), "
+                f"detected {len(profile.devices)} devices with min VRAM {min_vram:.1f} GiB."
             )
         env_ws = int(os.environ.get("WORLD_SIZE", "1") or "1")
         raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if raw_vis is not None and not [t for t in raw_vis.split(",") if t.strip()]:
-            raise RuntimeError(f"Batch 2C GKD {spec.run_id} rejected empty CUDA_VISIBLE_DEVICES={raw_vis!r}.")
+        if raw_vis is not None:
+            vis_list = [t.strip() for t in raw_vis.split(",") if t.strip()]
+            if len(vis_list) != 1:
+                raise RuntimeError(
+                    f"Batch 2C GKD {spec.run_id} requires CUDA_VISIBLE_DEVICES to bind exactly 1 GPU, "
+                    f"got {raw_vis!r} (count={len(vis_list)})."
+                )
         if sched.world_size != 1 or env_ws != 1:
             raise RuntimeError(
                 f"Batch 2C GKD {spec.run_id} requires world_size=1 & WORLD_SIZE=1 so exact micro-batch grouping (8,2) "
@@ -1627,14 +1662,16 @@ BLIND_FREEZE_SELECTORS: Tuple[str, ...] = (
 def validate_blind_freeze_json(
     freeze_path: str | Path,
     specs: Sequence[ExperimentSpec],
+    *,
+    output_root: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """
     Verify pre-registered blind early-selection freeze JSON (from `compile_master_results --freeze_blind_rankings`):
       - SHA-256 integrity matches canonical body
-      - All 6 pre-registered selectors present in BOTH `rankings` and every candidate's finite features
-      - Exact unique ranking length == len(candidate_run_ids) (zero duplicates)
-      - Covers 100% of the official `2D.1` (22) / `2D.2` (15) registry candidates touched by `specs`
-      - Matches `candidate_spec_hashes` when present.
+      - `rankings` keys are STRICTLY equal (`==`) to the 6 pre-registered selectors (rejects missing or extra selectors!)
+      - Every candidate has finite values for all 6 selectors; rankings are duplicate-free permutations
+      - Candidate ID set is STRICTLY equal (`==`) to the full official `2D.1` (22) / `2D.2` (15) registry group(s) touched
+      - Mandatory `candidate_spec_hashes` covers all candidates & matches exact `spec_hash` (and `weights_sha256` / `training_hash` vs `output_root` if present).
     """
     fp = Path(freeze_path)
     if not fp.is_file() or fp.stat().st_size == 0:
@@ -1672,9 +1709,11 @@ def validate_blind_freeze_json(
                 raise ValueError(f"Blind freeze JSON {fp} contains non-finite feature {sel_k}={fv} for {rid!r}")
 
     rankings = frozen.get("rankings")
-    if not isinstance(rankings, dict) or not set(BLIND_FREEZE_SELECTORS).issubset(set(rankings.keys())):
-        missing_sel = sorted(set(BLIND_FREEZE_SELECTORS) - set(rankings.keys() if isinstance(rankings, dict) else ()))
-        raise ValueError(f"Blind freeze JSON {fp} missing required pre-registered selectors: {missing_sel}")
+    if not isinstance(rankings, dict) or set(rankings.keys()) != set(BLIND_FREEZE_SELECTORS):
+        got_keys = sorted(rankings.keys()) if isinstance(rankings, dict) else []
+        raise ValueError(
+            f"Blind freeze JSON {fp} selectors {got_keys} != exact required 6 selectors {list(BLIND_FREEZE_SELECTORS)}."
+        )
     for sel_key, ranked_ids in rankings.items():
         if (
             not isinstance(ranked_ids, list)
@@ -1695,30 +1734,65 @@ def validate_blind_freeze_json(
     from .stage2_specs import build_stage2_manifest
 
     touched_groups = sorted({s.batch_group for s in blind_specs})
-    cand_spec_hashes = frozen.get("candidate_spec_hashes") if isinstance(frozen.get("candidate_spec_hashes"), dict) else None
-    for grp in touched_groups:
-        full_grp_specs = build_stage2_manifest(batch_groups=[grp])
-        full_grp_ids = {gs.run_id for gs in full_grp_specs}
-        missing_grp = sorted(full_grp_ids - cand_ids)
-        if missing_grp:
+    expected_specs_all = build_stage2_manifest(batch_groups=touched_groups) if touched_groups else []
+    expected_ids_all = {gs.run_id for gs in expected_specs_all}
+    if touched_groups and cand_ids != expected_ids_all:
+        missing_grp = sorted(expected_ids_all - cand_ids)
+        extra_grp = sorted(cand_ids - expected_ids_all)
+        raise ValueError(
+            f"Blind freeze JSON {fp} candidate set must strictly equal registry groups {touched_groups}: "
+            f"missing={missing_grp[:5]} ({len(missing_grp)}), extra={extra_grp[:5]} ({len(extra_grp)})."
+        )
+
+    cand_spec_hashes = frozen.get("candidate_spec_hashes")
+    if not isinstance(cand_spec_hashes, dict) or set(cand_spec_hashes.keys()) != cand_ids:
+        raise ValueError(
+            f"Blind freeze JSON {fp} missing mandatory `candidate_spec_hashes` covering all {len(cand_ids)} candidates."
+        )
+    for gs in expected_specs_all:
+        if not cand_spec_hashes.get(gs.run_id) or cand_spec_hashes.get(gs.run_id) != gs.spec_hash:
             raise ValueError(
-                f"Blind freeze JSON {fp} incomplete for registry group {grp!r} "
-                f"(missing {len(missing_grp)}/{len(full_grp_ids)} candidates, e.g. {missing_grp[:5]})."
+                f"Blind freeze JSON {fp} spec_hash mismatch for {gs.run_id!r}: "
+                f"{cand_spec_hashes.get(gs.run_id)!r} != {gs.spec_hash!r}"
             )
-        if cand_spec_hashes is not None:
-            for gs in full_grp_specs:
-                if cand_spec_hashes.get(gs.run_id) != gs.spec_hash:
-                    raise ValueError(
-                        f"Blind freeze JSON {fp} spec_hash mismatch for {gs.run_id!r}: "
-                        f"{cand_spec_hashes.get(gs.run_id)!r} != {gs.spec_hash!r}"
-                    )
-    if cand_spec_hashes is not None:
+    for bs in blind_specs:
+        if cand_spec_hashes.get(bs.run_id) != bs.spec_hash:
+            raise ValueError(
+                f"Blind freeze JSON {fp} spec_hash mismatch for {bs.run_id!r}: "
+                f"{cand_spec_hashes.get(bs.run_id)!r} != {bs.spec_hash!r}"
+            )
+
+    cand_w_hashes = frozen.get("candidate_weights_sha256")
+    if cand_w_hashes is not None:
+        if not isinstance(cand_w_hashes, dict) or set(cand_w_hashes.keys()) != cand_ids:
+            raise ValueError(f"Blind freeze JSON {fp} `candidate_weights_sha256` keys mismatch.")
+        if any(not str(cand_w_hashes.get(rid) or "") for rid in cand_ids):
+            raise ValueError(f"Blind freeze JSON {fp} `candidate_weights_sha256` contains empty hash.")
+
+    cand_t_hashes = frozen.get("candidate_training_hashes")
+    if cand_t_hashes is not None:
+        if not isinstance(cand_t_hashes, dict) or set(cand_t_hashes.keys()) != cand_ids:
+            raise ValueError(f"Blind freeze JSON {fp} `candidate_training_hashes` keys mismatch.")
+
+    if output_root is not None:
+        out_r = Path(output_root)
         for bs in blind_specs:
-            if cand_spec_hashes.get(bs.run_id) != bs.spec_hash:
-                raise ValueError(
-                    f"Blind freeze JSON {fp} spec_hash mismatch for {bs.run_id!r}: "
-                    f"{cand_spec_hashes.get(bs.run_id)!r} != {bs.spec_hash!r}"
-                )
+            td_p = out_r / bs.run_id / "TRAIN_DONE.json"
+            if td_p.is_file():
+                td_j = json.loads(td_p.read_text(encoding="utf-8"))
+                td_prov = td_j.get("provenance") or {}
+                live_w = td_j.get("weights_sha256") or td_prov.get("weights_sha256")
+                live_t = td_j.get("training_hash") or td_prov.get("training_hash")
+                if cand_w_hashes is not None and live_w and cand_w_hashes.get(bs.run_id) != live_w:
+                    raise ValueError(
+                        f"Blind freeze JSON {fp} weights_sha256 stale for {bs.run_id!r}: "
+                        f"frozen={cand_w_hashes.get(bs.run_id)!r} != live={live_w!r}"
+                    )
+                if cand_t_hashes is not None and live_t and cand_t_hashes.get(bs.run_id) != live_t:
+                    raise ValueError(
+                        f"Blind freeze JSON {fp} training_hash stale for {bs.run_id!r}: "
+                        f"frozen={cand_t_hashes.get(bs.run_id)!r} != live={live_t!r}"
+                    )
     return frozen
 
 
@@ -1917,7 +1991,7 @@ def run_single_experiment(
                 f"{spec.run_id}: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind rankings "
                 "before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
             )
-        validate_blind_freeze_json(require_blind_freeze_json, [spec])
+        validate_blind_freeze_json(require_blind_freeze_json, [spec], output_root=output_root)
 
     cur_sched, eff_companion = validate_spec_hardware_and_schedule(
         spec, profile, enable_companion_stream=enable_companion_stream
@@ -1973,7 +2047,34 @@ def run_single_experiment(
     if local_bundle_ready:
         reused_train_bundle = True
     else:
-        (out_dir / "TRAIN_DONE.json").unlink(missing_ok=True)
+        for stale_f in (
+            out_dir / "TRAIN_DONE.json",
+            out_dir / "train_manifest.json",
+            out_dir / "EVAL_DONE.json",
+            out_dir / "VERIFIED.json",
+            out_dir / "adapter_meta.json",
+            out_dir / weights_file,
+        ):
+            stale_f.unlink(missing_ok=True)
+        for _, tpath in targets:
+            pass
+        for lam, _ in targets:
+            sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
+            partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
+            for stale_p in (
+                res_dir / f"{sub_id}_{partial_name}",
+                res_dir / f"partial_metrics_{sub_id}.json",
+                res_dir / f"_summary_partial_{sub_id}.json",
+                res_dir / f"metrics_{sub_id}.json",
+                res_dir / f"paired_{sub_id}.jsonl.zst",
+                res_dir / f"paired_{sub_id}.jsonl.gz",
+            ):
+                stale_p.unlink(missing_ok=True)
+            hf_client.delete_file(f"{run_prefix}/{partial_name}", commit_message=f"neo_modern: reset stale partial before retrain {sub_id}")
+        for stale_out_p in out_dir.glob("*partial_metrics*.json"):
+            stale_out_p.unlink(missing_ok=True)
+        for stale_res_p in res_dir.glob(f"{spec.run_id}*partial_metrics*.json"):
+            stale_res_p.unlink(missing_ok=True)
         local_resume = out_dir / "resume_state.pt"
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
             hf_client.download_file(remote_mid_ckpt, local_resume)
@@ -2105,6 +2206,27 @@ def run_single_experiment(
         variant_metrics_paths: List[Path] = []
         last_metrics_path: Optional[Path] = None
         last_paired_path: Optional[Path] = None
+        cur_src_w_sha: Optional[str] = None
+        cur_train_hash: Optional[str] = None
+        if (out_dir / "adapter_meta.json").is_file():
+            try:
+                am_j = json.loads((out_dir / "adapter_meta.json").read_text(encoding="utf-8"))
+                cur_src_w_sha = am_j.get("weights_sha256")
+                cur_train_hash = am_j.get("training_hash") or cur_train_hash
+            except Exception:
+                pass
+        if not cur_src_w_sha and (out_dir / weights_file).is_file():
+            cur_src_w_sha = compute_model_dir_weights_sha256(out_dir / weights_file)
+        if not cur_train_hash and (out_dir / "TRAIN_DONE.json").is_file():
+            try:
+                td_j = json.loads((out_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+                cur_train_hash = td_j.get("training_hash") or (td_j.get("provenance") or {}).get("training_hash")
+                cur_src_w_sha = cur_src_w_sha or td_j.get("weights_sha256") or (td_j.get("provenance") or {}).get("weights_sha256")
+            except Exception:
+                pass
+        if not cur_train_hash and isinstance(train_res, dict):
+            cur_train_hash = (train_res.get("provenance") or {}).get("training_hash")
+
         for lam, tpath in targets:
             sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
             variant_ids.append(sub_id)
@@ -2112,19 +2234,30 @@ def run_single_experiment(
             remote_sub_metrics = f"{run_prefix}/metrics_{sub_id}.json"
             last_metrics_path = local_metrics_p
 
-            # Only skip an already-evaluated WiSE-FT variant if outputs verify and match current eval_hash
+            # Only skip an already-evaluated WiSE-FT variant if outputs verify and match current eval/core6/spec/weights/train hashes
             skip_variant = False
             if local_metrics_p.exists():
                 try:
                     cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
                     m_prov = cand_m.get("provenance") or {}
                     got_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
+                    got_c6 = cand_m.get("core6_eval_hash") or m_prov.get("core6_eval_hash")
                     got_sh = str(m_prov.get("spec_hash") or "")
+                    got_th = m_prov.get("training_hash")
+                    got_sw = m_prov.get("source_weights_sha256")
+                    id_ok = (cand_m.get("run_id") == sub_id)
+                    th_ok = (not cur_train_hash) or (got_th == cur_train_hash)
+                    sw_ok = (not cur_src_w_sha) or (got_sw == cur_src_w_sha)
                     if (
-                        not is_stage2
-                        or (got_eh == expected_eval_hash and got_sh == expected_spec_hash)
+                        id_ok
+                        and th_ok
+                        and sw_ok
+                        and (
+                            not is_stage2
+                            or (got_eh == expected_eval_hash and got_c6 == expected_core6_hash and got_sh == expected_spec_hash)
+                        )
                     ):
-                        verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches)
+                        verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches, expected_run_id=sub_id)
                         last_metrics = cand_m
                         pf_str = last_metrics.get("paired_file")
                         last_paired_path = Path(pf_str) if pf_str else None
@@ -2142,12 +2275,23 @@ def run_single_experiment(
                     cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
                     m_prov = cand_m.get("provenance") or {}
                     got_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
+                    got_c6 = cand_m.get("core6_eval_hash") or m_prov.get("core6_eval_hash")
                     got_sh = str(m_prov.get("spec_hash") or "")
+                    got_th = m_prov.get("training_hash")
+                    got_sw = m_prov.get("source_weights_sha256")
+                    id_ok = (cand_m.get("run_id") == sub_id)
+                    th_ok = (not cur_train_hash) or (got_th == cur_train_hash)
+                    sw_ok = (not cur_src_w_sha) or (got_sw == cur_src_w_sha)
                     if (
-                        not is_stage2
-                        or (got_eh == expected_eval_hash and got_sh == expected_spec_hash)
+                        id_ok
+                        and th_ok
+                        and sw_ok
+                        and (
+                            not is_stage2
+                            or (got_eh == expected_eval_hash and got_c6 == expected_core6_hash and got_sh == expected_spec_hash)
+                        )
                     ):
-                        verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches)
+                        verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches, expected_run_id=sub_id)
                         last_metrics = cand_m
                         pf_str = last_metrics.get("paired_file")
                         last_paired_path = Path(pf_str) if pf_str else None
@@ -2217,6 +2361,8 @@ def run_single_experiment(
                     provenance_dir=out_dir,
                     provenance={
                         "spec_hash": spec.spec_hash,
+                        "training_hash": cur_train_hash,
+                        "source_weights_sha256": cur_src_w_sha,
                         "core6_eval_hash": expected_core6_hash,
                         "zebralogic_eval_hash": expected_zl_hash,
                         "eval_hash": expected_eval_hash,
@@ -2249,6 +2395,8 @@ def run_single_experiment(
                     "variants": variant_ids,
                     "code_eval_protocol": spec.code_eval_protocol,
                     "spec_hash": spec.spec_hash,
+                    "training_hash": cur_train_hash,
+                    "source_weights_sha256": cur_src_w_sha,
                     "core6_eval_hash": expected_core6_hash,
                     "zebralogic_eval_hash": expected_zl_hash,
                     "eval_hash": expected_eval_hash,
@@ -2439,7 +2587,7 @@ def run_orchestrator(
                     "Blind evaluation barrier: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind "
                     "rankings before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
                 )
-            validate_blind_freeze_json(require_blind_freeze_json, blind_pending)
+            validate_blind_freeze_json(require_blind_freeze_json, blind_pending, output_root=output_root)
 
     if pending and eval_pending_only:
         for s in pending:

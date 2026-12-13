@@ -3417,7 +3417,8 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
     res_2gpu = run_orchestrator(specs_2a, dataset_jsonl=str(ds_ok), probe_jsonl=None, output_root=tmp_path / "o2", results_dir=tmp_path / "r2")
     assert res_2gpu["status"] == "completed" and set(seen_vis) <= {"5", "7"} and len(seen_vis) == 2
 
-    # 3. Batch 2C enforces >=130 GiB (H200/B200) & world_size=1 with locked (8,2); rejects 40G/80G/96G & world_size=2
+    # 3. Batch 2C enforces strictly 1 physical >=130 GiB GPU (H200/B200) & world_size=1 with locked (8,2); rejects 40G/80G/96G, 2-GPU & world_size=2
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5")
     for spec_2c in build_stage2_manifest(batch_groups=["2C"]):
         assert spec_2c.batch_group == "2C" and spec_2c.disallow_oom_mb_backoff is True and spec_2c.require_min_vram_gib == 130
         for vram in (141.0, 180.0):
@@ -3450,7 +3451,7 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
                 shm_fallback_used=False,
                 batch_schedule=BatchSchedule(4, 4, 1, 16, True, 0.0),
             )
-            with pytest.raises(RuntimeError, match="requires >= 130 GiB"):
+            with pytest.raises(RuntimeError, match="requires >= 130 GiB VRAM"):
                 validate_spec_hardware_and_schedule(spec_2c, p_low, enable_companion_stream=False)
         p_ws2 = HardwareProfile(
             cuda_available=True,
@@ -3465,7 +3466,7 @@ def test_round3_mixed_cluster_subpackages_gpu_5_7_gkd_8_2_and_empty_error(monkey
             shm_fallback_used=False,
             batch_schedule=BatchSchedule(8, 1, 2, 16, False, 0.0),
         )
-        with pytest.raises(RuntimeError, match="requires world_size=1"):
+        with pytest.raises(RuntimeError, match="strictly 1 physical >=130 GiB GPU"):
             validate_spec_hardware_and_schedule(spec_2c, p_ws2, enable_companion_stream=False)
 
     # 4. --eval_pending_only refuses missing trained bundle
@@ -4143,7 +4144,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     cands_21 = {k: v for k, v in full_cands.items() if k != all_ids_22[-1]}
     ranks_21 = {sk: list(ids_21) for sk in sel_keys}
     freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_21, "candidates": cands_21, "rankings": ranks_21})), encoding="utf-8")
-    with pytest.raises(ValueError, match="incomplete for registry group '2D.1'"):
+    with pytest.raises(ValueError, match="must strictly equal registry groups"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # (c) Duplicate ID in ranking rejected
     dup_ranks = dict(full_rankings)
@@ -4154,7 +4155,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     # (d) Missing 1 of 6 pre-registered selectors rejected
     five_ranks = {sk: list(all_ids_22) for sk in sel_keys[:-1]}
     freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": five_ranks})), encoding="utf-8")
-    with pytest.raises(ValueError, match="missing required pre-registered selectors"):
+    with pytest.raises(ValueError, match="!= exact required 6 selectors"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # (e) Mismatched candidate_spec_hashes rejected
     bad_sh = dict(full_spec_hashes)
@@ -4163,6 +4164,24 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     with pytest.raises(ValueError, match="spec_hash mismatch"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
 
+    # (f) Extra 23rd candidate MUST fail exact set equality!
+    extra_id = "s2d1_extra_rogue_candidate_s42"
+    ids_23 = list(all_ids_22) + [extra_id]
+    cands_23 = {**full_cands, extra_id: {"run_id": extra_id, **{sk: 1e-3 for sk in sel_keys}}}
+    ranks_23 = {sk: list(ids_23) for sk in sel_keys}
+    sh_23 = {**full_spec_hashes, extra_id: "deadbeef"}
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_23, "candidates": cands_23, "rankings": ranks_23, "candidate_spec_hashes": sh_23})), encoding="utf-8")
+    with pytest.raises(ValueError, match="must strictly equal registry groups"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    # (g) Extra 7th un-registered selector MUST fail exact 6-selector equality!
+    seven_ranks = {**full_rankings, "extra_unregistered_selector": list(all_ids_22)}
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": seven_ranks, "candidate_spec_hashes": full_spec_hashes})), encoding="utf-8")
+    with pytest.raises(ValueError, match="!= exact required 6 selectors"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    # (h) Missing mandatory candidate_spec_hashes MUST fail!
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings})), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing mandatory `candidate_spec_hashes`"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
     # Valid complete signed freeze
     freeze_f.write_text(
         json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes})),
@@ -4256,7 +4275,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     eh_s2 = orch_mod._expected_eval_hash_for_spec(s2_2d1)
     c6_s2 = orch_mod._expected_core6_eval_hash_for_spec(s2_2d1)
     mp_t_path = res_tamper / f"metrics_{s2_2d1.run_id}.json"
-    # First write valid variant spec_hash and valid paired_sha256, but strip VERIFIED.run_id / core6_eval_hash -> MUST reject!
+    # First leave m_obj["run_id"] == "run_6b" != s2_2d1.run_id with valid everything else -> MUST reject!
     m_obj["provenance"]["spec_hash"] = s2_2d1.spec_hash
     mp_t_path.write_text(json.dumps(m_obj), encoding="utf-8")
     p_sha_valid = verify_eval_outputs(mp_t_path)["paired_sha256"]
@@ -4264,6 +4283,16 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         json.dumps({"run_id": s2_2d1.run_id, "status": "completed", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "provenance": {"spec_hash": s2_2d1.spec_hash, "eval_hash": eh_s2, "core6_eval_hash": c6_s2}}),
         encoding="utf-8",
     )
+    (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "verified", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid}]}),
+        encoding="utf-8",
+    )
+    assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
+    # Fix metrics.run_id -> valid VERIFIED passes even when expected_core6_eval_hash=None!
+    m_obj["run_id"] = s2_2d1.run_id
+    mp_t_path.write_text(json.dumps(m_obj), encoding="utf-8")
+    assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2) is True
+    # Strip VERIFIED.run_id / core6_eval_hash -> MUST reject!
     (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
         json.dumps({"status": "verified", "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid}]}),
         encoding="utf-8",
@@ -4276,15 +4305,52 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     )
     assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
 
-    # 2C env WORLD_SIZE=2 and empty devices=[] MUST reject!
+    # 2C env WORLD_SIZE=2, multi-device CUDA_VISIBLE_DEVICES=0,1, empty devices=[] reject, while 2xH200 orchestrator dispatches 2x single-GPU workers!
     s2_2c = build_stage2_manifest(batch_groups=["2C"])[0]
     monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     p_1g_h200 = HardwareProfile(True, 1, [orch_mod.GPUDeviceSpec(0, "H200", 141.0, 9, 0)], ["sm_90"], True, None, 64.0, 100.0, str(tmp_path / "m2c_e"), False, BatchSchedule(8, 2, 1, 16, False, 0.0))
     with pytest.raises(RuntimeError, match="WORLD_SIZE=1"):
         orch_mod.validate_spec_hardware_and_schedule(s2_2c, p_1g_h200)
     monkeypatch.setenv("WORLD_SIZE", "1")
-    with pytest.raises(RuntimeError, match="requires >= 130 GiB"):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    with pytest.raises(RuntimeError, match="exactly 1 GPU"):
+        orch_mod.validate_spec_hardware_and_schedule(s2_2c, p_1g_h200)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with pytest.raises(RuntimeError, match="requires >= 130 GiB VRAM"):
         orch_mod.validate_spec_hardware_and_schedule(s2_2c, prof_1)  # empty devices=[] MUST fail!
+
+    # Parent orchestrator on 2x H200 node dispatches two single-GPU subprocesses with 1 card each
+    p_2g_h200 = HardwareProfile(
+        True,
+        2,
+        [orch_mod.GPUDeviceSpec(0, "H200", 141.0, 9, 0), orch_mod.GPUDeviceSpec(1, "H200", 141.0, 9, 0)],
+        ["sm_90"],
+        True,
+        None,
+        64.0,
+        100.0,
+        str(tmp_path / "m2c_2g"),
+        False,
+        BatchSchedule(8, 1, 2, 16, False, 0.0),
+    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5")
+    monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: p_2g_h200)
+    import threading
+
+    seen_2c_vis: List[str] = []
+    barrier_2c = threading.Barrier(2, timeout=2.0)
+
+    def _mock_2c_sub(cmd, env=None, capture_output=True, text=True):
+        barrier_2c.wait()
+        seen_2c_vis.append(str((env or {}).get("CUDA_VISIBLE_DEVICES")))
+        rid = cmd[cmd.index("--single_run_id") + 1]
+        return type("Proc", (), {"returncode": 0, "stdout": f'{{"run_id": "{rid}", "status": "completed"}}', "stderr": ""})()
+
+    monkeypatch.setattr(orch_mod.subprocess, "run", _mock_2c_sub)
+    res_2c_2g = run_orchestrator(build_stage2_manifest(batch_groups=["2C"])[:2], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=tmp_path / "o2c", results_dir=tmp_path / "r2c")
+    assert res_2c_2g["status"] == "completed" and set(seen_2c_vis) == {"2", "5"}
+    monkeypatch.setattr(orch_mod, "detect_hardware_profile", lambda **kw: prof_1)
 
     # 4. resume_state.pt MUST reject missing or mismatched spec_hash!
     r_ds = tmp_path / "r_ds.jsonl"
@@ -4338,6 +4404,132 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     ok_col, fmt_col, _ = extract_and_score_zebralogic('{"header": ["House", "Color"], "rows": [["1"], ["2"]]}', gold_z)
     assert ok_emp is False and fmt_emp is False
     assert ok_col is False and fmt_col is False
+
+
+def test_round5_weights_sha256_partial_invalidation_and_retrain_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-5 P0-5a + Fable R1: swapping weights under identical spec_hash/path rejects stale partial & retrain wipes old partials."""
+    import json
+    from safetensors.torch import save_file
+    from neo_modern.data_pipeline import _read_paired_records_compressed, run_full_benchmark_suite
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.orchestrator import BatchSchedule, ExperimentSpec, HardwareProfile, is_train_completed, run_single_experiment
+
+    def _mcq_fn(val: float):
+        def _inner(_mp, ms):
+            out_s, out_p = {}, []
+            for bn, its in ms.items():
+                out_s[bn] = {"accuracy": val, "n_items": len(its)}
+                for it in its:
+                    out_p.append({"benchmark": bn, "id": it["id"], "correct": val, "num_tokens": 1, "finish_reason": "stop", "stop_reason": None, "parsed_answer": "0"})
+            return out_s, out_p
+        return _inner
+
+    suites2 = {
+        "mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}],
+        "arc_challenge": [{"id": "a1", "question": "Q", "choices": [" A", " B"], "answer_idx": 1}],
+    }
+    model_dir = tmp_path / "same_model_path"
+    model_dir.mkdir()
+    save_file({"w": torch.zeros(2, 2)}, str(model_dir / "model.safetensors"))
+    sha_a = compute_model_dir_weights_sha256(model_dir)
+
+    res_dir = tmp_path / "swap_res"
+    partial_p = res_dir / "swap_partial.json"
+    with pytest.raises(RuntimeError, match="crash_arc"):
+        run_full_benchmark_suite(
+            model_dir,
+            "swap_run",
+            res_dir,
+            benchmark_suites=suites2,
+            partial_metrics_path=partial_p,
+            mcq_evaluator=lambda mp, ms: (_mcq_fn(0.0)(mp, ms) if "mmlu" in ms else (_ for _ in ()).throw(RuntimeError("crash_arc"))),
+            provenance={"spec_hash": "same_spec_hash", "training_hash": "same_train_hash"},
+        )
+    assert partial_p.exists()
+    assert json.loads(partial_p.read_text(encoding="utf-8"))["weights_sha256"] == sha_a
+
+    # Swap weights at the EXACT SAME path keeping identical spec_hash & training_hash -> old partial MUST be discarded!
+    save_file({"w": torch.ones(2, 2)}, str(model_dir / "model.safetensors"))
+    sha_b = compute_model_dir_weights_sha256(model_dir)
+    assert sha_a != sha_b
+    final_m = run_full_benchmark_suite(
+        model_dir,
+        "swap_run",
+        res_dir,
+        benchmark_suites=suites2,
+        partial_metrics_path=partial_p,
+        mcq_evaluator=_mcq_fn(1.0),
+        provenance={"spec_hash": "same_spec_hash", "training_hash": "same_train_hash"},
+    )
+    assert final_m["benchmarks"]["mmlu"]["accuracy"] == pytest.approx(1.0)
+    assert final_m["benchmarks"]["arc_challenge"]["accuracy"] == pytest.approx(1.0)
+    assert final_m["weights_sha256"] == sha_b
+
+    # Direct partial_metrics dict with mismatched weights_sha256 MUST also be rejected!
+    save_file({"w": torch.full((2, 2), 2.0)}, str(model_dir / "model.safetensors"))
+    stale_dict = {
+        "run_id": "swap_run",
+        "code_eval_protocol": "P0_default",
+        "eval_hash": final_m["eval_hash"],
+        "core6_eval_hash": final_m["core6_eval_hash"],
+        "spec_hash": "same_spec_hash",
+        "training_hash": "same_train_hash",
+        "weights_sha256": sha_b,
+        "benchmarks": {"mmlu": {"accuracy": 0.0, "n_items": 1}},
+        "paired_by_benchmark": {"mmlu": [{"benchmark": "mmlu", "id": "m1", "correct": 0.0}]},
+    }
+    fresh_from_dict = run_full_benchmark_suite(
+        model_dir,
+        "swap_run",
+        tmp_path / "swap_res_dict",
+        benchmark_suites=suites2,
+        partial_metrics=stale_dict,
+        mcq_evaluator=_mcq_fn(1.0),
+        provenance={"spec_hash": "same_spec_hash", "training_hash": "same_train_hash"},
+    )
+    assert fresh_from_dict["benchmarks"]["mmlu"]["accuracy"] == pytest.approx(1.0)
+
+    # Retrain branch MUST delete stale partial_metrics + stale metrics + verify cross-file training_hash/dataset_sha256/weights_sha256
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    ds_ret = tmp_path / "ret_ds.jsonl"
+    ds_ret.write_text('{"id":"r0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    sp_ret = ExperimentSpec(
+        run_id="ret_clean_run_s42",
+        tier="tier1",
+        stage="stage2_batch2a",
+        batch_group="2A",
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        teacher_model="toy-tea",
+        student_model="toy-stu",
+        parameterization="lora",
+        scaling_rule="alpha_2r",
+        lora_rank=4,
+        learning_rate=2e-5,
+        objective="skl",
+    )
+    o_ret = tmp_path / "o_ret"
+    r_ret = tmp_path / "r_ret"
+    r_ret.mkdir(parents=True)
+    stale_p = r_ret / f"{sp_ret.run_id}_partial_metrics.json"
+    stale_sum_p = r_ret / f"_summary_partial_{sp_ret.run_id}.json"
+    stale_p.write_text('{"stale": true}', encoding="utf-8")
+    stale_sum_p.write_text('{"stale": true}', encoding="utf-8")
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    prof_1 = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_ret"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
+    run_single_experiment(sp_ret, dataset_jsonl=str(ds_ret), probe_jsonl=None, output_root=o_ret, results_dir=r_ret, profile=prof_1, train_only_no_eval=True)
+    assert not stale_p.exists() and not stale_sum_p.exists()
+    assert is_train_completed(sp_ret.run_id, o_ret, expected_spec_hash=sp_ret.spec_hash, require_steps_and_weights=True) is True
+
+    # Cross-file mismatch on training_hash in train_manifest vs TRAIN_DONE MUST fail is_train_completed!
+    tm_p = o_ret / sp_ret.run_id / "train_manifest.json"
+    tm_j = json.loads(tm_p.read_text(encoding="utf-8"))
+    tm_j["training_hash"] = "wrong_training_hash"
+    tm_p.write_text(json.dumps(tm_j), encoding="utf-8")
+    assert is_train_completed(sp_ret.run_id, o_ret, expected_spec_hash=sp_ret.spec_hash, require_steps_and_weights=True) is False
 
 
 

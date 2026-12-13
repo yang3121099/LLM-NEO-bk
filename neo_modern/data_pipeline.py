@@ -27,6 +27,7 @@ from .eval_harness import (
     EvalConfig,
     compute_core6_eval_protocol_hash,
     compute_eval_protocol_hash,
+    compute_model_dir_weights_sha256,
     compute_zebralogic_eval_hash,
     extract_boxed_answer,
     extract_gsm8k_answer,
@@ -2206,16 +2207,23 @@ def verify_eval_outputs(
     metrics_path: str | Path,
     *,
     expected_benchmarks: Optional[Sequence[str]] = None,
+    expected_run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Strictly verify a single evaluation output (`metrics_*.json` + `paired_*.jsonl.zst/.gz`):
-      - Checks all expected benchmarks exist with `n_items > 0`
+      - Checks non-empty `run_id` (and matches `expected_run_id` when specified)
+      - Checks exact expected benchmark set with `n_items > 0`
       - Decompresses `paired_file` and checks row count, unique `(benchmark, id)` pairs, and exact hit count match!
     """
     mp = Path(metrics_path)
     if not mp.is_file() or mp.stat().st_size == 0:
         raise FileNotFoundError(f"Missing or empty metrics file: {mp}")
     mdata = json.loads(mp.read_text(encoding="utf-8"))
+    got_rid = str(mdata.get("run_id") or "")
+    if not got_rid:
+        raise ValueError(f"Metrics file {mp} missing non-empty `run_id`.")
+    if expected_run_id is not None and got_rid != expected_run_id:
+        raise ValueError(f"Metrics file {mp} run_id={got_rid!r} != expected {expected_run_id!r}")
     benches = mdata.get("benchmarks")
     if not isinstance(benches, dict) or not benches:
         raise ValueError(f"Metrics file {mp} contains no benchmarks.")
@@ -2264,6 +2272,7 @@ def verify_eval_outputs(
 
     return {
         "verified": True,
+        "run_id": got_rid,
         "metrics_file": str(mp),
         "paired_file": str(pf),
         "paired_sha256": compute_file_sha256(pf),
@@ -2297,7 +2306,9 @@ def write_eval_and_verified_markers(
     err_msg: Optional[str] = None
     for mp in to_verify:
         try:
-            verified_details.append(verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks))
+            mp_p = Path(mp)
+            exp_vid = mp_p.stem[len("metrics_") :] if mp_p.stem.startswith("metrics_") else None
+            verified_details.append(verify_eval_outputs(mp_p, expected_benchmarks=expected_benchmarks, expected_run_id=exp_vid))
         except Exception as exc:
             verified_ok = False
             err_msg = f"{type(exc).__name__}: {exc}"
@@ -2308,12 +2319,16 @@ def write_eval_and_verified_markers(
     eval_hash = None
     core6_eval_hash = None
     zebralogic_eval_hash = None
+    weights_sha256 = None
+    source_weights_sha256 = None
     if verified_details:
         first_m = json.loads(Path(verified_details[0]["metrics_file"]).read_text(encoding="utf-8"))
         first_prov = first_m.get("provenance") or {}
         eval_hash = first_m.get("eval_hash") or first_prov.get("eval_hash")
         core6_eval_hash = first_m.get("core6_eval_hash") or first_prov.get("core6_eval_hash")
         zebralogic_eval_hash = first_m.get("zebralogic_eval_hash") or first_prov.get("zebralogic_eval_hash")
+        weights_sha256 = first_m.get("weights_sha256") or first_prov.get("weights_sha256")
+        source_weights_sha256 = first_m.get("source_weights_sha256") or first_prov.get("source_weights_sha256")
     prov_out = dict(provenance or {})
     if core6_eval_hash and "core6_eval_hash" not in prov_out:
         prov_out["core6_eval_hash"] = core6_eval_hash
@@ -2321,6 +2336,10 @@ def write_eval_and_verified_markers(
         prov_out["zebralogic_eval_hash"] = zebralogic_eval_hash
     if eval_hash and "eval_hash" not in prov_out:
         prov_out["eval_hash"] = eval_hash
+    if weights_sha256 and "weights_sha256" not in prov_out:
+        prov_out["weights_sha256"] = weights_sha256
+    if source_weights_sha256 and "source_weights_sha256" not in prov_out:
+        prov_out["source_weights_sha256"] = source_weights_sha256
 
     if not verified_ok:
         failed_payload = {
@@ -2409,6 +2428,7 @@ def run_full_benchmark_suite(
         pdir = Path(provenance_dir)
         manifest_f = pdir / "train_manifest.json"
         tdone_f = pdir / "TRAIN_DONE.json"
+        ameta_f = pdir / "adapter_meta.json"
         if manifest_f.exists():
             merged_prov["train_manifest"] = json.loads(manifest_f.read_text(encoding="utf-8"))
         if tdone_f.exists():
@@ -2416,6 +2436,14 @@ def run_full_benchmark_suite(
             if isinstance(td.get("provenance"), dict):
                 for k, v in td["provenance"].items():
                     merged_prov.setdefault(k, v)
+            if td.get("weights_sha256"):
+                merged_prov.setdefault("source_weights_sha256", td["weights_sha256"])
+        if ameta_f.exists():
+            am = json.loads(ameta_f.read_text(encoding="utf-8"))
+            if am.get("weights_sha256"):
+                merged_prov.setdefault("source_weights_sha256", am["weights_sha256"])
+            if am.get("training_hash"):
+                merged_prov.setdefault("training_hash", am["training_hash"])
 
     core6_eval_hash = compute_core6_eval_protocol_hash(
         code_eval_protocol=code_eval_protocol,
@@ -2451,35 +2479,53 @@ def run_full_benchmark_suite(
     eff_training_hash = merged_prov.get("training_hash") or (
         merged_prov.get("train_manifest") or {}
     ).get("training_hash")
+    eff_model_weights_sha256 = compute_model_dir_weights_sha256(model_path)
+    eff_source_weights_sha256 = merged_prov.get("source_weights_sha256") or (
+        merged_prov.get("weights_sha256") if provenance_dir is not None else None
+    )
     eff_model_id = str(model_dir)
     if eff_spec_hash:
-        merged_prov.setdefault("spec_hash", eff_spec_hash)
+        merged_prov["spec_hash"] = eff_spec_hash
     if eff_training_hash:
-        merged_prov.setdefault("training_hash", eff_training_hash)
+        merged_prov["training_hash"] = eff_training_hash
+    merged_prov["weights_sha256"] = eff_model_weights_sha256
+    if eff_source_weights_sha256:
+        merged_prov["source_weights_sha256"] = eff_source_weights_sha256
 
-    partial_file = Path(partial_metrics_path) if partial_metrics_path else (out_dir / f"partial_metrics_{run_id}.json")
-    init_partial: Dict[str, Any] = {}
-    if partial_metrics is not None:
-        init_partial = dict(partial_metrics)
-    elif partial_file.exists():
-        cand_partial = json.loads(partial_file.read_text(encoding="utf-8"))
-        # Strictly verify eval_hash, core6_eval_hash, run_id, AND training provenance (spec_hash / training_hash)
+    def _partial_matches(cand_partial: Dict[str, Any]) -> bool:
         prev_hash = cand_partial.get("eval_hash")
         prev_c6 = cand_partial.get("core6_eval_hash")
         prev_run_id = cand_partial.get("run_id")
         prev_spec_hash = cand_partial.get("spec_hash")
         prev_train_hash = cand_partial.get("training_hash")
-        spec_match = (eff_spec_hash is None) or (bool(prev_spec_hash) and prev_spec_hash == eff_spec_hash)
-        train_match = (eff_training_hash is None) or (bool(prev_train_hash) and prev_train_hash == eff_training_hash)
-        c6_match = (prev_c6 == core6_eval_hash) if (eff_spec_hash or prev_c6 is not None) else True
-        if (
-            prev_hash == eval_hash
-            and cand_partial.get("code_eval_protocol", code_eval_protocol) == code_eval_protocol
-            and (not prev_run_id or prev_run_id == run_id)
-            and c6_match
-            and spec_match
-            and train_match
-        ):
+        prev_w_sha = cand_partial.get("weights_sha256")
+        prev_src_w_sha = cand_partial.get("source_weights_sha256")
+        if prev_hash != eval_hash:
+            return False
+        if cand_partial.get("code_eval_protocol", code_eval_protocol) != code_eval_protocol:
+            return False
+        if prev_run_id and prev_run_id != run_id:
+            return False
+        if (eff_spec_hash or prev_c6 is not None) and prev_c6 != core6_eval_hash:
+            return False
+        if (prev_spec_hash or eff_spec_hash) and prev_spec_hash != eff_spec_hash:
+            return False
+        if (prev_train_hash or eff_training_hash) and prev_train_hash != eff_training_hash:
+            return False
+        if prev_w_sha != eff_model_weights_sha256:
+            return False
+        if (prev_src_w_sha or eff_source_weights_sha256) and prev_src_w_sha != eff_source_weights_sha256:
+            return False
+        return True
+
+    partial_file = Path(partial_metrics_path) if partial_metrics_path else (out_dir / f"partial_metrics_{run_id}.json")
+    init_partial: Dict[str, Any] = {}
+    if partial_metrics is not None:
+        if _partial_matches(partial_metrics):
+            init_partial = dict(partial_metrics)
+    elif partial_file.exists():
+        cand_partial = json.loads(partial_file.read_text(encoding="utf-8"))
+        if _partial_matches(cand_partial):
             init_partial = cand_partial
 
     summaries: Dict[str, Dict[str, Any]] = dict(init_partial.get("benchmarks", {}))
@@ -2496,6 +2542,8 @@ def run_full_benchmark_suite(
             "model_id": eff_model_id,
             "spec_hash": eff_spec_hash,
             "training_hash": eff_training_hash,
+            "weights_sha256": eff_model_weights_sha256,
+            "source_weights_sha256": eff_source_weights_sha256,
             "protocol": cfg.protocol,
             "code_eval_protocol": code_eval_protocol,
             "eval_harness_version": EVAL_HARNESS_VERSION,
@@ -2685,6 +2733,8 @@ def run_full_benchmark_suite(
             "core6_eval_hash": core6_eval_hash,
             "zebralogic_eval_hash": zebralogic_eval_hash,
             "eval_hash": eval_hash,
+            "weights_sha256": eff_model_weights_sha256,
+            "source_weights_sha256": eff_source_weights_sha256,
             "max_tokens": cfg.max_tokens,
             "macro_avg": macro_avg,
             "macro_avg_all": (sum(all_accs) / len(all_accs)) if all_accs else 0.0,
@@ -2698,7 +2748,7 @@ def run_full_benchmark_suite(
         tmp_mp.write_text(json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(str(tmp_mp), str(metrics_path))
 
-        verify_eval_outputs(metrics_path, expected_benchmarks=expected_benches)
+        verify_eval_outputs(metrics_path, expected_benchmarks=expected_benches, expected_run_id=run_id)
         eval_verified = True
 
         # Only write parent-level markers here if run_id IS the parent run itself (never premature multi-lambda variant!)

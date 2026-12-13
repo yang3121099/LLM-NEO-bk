@@ -1030,7 +1030,19 @@ def is_eval_completed(
     """
     eval_done_p = Path(output_root) / run_id / "EVAL_DONE.json"
     verified_p = Path(output_root) / run_id / "VERIFIED.json"
-    if expected_spec_hash is not None or expected_eval_hash is not None or expected_core6_eval_hash is not None:
+    rdir_cand = Path(output_root) / run_id
+    has_stage2_or_strict_artifacts = (
+        run_id.startswith("s2")
+        or (rdir_cand / "train_manifest.json").is_file()
+        or (rdir_cand / "TRAIN_DONE.json").is_file()
+        or (rdir_cand / "adapter_meta.json").is_file()
+    )
+    if (
+        expected_spec_hash is not None
+        or expected_eval_hash is not None
+        or expected_core6_eval_hash is not None
+        or has_stage2_or_strict_artifacts
+    ):
         if not (eval_done_p.is_file() and verified_p.is_file()):
             return False
         try:
@@ -1444,8 +1456,6 @@ class PrivateHFSyncClient:
             return any(getattr(s, "rfilename", None) == remote_path for s in siblings)
         except PermissionError:
             raise
-        except FileNotFoundError:
-            return False
         except Exception as exc:
             cls_name = type(exc).__name__
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1455,7 +1465,7 @@ class PrivateHFSyncClient:
                 raise RuntimeError(
                     f"[hf-sync] file_exists HTTP {status_code} failure ({cls_name}) for {remote_path}: {exc}"
                 ) from exc
-            if cls_name in ("EntryNotFoundError", "RevisionNotFoundError"):
+            if isinstance(exc, FileNotFoundError) or cls_name in ("EntryNotFoundError", "RevisionNotFoundError"):
                 return False
             raise RuntimeError(f"[hf-sync] file_exists check failed for {remote_path}: {exc}") from exc
 

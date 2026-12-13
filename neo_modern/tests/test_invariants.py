@@ -5222,26 +5222,45 @@ def test_round9_3x3_9fields_and_hf_401_repository_not_found_not_swallowed(
     (run_d / "train_manifest.json").write_text(json.dumps(tm_bad), encoding="utf-8")
     assert is_train_completed(sp.run_id, o_dir, expected_spec_hash=sp.spec_hash) is False
     assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+    assert is_eval_completed(sp.run_id, r_dir, o_dir) is False
     (run_d / "train_manifest.json").write_text(tm_bak, encoding="utf-8")
 
-    # R9-02: RepositoryNotFoundError with HTTP 401 response MUST raise RuntimeError, and get_paths_info(repo_type="model") works without swallowing 401!
+    # R9-02: Real huggingface_hub RepositoryNotFoundError with HTTP 401 response MUST raise RuntimeError!
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
 
-    class RepositoryNotFoundError(Exception):
-        def __init__(self, msg: str, response: Any = None) -> None:
-            super().__init__(msg)
-            self.response = response
+    from huggingface_hub.errors import RepositoryNotFoundError  # type: ignore
 
+    assert RepositoryNotFoundError.__module__.startswith("huggingface_hub")
     try:
         import requests  # type: ignore
 
-        resp_401 = requests.Response()
+        resp_401: Any = requests.Response()
         resp_401.status_code = 401
-        resp_404 = requests.Response()
+        resp_401.headers["x-request-id"] = "req-401-test"
+        resp_404: Any = requests.Response()
         resp_404.status_code = 404
     except ImportError:
-        resp_401 = type("Resp", (), {"status_code": 401})()
-        resp_404 = type("Resp", (), {"status_code": 404})()
+        try:
+            import httpx  # type: ignore
+
+            resp_401 = httpx.Response(401, headers={"x-request-id": "req-401-test"})
+            resp_404 = httpx.Response(404, headers={"x-request-id": "req-404-test"})
+        except ImportError:
+            resp_401 = type("Resp", (), {"status_code": 401, "headers": {"x-request-id": "req-401-test"}, "request": None})()
+            resp_404 = type("Resp", (), {"status_code": 404, "headers": {"x-request-id": "req-404-test"}, "request": None})()
+
+    fnf_401 = FileNotFoundError("synthetic 401 on FileNotFoundError")
+    fnf_401.response = resp_401  # type: ignore[attr-defined]
+
+    class _ApiFnf401:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def get_paths_info(self, *, repo_id: str, paths: List[str], repo_type: str = "model"):
+            raise fnf_401
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        PrivateHFSyncClient(hf_api_factory=lambda: _ApiFnf401()).file_exists("x.json")
 
     class _ApiRepoNotFound401:
         def repo_info(self, **kw):

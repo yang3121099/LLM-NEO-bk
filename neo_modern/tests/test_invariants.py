@@ -4636,6 +4636,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     from neo_modern.stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
 
     _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    orig_get_api = orch_mod.PrivateHFSyncClient._get_api
     monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
     monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
 
@@ -4887,6 +4888,161 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
             profile=prof,
             train_only_no_eval=True,
         )
+
+
+def test_round7_r7_p0_b_reap_bypass_and_top_level_strictness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-7 R7-P0-B & strictness: block reap bypass via missing/wrong weights_file, strict top-level TRAIN_DONE/VERIFIED, forbid verified without 3 hashes, and propagate non-404 HF file_exists errors."""
+    import json
+    from safetensors.torch import save_file
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.data_pipeline import write_eval_and_verified_markers
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        HardwareProfile,
+        PrivateHFSyncClient,
+        is_eval_completed,
+        is_train_completed,
+        run_single_experiment,
+    )
+    from neo_modern.stage2_packer import Stage2ArtifactCleaner
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    orig_get_api = orch_mod.PrivateHFSyncClient._get_api
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
+
+    prof = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_r7"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
+    ds = tmp_path / "r7_ds.jsonl"
+    ds.write_text('{"id":"r0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    suites1 = {"mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}]}
+    ok_mcq = lambda _mp, ms: ({"mmlu": {"accuracy": 1.0, "n_items": 1}}, [{"benchmark": "mmlu", "id": "m1", "correct": 1.0}])
+
+    sp = next(s for s in build_stage2_manifest(batch_groups=["2B"]) if s.parameterization == "lora")
+    o_dir = tmp_path / "r7_out"
+    r_dir = tmp_path / "r7_res"
+    run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
+
+    eh = orch_mod._expected_eval_hash_for_spec(sp)
+    c6 = orch_mod._expected_core6_eval_hash_for_spec(sp)
+    run_d = o_dir / sp.run_id
+    am_p = run_d / "adapter_meta.json"
+    td_p = run_d / "TRAIN_DONE.json"
+    ed_p = run_d / "EVAL_DONE.json"
+    vf_p = run_d / "VERIFIED.json"
+    w_p = run_d / "adapter_weights.safetensors"
+    am_orig = am_p.read_text(encoding="utf-8")
+    td_orig = td_p.read_text(encoding="utf-8")
+    ed_orig = ed_p.read_text(encoding="utf-8")
+    vf_orig = vf_p.read_text(encoding="utf-8")
+
+    # 1. TRAIN_DONE top-level fields MUST be non-empty directly (no silent provenance fallback!)
+    for top_k in ("training_hash", "dataset_sha256", "weights_sha256"):
+        td_mut = json.loads(td_orig)
+        td_mut.pop(top_k, None)
+        assert top_k in td_mut.get("provenance", {})
+        td_p.write_text(json.dumps(td_mut), encoding="utf-8")
+        assert is_train_completed(sp.run_id, o_dir, expected_spec_hash=sp.spec_hash) is False
+        assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+        td_p.write_text(td_orig, encoding="utf-8")
+
+    # 2. Top-level weights_sha256 on EVAL_DONE & VERIFIED MUST stay bound to variant[0]/lam1
+    ed_mut = json.loads(ed_orig)
+    vf_mut = json.loads(vf_orig)
+    ed_mut["weights_sha256"] = "9" * 64
+    ed_mut["provenance"]["weights_sha256"] = "9" * 64
+    vf_mut["weights_sha256"] = "9" * 64
+    vf_mut["provenance"]["weights_sha256"] = "9" * 64
+    ed_p.write_text(json.dumps(ed_mut), encoding="utf-8")
+    vf_p.write_text(json.dumps(vf_mut), encoding="utf-8")
+    assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+    ed_p.write_text(ed_orig, encoding="utf-8")
+    vf_p.write_text(vf_orig, encoding="utf-8")
+
+    # 3. R7-P0-B: reap cleanly -> swap weights B back -> corrupt/delete adapter_meta.weights_file -> MUST REJECT!
+    cleaner = Stage2ArtifactCleaner(o_dir, r_dir, merged_temp_root=tmp_path / "m_r7")
+    cleaner.sweep_once()
+    reap_p = run_d / "WEIGHTS_REAPED.json"
+    assert not w_p.exists() and reap_p.is_file()
+    assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is True
+
+    reap_orig = reap_p.read_text(encoding="utf-8")
+    # Tamper reaped_file or dataset_sha256 while reaped -> MUST reject!
+    for rk, rv in (("reaped_file", "other.safetensors"), ("dataset_sha256", "0" * 64)):
+        rmut = json.loads(reap_orig)
+        rmut[rk] = rv
+        reap_p.write_text(json.dumps(rmut), encoding="utf-8")
+        assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+        reap_p.write_text(reap_orig, encoding="utf-8")
+
+    # Now drop swapped weights B back at w_p AND corrupt/delete adapter_meta.weights_file!
+    save_file({"b": torch.ones(2, 2)}, str(w_p))
+    for bad_wf in (None, "nonexistent.safetensors", "../escape.safetensors"):
+        am_mut = json.loads(am_orig)
+        if bad_wf is None:
+            am_mut.pop("weights_file", None)
+        else:
+            am_mut["weights_file"] = bad_wf
+        am_p.write_text(json.dumps(am_mut), encoding="utf-8")
+        assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+        with pytest.raises(RuntimeError, match="eval_pending_only"):
+            run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, eval_pending_only=True, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
+    am_p.write_text(am_orig, encoding="utf-8")
+    # Even with original adapter_meta.json, presence of BOTH w_p and WEIGHTS_REAPED.json is contradictory -> False!
+    assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+
+    # 4. write_eval_and_verified_markers MUST refuse status='verified' when any of 3 fingerprints missing!
+    mp = r_dir / f"metrics_{sp.run_id}.json"
+    m_mut = json.loads(mp.read_text(encoding="utf-8"))
+    for k in ("weights_sha256", "source_weights_sha256", "training_hash"):
+        m_mut.pop(k, None)
+        m_mut["provenance"].pop(k, None)
+    vdir_fail = tmp_path / "v_fail_dir"
+    vdir_fail.mkdir(parents=True)
+    mp_no3 = vdir_fail / f"metrics_{sp.run_id}.json"
+    mp_no3.write_text(json.dumps(m_mut), encoding="utf-8")
+    with pytest.raises(ValueError, match="Cannot emit status='verified'"):
+        write_eval_and_verified_markers(vdir_fail, run_id=sp.run_id, metrics_path=mp_no3, expected_benchmarks=["mmlu"])
+    assert not (vdir_fail / "VERIFIED.json").exists()
+
+    # 5. PrivateHFSyncClient.file_exists raises RuntimeError on non-404 network/auth failures, returns False on 404
+    monkeypatch.setattr(PrivateHFSyncClient, "_get_api", orig_get_api)
+
+    class _ErrApi:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def file_exists(self, **kw):
+            raise TimeoutError("HF network timeout")
+
+    cli = PrivateHFSyncClient(hf_api_factory=lambda: _ErrApi())
+    with pytest.raises(RuntimeError, match="file_exists check failed"):
+        cli.file_exists("some/path.json")
+    # Retrain cleanup with HF active MUST NOT silently proceed when file_exists raises TimeoutError!
+    with pytest.raises(RuntimeError, match="file_exists check failed"):
+        run_single_experiment(
+            sp,
+            dataset_jsonl=str(ds),
+            probe_jsonl=None,
+            output_root=tmp_path / "r7_hf_err_out",
+            results_dir=tmp_path / "r7_hf_err_res",
+            profile=prof,
+            train_only_no_eval=True,
+            hf_api_factory=lambda: _ErrApi(),
+        )
+
+    class _NotFoundApi:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def file_exists(self, **kw):
+            raise RuntimeError("404 Client Error: EntryNotFoundError")
+
+    cli_nf = PrivateHFSyncClient(hf_api_factory=lambda: _NotFoundApi())
+    assert cli_nf.file_exists("missing/path.json") is False
+
 
 
 

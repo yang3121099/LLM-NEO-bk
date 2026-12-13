@@ -2371,6 +2371,19 @@ def write_eval_and_verified_markers(
     top_spec_hash = str(spec_hash or prov_out.get("spec_hash") or "")
     blind_freeze_skipped = bool(prov_out.get("blind_freeze_barrier_skipped"))
 
+    if verified_ok:
+        for d in verified_details:
+            if not (d.get("weights_sha256") and d.get("source_weights_sha256") and d.get("training_hash")):
+                raise ValueError(
+                    f"Cannot emit status='verified' for {d.get('run_id', run_id)!r}: missing non-empty "
+                    "weights_sha256 / source_weights_sha256 / training_hash."
+                )
+        if not (top_weights_sha256 and top_source_weights_sha256 and top_training_hash):
+            raise ValueError(
+                f"Cannot emit status='verified' for {run_id!r}: missing non-empty top-level "
+                "weights_sha256 / source_weights_sha256 / training_hash."
+            )
+
     if not verified_ok:
         failed_payload = {
             "run_id": run_id,

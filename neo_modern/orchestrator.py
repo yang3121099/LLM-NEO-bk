@@ -975,24 +975,29 @@ def is_train_completed(
                 return False
 
         tm_th = str(tm.get("training_hash") or "")
-        td_th = str(data.get("training_hash") or prov.get("training_hash") or "")
+        td_th = str(data.get("training_hash") or "")
+        prov_th = str(prov.get("training_hash") or "")
         am_th = str(meta.get("training_hash") or "")
-        if not tm_th or tm_th != td_th or tm_th != am_th:
+        if not tm_th or not td_th or tm_th != td_th or tm_th != am_th or (prov_th and prov_th != td_th):
             return False
 
         tm_ds = str(tm.get("dataset_sha256") or "")
-        td_ds = str(data.get("dataset_sha256") or prov.get("dataset_sha256") or "")
+        td_ds = str(data.get("dataset_sha256") or "")
+        prov_ds = str(prov.get("dataset_sha256") or "")
         am_ds = str(meta.get("dataset_sha256") or "")
-        if not tm_ds or tm_ds != td_ds or tm_ds != am_ds:
+        if not tm_ds or not td_ds or tm_ds != td_ds or tm_ds != am_ds or (prov_ds and prov_ds != td_ds):
             return False
 
         w_name = str(meta.get("weights_file") or "")
-        w_fp = rdir / w_name if w_name else Path()
-        if not w_name or not w_fp.is_file():
+        if not w_name or Path(w_name).name != w_name or w_name in (".", ".."):
             return False
-        td_w_sha = str(data.get("weights_sha256") or prov.get("weights_sha256") or "")
+        w_fp = rdir / w_name
+        if not w_fp.is_file():
+            return False
+        td_w_sha = str(data.get("weights_sha256") or "")
+        prov_w_sha = str(prov.get("weights_sha256") or "")
         meta_w_sha = str(meta.get("weights_sha256") or "")
-        if not td_w_sha or not meta_w_sha or td_w_sha != meta_w_sha:
+        if not td_w_sha or not meta_w_sha or td_w_sha != meta_w_sha or (prov_w_sha and prov_w_sha != td_w_sha):
             return False
         actual_w_sha = compute_model_dir_weights_sha256(w_fp)
         if actual_w_sha != td_w_sha:
@@ -1054,16 +1059,24 @@ def is_eval_completed(
                 if ed_sh != expected_spec_hash or vf_sh != expected_spec_hash:
                     return False
 
-            ed_th = str(ed.get("training_hash") or prov.get("training_hash") or "")
-            vf_th = str(vf.get("training_hash") or vf_prov.get("training_hash") or "")
-            ed_sw = str(ed.get("source_weights_sha256") or prov.get("source_weights_sha256") or "")
-            vf_sw = str(vf.get("source_weights_sha256") or vf_prov.get("source_weights_sha256") or "")
-            ed_w = str(ed.get("weights_sha256") or prov.get("weights_sha256") or "")
-            vf_w = str(vf.get("weights_sha256") or vf_prov.get("weights_sha256") or "")
+            ed_th = str(ed.get("training_hash") or "")
+            vf_th = str(vf.get("training_hash") or "")
+            ed_sw = str(ed.get("source_weights_sha256") or "")
+            vf_sw = str(vf.get("source_weights_sha256") or "")
+            ed_w = str(ed.get("weights_sha256") or "")
+            vf_w = str(vf.get("weights_sha256") or "")
             if not (ed_th and vf_th and ed_sw and vf_sw and ed_w and vf_w):
                 return False
             if ed_th != vf_th or ed_sw != vf_sw or ed_w != vf_w:
                 return False
+            for p_obj, top_vals in (
+                (prov, (ed_th, ed_sw, ed_w)),
+                (vf_prov, (vf_th, vf_sw, vf_w)),
+            ):
+                for p_key, t_val in zip(("training_hash", "source_weights_sha256", "weights_sha256"), top_vals):
+                    p_val = str(p_obj.get(p_key) or "")
+                    if p_val and p_val != t_val:
+                        return False
 
             vf_variants = vf.get("variants")
             if not isinstance(vf_variants, list) or not vf_variants:
@@ -1075,6 +1088,7 @@ def is_eval_completed(
             }
             lambdas = [float(x.strip()) for x in wise_ft_lambdas.split(",") if x.strip()]
             variant_ids = [run_id] if len(lambdas) <= 1 else [f"{run_id}_lam{lam:g}" for lam in lambdas]
+            variant_w_by_id: Dict[str, str] = {}
             for vid in variant_ids:
                 mp = Path(results_dir) / f"metrics_{vid}.json"
                 if not mp.is_file():
@@ -1113,6 +1127,12 @@ def is_eval_completed(
                     return False
                 if m_w != v_w or m_sw != vf_sw or m_th != vf_th:
                     return False
+                variant_w_by_id[vid] = v_w
+
+            lam1_vid = next((vid for vid in variant_ids if vid.endswith("_lam1") or vid.endswith("_lam1.0")), variant_ids[0])
+            allowed_top_w = {variant_w_by_id[variant_ids[0]], variant_w_by_id[lam1_vid]}
+            if vf_w not in allowed_top_w:
+                return False
 
             rdir = Path(output_root) / run_id
             has_local_train_dir = any(
@@ -1125,6 +1145,10 @@ def is_eval_completed(
                     "tuned_weights.safetensors",
                     "WEIGHTS_REAPED.json",
                 )
+            ) or any(
+                (p.name != "resume_state.pt") and (p.suffix.lower() in (".safetensors", ".bin", ".pt"))
+                for p in (rdir.iterdir() if rdir.is_dir() else ())
+                if p.is_file()
             )
             if eval_only_source is not None and not has_local_train_dir:
                 if "/" not in eval_only_source:
@@ -1133,9 +1157,13 @@ def is_eval_completed(
                         return False
                     src_td = json.loads((src_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
                     src_prov = src_td.get("provenance") or {}
-                    src_w = str(src_td.get("weights_sha256") or src_prov.get("weights_sha256") or "")
-                    src_th = str(src_td.get("training_hash") or src_prov.get("training_hash") or "")
+                    src_w = str(src_td.get("weights_sha256") or "")
+                    src_th = str(src_td.get("training_hash") or "")
                     if not src_w or not src_th or src_w != vf_sw or src_th != vf_th:
+                        return False
+                    if (src_prov.get("weights_sha256") and src_prov.get("weights_sha256") != src_w) or (
+                        src_prov.get("training_hash") and src_prov.get("training_hash") != src_th
+                    ):
                         return False
                 else:
                     exp_hf_w = compute_model_dir_weights_sha256(eval_only_source)
@@ -1153,19 +1181,25 @@ def is_eval_completed(
                 tm_j = json.loads(tm_p.read_text(encoding="utf-8"))
                 am_j = json.loads(am_p.read_text(encoding="utf-8"))
                 td_prov = td_j.get("provenance") or {}
-                td_th = str(td_j.get("training_hash") or td_prov.get("training_hash") or "")
+                td_th = str(td_j.get("training_hash") or "")
                 tm_th = str(tm_j.get("training_hash") or "")
                 am_th = str(am_j.get("training_hash") or "")
                 if not td_th or td_th != tm_th or td_th != am_th or td_th != vf_th:
                     return False
-                td_ds = str(td_j.get("dataset_sha256") or td_prov.get("dataset_sha256") or "")
+                if td_prov.get("training_hash") and td_prov.get("training_hash") != td_th:
+                    return False
+                td_ds = str(td_j.get("dataset_sha256") or "")
                 tm_ds = str(tm_j.get("dataset_sha256") or "")
                 am_ds = str(am_j.get("dataset_sha256") or "")
                 if not td_ds or td_ds != tm_ds or td_ds != am_ds:
                     return False
-                td_w_sha = str(td_j.get("weights_sha256") or td_prov.get("weights_sha256") or "")
+                if td_prov.get("dataset_sha256") and td_prov.get("dataset_sha256") != td_ds:
+                    return False
+                td_w_sha = str(td_j.get("weights_sha256") or "")
                 am_w_sha = str(am_j.get("weights_sha256") or "")
                 if not td_w_sha or td_w_sha != am_w_sha or td_w_sha != vf_sw:
+                    return False
+                if td_prov.get("weights_sha256") and td_prov.get("weights_sha256") != td_w_sha:
                     return False
                 if expected_spec_hash:
                     if (
@@ -1175,8 +1209,18 @@ def is_eval_completed(
                     ):
                         return False
                 w_name = str(am_j.get("weights_file") or "")
-                w_fp = (rdir / w_name) if w_name else Path()
-                if w_name and w_fp.is_file():
+                if not w_name or Path(w_name).name != w_name or w_name in (".", ".."):
+                    return False
+                w_fp = rdir / w_name
+                has_any_weight_file = any(
+                    (p.name != "resume_state.pt") and (p.suffix.lower() in (".safetensors", ".bin", ".pt"))
+                    for p in rdir.iterdir()
+                    if p.is_file()
+                )
+                reap_p = rdir / "WEIGHTS_REAPED.json"
+                if w_fp.is_file() or has_any_weight_file:
+                    if reap_p.is_file() or not w_fp.is_file():
+                        return False
                     if not is_train_completed(
                         run_id,
                         output_root,
@@ -1185,15 +1229,18 @@ def is_eval_completed(
                     ):
                         return False
                 else:
-                    reap_p = rdir / "WEIGHTS_REAPED.json"
                     if not reap_p.is_file():
                         return False
                     reap_j = json.loads(reap_p.read_text(encoding="utf-8"))
                     if reap_j.get("run_id") != run_id or reap_j.get("status") != "weights_reaped":
                         return False
+                    if str(reap_j.get("reaped_file") or "") != w_name:
+                        return False
                     if str(reap_j.get("reaped_weights_sha256") or "") != vf_sw:
                         return False
                     if str(reap_j.get("training_hash") or "") != vf_th:
+                        return False
+                    if str(reap_j.get("dataset_sha256") or "") != td_ds:
                         return False
                     if expected_spec_hash and str(reap_j.get("spec_hash") or "") != expected_spec_hash:
                         return False
@@ -1392,9 +1439,14 @@ class PrivateHFSyncClient:
             return any(getattr(s, "rfilename", None) == remote_path for s in siblings)
         except PermissionError:
             raise
-        except Exception as exc:
-            warnings.warn(f"[hf-sync] Non-fatal file_exists failure for {remote_path}: {exc}")
+        except FileNotFoundError:
             return False
+        except Exception as exc:
+            cls_l = type(exc).__name__.lower()
+            msg_l = str(exc).lower()
+            if ("notfound" in cls_l) or ("404" in msg_l):
+                return False
+            raise RuntimeError(f"[hf-sync] file_exists check failed for {remote_path}: {exc}") from exc
 
     def upload_file(self, local_path: str | Path, remote_path: str, commit_message: str) -> bool:
         p = Path(local_path)

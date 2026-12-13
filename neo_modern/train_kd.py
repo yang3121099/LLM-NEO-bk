@@ -569,7 +569,9 @@ def merge_saved_bundle_to_export_dir(
     exported: List[Tuple[float, Path]] = []
 
     if meta.get("is_lora", False):
-        work_model = AutoModelForCausalLM.from_pretrained(student_model, torch_dtype=torch.float32)
+        init_mode = meta.get("init_lora_weights")
+        work_dtype = out_dtype if (isinstance(init_mode, str) and init_mode.lower().startswith("pissa")) else torch.float32
+        work_model = AutoModelForCausalLM.from_pretrained(student_model, torch_dtype=work_dtype)
         spec = resolve_scaling_spec(
             param_mode,
             meta.get("scaling_rule"),

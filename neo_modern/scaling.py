@@ -492,6 +492,14 @@ def extract_lora_deltas_fp32(
                 delta = delta.T
             clean_name = _clean_key(mod_name)
             w_key = f"{clean_name}.weight" if clean_name else "weight"
+            if base_state_dict is not None and w_key in base_state_dict and base_w is not None:
+                orig_w = base_state_dict[w_key].detach().to(device=delta.device, dtype=torch.float32)
+                cur_base_w = base_w.detach().to(device=delta.device, dtype=torch.float32)
+                if getattr(mod, "fan_in_fan_out", False):
+                    cur_base_w = cur_base_w.T
+                # Account for residual-mutating initializations (e.g., PiSSA / OLoRA where W_base = W_0 - s * B_0 A_0)
+                if not torch.allclose(cur_base_w, orig_w, atol=1e-3, rtol=1e-3):
+                    delta = (cur_base_w - orig_w) + delta
             deltas[w_key] = delta
             if getattr(lora_b_dict[adapter_name], "bias", None) is not None:
                 b_key = f"{clean_name}.bias" if clean_name else "bias"

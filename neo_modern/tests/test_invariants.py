@@ -1922,3 +1922,52 @@ def test_evalplus_mbpp_helper_skip_and_entry_point_inference() -> None:
     summary, compact = _score_code_records("mbpp_plus", items, raw_recs, EvalConfig(), [], 6.0)
     assert summary["accuracy"] == pytest.approx(1.0)
     assert "def similar_elements" in compact[0]["parsed_answer"]
+
+
+def test_pissa_residual_base_merge_avoids_double_counting() -> None:
+    """
+    Regression test for PiSSA/OLoRA export: when initialization mutates `base_layer.weight` to
+    `W_res = W_0 - s * B_0 A_0`, `extract_lora_deltas_fp32(..., base_state_dict=orig_sd)` must
+    return `(W_res - W_0) + s * B_t A_t = s * (B_t A_t - B_0 A_0)` rather than `+s * B_t A_t`
+    (which would double-count the principal subspace on top of `W_0`).
+    """
+    from neo_modern.scaling import StandaloneLoRALinear, extract_lora_deltas_fp32, wise_ft_merge_state_dict
+
+    torch.manual_seed(7)
+    base_lin = torch.nn.Linear(16, 12, bias=False)
+    orig_w0 = base_lin.weight.detach().clone()
+    orig_sd = {"q_proj.weight": orig_w0}
+
+    # Simulate PiSSA top-r SVD decomposition: W_0 = W_res + s * (B_0 @ A_0)
+    u, s_vals, vh = torch.linalg.svd(orig_w0, full_matrices=False)
+    r = 4
+    scale = 2.0
+    sqrt_s = torch.sqrt(s_vals[:r] / scale)
+    b0 = u[:, :r] * sqrt_s.unsqueeze(0)
+    a0 = sqrt_s.unsqueeze(1) * vh[:r, :]
+
+    lora_lin = StandaloneLoRALinear(base_lin, r=r, scaling=scale)
+    with torch.no_grad():
+        lora_lin.base_layer.weight.copy_(orig_w0 - scale * (b0 @ a0))
+        lora_lin.lora_A["default"].weight.copy_(a0)
+        lora_lin.lora_B["default"].weight.copy_(b0)
+
+    wrapper = torch.nn.Module()
+    wrapper.add_module("q_proj", lora_lin)
+
+    # 1. At Step 0 (untrained PiSSA), net delta relative to W_0 must be identically 0 -> merged == W_0
+    deltas_0, _ = extract_lora_deltas_fp32(wrapper, base_state_dict=orig_sd)
+    assert torch.allclose(deltas_0["q_proj.weight"], torch.zeros_like(orig_w0), atol=1e-5)
+    merged_0 = wise_ft_merge_state_dict(orig_sd, deltas_0, lam=1.0, out_dtype=torch.float32)
+    assert torch.allclose(merged_0["q_proj.weight"], orig_w0, atol=1e-5)
+
+    # 2. After training modifies B_t, A_t, merged(lam=1.0) must exactly match forward effective weight W_res + s * B_t A_t
+    with torch.no_grad():
+        lora_lin.lora_B["default"].weight.add_(0.05 * torch.randn_like(b0))
+    expected_eff = lora_lin.base_layer.weight.detach() + scale * (
+        lora_lin.lora_B["default"].weight.detach() @ lora_lin.lora_A["default"].weight.detach()
+    )
+    deltas_t, _ = extract_lora_deltas_fp32(wrapper, base_state_dict=orig_sd)
+    merged_t = wise_ft_merge_state_dict(orig_sd, deltas_t, lam=1.0, out_dtype=torch.float32)
+    assert torch.allclose(merged_t["q_proj.weight"], expected_eff, atol=1e-5)
+

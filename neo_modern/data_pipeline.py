@@ -1288,8 +1288,12 @@ def run_full_benchmark_suite(
                     on_raw_benchmark_done=_handle_raw_gen,
                 )
             else:
+                import inspect
+
+                accepts_bname = "benchmark_name" in inspect.signature(vllm_evaluator).parameters
                 for bname in pending_gen:
                     items = benchmark_suites[bname]
+                    extra_kw: Dict[str, Any] = {"benchmark_name": bname} if accepts_bname else {}
                     if bname in math_extractors:
                         b_sum, b_recs = vllm_evaluator(
                             str(model_dir),
@@ -1297,6 +1301,7 @@ def run_full_benchmark_suite(
                             cfg,
                             extractor=math_extractors[bname],
                             cif_budgets=valid_cif,
+                            **extra_kw,
                         )
                         compact = [
                             {
@@ -1312,13 +1317,14 @@ def run_full_benchmark_suite(
                         ]
                         _flush_benchmark(bname, b_sum, compact)
                     else:
-                        code_items = [{"id": it.get("id"), "question": it["question"], "answer": ""} for it in items]
+                        code_items = [dict(it, answer=it.get("answer", "")) for it in items]
                         _, raw_recs = vllm_evaluator(
                             str(model_dir),
                             code_items,
                             cfg,
                             extractor=lambda t: _extract_python_code(t),
                             cif_budgets=None,
+                            **extra_kw,
                         )
                         c_sum, c_compact = _score_code_records(bname, items, raw_recs, cfg, valid_cif, code_timeout_sec)
                         _flush_benchmark(bname, c_sum, c_compact)

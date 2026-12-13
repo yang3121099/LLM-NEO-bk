@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Seque
 import torch
 
 from .eval_harness import (
+    EVAL_HARNESS_VERSION,
     EvalConfig,
     extract_boxed_answer,
     extract_gsm8k_answer,
@@ -39,6 +40,7 @@ from .probes import HorizonHealthStats, compute_competing_risks_cif, compute_hor
 from .train_kd import tokenize_and_validate_sft_examples
 
 DomainName = Literal["general", "math", "code"]
+CodeEvalProtocol = Literal["P0_default", "P1_no_fence_stop", "P2_plain_unopened", "P3_chat_template"]
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {
     "math500": {"hf_id": "HuggingFaceH4/MATH-500", "subset": None, "split": "test", "kind": "math"},
     "humaneval_plus": {"hf_id": "evalplus/humanevalplus", "subset": None, "split": "test", "kind": "code"},
     "mbpp_plus": {"hf_id": "evalplus/mbppplus", "subset": None, "split": "test", "kind": "code"},
+    "zebralogic": {"hf_id": "allenai/ZebraLogicBench", "subset": "grid_mode", "split": "test", "kind": "logic"},
 }
 
 _STOP_BOILERPLATE_FUNCS: Set[str] = {
@@ -145,6 +148,7 @@ def _build_benchmark_index(
                 str(item.get("question", "")),
                 str(item.get("prompt", "")),
                 str(item.get("problem", "")),
+                str(item.get("puzzle", "")),
             ]
             combined = " ".join(p for p in text_parts if p).strip()
             toks = _normalize_text_tokens(combined)
@@ -352,19 +356,217 @@ def _load_seed_pools_from_hf(
     return pools
 
 
+def _zebralogic_difficulty_tier(size_str: str) -> Literal["small", "medium", "large"]:
+    """Map ZebraLogic grid dimension like '2*3' or '5*6' to small/medium/large difficulty tier."""
+    m = re.findall(r"\d+", str(size_str))
+    cells = (int(m[0]) * int(m[1])) if len(m) >= 2 else (int(m[0]) if m else 12)
+    if cells <= 12:
+        return "small"
+    if cells <= 20:
+        return "medium"
+    return "large"
+
+
+def load_zebralogic_suite(
+    limit: Optional[int] = 500,
+    *,
+    cache_jsonl: Optional[str | Path] = None,
+    seed: int = 42,
+    raw_rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Load difficulty-stratified ZebraLogicBench (`allenai/ZebraLogicBench`, `grid_mode`) puzzles.
+    Supports local deterministic JSONL cache or in-memory `raw_rows` for offline testing.
+    """
+    rows: List[Dict[str, Any]] = []
+    if raw_rows is not None:
+        rows = [dict(r) for r in raw_rows]
+    elif cache_jsonl is not None and Path(cache_jsonl).exists():
+        with open(cache_jsonl, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.strip():
+                    rows.append(json.loads(ln))
+    else:
+        from datasets import load_dataset  # type: ignore
+
+        ds = load_dataset("allenai/ZebraLogicBench", "grid_mode", split="test")
+        rows = [dict(r) for r in ds]
+
+    by_tier: Dict[str, List[Dict[str, Any]]] = {"small": [], "medium": [], "large": []}
+    for idx, row in enumerate(rows):
+        size_str = str(row.get("size", ""))
+        tier = str(row.get("difficulty_tier") or _zebralogic_difficulty_tier(size_str))
+        if tier not in by_tier:
+            tier = _zebralogic_difficulty_tier(size_str)
+        puzzle_text = str(row.get("question") or row.get("puzzle") or "").strip()
+        sol = row.get("solution")
+        if isinstance(sol, str):
+            try:
+                sol = json.loads(sol)
+            except Exception:
+                pass
+        by_tier[tier].append(
+            {
+                "id": str(row.get("id", f"zl_{idx}")),
+                "question": puzzle_text,
+                "size": size_str,
+                "difficulty_tier": tier,
+                "solution": sol if isinstance(sol, dict) else {},
+            }
+        )
+
+    rng = random.Random(seed)
+    for tier in ("small", "medium", "large"):
+        rng.shuffle(by_tier[tier])
+
+    if limit is None or limit <= 0:
+        combined = by_tier["small"] + by_tier["medium"] + by_tier["large"]
+        return combined
+
+    total_avail = sum(len(v) for v in by_tier.values())
+    if total_avail <= limit:
+        return by_tier["small"] + by_tier["medium"] + by_tier["large"]
+
+    # Proportional stratified draw across small/medium/large
+    selected: List[Dict[str, Any]] = []
+    quotas: Dict[str, int] = {}
+    for tier in ("small", "medium", "large"):
+        quotas[tier] = min(len(by_tier[tier]), int(limit * len(by_tier[tier]) / max(total_avail, 1)))
+    rem = limit - sum(quotas.values())
+    for tier in ("small", "medium", "large"):
+        if rem <= 0:
+            break
+        add = min(rem, len(by_tier[tier]) - quotas[tier])
+        quotas[tier] += add
+        rem -= add
+    for tier in ("small", "medium", "large"):
+        selected.extend(by_tier[tier][: quotas[tier]])
+    return selected
+
+
+def format_zebralogic_prompt(
+    question: str,
+    *,
+    header: Optional[Sequence[str]] = None,
+    protocol: str = "plain_fewshot",
+    tokenizer: Any = None,
+    system_prompt: Optional[str] = None,
+) -> str:
+    """Format a ZebraLogic grid puzzle instructing exact JSON `{header, rows}` output."""
+    hdr_hint = (
+        f"Use exact column headers {list(header)}. "
+        if header
+        else 'Include keys "header" (list of strings) and "rows" (list of lists of strings). '
+    )
+    prompt = (
+        f"{question.strip()}\n\n"
+        f"Solve the logic puzzle carefully and output your final grid solution as a single JSON object "
+        f'{hdr_hint}wrapped in ```json ... ```.'
+    )
+    if protocol == "chat_template":
+        return format_prompt_for_protocol(prompt, protocol, tokenizer=tokenizer, system_prompt=system_prompt)  # type: ignore[arg-type]
+    return f"{prompt}\n\nSolution:\n"
+
+
+def _norm_cell(val: Any) -> str:
+    return re.sub(r"\s+", " ", str(val).strip().lower())
+
+
+def _parse_zebralogic_prediction(text: str) -> Optional[Dict[str, Any]]:
+    """Extract `{header, rows}` from JSON block, raw JSON object, or Markdown table."""
+    candidates: List[str] = []
+    for blk in re.findall(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE):
+        candidates.append(blk.strip())
+    # Also scan balanced {...} JSON objects in reverse order (prefer final answer)
+    for m in re.finditer(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", text, flags=re.DOTALL):
+        candidates.append(m.group(0).strip())
+    for cand in reversed(candidates):
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("rows"), list):
+            return obj
+        if isinstance(obj, dict) and isinstance(obj.get("solution"), dict) and isinstance(obj["solution"].get("rows"), list):
+            return obj["solution"]
+
+    # Markdown table fallback: | col1 | col2 | ...
+    table_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("|") and "|" in ln.strip()[1:]]
+    if len(table_lines) >= 2:
+        parsed_rows: List[List[str]] = []
+        for ln in table_lines:
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if all(re.fullmatch(r"[-:\s]+", c or "-") for c in cells):
+                continue
+            parsed_rows.append(cells)
+        if len(parsed_rows) >= 2:
+            return {"header": parsed_rows[0], "rows": parsed_rows[1:]}
+    return None
+
+
+def extract_and_score_zebralogic(
+    completion: str,
+    gold_solution: Dict[str, Any],
+) -> Tuple[bool, bool, Dict[str, Any]]:
+    """
+    Score a ZebraLogic completion against `gold_solution = {'header': [...], 'rows': [[...], ...]}`.
+    Returns `(exact_match_ok, format_parsed_ok, details)`.
+    """
+    pred = _parse_zebralogic_prediction(completion)
+    if pred is None:
+        return False, False, {"reason": "parse_failed"}
+
+    gold_header = [_norm_cell(h) for h in gold_solution.get("header", [])]
+    gold_rows_raw = gold_solution.get("rows", [])
+    if not gold_rows_raw:
+        return False, True, {"reason": "empty_gold_rows"}
+    gold_rows = [[_norm_cell(c) for c in row] for row in gold_rows_raw]
+
+    pred_rows_raw = pred.get("rows", [])
+    if not isinstance(pred_rows_raw, list) or len(pred_rows_raw) != len(gold_rows):
+        return False, True, {"reason": "row_count_mismatch", "pred_rows": len(pred_rows_raw) if isinstance(pred_rows_raw, list) else -1}
+
+    pred_header = [_norm_cell(h) for h in pred.get("header", [])] if isinstance(pred.get("header"), list) else []
+    col_perm: Optional[List[int]] = None
+    if gold_header and pred_header and len(pred_header) == len(gold_header):
+        if set(pred_header) == set(gold_header):
+            col_perm = [pred_header.index(h) for h in gold_header]
+
+    norm_pred_rows: List[List[str]] = []
+    for prow in pred_rows_raw:
+        if not isinstance(prow, list) or len(prow) != len(gold_rows[0]):
+            return False, True, {"reason": "col_count_mismatch"}
+        cells = [_norm_cell(c) for c in prow]
+        if col_perm is not None:
+            cells = [cells[idx] for idx in col_perm]
+        norm_pred_rows.append(cells)
+
+    exact = norm_pred_rows == gold_rows
+    return exact, True, {"reason": "exact_match" if exact else "cell_mismatch"}
+
+
 def load_benchmark_suites_from_hf(
     names: Optional[Sequence[str]] = None,
     *,
     limit_per_benchmark: Optional[int] = None,
+    include_zebralogic: bool = False,
+    zebralogic_cache_jsonl: Optional[str | Path] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Cloud-only deterministic loader for MMLU, ARC-C, GSM8K, MATH-500, HumanEval+, MBPP+."""
+    """Cloud-only deterministic loader for MMLU, ARC-C, GSM8K, MATH-500, HumanEval+, MBPP+, and optional ZebraLogic."""
     from datasets import load_dataset  # type: ignore
 
-    target_names = list(names) if names is not None else list(BENCHMARK_SPECS.keys())
+    default_names = [k for k in BENCHMARK_SPECS.keys() if k != "zebralogic" or include_zebralogic]
+    target_names = list(names) if names is not None else default_names
     suites: Dict[str, List[Dict[str, Any]]] = {}
     for name in target_names:
         if name not in BENCHMARK_SPECS:
             raise ValueError(f"Unknown benchmark {name!r}; expected one of {sorted(BENCHMARK_SPECS)}")
+        if name == "zebralogic":
+            suites["zebralogic"] = load_zebralogic_suite(
+                limit=limit_per_benchmark or 500,
+                cache_jsonl=zebralogic_cache_jsonl,
+            )
+            continue
         spec = BENCHMARK_SPECS[name]
         ds = load_dataset(spec["hf_id"], spec["subset"], split=spec["split"])
         items: List[Dict[str, Any]] = []
@@ -743,6 +945,7 @@ def format_mbpp_prompt(
     protocol: str = "plain_fewshot",
     tokenizer: Any = None,
     system_prompt: Optional[str] = None,
+    open_fence: bool = True,
 ) -> str:
     """Build MBPP+ prompt explicitly specifying the target function name/arity and top-level assertion."""
     base_q = question.strip()
@@ -753,7 +956,8 @@ def format_mbpp_prompt(
         sig_args = ", ".join(f"arg{i + 1}" for i in range(arity)) if arity is not None else "..."
         base_q = f"{base_q}\nYour Python code MUST define the function `def {fn_name}({sig_args}):` matching the task specification."
     if protocol == "plain_fewshot":
-        return f"{MBPP_FEWSHOT_PREFIX}{base_q}\n```python\n"
+        suffix = "\n```python\n" if open_fence else "\n"
+        return f"{MBPP_FEWSHOT_PREFIX}{base_q}{suffix}"
     return format_prompt_for_protocol(base_q, protocol, tokenizer=tokenizer, system_prompt=system_prompt)  # type: ignore[arg-type]
 
 
@@ -772,46 +976,90 @@ def _truncate_raw_body_tail(raw: str, *, starts_indented: bool) -> str:
     return "\n".join(kept).rstrip()
 
 
-def _extract_python_code(text: str, entry_point: str = "") -> Optional[str]:
+def _extract_python_code(
+    text: str,
+    entry_point: str = "",
+    *,
+    strategy: Literal["first", "last_def"] = "first",
+) -> Optional[str]:
     """
     Extract candidate Python solution cleanly:
-      - Among multiple fenced markdown blocks, prefer the one defining `entry_point` (or any `def `).
-      - For raw function-body continuations, preserve line-0 leading indentation and trim trailing top-level blocks.
+      - `strategy='first'`: among fenced blocks prefer the first defining `entry_point` (or any `def `).
+      - `strategy='last_def'`: among fenced blocks or top-level `def ` segments prefer the LAST complete `def` block.
     """
     fenced = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
+        ordered = list(reversed(fenced)) if strategy == "last_def" else fenced
         chosen: Optional[str] = None
         if entry_point:
             pat = re.compile(rf"\bdef\s+{re.escape(entry_point)}\s*\(")
-            for blk in fenced:
+            for blk in ordered:
                 if pat.search(blk):
                     chosen = blk
                     break
         if chosen is None:
             def_pat = re.compile(r"\bdef\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
-            for blk in fenced:
+            for blk in ordered:
                 if def_pat.search(blk):
                     chosen = blk
                     break
         if chosen is None:
-            chosen = fenced[0]
+            chosen = ordered[0]
         cleaned = chosen.lstrip("\r\n").rstrip()
         return cleaned or None
 
-    # Handle unclosed ```python or closing ``` fence when stop=["```"] cut off the fence
     if "```" in text:
         before_close = text.split("```", 1)[0]
+        if strategy == "last_def" and ("```python" in text or "```" in text):
+            # If text opened a new fence after prose, extract after the last opening fence
+            last_open = re.split(r"```(?:python)?\s*\n", text, flags=re.IGNORECASE)
+            if len(last_open) > 1 and last_open[-1].strip():
+                tail_blk = last_open[-1].split("```", 1)[0].lstrip("\r\n").rstrip()
+                if tail_blk:
+                    return tail_blk
         if before_close.strip():
             text = before_close
 
     raw = text.lstrip("\r\n").rstrip()
     if not raw.strip():
         return None
+    if strategy == "last_def":
+        def_matches = list(re.finditer(r"^def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", raw, flags=re.MULTILINE))
+        if len(def_matches) >= 1:
+            return raw[def_matches[-1].start() :].rstrip() or None
     if entry_point and f"def {entry_point}" not in raw:
         starts_indented = raw[0] in (" ", "\t")
         trimmed = _truncate_raw_body_tail(raw, starts_indented=starts_indented)
         return trimmed or None
     return raw
+
+
+def classify_code_error(completion: str, exec_status: str, passed: bool) -> str:
+    """
+    Fine-grained code error taxonomy:
+      {'pass', 'AssertionError', 'SyntaxError', 'IndentationError', 'Timeout', 'placeholder_stub', 'other_runtime_error'}
+    """
+    if passed:
+        return "pass"
+    low_comp = completion.lower()
+    if (
+        "your code here" in low_comp
+        or "todo" in low_comp
+        or re.search(r"def\s+\w+\([^)]*\)\s*:\s*\n\s*(?:pass|\.\.\.)\s*(?:\n|$)", completion)
+    ):
+        return "placeholder_stub"
+    low_err = exec_status.lower()
+    if low_err.startswith("timeout"):
+        return "Timeout"
+    if "indentationerror" in low_err:
+        return "IndentationError"
+    if "syntaxerror" in low_err:
+        return "SyntaxError"
+    if "assertionerror" in low_err:
+        return "AssertionError"
+    if exec_status == "empty_or_unparseable_code":
+        return "placeholder_stub"
+    return "other_runtime_error"
 
 
 def execute_python_code_sandbox(
@@ -821,6 +1069,7 @@ def execute_python_code_sandbox(
     entry_point: str = "",
     *,
     timeout_sec: float = 6.0,
+    extract_strategy: Literal["first", "last_def"] = "first",
 ) -> Tuple[bool, str]:
     """
     Execute HumanEval+/MBPP+ unit-test assertions in an isolated subprocess with hard timeout.
@@ -830,7 +1079,7 @@ def execute_python_code_sandbox(
         inferred_fn, _, _ = extract_mbpp_target_info(test_code)
         eff_entry = inferred_fn or ""
 
-    extracted = _extract_python_code(completion, entry_point=eff_entry)
+    extracted = _extract_python_code(completion, entry_point=eff_entry, strategy=extract_strategy)
     if not extracted:
         return False, "empty_or_unparseable_code"
 
@@ -875,20 +1124,29 @@ def execute_python_code_sandbox(
 
 
 def _write_paired_records_compressed(records: Sequence[Dict[str, Any]], base_path: Path) -> Path:
-    """Write paired item-level evaluation details as `.jsonl.zst` (fallback `.jsonl.gz`)."""
+    """
+    Write paired item-level evaluation details as `<name>.jsonl.zst` (fallback `.jsonl.gz`).
+
+    Uses string concatenation on `base_path.name` instead of `Path.with_suffix(...)` so decimal
+    WiSE-FT suffixes like `paired_t1_full_lam0.25` / `lam0.5` / `lam0.75` NEVER truncate or collide!
+    """
     payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "")
     raw_bytes = payload.encode("utf-8")
     try:
         import zstandard as zstd  # type: ignore
 
-        out_file = base_path.with_suffix(".jsonl.zst")
+        out_file = base_path.parent / f"{base_path.name}.jsonl.zst"
+        tmp_file = base_path.parent / f"{base_path.name}.jsonl.zst.tmp"
         cctx = zstd.ZstdCompressor(level=6)
-        out_file.write_bytes(cctx.compress(raw_bytes))
+        tmp_file.write_bytes(cctx.compress(raw_bytes))
+        os.replace(str(tmp_file), str(out_file))
         return out_file
     except ImportError:
-        out_file = base_path.with_suffix(".jsonl.gz")
-        with gzip.open(out_file, "wb", compresslevel=6) as gf:
+        out_file = base_path.parent / f"{base_path.name}.jsonl.gz"
+        tmp_file = base_path.parent / f"{base_path.name}.jsonl.gz.tmp"
+        with gzip.open(tmp_file, "wb", compresslevel=6) as gf:
             gf.write(raw_bytes)
+        os.replace(str(tmp_file), str(out_file))
         return out_file
 
 
@@ -955,10 +1213,16 @@ def _build_gen_prompts_and_stops(
     tokenizer: Any,
     *,
     system_prompt: Optional[str] = None,
-) -> Tuple[List[str], Optional[List[str]]]:
-    """Construct per-benchmark prompts and stop sequences for `plain_fewshot` vs `chat_template`."""
+    code_eval_protocol: CodeEvalProtocol = "P0_default",
+) -> Tuple[List[str], Optional[List[str]], str]:
+    """
+    Construct per-benchmark prompts and stop sequences.
+    Supports code diagnostic protocols `P0_default`, `P1_no_fence_stop`, `P2_plain_unopened`, `P3_chat_template`.
+    Returns `(prompts, stop_sequences, effective_prompt_protocol)`.
+    """
     prompts: List[str] = []
     stop_seqs: Optional[List[str]] = list(cfg.stop_sequences) if cfg.stop_sequences else None
+    eff_proto = cfg.protocol
 
     if bname == "gsm8k":
         prompts = [format_gsm8k_prompt(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt) for it in items]
@@ -968,20 +1232,11 @@ def _build_gen_prompts_and_stops(
         prompts = [format_math_prompt(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt) for it in items]
         if cfg.protocol == "plain_fewshot" and not stop_seqs:
             stop_seqs = ["\nProblem:", "\n\nProblem:"]
-    elif bname == "humaneval_plus":
+    elif bname == "zebralogic":
         prompts = [
-            format_prompt_for_protocol(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt)
-            for it in items
-        ]
-        if cfg.protocol == "plain_fewshot" and not stop_seqs:
-            if any(str(it["question"]).lstrip().startswith(("def ", "from ", "import ")) for it in items):
-                stop_seqs = ["\ndef ", "\nclass ", "\nif __name__", "\n# Test"]
-    elif bname == "mbpp_plus":
-        prompts = [
-            format_mbpp_prompt(
+            format_zebralogic_prompt(
                 str(it["question"]),
-                test_code=str(it.get("test_code", "")),
-                entry_point=str(it.get("entry_point", "")),
+                header=(it.get("solution") or {}).get("header") if isinstance(it.get("solution"), dict) else None,
                 protocol=cfg.protocol,
                 tokenizer=tokenizer,
                 system_prompt=system_prompt,
@@ -989,13 +1244,65 @@ def _build_gen_prompts_and_stops(
             for it in items
         ]
         if cfg.protocol == "plain_fewshot" and not stop_seqs:
-            stop_seqs = ["```", "\nassert ", "\n# Task"]
+            stop_seqs = ["\n\nPuzzle:", "\nPuzzle:"]
+    elif bname == "humaneval_plus":
+        if code_eval_protocol == "P3_chat_template":
+            eff_proto = "chat_template"
+            prompts = [
+                format_prompt_for_protocol(str(it["question"]), "chat_template", tokenizer=tokenizer, system_prompt=system_prompt)
+                for it in items
+            ]
+        else:
+            prompts = [
+                format_prompt_for_protocol(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt)
+                for it in items
+            ]
+            if cfg.protocol == "plain_fewshot" and not stop_seqs:
+                if any(str(it["question"]).lstrip().startswith(("def ", "from ", "import ")) for it in items):
+                    if code_eval_protocol == "P2_plain_unopened":
+                        stop_seqs = ["\nclass ", "\nif __name__", "\n# Test"]
+                    else:
+                        stop_seqs = ["\ndef ", "\nclass ", "\nif __name__", "\n# Test"]
+    elif bname == "mbpp_plus":
+        if code_eval_protocol == "P3_chat_template":
+            eff_proto = "chat_template"
+            prompts = [
+                format_mbpp_prompt(
+                    str(it["question"]),
+                    test_code=str(it.get("test_code", "")),
+                    entry_point=str(it.get("entry_point", "")),
+                    protocol="chat_template",
+                    tokenizer=tokenizer,
+                    system_prompt=system_prompt,
+                    open_fence=False,
+                )
+                for it in items
+            ]
+        else:
+            use_open_fence = code_eval_protocol != "P2_plain_unopened"
+            prompts = [
+                format_mbpp_prompt(
+                    str(it["question"]),
+                    test_code=str(it.get("test_code", "")),
+                    entry_point=str(it.get("entry_point", "")),
+                    protocol=cfg.protocol,
+                    tokenizer=tokenizer,
+                    system_prompt=system_prompt,
+                    open_fence=use_open_fence,
+                )
+                for it in items
+            ]
+            if cfg.protocol == "plain_fewshot" and not stop_seqs:
+                if code_eval_protocol in ("P1_no_fence_stop", "P2_plain_unopened"):
+                    stop_seqs = ["\nassert ", "\n# Task"]
+                else:
+                    stop_seqs = ["```", "\nassert ", "\n# Task"]
     else:
         prompts = [
             format_prompt_for_protocol(str(it["question"]), cfg.protocol, tokenizer=tokenizer, system_prompt=system_prompt)
             for it in items
         ]
-    return prompts, stop_seqs
+    return prompts, stop_seqs, eff_proto
 
 
 def _run_shared_vllm_incremental(
@@ -1005,6 +1312,7 @@ def _run_shared_vllm_incremental(
     on_raw_benchmark_done: Callable[[str, List[Dict[str, Any]]], None],
     *,
     system_prompt: Optional[str] = None,
+    code_eval_protocol: CodeEvalProtocol = "P0_default",
 ) -> None:
     """Load native vLLM once and run per-benchmark fewshot/stop sampling with incremental callbacks."""
     from transformers import AutoTokenizer
@@ -1020,8 +1328,8 @@ def _run_shared_vllm_incremental(
     )
     try:
         for bname, items in benchmark_batches:
-            prompts, stop_seqs = _build_gen_prompts_and_stops(
-                bname, items, cfg, tokenizer, system_prompt=system_prompt
+            prompts, stop_seqs, eff_proto = _build_gen_prompts_and_stops(
+                bname, items, cfg, tokenizer, system_prompt=system_prompt, code_eval_protocol=code_eval_protocol
             )
             sampling = SamplingParams(
                 temperature=cfg.temperature,
@@ -1029,7 +1337,7 @@ def _run_shared_vllm_incremental(
                 max_tokens=cfg.max_tokens,
                 stop=stop_seqs,
             )
-            if cfg.protocol == "chat_template":
+            if eff_proto == "chat_template":
                 prompt_inputs: Any = [{"prompt_token_ids": tokenizer.encode(p, add_special_tokens=False)} for p in prompts]
             else:
                 prompt_inputs = prompts
@@ -1062,9 +1370,11 @@ def _score_math_records(
     valid_cif: Sequence[int],
     *,
     normalizer: Callable[[Optional[str]], Optional[str]] = normalize_numeric_str,
+    strict_extractor: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     scored: List[Dict[str, Any]] = []
     correct_flags: List[float] = []
+    strict_flags: List[float] = []
     for item, raw in zip(items, raw_recs):
         text = str(raw.get("text", ""))
         parsed = extractor(text)
@@ -1073,6 +1383,12 @@ def _score_math_records(
         parsed_norm = normalizer(parsed)
         ok = 1.0 if (parsed_norm is not None and gold_norm is not None and parsed_norm == gold_norm) else 0.0
         correct_flags.append(ok)
+        strict_ok = ok
+        if strict_extractor is not None:
+            strict_parsed = strict_extractor(text)
+            strict_norm = normalizer(strict_parsed)
+            strict_ok = 1.0 if (strict_norm is not None and gold_norm is not None and strict_norm == gold_norm) else 0.0
+        strict_flags.append(strict_ok)
         scored.append(
             {
                 "id": item.get("id"),
@@ -1083,13 +1399,20 @@ def _score_math_records(
                 "parsed_answer": parsed,
                 "gold": gold_raw,
                 "correct": ok,
+                "strict_correct": strict_ok,
             }
         )
     health: HorizonHealthStats = compute_horizon_and_format_health(scored)
+    n_items = max(len(correct_flags), 1)
     summary: Dict[str, Any] = {
         "protocol": cfg.protocol,
-        "accuracy": sum(correct_flags) / max(len(correct_flags), 1),
+        "accuracy": sum(correct_flags) / n_items,
+        "fallback_acc": sum(correct_flags) / n_items,
+        "strict_boxed_acc": (sum(strict_flags) / n_items) if strict_extractor is not None else (sum(correct_flags) / n_items),
         "n_items": len(correct_flags),
+        "natural_eos_rate": health.natural_eos_rate,
+        "stop_string_rate": health.stop_string_rate,
+        "length_trunc_rate": health.length_trunc_rate,
         "eos_stop_rate": health.eos_stop_rate,
         "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
         "parse_failure_rate": health.parse_failure_rate,
@@ -1110,22 +1433,44 @@ def _score_code_records(
     cfg: EvalConfig,
     valid_cif: Sequence[int],
     code_timeout_sec: float,
+    *,
+    code_eval_protocol: CodeEvalProtocol = "P0_default",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     scored_recs: List[Dict[str, Any]] = []
     compact_paired: List[Dict[str, Any]] = []
+    taxonomy_counts: Dict[str, int] = {}
+    last_def_flags: List[float] = []
+
     for item, r in zip(items, raw_recs):
         text = str(r.get("text", ""))
         entry = str(item.get("entry_point", "")).strip()
         if not entry:
             inferred_fn, _, _ = extract_mbpp_target_info(str(item.get("test_code", "")))
             entry = inferred_fn or ""
+        first_code = _extract_python_code(text, entry_point=entry, strategy="first")
+        last_code = _extract_python_code(text, entry_point=entry, strategy="last_def")
         ok, reason = execute_python_code_sandbox(
             str(item.get("question", "")),
             text,
             str(item.get("test_code", "")),
             entry_point=entry,
             timeout_sec=code_timeout_sec,
+            extract_strategy="first",
         )
+        if last_code == first_code:
+            ok_last = ok
+        else:
+            ok_last, _ = execute_python_code_sandbox(
+                str(item.get("question", "")),
+                text,
+                str(item.get("test_code", "")),
+                entry_point=entry,
+                timeout_sec=code_timeout_sec,
+                extract_strategy="last_def",
+            )
+        last_def_flags.append(1.0 if ok_last else 0.0)
+        tax = classify_code_error(text, reason, ok)
+        taxonomy_counts[tax] = taxonomy_counts.get(tax, 0) + 1
         rec_out = {
             "benchmark": bname,
             "id": item.get("id"),
@@ -1133,18 +1478,30 @@ def _score_code_records(
             "num_tokens": int(r.get("num_tokens", 0)),
             "finish_reason": r.get("finish_reason"),
             "stop_reason": r.get("stop_reason"),
-            "parsed_answer": _extract_python_code(text, entry_point=entry),
+            "parsed_answer": first_code,
             "correct": 1.0 if ok else 0.0,
+            "correct_last_def": 1.0 if ok_last else 0.0,
             "exec_status": reason,
+            "error_taxonomy": tax,
         }
         scored_recs.append(rec_out)
         compact_paired.append({k: v for k, v in rec_out.items() if k != "text"})
 
     health: HorizonHealthStats = compute_horizon_and_format_health(scored_recs)
+    n_items = max(len(scored_recs), 1)
+    acc_first = sum(r["correct"] for r in scored_recs) / n_items
+    acc_last = sum(last_def_flags) / n_items
     code_summary: Dict[str, Any] = {
         "protocol": cfg.protocol,
-        "accuracy": sum(r["correct"] for r in scored_recs) / max(len(scored_recs), 1),
+        "code_eval_protocol": code_eval_protocol,
+        "accuracy": acc_first,
+        "acc_first_block": acc_first,
+        "acc_last_def_block": acc_last,
         "n_items": len(scored_recs),
+        "error_taxonomy_counts": taxonomy_counts,
+        "natural_eos_rate": health.natural_eos_rate,
+        "stop_string_rate": health.stop_string_rate,
+        "length_trunc_rate": health.length_trunc_rate,
         "eos_stop_rate": health.eos_stop_rate,
         "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
         "parse_failure_rate": health.parse_failure_rate,
@@ -1158,6 +1515,125 @@ def _score_code_records(
             scored_recs, valid_cif, max_observed_budget=cfg.max_tokens
         )
     return code_summary, compact_paired
+
+
+def _score_zebralogic_records(
+    items: Sequence[Dict[str, Any]],
+    raw_recs: Sequence[Dict[str, Any]],
+    cfg: EvalConfig,
+    valid_cif: Sequence[int],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Score ZebraLogic completions overall and stratified by `small / medium / large`."""
+    scored: List[Dict[str, Any]] = []
+    compact_paired: List[Dict[str, Any]] = []
+    tier_stats: Dict[str, Dict[str, float]] = {
+        "small": {"n": 0.0, "correct": 0.0, "parsed": 0.0},
+        "medium": {"n": 0.0, "correct": 0.0, "parsed": 0.0},
+        "large": {"n": 0.0, "correct": 0.0, "parsed": 0.0},
+    }
+    total_parsed = 0
+    for item, raw in zip(items, raw_recs):
+        text = str(raw.get("text", ""))
+        gold_sol = item.get("solution") if isinstance(item.get("solution"), dict) else {}
+        ok, parsed_ok, details = extract_and_score_zebralogic(text, gold_sol)
+        tier = str(item.get("difficulty_tier") or _zebralogic_difficulty_tier(str(item.get("size", ""))))
+        if tier not in tier_stats:
+            tier = "medium"
+        tier_stats[tier]["n"] += 1.0
+        tier_stats[tier]["correct"] += 1.0 if ok else 0.0
+        tier_stats[tier]["parsed"] += 1.0 if parsed_ok else 0.0
+        if parsed_ok:
+            total_parsed += 1
+        row_out = {
+            "benchmark": "zebralogic",
+            "id": item.get("id"),
+            "difficulty_tier": tier,
+            "text": text,
+            "num_tokens": int(raw.get("num_tokens", 0)),
+            "finish_reason": raw.get("finish_reason"),
+            "stop_reason": raw.get("stop_reason"),
+            "parsed_answer": "parsed" if parsed_ok else None,
+            "correct": 1.0 if ok else 0.0,
+            "format_parsed": 1.0 if parsed_ok else 0.0,
+            "reason": details.get("reason"),
+        }
+        scored.append(row_out)
+        compact_paired.append({k: v for k, v in row_out.items() if k != "text"})
+
+    health: HorizonHealthStats = compute_horizon_and_format_health(scored)
+    n_items = max(len(scored), 1)
+    by_difficulty = {
+        t: {
+            "n_items": int(st["n"]),
+            "accuracy": st["correct"] / max(st["n"], 1.0),
+            "format_parse_rate": st["parsed"] / max(st["n"], 1.0),
+        }
+        for t, st in tier_stats.items()
+    }
+    summary: Dict[str, Any] = {
+        "protocol": cfg.protocol,
+        "accuracy": sum(r["correct"] for r in scored) / n_items,
+        "format_parse_rate": total_parsed / n_items,
+        "n_items": len(scored),
+        "by_difficulty": by_difficulty,
+        "natural_eos_rate": health.natural_eos_rate,
+        "stop_string_rate": health.stop_string_rate,
+        "length_trunc_rate": health.length_trunc_rate,
+        "eos_stop_rate": health.eos_stop_rate,
+        "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
+        "parse_failure_rate": health.parse_failure_rate,
+        "repetition_loop_rate": health.repetition_loop_rate,
+        "empty_rate": health.empty_rate,
+        "length_mean": health.length_mean,
+        "length_p90": health.length_p90,
+    }
+    if valid_cif:
+        summary["cif"] = compute_competing_risks_cif(scored, valid_cif, max_observed_budget=cfg.max_tokens)
+    return summary, compact_paired
+
+
+def write_eval_and_verified_markers(
+    run_dir: str | Path,
+    *,
+    run_id: str,
+    metrics_path: Path,
+    paired_path: Optional[Path] = None,
+    provenance: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, Path]:
+    """
+    Write independent `EVAL_DONE.json` and `VERIFIED.json` lifecycle markers after verifying
+    both metrics JSON and paired item archive exist and are non-empty.
+    """
+    rdir = Path(run_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    eval_done = rdir / "EVAL_DONE.json"
+    eval_payload = {
+        "run_id": run_id,
+        "status": "completed",
+        "eval_harness_version": EVAL_HARNESS_VERSION,
+        "metrics_file": str(metrics_path),
+        "paired_file": str(paired_path) if paired_path else None,
+        "provenance": provenance or {},
+    }
+    tmp_e = Path(f"{eval_done}.tmp")
+    tmp_e.write_text(json.dumps(eval_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp_e), str(eval_done))
+
+    verified_ok = metrics_path.exists() and metrics_path.stat().st_size > 0
+    if paired_path is not None:
+        verified_ok = verified_ok and paired_path.exists() and paired_path.stat().st_size > 0
+    verified_file = rdir / "VERIFIED.json"
+    verified_payload = {
+        "run_id": run_id,
+        "status": "verified" if verified_ok else "verification_failed",
+        "eval_harness_version": EVAL_HARNESS_VERSION,
+        "metrics_exists": metrics_path.exists(),
+        "paired_exists": bool(paired_path and paired_path.exists()),
+    }
+    tmp_v = Path(f"{verified_file}.tmp")
+    tmp_v.write_text(json.dumps(verified_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp_v), str(verified_file))
+    return eval_done, verified_file
 
 
 def run_full_benchmark_suite(
@@ -1176,17 +1652,43 @@ def run_full_benchmark_suite(
     on_benchmark_complete: Optional[Callable[[str, Dict[str, Any], Path], None]] = None,
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
     vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]] = None,
+    code_eval_protocol: CodeEvalProtocol = "P0_default",
+    include_zebralogic: bool = False,
+    zebralogic_cache_jsonl: Optional[str | Path] = None,
+    provenance: Optional[Dict[str, Any]] = None,
+    provenance_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate an FP32->BF16 merged model incrementally across 6 benchmarks (`mmlu` -> `arc_challenge`
-    -> `gsm8k` -> `math500` -> `humaneval_plus` -> `mbpp_plus`), flushing `partial_metrics.json`
-    after each benchmark and deleting `/dev/shm` weights in `finally:`.
+    Evaluate an FP32->BF16 merged model incrementally across core + optional ZebraLogic benchmarks,
+    flushing `partial_metrics.json` after each benchmark, embedding full `provenance`, and deleting
+    `/dev/shm` weights in `finally:`.
     """
     model_dir = Path(model_path)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = eval_cfg or EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
     t0 = time.perf_counter()
+
+    merged_prov: Dict[str, Any] = dict(provenance or {})
+    if provenance_dir is not None:
+        pdir = Path(provenance_dir)
+        manifest_f = pdir / "train_manifest.json"
+        tdone_f = pdir / "TRAIN_DONE.json"
+        if manifest_f.exists():
+            try:
+                merged_prov.setdefault("train_manifest", json.loads(manifest_f.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        if tdone_f.exists():
+            try:
+                td = json.loads(tdone_f.read_text(encoding="utf-8"))
+                if isinstance(td.get("provenance"), dict):
+                    for k, v in td["provenance"].items():
+                        merged_prov.setdefault(k, v)
+            except Exception:
+                pass
+    merged_prov.setdefault("eval_harness_version", EVAL_HARNESS_VERSION)
+    merged_prov.setdefault("code_eval_protocol", code_eval_protocol)
 
     partial_file = Path(partial_metrics_path) if partial_metrics_path else (out_dir / f"partial_metrics_{run_id}.json")
     init_partial: Dict[str, Any] = {}
@@ -1210,10 +1712,12 @@ def run_full_benchmark_suite(
             "run_id": run_id,
             "status": "in_progress",
             "protocol": cfg.protocol,
+            "code_eval_protocol": code_eval_protocol,
+            "eval_harness_version": EVAL_HARNESS_VERSION,
             "benchmarks": summaries,
             "paired_by_benchmark": paired_by_bench,
         }
-        tmp_pf = partial_file.with_suffix(".json.tmp")
+        tmp_pf = Path(f"{partial_file}.tmp")
         tmp_pf.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(str(tmp_pf), str(partial_file))
         if on_benchmark_complete is not None:
@@ -1221,7 +1725,11 @@ def run_full_benchmark_suite(
 
     try:
         if benchmark_suites is None:
-            benchmark_suites = load_benchmark_suites_from_hf(limit_per_benchmark=limit_per_benchmark)
+            benchmark_suites = load_benchmark_suites_from_hf(
+                limit_per_benchmark=limit_per_benchmark,
+                include_zebralogic=include_zebralogic,
+                zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+            )
         elif limit_per_benchmark is not None:
             benchmark_suites = {k: list(v)[:limit_per_benchmark] for k, v in benchmark_suites.items()}
 
@@ -1249,8 +1757,11 @@ def run_full_benchmark_suite(
             "math500": lambda txt: extract_boxed_answer(txt) or extract_gsm8k_answer(txt),
         }
         valid_cif = [b for b in cif_budgets if b <= cfg.max_tokens]
+        gen_candidates = ["gsm8k", "math500", "humaneval_plus", "mbpp_plus"]
+        if include_zebralogic or ("zebralogic" in benchmark_suites):
+            gen_candidates.append("zebralogic")
         pending_gen = [
-            b for b in ("gsm8k", "math500", "humaneval_plus", "mbpp_plus")
+            b for b in gen_candidates
             if benchmark_suites.get(b) and b not in summaries
         ]
 
@@ -1258,14 +1769,22 @@ def run_full_benchmark_suite(
             items = benchmark_suites[bname]
             if bname in math_extractors:
                 norm_fn = normalize_math_answer if bname == "math500" else normalize_numeric_str
+                strict_ext = extract_boxed_answer if bname == "math500" else None
                 b_sum, b_scored = _score_math_records(
-                    items, raw_recs, math_extractors[bname], cfg, valid_cif, normalizer=norm_fn
+                    items,
+                    raw_recs,
+                    math_extractors[bname],
+                    cfg,
+                    valid_cif,
+                    normalizer=norm_fn,
+                    strict_extractor=strict_ext,
                 )
                 compact = [
                     {
                         "benchmark": bname,
                         "id": r.get("id"),
                         "correct": float(r.get("correct", 0.0)),
+                        "strict_correct": float(r.get("strict_correct", r.get("correct", 0.0))),
                         "num_tokens": int(r.get("num_tokens", 0)),
                         "finish_reason": r.get("finish_reason"),
                         "stop_reason": r.get("stop_reason"),
@@ -1274,11 +1793,16 @@ def run_full_benchmark_suite(
                     for r in b_scored
                 ]
                 _flush_benchmark(bname, b_sum, compact)
+            elif bname == "zebralogic":
+                z_sum, z_compact = _score_zebralogic_records(items, raw_recs, cfg, valid_cif)
+                _flush_benchmark(bname, z_sum, z_compact)
             else:
-                c_sum, c_compact = _score_code_records(bname, items, raw_recs, cfg, valid_cif, code_timeout_sec)
+                c_sum, c_compact = _score_code_records(
+                    bname, items, raw_recs, cfg, valid_cif, code_timeout_sec, code_eval_protocol=code_eval_protocol
+                )
                 _flush_benchmark(bname, c_sum, c_compact)
 
-        # 2 & 3. Generative Math & Code benchmarks (single shared vLLM load, incremental flush per benchmark)
+        # 2 & 3. Generative Math, Code & ZebraLogic benchmarks (single shared vLLM load, incremental flush)
         if pending_gen:
             if vllm_evaluator is None:
                 _run_shared_vllm_incremental(
@@ -1286,6 +1810,7 @@ def run_full_benchmark_suite(
                     [(b, benchmark_suites[b]) for b in pending_gen],
                     cfg,
                     on_raw_benchmark_done=_handle_raw_gen,
+                    code_eval_protocol=code_eval_protocol,
                 )
             else:
                 import inspect
@@ -1316,6 +1841,18 @@ def run_full_benchmark_suite(
                             for r in b_recs
                         ]
                         _flush_benchmark(bname, b_sum, compact)
+                    elif bname == "zebralogic":
+                        zl_items = [dict(it, answer=it.get("answer", "")) for it in items]
+                        _, raw_recs = vllm_evaluator(
+                            str(model_dir),
+                            zl_items,
+                            cfg,
+                            extractor=lambda t: t,
+                            cif_budgets=None,
+                            **extra_kw,
+                        )
+                        z_sum, z_compact = _score_zebralogic_records(items, raw_recs, cfg, valid_cif)
+                        _flush_benchmark(bname, z_sum, z_compact)
                     else:
                         code_items = [dict(it, answer=it.get("answer", "")) for it in items]
                         _, raw_recs = vllm_evaluator(
@@ -1326,32 +1863,47 @@ def run_full_benchmark_suite(
                             cif_budgets=None,
                             **extra_kw,
                         )
-                        c_sum, c_compact = _score_code_records(bname, items, raw_recs, cfg, valid_cif, code_timeout_sec)
+                        c_sum, c_compact = _score_code_records(
+                            bname, items, raw_recs, cfg, valid_cif, code_timeout_sec, code_eval_protocol=code_eval_protocol
+                        )
                         _flush_benchmark(bname, c_sum, c_compact)
 
-        ordered_names = ("mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus")
+        ordered_names = ("mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus", "zebralogic")
         all_paired: List[Dict[str, Any]] = []
         for bname in list(ordered_names) + [k for k in paired_by_bench if k not in ordered_names]:
             all_paired.extend(paired_by_bench.get(bname, []))
 
-        accs = [v["accuracy"] for v in summaries.values() if "accuracy" in v]
-        macro_avg = sum(accs) / len(accs) if accs else 0.0
+        core_accs = [v["accuracy"] for k, v in summaries.items() if k != "zebralogic" and "accuracy" in v]
+        all_accs = [v["accuracy"] for v in summaries.values() if "accuracy" in v]
+        macro_avg = sum(core_accs) / len(core_accs) if core_accs else (sum(all_accs) / len(all_accs) if all_accs else 0.0)
         paired_path = _write_paired_records_compressed(all_paired, out_dir / f"paired_{run_id}")
 
         metrics_payload: Dict[str, Any] = {
             "run_id": run_id,
             "status": "completed",
             "protocol": cfg.protocol,
+            "code_eval_protocol": code_eval_protocol,
+            "eval_harness_version": EVAL_HARNESS_VERSION,
             "max_tokens": cfg.max_tokens,
             "macro_avg": macro_avg,
+            "macro_avg_all": (sum(all_accs) / len(all_accs)) if all_accs else 0.0,
             "benchmarks": summaries,
             "paired_file": str(paired_path),
+            "provenance": merged_prov,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
         }
         metrics_path = out_dir / f"metrics_{run_id}.json"
-        tmp_mp = metrics_path.with_suffix(".json.tmp")
+        tmp_mp = Path(f"{metrics_path}.tmp")
         tmp_mp.write_text(json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(str(tmp_mp), str(metrics_path))
+        if provenance_dir is not None:
+            write_eval_and_verified_markers(
+                provenance_dir,
+                run_id=run_id,
+                metrics_path=metrics_path,
+                paired_path=paired_path,
+                provenance=merged_prov,
+            )
         if partial_file.exists():
             partial_file.unlink()
         return metrics_payload

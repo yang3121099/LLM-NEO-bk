@@ -19,11 +19,13 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
+from .eval_harness import EVAL_HARNESS_VERSION
 from .losses import (
     DistillationObjective,
+    EosKdMode,
     VocabPolicy,
     WeightScope,
-    build_on_policy_rollout_batch,
+    build_on_policy_rollout_batch_with_stats,
     compute_chunked_kd_loss,
     compute_offline_topk_kd_loss,
     prepare_teacher_inputs,
@@ -31,9 +33,11 @@ from .losses import (
 from .probes import (
     block_bootstrap_cka,
     build_seven_zone_token_weights,
+    cache_orig_probe_topk,
+    capture_base_weight_snapshot,
     compute_intruder_threshold_damping,
     compute_lora_top_singular_value_exact,
-    debiased_linear_cka,
+    compute_model_weight_drift_metrics,
     extract_valid_token_hidden_states,
     map_relative_layers,
 )
@@ -42,6 +46,8 @@ from .scaling import (
     ScalingRule,
     apply_parameterization,
     build_optimizer_param_groups,
+    compute_amplitude_matched_lr,
+    compute_update_amplitude_metrics,
     export_wise_ft_model,
     extract_lora_deltas_fp32,
     resolve_scaling_spec,
@@ -61,6 +67,21 @@ class DatasetIntegrityReport:
     native_eos_examples: int
     eos_present_rate: float
     zero_valid_label_examples: int
+    teacher_native_eos_count: int = 0
+    appended_eos_count: int = 0
+
+
+def _format_teacher_chat_prompt(prompt: str, tokenizer: Any) -> str:
+    """Format prompt using teacher's native chat template (`enable_thinking=False` when supported)."""
+    if hasattr(tokenizer, "apply_chat_template"):
+        msgs = [{"role": "user", "content": prompt}]
+        try:
+            return tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    return prompt
 
 
 def tokenize_and_validate_sft_examples(
@@ -70,13 +91,21 @@ def tokenize_and_validate_sft_examples(
     cutoff_len: int = 2048,
     truncation_policy: TruncationPolicy = "drop",
     ignore_index: int = -100,
+    teacher_tokenizer: Any = None,
+    teacher_chat_prefix_align: bool = False,
 ) -> Tuple[List[Dict[str, Any]], DatasetIntegrityReport]:
     """
-    Tokenize `(prompt, response)` records while preserving EOS integrity and optional offline teacher top-K cache.
+    Tokenize `(prompt, response)` records while preserving EOS integrity, optional teacher
+    chat-prefix alignment (`--teacher_chat_prefix_align`), and offline teacher top-K cache.
     """
     eos_id = getattr(tokenizer, "eos_token_id", None)
     if eos_id is None:
         raise ValueError("Tokenizer must define `eos_token_id`.")
+
+    t_tok = teacher_tokenizer or tokenizer
+    t_eos_id = getattr(t_tok, "eos_token_id", eos_id)
+    if t_eos_id is None:
+        t_eos_id = eos_id
 
     processed: List[Dict[str, Any]] = []
     truncated = 0
@@ -84,14 +113,20 @@ def tokenize_and_validate_sft_examples(
     native_eos = 0
     eos_present = 0
     zero_valid = 0
+    teacher_native_eos_count = 0
+    appended_eos_count = 0
 
     for ex in examples:
         prompt_text = str(ex.get("prompt", ""))
         response_text = str(ex.get("response", ""))
-        p_ids = tokenizer.encode(prompt_text, add_special_tokens=True)
-        r_ids = tokenizer.encode(response_text, add_special_tokens=False)
-        if not r_ids or r_ids[-1] != eos_id:
-            r_ids = r_ids + [eos_id]
+        p_ids = list(tokenizer.encode(prompt_text, add_special_tokens=True))
+        r_raw = list(tokenizer.encode(response_text, add_special_tokens=False))
+        had_text_eos = bool(r_raw and r_raw[-1] == eos_id)
+        had_teacher_stop = (ex.get("teacher_finish_reason") == "stop")
+        if had_text_eos:
+            r_ids = list(r_raw)
+        else:
+            r_ids = list(r_raw) + [int(eos_id)]
 
         was_truncated = False
         total_len = len(p_ids) + len(r_ids)
@@ -106,7 +141,7 @@ def tokenize_and_validate_sft_examples(
                     dropped += 1
                     continue
                 avail_r = cutoff_len - len(p_ids)
-                r_ids = (r_ids[: avail_r - 1] + [eos_id]) if avail_r >= 1 else []
+                r_ids = (r_ids[: avail_r - 1] + [int(eos_id)]) if avail_r >= 1 else []
             elif truncation_policy == "warn_only":
                 if len(p_ids) >= cutoff_len:
                     p_ids = p_ids[: max(cutoff_len - 1, 0)]
@@ -127,12 +162,40 @@ def tokenize_and_validate_sft_examples(
             eos_present += 1
             if not was_truncated:
                 native_eos += 1
+        if had_text_eos or had_teacher_stop:
+            teacher_native_eos_count += 1
+        if not had_text_eos:
+            appended_eos_count += 1
 
         row: Dict[str, Any] = {
             "input_ids": input_ids,
             "attention_mask": [1] * len(input_ids),
             "labels": labels,
+            "prompt_len": len(p_ids),
         }
+
+        if teacher_chat_prefix_align:
+            if len(p_ids) == 0:
+                raise ValueError("teacher_chat_prefix_align requires non-empty student prompt tokens.")
+            t_prompt_text = _format_teacher_chat_prompt(prompt_text, t_tok)
+            tp_ids = list(t_tok.encode(t_prompt_text, add_special_tokens=True))
+            if len(tp_ids) == 0:
+                raise ValueError("teacher_chat_prefix_align produced empty teacher prompt tokens.")
+            has_trailing_eos = bool(r_ids and r_ids[-1] == eos_id)
+            r_content_ids = r_ids[:-1] if has_trailing_eos else list(r_ids)
+            tr_raw = list(t_tok.encode(response_text, add_special_tokens=False))
+            if len(tr_raw) < len(r_content_ids) or tr_raw[: len(r_content_ids)] != r_content_ids:
+                raise ValueError(
+                    "teacher_chat_prefix_align subword mismatch between teacher and student response tokens: "
+                    f"student[:8]={r_content_ids[:8]} vs teacher[:8]={tr_raw[:8]}"
+                )
+            tr_seq = list(r_content_ids) + ([int(t_eos_id)] if has_trailing_eos else [])
+            row["teacher_input_ids"] = tp_ids + tr_seq
+            row["teacher_attention_mask"] = [1] * len(row["teacher_input_ids"])
+            row["teacher_labels"] = [ignore_index] * len(tp_ids) + tr_seq
+            row["teacher_prompt_ids"] = tp_ids
+            row["teacher_prompt_mask"] = [1] * len(tp_ids)
+
         if "teacher_topk_indices" in ex and "teacher_topk_logprobs" in ex:
             row["teacher_topk_indices"] = ex["teacher_topk_indices"][: len(input_ids)]
             row["teacher_topk_logprobs"] = ex["teacher_topk_logprobs"][: len(input_ids)]
@@ -149,6 +212,8 @@ def tokenize_and_validate_sft_examples(
         native_eos_examples=native_eos,
         eos_present_rate=(eos_present / kept) if kept > 0 else 0.0,
         zero_valid_label_examples=zero_valid,
+        teacher_native_eos_count=teacher_native_eos_count,
+        appended_eos_count=appended_eos_count,
     )
     return processed, report
 
@@ -171,6 +236,7 @@ def collate_distill_batch(
     pad_token_id: int,
     ignore_index: int = -100,
     pad_to_multiple_of: int = 8,
+    teacher_pad_token_id: Optional[int] = None,
 ) -> Dict[str, torch.Tensor]:
     """Right-pad variable-length sequences cleanly without altering prompt/response boundary masks."""
     max_len = max(len(f["input_ids"]) for f in features)
@@ -193,6 +259,33 @@ def collate_distill_batch(
         "attention_mask": attention_mask,
         "labels": labels,
     }
+    if "teacher_input_ids" in features[0]:
+        t_pad = pad_token_id if teacher_pad_token_id is None else int(teacher_pad_token_id)
+        t_max = max(len(f["teacher_input_ids"]) for f in features)
+        if pad_to_multiple_of > 1 and t_max % pad_to_multiple_of != 0:
+            t_max = ((t_max // pad_to_multiple_of) + 1) * pad_to_multiple_of
+        t_ids = torch.full((bsz, t_max), t_pad, dtype=torch.long)
+        t_mask = torch.zeros((bsz, t_max), dtype=torch.long)
+        t_lbls = torch.full((bsz, t_max), ignore_index, dtype=torch.long)
+        for i, f in enumerate(features):
+            nt = len(f["teacher_input_ids"])
+            t_ids[i, :nt] = torch.tensor(f["teacher_input_ids"], dtype=torch.long)
+            t_mask[i, :nt] = torch.tensor(f["teacher_attention_mask"], dtype=torch.long)
+            t_lbls[i, :nt] = torch.tensor(f["teacher_labels"], dtype=torch.long)
+        batch["teacher_input_ids"] = t_ids
+        batch["teacher_attention_mask"] = t_mask
+        batch["teacher_labels"] = t_lbls
+
+        tp_max = max(len(f["teacher_prompt_ids"]) for f in features)
+        tp_ids = torch.full((bsz, tp_max), t_pad, dtype=torch.long)
+        tp_mask = torch.zeros((bsz, tp_max), dtype=torch.long)
+        for i, f in enumerate(features):
+            ntp = len(f["teacher_prompt_ids"])
+            tp_ids[i, :ntp] = torch.tensor(f["teacher_prompt_ids"], dtype=torch.long)
+            tp_mask[i, :ntp] = torch.tensor(f["teacher_prompt_mask"], dtype=torch.long)
+        batch["teacher_prompt_ids"] = tp_ids
+        batch["teacher_prompt_mask"] = tp_mask
+
     if "teacher_topk_indices" in features[0]:
         top_k = len(features[0]["teacher_topk_indices"][0])
         t_idx = torch.zeros((bsz, max_len, top_k), dtype=torch.long)
@@ -225,11 +318,13 @@ def evaluate_heldout_probe(
     chunk_size: int = 512,
     ignore_index: int = -100,
     vocab_policy: VocabPolicy = "strict",
+    base_snapshot: Optional[Dict[str, Any]] = None,
+    orig_probe_topk: Optional[Sequence[Dict[str, torch.Tensor]]] = None,
 ) -> Dict[str, float]:
     """
-    Evaluate validation CE, validation FKL/KD, and Token-level Debiased Linear CKA (+ sequence jackknife CI).
-
-    Fixes legacy bug where `kd_ratio=1.0` skipped CE calculation (`probe/ce == 0.0`).
+    Evaluate validation CE, fixed `probe/val_fkl`, objective KD, relative-depth Debiased Linear CKA
+    (`probe/cka_d25..d100`), weight relative drift (`probe/weight_rel_frob`, `probe/delta_stable_rank`),
+    and functional drift from step-0 student (`probe/func_drift_kl_orig`).
     """
     was_training = student_model.training
     student_model.eval()
@@ -237,26 +332,37 @@ def evaluate_heldout_probe(
 
     total_ce = 0.0
     total_kd = 0.0
+    total_val_fkl = 0.0
+    total_func_drift = 0.0
     total_tokens = 0
     layer_blocks_x: Dict[int, List[torch.Tensor]] = {}
     layer_blocks_y: Dict[int, List[torch.Tensor]] = {}
     layer_pairs: Optional[List[Tuple[int, int]]] = None
+    depth_map: List[Tuple[str, int, int]] = []
 
-    for batch in probe_batches:
+    for b_idx, batch in enumerate(probe_batches):
         b = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
         labels = b["labels"]
         s_in = prepare_teacher_inputs(b)
         s_out = student_model(**s_in, output_hidden_states=(teacher_model is not None), return_dict=True)
         t_logits = None
         t_out = None
+        t_labels = b.get("teacher_labels")
         if teacher_model is not None:
-            t_out = teacher_model(**s_in, output_hidden_states=True, return_dict=True)
+            if "teacher_input_ids" in b:
+                t_in: Dict[str, torch.Tensor] = {"input_ids": b["teacher_input_ids"]}
+                if "teacher_attention_mask" in b:
+                    t_in["attention_mask"] = b["teacher_attention_mask"]
+                t_out = teacher_model(**t_in, output_hidden_states=True, return_dict=True)
+            else:
+                t_out = teacher_model(**s_in, output_hidden_states=True, return_dict=True)
             t_logits = t_out.logits
 
         loss_out = compute_chunked_kd_loss(
             s_out.logits,
             labels,
             teacher_logits=t_logits,
+            teacher_labels=t_labels,
             objective=objective if teacher_model is not None else "ce",
             kd_ratio=1.0 if teacher_model is not None else 0.0,
             temperature=temperature,
@@ -270,35 +376,103 @@ def evaluate_heldout_probe(
         total_kd += float(loss_out.kd_sum.item())
         total_tokens += loss_out.valid_tokens
 
+        if teacher_model is not None and t_logits is not None:
+            if objective == "fkl" and abs(temperature - 1.0) < 1e-9:
+                total_val_fkl += float(loss_out.kd_sum.item())
+            else:
+                fkl_out = compute_chunked_kd_loss(
+                    s_out.logits,
+                    labels,
+                    teacher_logits=t_logits,
+                    teacher_labels=t_labels,
+                    objective="fkl",
+                    kd_ratio=1.0,
+                    temperature=1.0,
+                    chunk_size=chunk_size,
+                    ignore_index=ignore_index,
+                    always_compute_ce_for_log=False,
+                    vocab_policy=vocab_policy,
+                )
+                total_val_fkl += float(fkl_out.kd_sum.item())
+
+        if orig_probe_topk is not None and b_idx < len(orig_probe_topk):
+            oc = orig_probe_topk[b_idx]
+            drift_out = compute_offline_topk_kd_loss(
+                s_out.logits,
+                labels,
+                oc["topk_indices"].to(device),
+                oc["topk_logprobs"].to(device),
+                oc["tail_logprob"].to(device),
+                objective="fkl",
+                kd_ratio=1.0,
+                temperature=1.0,
+                chunk_size=chunk_size,
+                ignore_index=ignore_index,
+                always_compute_ce_for_log=False,
+            )
+            total_func_drift += max(0.0, float(drift_out.kd_sum.item()))
+
         if teacher_model is not None and s_out.hidden_states is not None and t_out is not None and t_out.hidden_states is not None:
+            n_s = len(s_out.hidden_states) - 1
+            n_t = len(t_out.hidden_states) - 1
             if layer_pairs is None:
-                layer_pairs = map_relative_layers(len(s_out.hidden_states) - 1, len(t_out.hidden_states) - 1)
-            for s_idx, t_idx in layer_pairs:
+                layer_pairs = map_relative_layers(n_s, n_t)
+                depth_map = [
+                    (
+                        tag,
+                        min(max(int(round(frac * n_s)), 1), n_s),
+                        min(max(int(round((min(max(int(round(frac * n_s)), 1), n_s) / n_s) * n_t)), 1), n_t),
+                    )
+                    for tag, frac in (("d25", 0.25), ("d50", 0.50), ("d75", 0.75), ("d100", 1.00))
+                ]
+            needed_pairs = set(layer_pairs) | {(si, ti) for _, si, ti in depth_map}
+            eff_t_lbl = t_labels if t_labels is not None else labels
+            for s_idx, t_idx in needed_pairs:
                 _, s_blocks = extract_valid_token_hidden_states(s_out.hidden_states[s_idx], labels, ignore_index=ignore_index)
-                _, t_blocks = extract_valid_token_hidden_states(t_out.hidden_states[t_idx], labels, ignore_index=ignore_index)
+                _, t_blocks = extract_valid_token_hidden_states(t_out.hidden_states[t_idx], eff_t_lbl, ignore_index=ignore_index)
                 layer_blocks_x.setdefault(s_idx, []).extend([blk.cpu() for blk in s_blocks])
-                layer_blocks_y.setdefault(s_idx, []).extend([blk.cpu() for blk in t_blocks])
+                layer_blocks_y.setdefault(t_idx, []).extend([blk.cpu() for blk in t_blocks])
 
     if was_training:
         student_model.train()
 
+    tok_denom = max(total_tokens, 1)
     metrics: Dict[str, float] = {
         "probe/valid_tokens": float(total_tokens),
-        "probe/ce": total_ce / max(total_tokens, 1),
-        "probe/kd": (total_kd / max(total_tokens, 1)) if teacher_model is not None else float("nan"),
+        "probe/ce": total_ce / tok_denom,
+        "probe/kd": (total_kd / tok_denom) if teacher_model is not None else float("nan"),
+        "probe/val_fkl": (total_val_fkl / tok_denom) if teacher_model is not None else float("nan"),
     }
+    if orig_probe_topk is not None:
+        metrics["probe/func_drift_kl_orig"] = total_func_drift / tok_denom
+    if base_snapshot is not None:
+        metrics.update(compute_model_weight_drift_metrics(student_model, base_snapshot))
+
+    cka_cache: Dict[Tuple[int, int], Dict[str, float]] = {}
     cka_scores: List[float] = []
     if layer_pairs:
         for s_idx, t_idx in layer_pairs:
             bx = layer_blocks_x.get(s_idx, [])
-            by = layer_blocks_y.get(s_idx, [])
+            by = layer_blocks_y.get(t_idx, [])
             if bx and by:
                 boot = block_bootstrap_cka(bx, by, method="jackknife")
+                cka_cache[(s_idx, t_idx)] = boot
                 val = boot["point"]
                 metrics[f"probe/cka_s{s_idx}_t{t_idx}"] = val
                 metrics[f"probe/cka_s{s_idx}_t{t_idx}_se"] = boot["std"]
                 if math.isfinite(val):
                     cka_scores.append(val)
+    for tag, s_idx, t_idx in depth_map:
+        boot = cka_cache.get((s_idx, t_idx))
+        if boot is None:
+            bx = layer_blocks_x.get(s_idx, [])
+            by = layer_blocks_y.get(t_idx, [])
+            if bx and by:
+                boot = block_bootstrap_cka(bx, by, method="jackknife")
+                cka_cache[(s_idx, t_idx)] = boot
+        if boot is not None:
+            metrics[f"probe/cka_{tag}"] = boot["point"]
+            metrics[f"probe/cka_{tag}_se"] = boot["std"]
     metrics["probe/cka_mean"] = sum(cka_scores) / len(cka_scores) if cka_scores else float("nan")
     return metrics
 
@@ -397,14 +571,21 @@ class TrainKDConfig:
     lora_rank: int = 64
     ref_rank: int = 64
     ref_scaling: float = 2.0
+    amplitude_match_power: Optional[float] = None
+    ref_lr: Optional[float] = None
     loraplus_lr_ratio: Optional[float] = None
     init_lora_weights: Optional[str] = None
     target_modules: Optional[List[str]] = None
     objective: DistillationObjective = "skl"
     on_policy_objective: DistillationObjective = "srkl"
+    on_policy_loss_type: Optional[DistillationObjective] = None
+    offline_mixed_loss_control: bool = False
     kd_ratio: float = 0.5
     temperature: float = 1.0
     skew_beta: float = 0.1
+    eos_kd_mode: EosKdMode = "standard"
+    teacher_chat_prefix_align: bool = False
+    teacher_tokenizer_name_or_path: Optional[str] = None
     on_policy_prob: float = 0.0
     on_policy_max_new_tokens: int = 512
     on_policy_ce_ratio: float = 0.0
@@ -443,6 +624,10 @@ def _validate_config(cfg: TrainKDConfig) -> None:
         raise ValueError(f"eval_probe_every must be > 0, got {cfg.eval_probe_every}")
     if cfg.grad_accum_steps <= 0:
         raise ValueError(f"grad_accum_steps must be > 0, got {cfg.grad_accum_steps}")
+    if cfg.eos_kd_mode not in ("standard", "ce_only", "masked"):
+        raise ValueError(f"Unsupported eos_kd_mode={cfg.eos_kd_mode!r}")
+    if cfg.amplitude_match_power is not None and float(cfg.amplitude_match_power) not in (0.0, 0.5, 1.0):
+        raise ValueError(f"amplitude_match_power must be in {{0.0, 0.5, 1.0}}, got {cfg.amplitude_match_power}")
     if cfg.objective != "ce" and cfg.kd_ratio > 0.0 and not cfg.teacher_model:
         raise ValueError(f"teacher_model is required upfront when objective={cfg.objective!r} and kd_ratio={cfg.kd_ratio}.")
     resolve_scaling_spec(
@@ -480,15 +665,41 @@ def _count_step_valid_tokens(
     return t
 
 
+def _count_step_kd_tokens(
+    micro_batches: Sequence[Dict[str, torch.Tensor]],
+    device: torch.device,
+    eos_token_id: Optional[int],
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Count exact shifted non-EOS KD tokens across all micro-batches in an optimizer step (and all DDP ranks)."""
+    local_count = 0
+    for mb in micro_batches:
+        lbl = mb["labels"]
+        if lbl.size(1) >= 2:
+            shifted = lbl[:, 1:]
+            mask = shifted.ne(ignore_index)
+            if eos_token_id is not None:
+                mask = mask & shifted.ne(int(eos_token_id))
+            local_count += int(mask.sum().item())
+    t = torch.tensor(float(local_count), dtype=torch.float32, device=device)
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    return t
+
+
 def _git_revision() -> str:
+    here = Path(__file__).resolve().parent
     try:
-        return (
-            subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(Path(__file__).resolve().parent))
-            .decode()
-            .strip()
-        )
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(here)).decode().strip()
     except Exception:
-        return "unknown"
+        pass
+    for cand in (here / "GIT_REV", here.parent / "GIT_REV"):
+        if cand.exists():
+            txt = cand.read_text(encoding="utf-8").strip()
+            if txt:
+                return txt
+    env_rev = os.environ.get("NEO_GIT_REV", "").strip()
+    return env_rev or "unknown"
 
 
 def _atomic_torch_save(payload: Dict[str, Any], target_path: Path) -> Path:
@@ -618,12 +829,37 @@ def merge_saved_bundle_to_export_dir(
     return exported
 
 
+def _collect_injected_modules_and_counts(model: torch.nn.Module) -> Tuple[List[str], int, int]:
+    """Return sorted module names hosting trainable weights plus exact trainable/total param counts."""
+    base_stu = model.module if hasattr(model, "module") else model
+    injected: List[str] = []
+    seen = set()
+    for name, mod in base_stu.named_modules():
+        if hasattr(mod, "lora_A") and hasattr(mod, "lora_B"):
+            if any(p.requires_grad for p in mod.parameters()):
+                if name not in seen:
+                    injected.append(name)
+                    seen.add(name)
+    for pname, p in base_stu.named_parameters():
+        if not p.requires_grad:
+            continue
+        mod_name = pname.rsplit(".", 1)[0] if "." in pname else pname
+        if any(mod_name == x or mod_name.startswith(f"{x}.") for x in seen):
+            continue
+        if mod_name not in seen:
+            injected.append(mod_name)
+            seen.add(mod_name)
+    trainable = sum(p.numel() for p in base_stu.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in base_stu.parameters())
+    return injected, int(trainable), int(total)
+
+
 def run_training(
     cfg: TrainKDConfig,
     *,
     on_checkpoint_saved: Optional[Callable[[Path, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Execute end-to-end modern distillation run with rolling mid-train checkpoints, DDP parity, and Method A/B."""
+    """Execute end-to-end modern distillation run with step-0 probes, PA-KD, cross-(mb,ga) resume, and DDP parity."""
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
     _validate_config(cfg)
@@ -651,13 +887,19 @@ def run_training(
     out_dir = Path(cfg.output_dir)
     if is_main:
         out_dir.mkdir(parents=True, exist_ok=True)
-        manifest = {"config": asdict(cfg), "git_rev": _git_revision(), "world_size": world_size}
-        with open(out_dir / "train_manifest.json", "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.student_model)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
+
+    teacher_tokenizer = tokenizer
+    if cfg.teacher_chat_prefix_align and (cfg.teacher_tokenizer_name_or_path or cfg.teacher_model):
+        t_tok_path = cfg.teacher_tokenizer_name_or_path or cfg.teacher_model
+        if t_tok_path and t_tok_path != cfg.student_model:
+            teacher_tokenizer = AutoTokenizer.from_pretrained(t_tok_path)
+            if teacher_tokenizer.pad_token_id is None and getattr(teacher_tokenizer, "eos_token_id", None) is not None:
+                teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
+    teacher_pad_id = getattr(teacher_tokenizer, "pad_token_id", tokenizer.pad_token_id)
 
     def _load_jsonl(path: str) -> List[Dict[str, Any]]:
         rows = []
@@ -674,6 +916,8 @@ def run_training(
         cutoff_len=cfg.cutoff_len,
         truncation_policy=cfg.truncation_policy,
         ignore_index=cfg.ignore_index,
+        teacher_tokenizer=teacher_tokenizer,
+        teacher_chat_prefix_align=cfg.teacher_chat_prefix_align,
     )
     if is_main:
         with open(out_dir / "dataset_integrity.json", "w", encoding="utf-8") as f:
@@ -683,7 +927,13 @@ def run_training(
     if cfg.probe_jsonl:
         raw_probe = _load_jsonl(cfg.probe_jsonl)
         probe_items, _ = tokenize_and_validate_sft_examples(
-            raw_probe, tokenizer, cutoff_len=cfg.cutoff_len, truncation_policy="drop", ignore_index=cfg.ignore_index
+            raw_probe,
+            tokenizer,
+            cutoff_len=cfg.cutoff_len,
+            truncation_policy="drop",
+            ignore_index=cfg.ignore_index,
+            teacher_tokenizer=teacher_tokenizer,
+            teacher_chat_prefix_align=cfg.teacher_chat_prefix_align,
         )
         for i in range(0, len(probe_items), max(1, cfg.per_device_batch_size)):
             probe_batches.append(
@@ -691,6 +941,7 @@ def run_training(
                     probe_items[i : i + cfg.per_device_batch_size],
                     tokenizer.pad_token_id,
                     ignore_index=cfg.ignore_index,
+                    teacher_pad_token_id=teacher_pad_id,
                 )
             )
 
@@ -720,6 +971,35 @@ def run_training(
     student = apply_parameterization(student, mode=cfg.parameterization, spec=spec)
     student.train()
     bulk_edges = compute_base_bulk_edges(student) if cfg.use_intruder_damping else {}
+    actual_injected_modules, trainable_param_count, total_param_count = _collect_injected_modules_and_counts(student)
+
+    # Resolve declarative amplitude-matched LR when amplitude_match_power is specified
+    effective_lr = float(cfg.learning_rate)
+    if cfg.amplitude_match_power is not None and spec is not None:
+        anchor_lr = float(cfg.ref_lr if cfg.ref_lr is not None else cfg.learning_rate)
+        effective_lr = compute_amplitude_matched_lr(
+            cfg.lora_rank,
+            spec.expected_scaling,
+            amplitude_match_power=float(cfg.amplitude_match_power),
+            ref_rank=cfg.ref_rank,
+            ref_lr=anchor_lr,
+            ref_scaling=cfg.ref_scaling,
+        )
+    if spec is not None:
+        amplitude_metrics = compute_update_amplitude_metrics(cfg.lora_rank, spec.expected_scaling, effective_lr)
+        amplitude_metrics["scaling_s"] = float(spec.expected_scaling)
+    else:
+        amplitude_metrics = {
+            "effective_lr": effective_lr,
+            "u0_s_eta": effective_lr,
+            "u05_sqrtr_s_eta": effective_lr,
+            "u1_r_s_eta": effective_lr,
+            "scaling_s": 1.0,
+        }
+
+    # Capture clean step-0 snapshot & probe top-K BEFORE loading any resume_state.pt
+    base_snapshot = capture_base_weight_snapshot(student)
+    orig_probe_topk = cache_orig_probe_topk(student, probe_batches, top_k=64, ignore_index=cfg.ignore_index) if probe_batches else None
 
     teacher = None
     if cfg.teacher_model and (cfg.objective != "ce" or cfg.probe_jsonl):
@@ -741,13 +1021,13 @@ def run_training(
         generator=loader_gen if sampler is None else None,
         sampler=sampler,
         collate_fn=lambda fs: collate_distill_batch(
-            fs, tokenizer.pad_token_id, ignore_index=cfg.ignore_index
+            fs, tokenizer.pad_token_id, ignore_index=cfg.ignore_index, teacher_pad_token_id=teacher_pad_id
         ),
     )
 
     param_groups = build_optimizer_param_groups(
         student,
-        base_lr=cfg.learning_rate,
+        base_lr=effective_lr,
         weight_decay=cfg.weight_decay,
         loraplus_lr_ratio=cfg.loraplus_lr_ratio,
     )
@@ -757,6 +1037,28 @@ def run_training(
     scheduler = get_cosine_schedule_with_warmup(
         optimizer, num_warmup_steps=int(total_steps * cfg.warmup_ratio), num_training_steps=total_steps
     )
+
+    git_rev = _git_revision()
+    provenance_summary: Dict[str, Any] = {
+        "run_id": cfg.run_id,
+        "git_rev": git_rev,
+        "eval_harness_version": EVAL_HARNESS_VERSION,
+        "world_size": world_size,
+        "target_steps": total_steps,
+        "effective_lr": effective_lr,
+        "amplitude_metrics": amplitude_metrics,
+        "actual_injected_modules": actual_injected_modules,
+        "trainable_param_count": trainable_param_count,
+        "total_param_count": total_param_count,
+        "teacher_native_eos_count": integrity.teacher_native_eos_count,
+        "appended_eos_count": integrity.appended_eos_count,
+        "config": asdict(cfg),
+    }
+    if is_main:
+        manifest_path = out_dir / "train_manifest.json"
+        tmp_man = Path(f"{manifest_path}.tmp")
+        tmp_man.write_text(json.dumps(provenance_summary, indent=2), encoding="utf-8")
+        os.replace(str(tmp_man), str(manifest_path))
 
     if is_dist:
         student = torch.nn.parallel.DistributedDataParallel(
@@ -768,9 +1070,12 @@ def run_training(
 
     metrics_log_path = out_dir / "train_metrics.jsonl"
     probe_log_path = out_dir / "probe_trace.jsonl"
+    rollout_log_path = out_dir / "rollout_trace.jsonl"
     global_step = 0
     start_epoch = 0
-    resume_batch_idx = 0
+    resume_epoch_samples = 0
+    total_samples_consumed = 0
+    effective_supervised_tokens = 0
     resume_ckpt: Optional[Dict[str, Any]] = None
     pending_inner_rng_restore: Optional[Dict[str, Any]] = None
 
@@ -799,23 +1104,59 @@ def run_training(
         scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         global_step = int(resume_ckpt["global_step"])
         start_epoch = int(resume_ckpt["start_epoch"])
-        resume_batch_idx = int(resume_ckpt["resume_batch_idx"])
+        saved_mb = int(resume_ckpt.get("saved_micro_batch_size", cfg.per_device_batch_size))
+        saved_ga = int(resume_ckpt.get("saved_grad_accum_steps", cfg.grad_accum_steps))
+        resume_epoch_samples = int(
+            resume_ckpt.get("epoch_samples_consumed", int(resume_ckpt.get("resume_batch_idx", 0)) * saved_mb)
+        )
+        total_samples_consumed = int(resume_ckpt.get("total_samples_consumed", resume_epoch_samples))
+        effective_supervised_tokens = int(resume_ckpt.get("effective_supervised_tokens", 0))
+        if (saved_mb, saved_ga) != (cfg.per_device_batch_size, cfg.grad_accum_steps) and is_main:
+            print(
+                f"[resume] Re-aligned checkpoint from (mb={saved_mb}, ga={saved_ga}) -> "
+                f"(mb={cfg.per_device_batch_size}, ga={cfg.grad_accum_steps}): "
+                f"epoch_samples={resume_epoch_samples}, step={global_step}"
+            )
         pending_inner_rng_restore = resume_ckpt
-        if resume_batch_idx == 0 and "loader_gen_state" in resume_ckpt:
+        if resume_epoch_samples == 0 and "loader_gen_state" in resume_ckpt:
             loader_gen.set_state(resume_ckpt["loader_gen_state"])
         if is_main:
-            for log_p in (metrics_log_path, probe_log_path):
+            for log_p in (metrics_log_path, probe_log_path, rollout_log_path):
                 if log_p.exists():
                     kept_lines = []
                     for ln in log_p.read_text(encoding="utf-8").splitlines():
                         if ln.strip():
                             try:
-                                if int(json.loads(ln).get("step", 0)) <= global_step:
+                                row_j = json.loads(ln)
+                                st_val = int(row_j.get("step", row_j.get("rollout_step", 0)))
+                                if st_val <= global_step:
                                     kept_lines.append(ln)
                             except Exception:
                                 continue
                     log_p.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
 
+    # Step-0 zero-drift baseline probe before any optimizer step
+    if is_main and probe_batches and global_step == 0:
+        base_stu = student.module if hasattr(student, "module") else student
+        step0_probe = evaluate_heldout_probe(
+            base_stu,
+            teacher,
+            probe_batches,
+            objective=cfg.objective,
+            temperature=cfg.temperature,
+            skew_beta=cfg.skew_beta,
+            chunk_size=cfg.chunk_size,
+            ignore_index=cfg.ignore_index,
+            vocab_policy=cfg.vocab_policy,
+            base_snapshot=base_snapshot,
+            orig_probe_topk=orig_probe_topk,
+        )
+        with open(probe_log_path, "a", encoding="utf-8") as pf:
+            pf.write(json.dumps({"run_id": cfg.run_id, "step": 0, **step0_probe}) + "\n")
+    if is_dist and probe_batches and global_step == 0:
+        dist.barrier()
+
+    eff_on_policy_obj: DistillationObjective = cfg.on_policy_loss_type or cfg.on_policy_objective
     save_interval = cfg.save_every_steps if cfg.save_every_steps is not None else (total_steps // 4)
     total_epochs = int(math.ceil(cfg.num_epochs))
     stop_training = global_step >= total_steps
@@ -825,16 +1166,26 @@ def run_training(
             break
         if sampler is not None:
             sampler.set_epoch(epoch)
-        if resume_ckpt is not None and epoch == start_epoch and resume_batch_idx > 0 and "epoch_loader_gen_state" in resume_ckpt:
+        epoch_samples_target = resume_epoch_samples if (resume_ckpt is not None and epoch == start_epoch) else 0
+        if resume_ckpt is not None and epoch == start_epoch and epoch_samples_target > 0 and "epoch_loader_gen_state" in resume_ckpt:
             loader_gen.set_state(resume_ckpt["epoch_loader_gen_state"])
         epoch_loader_gen_state = loader_gen.get_state()
+
+        skip_batches = epoch_samples_target // cfg.per_device_batch_size
+        intra_skip = epoch_samples_target % cfg.per_device_batch_size
+        epoch_samples_consumed = epoch_samples_target
 
         micro_buffer: List[Dict[str, torch.Tensor]] = []
         n_batches = len(loader)
 
         for batch_idx, batch in enumerate(loader):
-            if resume_ckpt is not None and epoch == start_epoch and batch_idx < resume_batch_idx:
-                continue
+            if resume_ckpt is not None and epoch == start_epoch:
+                if batch_idx < skip_batches:
+                    continue
+                if batch_idx == skip_batches and intra_skip > 0:
+                    batch = {k: v[intra_skip:] if torch.is_tensor(v) else v for k, v in batch.items()}
+                    if batch["input_ids"].size(0) == 0:
+                        continue
             if pending_inner_rng_restore is not None:
                 random.setstate(pending_inner_rng_restore["python_rng_state"])
                 rollout_rng.setstate(pending_inner_rng_restore["rollout_rng_state"])
@@ -845,6 +1196,9 @@ def run_training(
                 pending_inner_rng_restore = None
                 resume_ckpt = None
 
+            b_rows = int(batch["input_ids"].size(0))
+            epoch_samples_consumed += b_rows
+            total_samples_consumed += b_rows
             micro_buffer.append(batch)
             is_flush = (len(micro_buffer) == cfg.grad_accum_steps) or (batch_idx == n_batches - 1)
             if not is_flush:
@@ -856,12 +1210,13 @@ def run_training(
 
             step_t0 = time.perf_counter()
             processed_buffer: List[Tuple[Dict[str, torch.Tensor], bool]] = []
+            step_rollout_stats: List[Dict[str, float]] = []
             for mb in micro_buffer:
                 mb_dev = {k: v.to(device) if torch.is_tensor(v) else v for k, v in mb.items()}
                 is_on_policy = False
                 if cfg.on_policy_prob > 0.0 and rollout_rng.random() < cfg.on_policy_prob:
                     base_stu = student.module if hasattr(student, "module") else student
-                    new_ids, new_mask, new_lbl = build_on_policy_rollout_batch(
+                    new_ids, new_mask, new_lbl, t_ids, t_mask, t_lbl, r_stats = build_on_policy_rollout_batch_with_stats(
                         base_stu,
                         mb_dev["input_ids"],
                         mb_dev["labels"],
@@ -870,8 +1225,15 @@ def run_training(
                         attention_mask=mb_dev["attention_mask"],
                         max_new_tokens=cfg.on_policy_max_new_tokens,
                         ignore_index=cfg.ignore_index,
+                        teacher_prompt_ids=mb_dev.get("teacher_prompt_ids"),
+                        teacher_prompt_mask=mb_dev.get("teacher_prompt_mask"),
                     )
                     mb_dev = {"input_ids": new_ids, "attention_mask": new_mask, "labels": new_lbl}
+                    if t_ids is not None:
+                        mb_dev["teacher_input_ids"] = t_ids
+                        mb_dev["teacher_attention_mask"] = t_mask
+                        mb_dev["teacher_labels"] = t_lbl
+                    step_rollout_stats.append(r_stats)
                     is_on_policy = True
                 processed_buffer.append((mb_dev, is_on_policy))
 
@@ -881,6 +1243,14 @@ def run_training(
             if float(total_step_tokens.item()) <= 0.0:
                 micro_buffer.clear()
                 continue
+            total_step_kd_tokens: Optional[torch.Tensor] = None
+            if cfg.eos_kd_mode == "masked":
+                total_step_kd_tokens = _count_step_kd_tokens(
+                    [p[0] for p in processed_buffer],
+                    device,
+                    eos_token_id=tokenizer.eos_token_id,
+                    ignore_index=cfg.ignore_index,
+                )
 
             optimizer.zero_grad(set_to_none=True)
             step_ce = 0.0
@@ -933,8 +1303,15 @@ def run_training(
                                 ).squeeze(-1)
                                 tok_weights[:, 1:] = torch.where(valid_mask, probs_y, torch.zeros_like(probs_y))
 
-                    mb_obj = cfg.on_policy_objective if is_on_policy else cfg.objective
-                    mb_kd_ratio = (1.0 - cfg.on_policy_ce_ratio) if is_on_policy else cfg.kd_ratio
+                    if is_on_policy:
+                        mb_obj = eff_on_policy_obj
+                        mb_kd_ratio = 1.0 - cfg.on_policy_ce_ratio
+                    elif cfg.offline_mixed_loss_control and rollout_rng.random() < 0.5:
+                        mb_obj = "srkl"
+                        mb_kd_ratio = 1.0 - cfg.on_policy_ce_ratio
+                    else:
+                        mb_obj = cfg.objective
+                        mb_kd_ratio = cfg.kd_ratio
 
                     eff_weight_scope = "both" if (cfg.use_seven_zone_weights and cfg.token_weight_mode == "dft") else cfg.weight_scope
                     if "teacher_topk_indices" in mb_dev and not is_on_policy:
@@ -953,19 +1330,31 @@ def run_training(
                             chunk_size=cfg.chunk_size,
                             ignore_index=cfg.ignore_index,
                             total_valid_tokens_in_step=total_step_tokens,
+                            total_kd_tokens_in_step=total_step_kd_tokens,
                             loss_scale=float(world_size),
                             token_weights=tok_weights,
                             weight_scope=eff_weight_scope,
+                            eos_kd_mode=cfg.eos_kd_mode,
+                            eos_token_id=tokenizer.eos_token_id,
                         )
                     else:
                         t_logits = None
+                        t_labels = None
                         if teacher is not None and mb_obj != "ce" and mb_kd_ratio > 0.0:
                             with torch.no_grad(), amp_ctx:
-                                t_logits = teacher(**stu_inputs, output_hidden_states=False, return_dict=True).logits
+                                if "teacher_input_ids" in mb_dev:
+                                    t_in: Dict[str, torch.Tensor] = {"input_ids": mb_dev["teacher_input_ids"]}
+                                    if "teacher_attention_mask" in mb_dev:
+                                        t_in["attention_mask"] = mb_dev["teacher_attention_mask"]
+                                    t_logits = teacher(**t_in, output_hidden_states=False, return_dict=True).logits
+                                    t_labels = mb_dev.get("teacher_labels")
+                                else:
+                                    t_logits = teacher(**stu_inputs, output_hidden_states=False, return_dict=True).logits
                         loss_out = compute_chunked_kd_loss(
                             stu_out.logits,
                             labels,
                             teacher_logits=t_logits,
+                            teacher_labels=t_labels,
                             objective=mb_obj,
                             kd_ratio=mb_kd_ratio,
                             temperature=cfg.temperature,
@@ -973,10 +1362,13 @@ def run_training(
                             chunk_size=cfg.chunk_size,
                             ignore_index=cfg.ignore_index,
                             total_valid_tokens_in_step=total_step_tokens,
+                            total_kd_tokens_in_step=total_step_kd_tokens,
                             loss_scale=float(world_size),
                             token_weights=tok_weights,
                             weight_scope=eff_weight_scope,
                             vocab_policy=cfg.vocab_policy,
+                            eos_kd_mode=cfg.eos_kd_mode,
+                            eos_token_id=tokenizer.eos_token_id,
                         )
 
                     loss_out.loss.backward()
@@ -999,6 +1391,7 @@ def run_training(
             optimizer.step()
             scheduler.step()
             global_step += 1
+            effective_supervised_tokens += int(total_step_tokens.item())
             micro_buffer.clear()
 
             if is_dist:
@@ -1019,9 +1412,21 @@ def run_training(
                     "train/ce": step_ce / tok_f,
                     "train/kd": step_kd / tok_f,
                     "train/valid_tokens": float(total_step_tokens.item()),
+                    "train/effective_supervised_tokens": effective_supervised_tokens,
                     "perf/step_sec": step_dt,
                     "perf/tok_per_sec": tok_f / step_dt,
                 }
+                if step_rollout_stats:
+                    n_rs = float(len(step_rollout_stats))
+                    r_summary = {
+                        "rollout_step": global_step,
+                        "rollout_mean_len": sum(s["rollout_mean_len"] for s in step_rollout_stats) / n_rs,
+                        "rollout_natural_eos_rate": sum(s["rollout_natural_eos_rate"] for s in step_rollout_stats) / n_rs,
+                        "rollout_trunc_rate": sum(s["rollout_trunc_rate"] for s in step_rollout_stats) / n_rs,
+                    }
+                    rec.update({f"rollout/{k}": v for k, v in r_summary.items() if k != "rollout_step"})
+                    with open(rollout_log_path, "a", encoding="utf-8") as rf:
+                        rf.write(json.dumps({"run_id": cfg.run_id, **r_summary}) + "\n")
                 if torch.cuda.is_available():
                     rec["perf/max_mem_alloc_gb"] = torch.cuda.max_memory_allocated(device) / (1024.0**3)
                     rec["perf/max_mem_reserved_gb"] = torch.cuda.max_memory_reserved(device) / (1024.0**3)
@@ -1039,6 +1444,8 @@ def run_training(
                         chunk_size=cfg.chunk_size,
                         ignore_index=cfg.ignore_index,
                         vocab_policy=cfg.vocab_policy,
+                        base_snapshot=base_snapshot,
+                        orig_probe_topk=orig_probe_topk,
                     )
                     rec.update(probe_res)
                     with open(probe_log_path, "a", encoding="utf-8") as pf:
@@ -1047,14 +1454,22 @@ def run_training(
                     mf.write(json.dumps(rec) + "\n")
 
             if is_main and save_interval > 0 and (global_step % save_interval == 0) and global_step < total_steps:
-                next_epoch = epoch + 1 if batch_idx == n_batches - 1 else epoch
-                next_batch_idx = 0 if batch_idx == n_batches - 1 else (batch_idx + 1)
+                is_epoch_end = batch_idx == n_batches - 1
+                next_epoch = epoch + 1 if is_epoch_end else epoch
+                next_batch_idx = 0 if is_epoch_end else (batch_idx + 1)
+                next_epoch_samples = 0 if is_epoch_end else epoch_samples_consumed
                 base_stu = student.module if hasattr(student, "module") else student
                 ckpt_payload: Dict[str, Any] = {
                     "run_id": cfg.run_id,
                     "global_step": global_step,
                     "start_epoch": next_epoch,
                     "resume_batch_idx": next_batch_idx,
+                    "epoch_samples_consumed": next_epoch_samples,
+                    "samples_consumed": total_samples_consumed,
+                    "total_samples_consumed": total_samples_consumed,
+                    "saved_micro_batch_size": cfg.per_device_batch_size,
+                    "saved_grad_accum_steps": cfg.grad_accum_steps,
+                    "effective_supervised_tokens": effective_supervised_tokens,
                     "epoch_loader_gen_state": epoch_loader_gen_state,
                     "loader_gen_state": loader_gen.get_state(),
                     "data_gen_state": data_gen.get_state(),
@@ -1108,12 +1523,36 @@ def run_training(
                     tokenizer=tokenizer,
                 )
 
-    if is_main:
-        done_payload = {"run_id": cfg.run_id, "status": "completed", "steps": global_step, "integrity": asdict(integrity)}
-        with open(out_dir / "DONE.json", "w", encoding="utf-8") as df:
-            json.dump(done_payload, df, indent=2)
+    final_provenance = dict(provenance_summary)
+    final_provenance["completed_steps"] = global_step
+    final_provenance["effective_supervised_tokens"] = effective_supervised_tokens
+    final_provenance["samples_consumed"] = total_samples_consumed
 
-    return {"steps": global_step, "integrity": asdict(integrity)}
+    if is_main:
+        train_done_payload = {
+            "run_id": cfg.run_id,
+            "status": "train_completed",
+            "target_steps": total_steps,
+            "completed_steps": global_step,
+            "steps": global_step,
+            "effective_supervised_tokens": effective_supervised_tokens,
+            "integrity": asdict(integrity),
+            "provenance": final_provenance,
+        }
+        td_path = out_dir / "TRAIN_DONE.json"
+        tmp_td = Path(f"{td_path}.tmp")
+        tmp_td.write_text(json.dumps(train_done_payload, indent=2), encoding="utf-8")
+        os.replace(str(tmp_td), str(td_path))
+
+    return {
+        "steps": global_step,
+        "target_steps": total_steps,
+        "completed_steps": global_step,
+        "effective_supervised_tokens": effective_supervised_tokens,
+        "samples_consumed": total_samples_consumed,
+        "integrity": asdict(integrity),
+        "provenance": final_provenance,
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1131,14 +1570,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lora_rank", type=int, default=64)
     p.add_argument("--ref_rank", type=int, default=64)
     p.add_argument("--ref_scaling", type=float, default=2.0)
+    p.add_argument("--amplitude_match_power", type=float, default=None, choices=[0.0, 0.5, 1.0])
+    p.add_argument("--ref_lr", type=float, default=None)
     p.add_argument("--loraplus_lr_ratio", type=float, default=None)
     p.add_argument("--init_lora_weights", default=None)
     p.add_argument("--target_modules", default=None, help="Comma-separated target linear module names")
     p.add_argument("--objective", default="skl", choices=["ce", "fkl", "rkl", "skl", "srkl", "jsd"])
     p.add_argument("--on_policy_objective", default="srkl", choices=["ce", "fkl", "rkl", "skl", "srkl", "jsd"])
+    p.add_argument("--on_policy_loss_type", default=None, choices=["ce", "fkl", "rkl", "skl", "srkl", "jsd"])
+    p.add_argument("--offline_mixed_loss_control", action="store_true")
     p.add_argument("--kd_ratio", type=float, default=0.5)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--skew_beta", type=float, default=0.1)
+    p.add_argument("--eos_kd_mode", default="standard", choices=["standard", "ce_only", "masked"])
+    p.add_argument("--teacher_chat_prefix_align", action="store_true")
+    p.add_argument("--teacher_tokenizer_name_or_path", default=None)
     p.add_argument("--on_policy_prob", type=float, default=0.0)
     p.add_argument("--on_policy_max_new_tokens", type=int, default=512)
     p.add_argument("--on_policy_ce_ratio", type=float, default=0.0)
@@ -1188,14 +1634,21 @@ if __name__ == "__main__":
         lora_rank=args.lora_rank,
         ref_rank=args.ref_rank,
         ref_scaling=args.ref_scaling,
+        amplitude_match_power=args.amplitude_match_power,
+        ref_lr=args.ref_lr,
         loraplus_lr_ratio=args.loraplus_lr_ratio,
         init_lora_weights=args.init_lora_weights,
         target_modules=[x.strip() for x in args.target_modules.split(",") if x.strip()] if args.target_modules else None,
         objective=args.objective,
         on_policy_objective=args.on_policy_objective,
+        on_policy_loss_type=args.on_policy_loss_type,
+        offline_mixed_loss_control=args.offline_mixed_loss_control,
         kd_ratio=args.kd_ratio,
         temperature=args.temperature,
         skew_beta=args.skew_beta,
+        eos_kd_mode=args.eos_kd_mode,
+        teacher_chat_prefix_align=args.teacher_chat_prefix_align,
+        teacher_tokenizer_name_or_path=args.teacher_tokenizer_name_or_path,
         on_policy_prob=args.on_policy_prob,
         on_policy_max_new_tokens=args.on_policy_max_new_tokens,
         on_policy_ce_ratio=args.on_policy_ce_ratio,

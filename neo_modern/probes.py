@@ -598,7 +598,7 @@ def compute_weight_delta_spectrum(
 
 @dataclass
 class HorizonHealthStats:
-    """Generation horizon, EOS termination, repetition, and format-parsing health metrics."""
+    """Generation horizon, mutually exclusive termination split, repetition, and format-parsing metrics."""
 
     count: int
     length_mean: float
@@ -610,6 +610,9 @@ class HorizonHealthStats:
     empty_rate: float
     repetition_loop_rate: float
     parse_failure_rate: float
+    natural_eos_rate: float = 0.0
+    stop_string_rate: float = 0.0
+    length_trunc_rate: float = 0.0
 
 
 def _has_repetition_loop(
@@ -650,7 +653,8 @@ def compute_horizon_and_format_health(records: Sequence[Dict[str, Any]]) -> Hori
         return HorizonHealthStats(0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     lengths: List[int] = []
-    eos_hits = 0
+    nat_eos_hits = 0
+    stop_str_hits = 0
     trunc_hits = 0
     empty_hits = 0
     rep_hits = 0
@@ -664,14 +668,19 @@ def compute_horizon_and_format_health(records: Sequence[Dict[str, Any]]) -> Hori
         finish_reason = rec.get("finish_reason")
         stop_reason = rec.get("stop_reason")
         ended_eos = rec.get("ended_with_eos")
-        if ended_eos is None:
-            is_nat_eos = (finish_reason == "stop") and (stop_reason is None)
-        else:
-            is_nat_eos = bool(ended_eos)
-
-        if is_nat_eos:
-            eos_hits += 1
-        elif finish_reason == "length" or (ended_eos is False and stop_reason is None):
+        if ended_eos is True:
+            nat_eos_hits += 1
+        elif ended_eos is False:
+            if stop_reason is not None and finish_reason == "stop":
+                stop_str_hits += 1
+            else:
+                trunc_hits += 1
+        elif finish_reason == "stop":
+            if stop_reason is None:
+                nat_eos_hits += 1
+            else:
+                stop_str_hits += 1
+        elif finish_reason == "length":
             trunc_hits += 1
 
         if not text.strip():
@@ -687,17 +696,24 @@ def compute_horizon_and_format_health(records: Sequence[Dict[str, Any]]) -> Hori
     median = float(sorted_lens[mid]) if n % 2 == 1 else 0.5 * (sorted_lens[mid - 1] + sorted_lens[mid])
     p90_idx = min(n - 1, int(math.floor(0.90 * (n - 1))))
 
+    nat_rate = nat_eos_hits / float(n)
+    stop_str_rate = stop_str_hits / float(n)
+    trunc_rate = trunc_hits / float(n)
+
     return HorizonHealthStats(
         count=n,
         length_mean=sum(lengths) / float(n),
         length_median=median,
         length_p90=float(sorted_lens[p90_idx]),
         length_max=max(lengths),
-        eos_stop_rate=eos_hits / float(n),
-        max_tokens_truncation_rate=trunc_hits / float(n),
+        eos_stop_rate=nat_rate,
+        max_tokens_truncation_rate=trunc_rate,
         empty_rate=empty_hits / float(n),
         repetition_loop_rate=rep_hits / float(n),
         parse_failure_rate=parse_fails / float(n),
+        natural_eos_rate=nat_rate,
+        stop_string_rate=stop_str_rate,
+        length_trunc_rate=trunc_rate,
     )
 
 
@@ -844,10 +860,15 @@ def compute_competing_risks_cif(
     budgets: Sequence[int],
     *,
     max_observed_budget: Optional[int] = None,
+    count_stop_string_as_terminal: bool = True,
 ) -> List[Dict[str, float]]:
     """
     Compute Competing-Risks Cumulative Incidence Functions at virtual budgets <= max_observed_budget:
       F_correct(b) + F_wrong(b) + S_open(b) == 1.0 (with mutually exclusive event definitions).
+
+    By default (`count_stop_string_as_terminal=True`), both natural EOS and external stop-string
+    completions (`finish_reason == "stop"`) count as terminal absorption events so valid stop-bounded
+    code answers are not falsely categorized as `S_open`.
     """
     n = len(records)
     if n == 0:
@@ -867,8 +888,15 @@ def compute_competing_risks_cif(
             tok_len = int(rec.get("num_tokens", 0))
             ended_eos = rec.get("ended_with_eos")
             if ended_eos is None:
-                ended_eos = (rec.get("finish_reason") == "stop") and (rec.get("stop_reason") is None)
-            if bool(ended_eos) and tok_len <= b:
+                if count_stop_string_as_terminal:
+                    is_terminal = rec.get("finish_reason") == "stop"
+                else:
+                    is_terminal = (rec.get("finish_reason") == "stop") and (rec.get("stop_reason") is None)
+            else:
+                is_terminal = bool(ended_eos) or (
+                    count_stop_string_as_terminal and rec.get("finish_reason") == "stop"
+                )
+            if is_terminal and tok_len <= b:
                 if bool(rec.get("correct", False)):
                     f_ok += 1
                 else:
@@ -884,3 +912,135 @@ def compute_competing_risks_cif(
             }
         )
     return out
+
+
+@torch.no_grad()
+def capture_base_weight_snapshot(model: torch.nn.Module) -> Dict[str, Any]:
+    """
+    Capture initial student parameter norms (plus CPU snapshot for dense/full models) at step 0
+    for zero-overhead `probe/weight_rel_frob` and `probe/delta_stable_rank` tracking.
+    """
+    base_stu = model.module if hasattr(model, "module") else model
+    base_frob_sq: Dict[str, float] = {}
+    dense_orig_weights: Dict[str, torch.Tensor] = {}
+    is_lora = any(hasattr(m, "lora_A") and hasattr(m, "lora_B") for m in base_stu.modules())
+
+    for name, mod in base_stu.named_modules():
+        if hasattr(mod, "lora_A") and hasattr(mod, "base_layer"):
+            bw = getattr(mod.base_layer, "weight", None)
+            if bw is not None:
+                w32 = bw.detach().to(torch.float32)
+                base_frob_sq[name] = float((w32 * w32).sum().item())
+
+    if not is_lora:
+        for pname, p in base_stu.named_parameters():
+            if p.requires_grad and p.ndim >= 2:
+                w32 = p.detach().to(torch.float32)
+                base_frob_sq[pname] = float((w32 * w32).sum().item())
+                dense_orig_weights[pname] = p.detach().cpu().clone()
+
+    return {"is_lora": is_lora, "base_frob_sq": base_frob_sq, "dense_orig_weights": dense_orig_weights}
+
+
+@torch.no_grad()
+def compute_model_weight_drift_metrics(
+    model: torch.nn.Module,
+    base_snapshot: Dict[str, Any],
+    *,
+    adapter_name: str = "default",
+    eps: float = 1e-12,
+) -> Dict[str, float]:
+    """
+    Compute `probe/weight_rel_frob` = ||Delta_W||_F / ||W_0||_F and mean `probe/delta_stable_rank`.
+    """
+    base_stu = model.module if hasattr(model, "module") else model
+    base_frob_sq_map: Dict[str, float] = base_snapshot.get("base_frob_sq", {})
+    dense_orig: Dict[str, torch.Tensor] = base_snapshot.get("dense_orig_weights", {})
+
+    total_dw_sq = 0.0
+    total_w0_sq = 0.0
+    stable_ranks: List[float] = []
+
+    if base_snapshot.get("is_lora", False):
+        for name, mod in base_stu.named_modules():
+            if name not in base_frob_sq_map:
+                continue
+            la = getattr(mod, "lora_A", None)
+            lb = getattr(mod, "lora_B", None)
+            sc = getattr(mod, "scaling", None)
+            if la and lb and sc and adapter_name in la:
+                wa = la[adapter_name].weight.detach().to(torch.float32)
+                wb = lb[adapter_name].weight.detach().to(torch.float32)
+                s_val = float(sc[adapter_name])
+                # Exact ||s B A||_F^2 = s^2 * tr((B^T B)(A A^T)) via r x r matrices (zero O(mn) materialization!)
+                gram_b = wb.T @ wb
+                gram_a = wa @ wa.T
+                dw_sq = max(float((s_val * s_val) * torch.sum(gram_b * gram_a).item()), 0.0)
+                sig1 = compute_lora_top_singular_value_exact(wb, wa) * abs(s_val)
+                total_dw_sq += dw_sq
+                total_w0_sq += base_frob_sq_map[name]
+                if sig1 > eps:
+                    stable_ranks.append(dw_sq / (sig1 * sig1 + eps))
+    else:
+        for pname, p in base_stu.named_parameters():
+            if pname not in dense_orig:
+                continue
+            w0 = dense_orig[pname].to(device=p.device, dtype=torch.float32)
+            dw = p.detach().to(torch.float32) - w0
+            dw_sq = float((dw * dw).sum().item())
+            total_dw_sq += dw_sq
+            total_w0_sq += base_frob_sq_map.get(pname, 0.0)
+            if dw_sq > eps:
+                sig1 = estimate_top_singular_value_power_iter(dw, num_iters=6)
+                if sig1 > eps:
+                    stable_ranks.append(dw_sq / (sig1 * sig1 + eps))
+
+    rel_frob = math.sqrt(total_dw_sq) / math.sqrt(max(total_w0_sq, eps)) if total_w0_sq > 0.0 else 0.0
+    mean_srank = sum(stable_ranks) / float(len(stable_ranks)) if stable_ranks else 0.0
+    return {
+        "probe/weight_rel_frob": rel_frob,
+        "probe/delta_stable_rank": mean_srank,
+    }
+
+
+@torch.no_grad()
+def cache_orig_probe_topk(
+    model: torch.nn.Module,
+    probe_batches: Sequence[Dict[str, torch.Tensor]],
+    *,
+    top_k: int = 64,
+    ignore_index: int = -100,
+) -> List[Dict[str, torch.Tensor]]:
+    """
+    Cache step-0 initial student top-K logprobs + tail bucket on CPU (<20 MB) for `probe/func_drift_kl_orig`.
+    """
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    cached: List[Dict[str, torch.Tensor]] = []
+    allowed = {"input_ids", "attention_mask", "position_ids"}
+
+    for batch in probe_batches:
+        b_dev = {k: v.to(device) for k, v in batch.items() if k in allowed and torch.is_tensor(v)}
+        out = model(**b_dev, output_hidden_states=False, return_dict=True)
+        logits_f = out.logits.detach().float()
+        k_eff = min(top_k, logits_f.size(-1))
+        log_probs = torch.log_softmax(logits_f, dim=-1)
+        top_vals, top_idx = torch.topk(log_probs, k=k_eff, dim=-1)
+        if k_eff < logits_f.size(-1):
+            p_sum = top_vals.to(torch.float64).exp().sum(dim=-1)
+            tail_lp = torch.log((1.0 - p_sum).clamp(min=1e-15)).to(torch.float16)
+        else:
+            tail_lp = torch.full(top_vals.shape[:2], -45.0, dtype=torch.float16)
+        cached.append(
+            {
+                "topk_indices": top_idx.cpu(),
+                "topk_logprobs": top_vals.to(torch.float16).cpu(),
+                "tail_logprob": tail_lp.cpu(),
+            }
+        )
+
+    if was_training:
+        model.train()
+    return cached
+

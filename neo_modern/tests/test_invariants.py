@@ -1574,13 +1574,14 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
     monkeypatch.setattr(orch_mod, "run_training", orig_run_training)
 
     assert train_calls == [] and res_node2["reused_train_bundle"] is True
-    assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/DONE.json").exists()
-    # Ephemeral post-eval cleanup: train_done_adapter.tar.zst deleted from HF once DONE.json is archived
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/EVAL_DONE.json").exists()
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/split_lora_run/VERIFIED.json").exists()
+    # Ephemeral post-eval cleanup: train_done_adapter.tar.zst deleted from HF once EVAL_DONE.json is archived
     lora_bundle_key = "llm_neo_2027/runs/split_lora_run/train_done_adapter.tar.zst"
     assert lora_bundle_key in hf.deletes
     assert not (tmp_path / "hf_remote" / lora_bundle_key).exists()
 
-    # Node 3: remote DONE.json exists -> skips immediately
+    # Node 3: remote EVAL_DONE.json exists -> skips immediately
     res_node3 = run_single_experiment(
         lora_spec,
         dataset_jsonl=str(ds_path),
@@ -1622,7 +1623,7 @@ def test_train_eval_decoupling_partial_eval_resume_and_rolling_cleanup(tmp_path:
     assert res_dense["status"] == "completed"
     full_rolling_key = "llm_neo_2027/rolling_full_ckpt/dense_wise_run.tar.zst"
     assert full_rolling_key not in hf.uploads
-    assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/DONE.json").exists()
+    assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/EVAL_DONE.json").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam0.5.json").exists()
     assert (tmp_path / "hf_remote/llm_neo_2027/runs/dense_wise_run/metrics_dense_wise_run_lam1.json").exists()
 
@@ -1813,15 +1814,15 @@ def test_eval_fixes_mcq_batch_humaneval_indent_mbpp_assert_and_math_norm() -> No
 
     # --- E-4: GSM8K/MATH fewshot prompts, stop sequences, and LaTeX equivalence normalizer ---
     ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048)
-    gsm_p, gsm_stops = _build_gen_prompts_and_stops("gsm8k", [{"question": "What is 2+3?"}], ev_cfg, mcq_tok)
+    gsm_p, gsm_stops, _ = _build_gen_prompts_and_stops("gsm8k", [{"question": "What is 2+3?"}], ev_cfg, mcq_tok)
     assert "Natalia sold clips" in gsm_p[0] and gsm_p[0].endswith("Question: What is 2+3?\nAnswer:")
     assert gsm_stops == ["\nQuestion:", "\n\nQuestion:"]
 
-    math_p, math_stops = _build_gen_prompts_and_stops("math500", [{"question": "Compute 1+1."}], ev_cfg, mcq_tok)
+    math_p, math_stops, _ = _build_gen_prompts_and_stops("math500", [{"question": "Compute 1+1."}], ev_cfg, mcq_tok)
     assert "Problem:\nCompute 1+1.\nSolution:\n" in math_p[0]
     assert math_stops == ["\nProblem:", "\n\nProblem:"]
 
-    he_p, he_stops = _build_gen_prompts_and_stops("humaneval_plus", [{"question": he_prefix}], ev_cfg, mcq_tok)
+    he_p, he_stops, _ = _build_gen_prompts_and_stops("humaneval_plus", [{"question": he_prefix}], ev_cfg, mcq_tok)
     assert he_p[0] == he_prefix and "\ndef " in (he_stops or [])
 
     assert normalize_math_answer(r"\dfrac{1}{2}") == "0.5"
@@ -1970,4 +1971,697 @@ def test_pissa_residual_base_merge_avoids_double_counting() -> None:
     deltas_t, _ = extract_lora_deltas_fp32(wrapper, base_state_dict=orig_sd)
     merged_t = wise_ft_merge_state_dict(orig_sd, deltas_t, lam=1.0, out_dtype=torch.float32)
     assert torch.allclose(merged_t["q_proj.weight"], expected_eff, atol=1e-5)
+
+
+def test_stage2_paired_decimal_filenames_no_overwrite(tmp_path: Path) -> None:
+    """Bug S2-1: `_write_paired_records_compressed` preserves `.25/.5/.75` decimal suffixes without collision."""
+    import gzip
+    import json
+    from neo_modern.data_pipeline import _write_paired_records_compressed
+
+    paths: Dict[str, Path] = {}
+    for lam in ("0.25", "0.5", "0.75", "1"):
+        p = _write_paired_records_compressed(
+            [{"lam": lam, "correct": 1.0}],
+            tmp_path / f"paired_t1_full_lam{lam}",
+        )
+        paths[lam] = p
+        assert p.exists()
+        assert f"lam{lam}.jsonl." in p.name
+
+    assert len({p.name for p in paths.values()}) == 4
+    # Verify distinct contents intact
+    for lam, p in paths.items():
+        if p.name.endswith(".zst"):
+            import zstandard as zstd  # type: ignore
+
+            raw = zstd.ZstdDecompressor().decompress(p.read_bytes()).decode("utf-8").strip()
+        else:
+            raw = gzip.decompress(p.read_bytes()).decode("utf-8").strip()
+        assert json.loads(raw)["lam"] == lam
+
+
+def test_stage2_manifest_provenance_and_three_stage_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Bug S2-2:
+      - `train_manifest.json` & `TRAIN_DONE.json` record `git_rev`, `eval_harness_version`, `actual_injected_modules`,
+        `target_steps`, `completed_steps`, `effective_supervised_tokens`, `teacher_native_eos_count`, `appended_eos_count`.
+      - `is_run_completed(..., require_eval=True)` strictly rejects `TRAIN_DONE.json`-only runs until `EVAL_DONE.json` / metrics exist.
+    """
+    import json
+    from neo_modern.data_pipeline import run_full_benchmark_suite
+    from neo_modern.eval_harness import EVAL_HARNESS_VERSION
+    from neo_modern.orchestrator import is_eval_completed, is_run_completed, is_run_verified, is_train_completed
+    from neo_modern.train_kd import TrainKDConfig, _git_revision, run_training
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+
+    # Test GIT_REV fallback when git rev-parse fails
+    import neo_modern.train_kd as tk_mod
+
+    fake_rev_file = Path(tk_mod.__file__).resolve().parent / "GIT_REV"
+    existed_before = fake_rev_file.exists()
+    old_git_rev_fn = tk_mod.subprocess.check_output
+    try:
+        if not existed_before:
+            fake_rev_file.write_text("deadbeef42\n", encoding="utf-8")
+        monkeypatch.setattr(tk_mod.subprocess, "check_output", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("no git")))
+        rev = _git_revision()
+        assert rev != "unknown"
+    finally:
+        monkeypatch.setattr(tk_mod.subprocess, "check_output", old_git_rev_fn)
+        if not existed_before and fake_rev_file.exists():
+            fake_rev_file.unlink()
+
+    ds_path = tmp_path / "train.jsonl"
+    # Mix of native EOS (`teacher_finish_reason="stop"`) and truncated (`"length"`)
+    rows = [
+        {"prompt": f"p{i}", "response": f"resp_{i}", "teacher_finish_reason": "stop" if i % 2 == 0 else "length"}
+        for i in range(4)
+    ]
+    ds_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    out_root = tmp_path / "runs"
+    res_dir = tmp_path / "results"
+    run_id = "prov_test_run"
+    run_dir = out_root / run_id
+    res = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_path),
+            output_dir=str(run_dir),
+            run_id=run_id,
+            parameterization="rslora",
+            lora_rank=4,
+            per_device_batch_size=2,
+            grad_accum_steps=1,
+            num_epochs=1.0,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    assert (run_dir / "train_manifest.json").exists()
+    assert (run_dir / "TRAIN_DONE.json").exists()
+    manifest = json.loads((run_dir / "train_manifest.json").read_text(encoding="utf-8"))
+    tdone = json.loads((run_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+
+    assert manifest["eval_harness_version"] == EVAL_HARNESS_VERSION
+    assert manifest["target_steps"] == 2
+    assert "q_proj" in manifest["actual_injected_modules"]
+    assert manifest["teacher_native_eos_count"] == 2
+    assert manifest["appended_eos_count"] == 4
+    assert tdone["completed_steps"] == 2 and tdone["effective_supervised_tokens"] > 0
+    assert res["completed_steps"] == 2
+
+    # Critical lifecycle separation: TRAIN_DONE.json MUST NOT mark eval completed!
+    assert is_train_completed(run_id, out_root) is True
+    assert is_run_completed(run_id, res_dir, out_root, require_eval=False) is True
+    assert is_eval_completed(run_id, res_dir, out_root) is False
+    assert is_run_completed(run_id, res_dir, out_root, require_eval=True) is False
+    assert is_run_verified(run_id, out_root) is False
+
+    # Now run evaluation -> writes metrics, EVAL_DONE.json, VERIFIED.json
+    model_tmp = tmp_path / "model_tmp"
+    model_tmp.mkdir()
+    metrics = run_full_benchmark_suite(
+        model_tmp,
+        run_id,
+        res_dir,
+        benchmark_suites={"mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}]},
+        mcq_evaluator=lambda _m, _s: ({"mmlu": {"accuracy": 1.0, "n_items": 1}}, [{"benchmark": "mmlu", "id": "m1", "correct": 1.0}]),
+        provenance_dir=run_dir,
+    )
+    assert metrics["eval_harness_version"] == EVAL_HARNESS_VERSION
+    assert metrics["provenance"]["train_manifest"]["target_steps"] == 2
+    assert is_eval_completed(run_id, res_dir, out_root) is True
+    assert is_run_completed(run_id, res_dir, out_root, require_eval=True) is True
+    assert is_run_verified(run_id, out_root) is True
+
+
+def test_stage2_cross_mb_ga_deterministic_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug S2-3: Resuming across changed `(micro_batch, grad_accum)` aligns exactly via `samples_consumed`."""
+    import json
+    from neo_modern.train_kd import TrainKDConfig, run_training
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    ds_path = tmp_path / "train16.jsonl"
+    rows = [{"prompt": f"q_{i}", "response": f"ans_{i}_data"} for i in range(16)]
+    ds_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    # 1. Start with (mb=2, ga=2) -> 4 samples/step -> 4 steps total, save at step 2 (8 samples consumed)
+    run_dir = tmp_path / "cross_mb"
+    class Preempt(RuntimeError):
+        pass
+
+    with pytest.raises(Preempt):
+        run_training(
+            TrainKDConfig(
+                student_model="toy-stu",
+                teacher_model="toy-tea",
+                dataset_jsonl=str(ds_path),
+                output_dir=str(run_dir),
+                run_id="cross_mb_run",
+                parameterization="rslora",
+                lora_rank=4,
+                per_device_batch_size=2,
+                grad_accum_steps=2,
+                num_epochs=1.0,
+                save_every_steps=2,
+                bf16=False,
+                gradient_checkpointing=False,
+            ),
+            on_checkpoint_saved=lambda _p, st: (_ for _ in ()).throw(Preempt()) if st == 2 else None,
+        )
+    ckpt = torch.load(str(run_dir / "resume_state.pt"), map_location="cpu", weights_only=False)
+    assert ckpt["samples_consumed"] == 8
+    assert ckpt["saved_micro_batch_size"] == 2 and ckpt["saved_grad_accum_steps"] == 2
+
+    # 2. Resume with DIFFERENT shape (mb=1, ga=4) and verify total steps=4 & samples_consumed=16!
+    res = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_path),
+            output_dir=str(run_dir),
+            run_id="cross_mb_run",
+            parameterization="rslora",
+            lora_rank=4,
+            per_device_batch_size=1,
+            grad_accum_steps=4,
+            num_epochs=1.0,
+            save_every_steps=2,
+            resume_from_checkpoint="auto",
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    assert res["completed_steps"] == 4
+    assert res["samples_consumed"] == 16
+
+
+def test_stage2_amplitude_matched_lr_scaling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug S2-4: Declarative `compute_amplitude_matched_lr` & manifest invariance across gamma in {0, 0.5, 1.0}."""
+    import json
+    from neo_modern.scaling import compute_amplitude_matched_lr, compute_expected_scaling, compute_update_amplitude_metrics
+    from neo_modern.train_kd import TrainKDConfig, run_training
+
+    ref_r, ref_s, ref_lr = 8, 2.0, 2e-5
+    # gamma=1.0 -> r * s(r) * eta(r) == 8 * 2.0 * 2e-5 == 3.2e-4 for ALL ranks & rules
+    for rule in ("alpha_2r", "rslora", "fixed_alpha"):
+        for rank in (8, 64, 512):
+            s = compute_expected_scaling(rule, rank, ref_rank=ref_r, ref_scaling=ref_s)
+            eta = compute_amplitude_matched_lr(
+                rank, s, amplitude_match_power=1.0, ref_rank=ref_r, ref_lr=ref_lr, ref_scaling=ref_s
+            )
+            m = compute_update_amplitude_metrics(rank, s, eta)
+            assert m["u1_r_s_eta"] == pytest.approx(ref_r * ref_s * ref_lr, rel=1e-9)
+
+    # gamma=0.5 -> sqrt(r) * s(r) * eta(r) == sqrt(8) * 2.0 * 2e-5
+    for rank in (8, 64, 512):
+        s = compute_expected_scaling("rslora", rank, ref_rank=ref_r, ref_scaling=ref_s)
+        eta = compute_amplitude_matched_lr(
+            rank, s, amplitude_match_power=0.5, ref_rank=ref_r, ref_lr=ref_lr, ref_scaling=ref_s
+        )
+        m = compute_update_amplitude_metrics(rank, s, eta)
+        assert m["u05_sqrtr_s_eta"] == pytest.approx(math.sqrt(ref_r) * ref_s * ref_lr, rel=1e-9)
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    ds_path = tmp_path / "t.jsonl"
+    ds_path.write_text("\n".join(json.dumps({"prompt": f"q{i}", "response": f"a{i}b"}) for i in range(4)), encoding="utf-8")
+    out_dir = tmp_path / "amp_run"
+    res = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_path),
+            output_dir=str(out_dir),
+            run_id="amp_r64",
+            parameterization="rslora",
+            lora_rank=64,
+            ref_rank=8,
+            ref_scaling=2.0,
+            amplitude_match_power=1.0,
+            ref_lr=2e-5,
+            learning_rate=2e-5,
+            per_device_batch_size=2,
+            grad_accum_steps=1,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    amp = res["provenance"]["amplitude_metrics"]
+    assert amp["u1_r_s_eta"] == pytest.approx(ref_r * ref_s * ref_lr, rel=1e-9)
+    assert res["provenance"]["effective_lr"] == pytest.approx(amp["effective_lr"], rel=1e-9)
+
+
+def test_stage2_pakd_eos_modes_and_teacher_chat_prefix_align(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Bug S2-5: PA-KD verifies exact `eos_kd_mode` ('ce_only' vs 'masked') gradient/denom invariants
+    and `teacher_chat_prefix_align` prefix mismatch alignment & content-token validation.
+    """
+    import json
+    from neo_modern.losses import compute_chunked_kd_loss, compute_offline_topk_kd_loss
+    from neo_modern.train_kd import TrainKDConfig, collate_distill_batch, run_training, tokenize_and_validate_sft_examples
+
+    torch.manual_seed(202706)
+    eos_id = 2
+    s_logits = torch.randn(2, 6, 16, requires_grad=True)
+    t_logits = torch.randn(2, 6, 16)
+    labels = torch.tensor(
+        [
+            [-100, 4, 5, 6, eos_id, -100],
+            [-100, 7, 8, eos_id, -100, -100],
+        ],
+        dtype=torch.long,
+    )
+    # Valid shifted positions: row 0 -> 4 tokens (1 EOS), row 1 -> 3 tokens (1 EOS) => total 7 valid, 5 non-EOS KD tokens
+
+    # Manual exact reference for ce_only vs masked
+    s_valid = s_logits[:, :-1, :][labels[:, 1:].ne(-100)]
+    t_valid = t_logits[:, :-1, :][labels[:, 1:].ne(-100)]
+    y_valid = labels[:, 1:][labels[:, 1:].ne(-100)]
+    is_eos = y_valid.eq(eos_id)
+    ce_ref = torch.nn.functional.cross_entropy(s_valid, y_valid, reduction="sum") / 7.0
+    kl_all = torch.nn.functional.kl_div(
+        torch.log_softmax(s_valid, dim=-1), torch.log_softmax(t_valid, dim=-1), log_target=True, reduction="none"
+    ).sum(dim=-1)
+    kl_non_eos_sum = torch.where(is_eos, torch.zeros_like(kl_all), kl_all).sum()
+
+    out_ce_only = compute_chunked_kd_loss(
+        s_logits, labels, t_logits, objective="fkl", kd_ratio=0.5, chunk_size=3, eos_kd_mode="ce_only", eos_token_id=eos_id
+    )
+    assert out_ce_only.kd_tokens == 5
+    assert out_ce_only.loss.item() == pytest.approx((0.5 * ce_ref + 0.5 * (kl_non_eos_sum / 7.0)).item(), abs=1e-6)
+
+    out_masked = compute_chunked_kd_loss(
+        s_logits, labels, t_logits, objective="fkl", kd_ratio=0.5, chunk_size=3, eos_kd_mode="masked", eos_token_id=eos_id
+    )
+    assert out_masked.kd_tokens == 5
+    assert out_masked.loss.item() == pytest.approx((0.5 * ce_ref + 0.5 * (kl_non_eos_sum / 5.0)).item(), abs=1e-6)
+
+    # Also test offline top-K eos_kd_mode='masked' parity
+    logp = torch.log_softmax(t_logits, dim=-1)
+    top_v, top_i = torch.topk(logp, k=16, dim=-1)
+    out_off_masked = compute_offline_topk_kd_loss(
+        s_logits, labels, top_i, top_v, None, objective="fkl", kd_ratio=0.5, chunk_size=3, eos_kd_mode="masked", eos_token_id=eos_id
+    )
+    assert out_off_masked.loss.item() == pytest.approx(out_masked.loss.item(), abs=1e-5)
+
+    # Verify teacher_chat_prefix_align alignment + subword mismatch rejection
+    class ChatTok:
+        eos_token = "<|endoftext|>"
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+            return f"<|im_start|>user\n{msgs[0]['content']}<|im_end|>\n<|im_start|>assistant\n"
+
+        def encode(self, text: str, add_special_tokens: bool = True):
+            return [5 + (ord(c) % 20) for c in text]
+
+    class BadTeacherTok(ChatTok):
+        eos_token_id = 3
+
+        def encode(self, text: str, add_special_tokens: bool = True):
+            return [99 for _ in text]  # Deliberate subword mismatch
+
+    items, _ = tokenize_and_validate_sft_examples(
+        [{"prompt": "hi", "response": "ok"}], ChatTok(), teacher_tokenizer=ChatTok(), teacher_chat_prefix_align=True
+    )
+    assert len(items[0]["teacher_input_ids"]) > len(items[0]["input_ids"])
+    assert sum(1 for y in items[0]["labels"][1:] if y != -100) == sum(1 for y in items[0]["teacher_labels"][1:] if y != -100)
+
+    with pytest.raises(ValueError, match="subword mismatch"):
+        tokenize_and_validate_sft_examples(
+            [{"prompt": "hi", "response": "ok"}], ChatTok(), teacher_tokenizer=BadTeacherTok(), teacher_chat_prefix_align=True
+        )
+
+    batch = collate_distill_batch(items, pad_token_id=0)
+    assert "teacher_input_ids" in batch and "teacher_prompt_ids" in batch
+
+    # Full run_training smoke with teacher_chat_prefix_align + eos_kd_mode='ce_only'
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    ds_p = tmp_path / "pakd.jsonl"
+    ds_p.write_text("\n".join(json.dumps({"prompt": f"q{i}", "response": f"r{i}"}) for i in range(4)), encoding="utf-8")
+    res = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_p),
+            probe_jsonl=str(ds_p),
+            output_dir=str(tmp_path / "pakd_run"),
+            run_id="pakd_test",
+            parameterization="rslora",
+            lora_rank=4,
+            eos_kd_mode="ce_only",
+            teacher_chat_prefix_align=True,
+            per_device_batch_size=2,
+            grad_accum_steps=1,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    assert res["completed_steps"] == 2
+
+
+def test_stage2_unconfounded_gkd_and_offline_mix_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug S2-6: Unconfounded On-Policy GKD rollout telemetry, CE-ratio alignment, and offline mix control."""
+    import json
+    from neo_modern.losses import build_on_policy_rollout_batch_with_stats
+    from neo_modern.train_kd import TrainKDConfig, run_training
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+
+    class ToyRollout(nn.Module):
+        def __init__(self, vocab: int = 32):
+            super().__init__()
+            self.emb = nn.Embedding(vocab, 8)
+            self.head = nn.Linear(8, vocab)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None):
+            return type("O", (), {"logits": self.head(self.emb(input_ids))})()
+
+        def generate(self, input_ids, attention_mask=None, max_new_tokens=4, do_sample=True, pad_token_id=0, eos_token_id=2, **_kw):
+            bsz = input_ids.size(0)
+            gen = torch.full((bsz, 3), 7, dtype=torch.long, device=input_ids.device)
+            gen[0, -1] = eos_token_id  # Row 0 stops natively with EOS, row 1 hits length
+            return torch.cat([input_ids, gen], dim=1)
+
+    m = ToyRollout()
+    in_ids = torch.tensor([[1, 5, 6, 8], [1, 5, 0, 0]], dtype=torch.long)
+    attn = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]], dtype=torch.long)
+    lbls = torch.tensor([[-100, -100, 6, 8], [-100, 5, -100, -100]], dtype=torch.long)
+    t_pids = torch.tensor([[9, 10, 5, 0], [9, 10, 0, 0]], dtype=torch.long)
+    t_pmask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+
+    o_ids, o_mask, o_lbl, to_ids, to_mask, to_lbl, r_stats = build_on_policy_rollout_batch_with_stats(
+        m,
+        in_ids,
+        lbls,
+        eos_token_id=2,
+        pad_token_id=0,
+        attention_mask=attn,
+        max_new_tokens=3,
+        teacher_prompt_ids=t_pids,
+        teacher_prompt_mask=t_pmask,
+    )
+    assert to_ids is not None and to_lbl is not None and to_mask is not None
+    assert r_stats["rollout_natural_eos_rate"] == pytest.approx(0.5)
+    assert r_stats["rollout_trunc_rate"] == pytest.approx(0.5)
+
+    # Full GKD + offline_mixed_loss_control smoke via run_training
+    ds_p = tmp_path / "gkd.jsonl"
+    ds_p.write_text("\n".join(json.dumps({"prompt": f"q{i}", "response": f"ans{i}"}) for i in range(4)), encoding="utf-8")
+
+    # Monkeypatch ToyCausalLM to expose .generate for GKD rollout test
+    import sys
+
+    orig_cls = sys.modules["transformers"].AutoModelForCausalLM.from_pretrained
+    def _from_pretrained_with_gen(*a, **kw):
+        mod = orig_cls(*a, **kw)
+        def _gen(input_ids, attention_mask=None, max_new_tokens=4, eos_token_id=2, **_kw):
+            bsz = input_ids.size(0)
+            tail = torch.tensor([[11, eos_token_id]] * bsz, dtype=torch.long, device=input_ids.device)
+            return torch.cat([input_ids, tail], dim=1)
+        mod.generate = _gen
+        return mod
+
+    sys.modules["transformers"].AutoModelForCausalLM = type("AutoModel", (), {"from_pretrained": staticmethod(_from_pretrained_with_gen)})
+    gkd_dir = tmp_path / "gkd_run"
+    res_gkd = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_p),
+            output_dir=str(gkd_dir),
+            run_id="gkd_run",
+            parameterization="rslora",
+            lora_rank=4,
+            on_policy_prob=1.0,
+            on_policy_loss_type="skl",
+            on_policy_ce_ratio=0.5,
+            on_policy_max_new_tokens=2,
+            per_device_batch_size=2,
+            grad_accum_steps=1,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    assert res_gkd["completed_steps"] == 2
+    assert (gkd_dir / "rollout_trace.jsonl").exists()
+
+    mix_dir = tmp_path / "mix_run"
+    res_mix = run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_p),
+            output_dir=str(mix_dir),
+            run_id="mix_run",
+            parameterization="rslora",
+            lora_rank=4,
+            offline_mixed_loss_control=True,
+            per_device_batch_size=2,
+            grad_accum_steps=1,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    assert res_mix["completed_steps"] == 2
+
+
+def test_stage2_step0_probe_and_drift_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug S2-7: Step-0 probe baseline, `probe/cka_d25..d100`, `probe/val_fkl`, weight & functional drift."""
+    import json
+    from neo_modern.train_kd import TrainKDConfig, run_training
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    ds_p = tmp_path / "train.jsonl"
+    pr_p = tmp_path / "probe.jsonl"
+    rows = [{"prompt": f"p_{i}", "response": f"ans_{i}_hello"} for i in range(6)]
+    ds_p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    pr_p.write_text("\n".join(json.dumps(r) for r in rows[:4]), encoding="utf-8")
+
+    out_dir = tmp_path / "probe_run"
+    run_training(
+        TrainKDConfig(
+            student_model="toy-stu",
+            teacher_model="toy-tea",
+            dataset_jsonl=str(ds_p),
+            probe_jsonl=str(pr_p),
+            output_dir=str(out_dir),
+            run_id="probe_drift",
+            parameterization="rslora",
+            lora_rank=4,
+            learning_rate=1e-2,
+            per_device_batch_size=2,
+            grad_accum_steps=1,
+            eval_probe_every=2,
+            bf16=False,
+            gradient_checkpointing=False,
+        )
+    )
+    traces = [json.loads(ln) for ln in (out_dir / "probe_trace.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert traces[0]["step"] == 0
+    assert traces[-1]["step"] == 3
+    for k in ("probe/cka_d25", "probe/cka_d50", "probe/cka_d75", "probe/cka_d100", "probe/val_fkl", "probe/weight_rel_frob", "probe/delta_stable_rank", "probe/func_drift_kl_orig"):
+        assert k in traces[0] and k in traces[-1]
+
+    # Step-0 zero-drift invariant
+    assert traces[0]["probe/weight_rel_frob"] == pytest.approx(0.0, abs=1e-12)
+    assert traces[0]["probe/func_drift_kl_orig"] == pytest.approx(0.0, abs=1e-3)
+    # Post-training strictly positive weight & functional drift
+    assert traces[-1]["probe/weight_rel_frob"] > 0.0
+    assert traces[-1]["probe/func_drift_kl_orig"] > 0.0
+
+
+def test_stage2_code_protocols_taxonomy_math_commas_cif_zebralogic_and_packer(tmp_path: Path) -> None:
+    """
+    Bug S2-8:
+      - Code error taxonomy & P0..P3 protocol prompt/stop formatting & dual block extraction
+      - Math thousands-comma fix preserving `(1, 23)` & strict vs fallback MATH-500 metrics
+      - CIF stop_string terminal classification
+      - ZebraLogic 500-stratified loader, scorer, and 13-gram contamination guard
+      - `stage2_specs.py` & `stage2_packer.py` profiles, TMPDIR, and 45s whitelist cleaner
+    """
+    from neo_modern.data_pipeline import (
+        _build_gen_prompts_and_stops,
+        _score_code_records,
+        _score_math_records,
+        _score_zebralogic_records,
+        classify_code_error,
+        extract_and_score_zebralogic,
+        load_zebralogic_suite,
+        verify_zero_benchmark_contamination,
+    )
+    from neo_modern.eval_harness import EvalConfig, extract_boxed_answer, extract_gsm8k_answer, normalize_math_answer
+    from neo_modern.probes import compute_competing_risks_cif, compute_horizon_and_format_health
+    from neo_modern.stage2_packer import Stage2ArtifactCleaner, configure_shm_tmpdir, resolve_stage2_schedule
+    from neo_modern.stage2_specs import build_headlight_protocol_specs, build_stage2_manifest
+
+    # 1. Code error taxonomy
+    assert classify_code_error("def f():\n    pass\n", "AssertionError", False) == "placeholder_stub"
+    assert classify_code_error("x = 1 # Your code here", "AssertionError", False) == "placeholder_stub"
+    assert classify_code_error("def f():\nreturn 1", "IndentationError: expected an indented block", False) == "IndentationError"
+    assert classify_code_error("def f(:", "SyntaxError: invalid syntax", False) == "SyntaxError"
+    assert classify_code_error("def f(): return 1", "AssertionError", False) == "AssertionError"
+    assert classify_code_error("while True: pass", "timeout_6.0s", False) == "Timeout"
+    assert classify_code_error("def f(): return 1", "passed", True) == "pass"
+
+    # 2. P0..P3 code protocols + dual first-vs-last extraction
+    class DummyChatTok:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            return f"<user>{msgs[0]['content']}</user><assistant>"
+
+    ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=1024)
+    mb_item = [{"id": "mb1", "question": "Double x", "entry_point": "dbl", "test_code": "assert dbl(2) == 4"}]
+    p0, s0, ep0 = _build_gen_prompts_and_stops("mbpp_plus", mb_item, ev_cfg, DummyChatTok(), code_eval_protocol="P0_default")
+    p1, s1, ep1 = _build_gen_prompts_and_stops("mbpp_plus", mb_item, ev_cfg, DummyChatTok(), code_eval_protocol="P1_no_fence_stop")
+    p2, s2, ep2 = _build_gen_prompts_and_stops("mbpp_plus", mb_item, ev_cfg, DummyChatTok(), code_eval_protocol="P2_plain_unopened")
+    p3, s3, ep3 = _build_gen_prompts_and_stops("mbpp_plus", mb_item, ev_cfg, DummyChatTok(), code_eval_protocol="P3_chat_template")
+    assert p0[0].endswith("```python\n") and "```" in (s0 or []) and ep0 == "plain_fewshot"
+    assert p1[0].endswith("```python\n") and "```" not in (s1 or []) and ep1 == "plain_fewshot"
+    assert not p2[0].endswith("```python\n") and "```" not in (s2 or []) and ep2 == "plain_fewshot"
+    assert p3[0].startswith("<user>") and s3 is None and ep3 == "chat_template"
+
+    code_sum, code_p = _score_code_records(
+        "mbpp_plus",
+        mb_item,
+        [
+            {
+                "id": "mb1",
+                "text": "```python\ndef dbl(x):\n    return x + 1\n```\nFixed:\n```python\ndef dbl(x):\n    return x * 2\n```",
+                "num_tokens": 12,
+                "finish_reason": "stop",
+                "stop_reason": None,
+            }
+        ],
+        ev_cfg,
+        [],
+        6.0,
+        code_eval_protocol="P1_no_fence_stop",
+    )
+    assert code_sum["acc_first_block"] == pytest.approx(0.0)
+    assert code_sum["acc_last_def_block"] == pytest.approx(1.0)
+    assert code_p[0]["error_taxonomy"] == "AssertionError"
+
+    # 3. Math thousands-comma fix preserving ordered pairs + strict_boxed_acc vs fallback_acc
+    assert normalize_math_answer("1,234") == "1234"
+    assert normalize_math_answer("(1, 23)") == "(1,23)"
+    assert normalize_math_answer("(12, 3)") == "(12,3)"
+    assert normalize_math_answer("(1, 234)") == "(1,234)"
+    math_sum, _ = _score_math_records(
+        [{"id": "m1", "answer": "(1, 23)"}, {"id": "m2", "answer": "42"}],
+        [
+            {"text": r"Pair is \boxed{(1, 23)}.", "num_tokens": 10, "finish_reason": "stop"},
+            {"text": "Final #### 42", "num_tokens": 6, "finish_reason": "stop"},
+        ],
+        lambda txt: extract_boxed_answer(txt) or extract_gsm8k_answer(txt),
+        ev_cfg,
+        [],
+        normalizer=normalize_math_answer,
+        strict_extractor=extract_boxed_answer,
+    )
+    assert math_sum["strict_boxed_acc"] == pytest.approx(0.5)
+    assert math_sum["fallback_acc"] == pytest.approx(1.0)
+
+    # 4. CIF stop-string terminal fix + HorizonHealthStats mutually exclusive split
+    cif_recs = [
+        {"num_tokens": 40, "finish_reason": "stop", "stop_reason": "```", "correct": True, "text": "def f(): return 1", "parsed_answer": "1"},
+        {"num_tokens": 60, "finish_reason": "stop", "stop_reason": None, "correct": False, "text": "wrong", "parsed_answer": "0"},
+        {"num_tokens": 1024, "finish_reason": "length", "stop_reason": None, "correct": False, "text": "cut", "parsed_answer": None},
+    ]
+    h = compute_horizon_and_format_health(cif_recs)
+    assert h.natural_eos_rate == pytest.approx(1.0 / 3.0)
+    assert h.stop_string_rate == pytest.approx(1.0 / 3.0)
+    assert h.length_trunc_rate == pytest.approx(1.0 / 3.0)
+    assert (h.natural_eos_rate + h.stop_string_rate + h.length_trunc_rate) == pytest.approx(1.0)
+    cif = compute_competing_risks_cif(cif_recs, [128, 1024], max_observed_budget=1024)
+    assert cif[0]["F_correct"] == pytest.approx(1.0 / 3.0)
+
+    # 5. ZebraLogic stratification, scoring & contamination guard
+    raw_zl = []
+    for i in range(60):
+        sz = "2*3" if i < 20 else ("4*4" if i < 40 else "5*6")
+        raw_zl.append(
+            {
+                "id": f"zl_{i}",
+                "size": sz,
+                "puzzle": f"House puzzle number {i} with distinct clues green red blue tea coffee milk.",
+                "solution": {"header": ["House", "Color"], "rows": [["1", "Red"], ["2", "Blue"]]},
+            }
+        )
+    zl_items = load_zebralogic_suite(limit=30, seed=42, raw_rows=raw_zl)
+    assert len(zl_items) == 30
+    assert len({it["difficulty_tier"] for it in zl_items}) == 3
+
+    gold_sol = {"header": ["House", "Color"], "rows": [["1", "Red"], ["2", "Blue"]]}
+    ok_z1, p_z1, _ = extract_and_score_zebralogic('```json\n{"header": ["Color", "House"], "rows": [["red", "1"], ["blue", "2"]]}\n```', gold_sol)
+    assert ok_z1 is True and p_z1 is True
+    ok_z2, p_z2, _ = extract_and_score_zebralogic("| House | Color |\n|---|---|\n| 1 | Red |\n| 2 | Green |", gold_sol)
+    assert ok_z2 is False and p_z2 is True
+    zl_sum, _ = _score_zebralogic_records(
+        zl_items[:2],
+        [
+            {"text": '```json\n{"header": ["House", "Color"], "rows": [["1", "Red"], ["2", "Blue"]]}\n```', "num_tokens": 20, "finish_reason": "stop"},
+            {"text": "garbage", "num_tokens": 15, "finish_reason": "length"},
+        ],
+        ev_cfg,
+        [],
+    )
+    assert zl_sum["accuracy"] == pytest.approx(0.5) and zl_sum["format_parse_rate"] == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="Benchmark contamination"):
+        verify_zero_benchmark_contamination(
+            [{"id": "leak", "prompt": zl_items[0]["question"], "response": "answer"}],
+            {"zebralogic": zl_items},
+        )
+
+    # 6. stage2_specs & stage2_packer adaptive GPU schedules + 45s cleaner whitelist protection
+    s2_manifest = build_stage2_manifest()
+    assert len(s2_manifest) >= 50
+    assert len({s.run_id for s in s2_manifest}) == len(s2_manifest)
+    headlights = build_headlight_protocol_specs(s2_manifest)
+    assert len(headlights) >= 4
+
+    s_a40 = resolve_stage2_schedule("NVIDIA A100-PCIE-40GB", 40.0, student_model="Qwen/Qwen3-1.7B-Base")
+    s_a80 = resolve_stage2_schedule("NVIDIA A100-SXM4-80GB", 80.0, student_model="Qwen/Qwen3-1.7B-Base")
+    s_pro = resolve_stage2_schedule("NVIDIA RTX PRO 6000 Blackwell", 96.0, student_model="Qwen/Qwen3-4B-Base")
+    s_h200 = resolve_stage2_schedule("NVIDIA H200", 141.0, student_model="Qwen/Qwen3-1.7B-Base")
+    assert s_a40.per_device_batch_size == 1 and s_a40.companion_vllm_gpu_mem_util == 0.0
+    assert s_a80.per_device_batch_size == 4 and s_pro.per_device_batch_size == 2 and s_h200.per_device_batch_size == 8
+    for sc in (s_a40, s_a80, s_pro, s_h200):
+        assert sc.per_device_batch_size * sc.grad_accum_steps * sc.world_size == 16
+
+    chosen_tmp = configure_shm_tmpdir(preferred_shm_dir=tmp_path / "shm_tmp", fallback_dir=tmp_path / "fb_tmp", min_shm_gb=8.0, mock_shm_free_gb=32.0)
+    assert chosen_tmp == tmp_path / "shm_tmp"
+
+    # 45s cleaner: skips unverified run, cleans unretained adapter+resume_state, protects <150MB retained adapter!
+    out_root = tmp_path / "pack_runs"
+    res_dir = tmp_path / "pack_res"
+    merged_root = tmp_path / "pack_merged"
+    for rname, verified, retained in (("run_active", False, False), ("run_drop", True, False), ("run_keep", True, True)):
+        rd = out_root / rname
+        rd.mkdir(parents=True)
+        (rd / "resume_state.pt").write_bytes(b"ckpt")
+        (rd / "adapter_weights.safetensors").write_bytes(b"lora")
+        (merged_root / f"{rname}_merged").mkdir(parents=True)
+        (merged_root / f"{rname}_merged" / "model.safetensors").write_bytes(b"big")
+        if verified:
+            (rd / "EVAL_DONE.json").write_text('{"status": "completed"}', encoding="utf-8")
+            (rd / "VERIFIED.json").write_text('{"status": "verified"}', encoding="utf-8")
+        if retained:
+            (rd / "retain_adapter.flag").write_text("retain", encoding="utf-8")
+
+    cleaner = Stage2ArtifactCleaner(out_root, res_dir, merged_temp_root=merged_root)
+    sweep = cleaner.sweep_once()
+    assert "run_active" in sweep["skipped_unverified"]
+    assert (out_root / "run_active" / "resume_state.pt").exists()
+    assert not (out_root / "run_drop" / "resume_state.pt").exists()
+    assert not (out_root / "run_drop" / "adapter_weights.safetensors").exists()
+    assert not (merged_root / "run_drop_merged").exists()
+    assert not (out_root / "run_keep" / "resume_state.pt").exists()
+    assert (out_root / "run_keep" / "adapter_weights.safetensors").exists()
+    assert "run_keep" in sweep["protected_adapters"]
+
 

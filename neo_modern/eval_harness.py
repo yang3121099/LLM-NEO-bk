@@ -12,7 +12,20 @@ import torch
 
 from .probes import HorizonHealthStats, compute_competing_risks_cif, compute_horizon_and_format_health
 
+EVAL_HARNESS_VERSION = "neo_modern_eval_v2.0"
+
 EvalProtocol = Literal["plain_fewshot", "chat_template"]
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+
+
+def strip_thousands_commas(text: str) -> str:
+    """Strip only thousands-separator commas (e.g. '1,234' -> '1234') while preserving tuples like '(1, 23)'."""
+    prev = None
+    cur = text
+    while prev != cur:
+        prev = cur
+        cur = _THOUSANDS_COMMA_RE.sub("", cur)
+    return cur
 
 
 @dataclass
@@ -58,10 +71,10 @@ def _strip_trailing_punct(val: str) -> str:
 
 
 def normalize_numeric_str(val: Optional[str]) -> Optional[str]:
-    """Normalize numeric strings such as '42.00' or '1,234.' to canonical form for comparison."""
+    """Normalize numeric strings such as '42.00' or '1,234.' to canonical form without breaking tuples."""
     if val is None:
         return None
-    s = _strip_trailing_punct(val).replace(",", "")
+    s = strip_thousands_commas(_strip_trailing_punct(val))
     if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
         f = float(s)
         if math.isfinite(f):
@@ -158,7 +171,7 @@ def normalize_math_answer(val: Optional[str]) -> Optional[str]:
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
     s = re.sub(r"\\frac\s+\{", r"\\frac{", s)
     s = _replace_latex_frac_with_slash(s)
-    s = s.replace(",", "").replace(" ", "")
+    s = strip_thousands_commas(s).replace(" ", "")
     if not s:
         return None
     # Numeric / rational equivalence check
@@ -555,9 +568,13 @@ def run_vllm_eval(
     health: HorizonHealthStats = compute_horizon_and_format_health(records)
     summary: Dict[str, Any] = {
         "protocol": cfg.protocol,
+        "eval_harness_version": EVAL_HARNESS_VERSION,
         "accuracy": sum(correct_flags) / max(len(correct_flags), 1),
         "n_items": len(correct_flags),
         "eos_stop_rate": health.eos_stop_rate,
+        "natural_eos_rate": health.natural_eos_rate,
+        "stop_string_rate": health.stop_string_rate,
+        "length_trunc_rate": health.length_trunc_rate,
         "max_tokens_truncation_rate": health.max_tokens_truncation_rate,
         "parse_failure_rate": health.parse_failure_rate,
         "repetition_loop_rate": health.repetition_loop_rate,

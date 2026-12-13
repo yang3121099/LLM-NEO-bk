@@ -21,9 +21,9 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, 
 
 import torch
 
-from .data_pipeline import run_full_benchmark_suite
+from .data_pipeline import CodeEvalProtocol, run_full_benchmark_suite, write_eval_and_verified_markers
 from .eval_harness import EvalConfig
-from .losses import DistillationObjective, WeightScope
+from .losses import DistillationObjective, EosKdMode, WeightScope
 from .scaling import ParameterizationMode, ScalingRule
 from .train_kd import TrainKDConfig, merge_saved_bundle_to_export_dir, run_training
 
@@ -142,7 +142,7 @@ def resolve_batch_schedule(
         grad_ckpt = True
         companion_util = 0.22
     elif vram_gb < 130.0:
-        # 94G class (H100-NVL 94G)
+        # 94G-96G class (H100-NVL 94G / RTX PRO 6000 96G)
         desired_mb = 4
         grad_ckpt = False
         companion_util = 0.28
@@ -328,7 +328,7 @@ def execute_companion_with_oom_backoff(
 
 @dataclass
 class ExperimentSpec:
-    """Single deterministic training + evaluation unit in the 1-seed priority manifest."""
+    """Single deterministic training + evaluation unit in the priority manifest."""
 
     run_id: str
     tier: TierName
@@ -347,10 +347,20 @@ class ExperimentSpec:
     max_steps: Optional[int] = None
     num_epochs: float = 1.0
     wise_ft_lambdas: str = "1.0"
+    ref_rank: int = 64
+    ref_scaling: float = 2.0
+    amplitude_match_power: Optional[float] = None
+    ref_lr: Optional[float] = None
     loraplus_lr_ratio: Optional[float] = None
     init_lora_weights: Optional[str] = None
     on_policy_prob: float = 0.0
     on_policy_objective: DistillationObjective = "srkl"
+    on_policy_loss_type: Optional[DistillationObjective] = None
+    on_policy_ce_ratio: float = 0.0
+    offline_mixed_loss_control: bool = False
+    eos_kd_mode: EosKdMode = "standard"
+    teacher_chat_prefix_align: bool = False
+    teacher_tokenizer_name_or_path: Optional[str] = None
     use_intruder_damping: bool = False
     damping_mode: Literal["intruder", "global_norm", "random_layer"] = "intruder"
     use_seven_zone_weights: bool = False
@@ -359,6 +369,10 @@ class ExperimentSpec:
     weight_scope: WeightScope = "kd_only"
     eval_limit: Optional[int] = None
     cleanup_model_cache: bool = False
+    retain_lora_adapter: bool = False
+    code_eval_protocol: CodeEvalProtocol = "P0_default"
+    include_zebralogic: bool = False
+    zebralogic_cache_jsonl: Optional[str] = None
     target_modules: Optional[List[str]] = None
     notes: str = ""
 
@@ -395,16 +409,24 @@ def _canonical_dedup_key(spec: ExperimentSpec) -> Tuple[Any, ...]:
         eff_param,
         eff_rule,
         spec.lora_rank if eff_param != "full" else 0,
+        spec.ref_rank,
+        round(spec.ref_scaling, 6),
+        spec.amplitude_match_power,
+        round(spec.ref_lr, 12) if spec.ref_lr is not None else None,
         round(spec.learning_rate, 12),
         spec.objective,
         round(spec.kd_ratio, 6),
+        spec.eos_kd_mode,
+        spec.teacher_chat_prefix_align,
+        spec.offline_mixed_loss_control,
         spec.cutoff_len,
         spec.seed,
         spec.max_steps,
         spec.loraplus_lr_ratio,
         spec.init_lora_weights,
         round(spec.on_policy_prob, 6),
-        spec.on_policy_objective if spec.on_policy_prob > 0 else None,
+        (spec.on_policy_loss_type or spec.on_policy_objective) if spec.on_policy_prob > 0 else None,
+        round(spec.on_policy_ce_ratio, 6) if (spec.on_policy_prob > 0 or spec.offline_mixed_loss_control) else 0.0,
         spec.use_intruder_damping,
         spec.damping_mode if spec.use_intruder_damping else None,
         spec.use_seven_zone_weights,
@@ -820,13 +842,25 @@ def build_experiment_manifest(
     return filtered
 
 
-def is_run_completed(run_id: str, results_dir: str | Path, output_root: str | Path) -> bool:
-    """Idempotent completion check: verifies valid JSON with `status == 'completed'`."""
-    candidates = [
+def is_train_completed(run_id: str, output_root: str | Path) -> bool:
+    """Return True only when `TRAIN_DONE.json` exists with completed train status."""
+    cand = Path(output_root) / run_id / "TRAIN_DONE.json"
+    if cand.exists():
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("status") in ("train_completed", "completed"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def is_eval_completed(run_id: str, results_dir: str | Path, output_root: str | Path) -> bool:
+    """Return True only when evaluation outputs (`metrics_<run_id>.json` or `EVAL_DONE.json`) completed."""
+    for cand in (
         Path(results_dir) / f"metrics_{run_id}.json",
-        Path(output_root) / run_id / "DONE.json",
-    ]
-    for cand in candidates:
+        Path(output_root) / run_id / "EVAL_DONE.json",
+    ):
         if cand.exists():
             try:
                 data = json.loads(cand.read_text(encoding="utf-8"))
@@ -835,6 +869,35 @@ def is_run_completed(run_id: str, results_dir: str | Path, output_root: str | Pa
             except Exception:
                 continue
     return False
+
+
+def is_run_verified(run_id: str, output_root: str | Path) -> bool:
+    """Return True when `VERIFIED.json` exists with `status == 'verified'`."""
+    cand = Path(output_root) / run_id / "VERIFIED.json"
+    if cand.exists():
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("status") == "verified":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def is_run_completed(
+    run_id: str,
+    results_dir: str | Path,
+    output_root: str | Path,
+    *,
+    require_eval: bool = True,
+) -> bool:
+    """
+    Idempotent lifecycle completion check strictly separating `TRAIN_DONE.json` vs `EVAL_DONE.json`.
+    NEVER mistakes a `TRAIN_DONE.json`-only directory as evaluation-completed when `require_eval=True`.
+    """
+    if require_eval:
+        return is_eval_completed(run_id, results_dir, output_root)
+    return is_train_completed(run_id, output_root)
 
 
 def _pack_bundle_tar_zst(files: Sequence[Path], out_archive: Path) -> Path:
@@ -846,7 +909,7 @@ def _pack_bundle_tar_zst(files: Sequence[Path], out_archive: Path) -> Path:
                 tf.add(str(fp), arcname=fp.name)
     raw = buf.getvalue()
     out_archive.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_archive.with_suffix(out_archive.suffix + ".tmp")
+    tmp = Path(f"{out_archive}.tmp")
     try:
         import zstandard as zstd  # type: ignore
 
@@ -1081,6 +1144,9 @@ def _run_eval_subprocess(
     cuda_visible_device: Optional[int] = None,
     parent_run_id: Optional[str] = None,
     partial_name: str = "partial_metrics.json",
+    code_eval_protocol: CodeEvalProtocol = "P0_default",
+    include_zebralogic: bool = False,
+    provenance_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run benchmark evaluation in a clean subprocess (isolating VRAM and CUDA_VISIBLE_DEVICES)."""
     cmd = [
@@ -1097,7 +1163,13 @@ def _run_eval_subprocess(
         str(gpu_mem_util),
         "--eval_partial_name",
         partial_name,
+        "--code_eval_protocol",
+        code_eval_protocol,
     ]
+    if include_zebralogic:
+        cmd.append("--include_zebralogic")
+    if provenance_dir is not None:
+        cmd.extend(["--provenance_dir", str(provenance_dir)])
     if parent_run_id:
         cmd.extend(["--eval_parent_run_id", parent_run_id])
     if eval_limit is not None:
@@ -1185,7 +1257,8 @@ def run_single_experiment(
 
     hf_client = PrivateHFSyncClient(hf_api_factory=hf_api_factory)
     run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
-    remote_done_path = f"{run_prefix}/DONE.json"
+    require_eval = spec.eval_limit != 0
+    remote_done_path = f"{run_prefix}/EVAL_DONE.json" if require_eval else f"{run_prefix}/TRAIN_DONE.json"
     is_lora = spec.parameterization in ("lora", "rslora", "fixed_alpha", "dora")
     remote_train_bundle = (
         f"{run_prefix}/train_done_adapter.tar.zst"
@@ -1194,13 +1267,17 @@ def run_single_experiment(
     )
     remote_mid_ckpt = f"{hf_client.subdir}/rolling_mid_ckpt/{spec.run_id}_latest.pt"
 
-    # Tier-0 skip check: local DONE/metrics or remote HF DONE.json
-    if is_run_completed(spec.run_id, res_dir, output_root) or hf_client.file_exists(remote_done_path):
+    # Tier-0 skip check: strictly separates TRAIN_DONE.json vs EVAL_DONE.json
+    if is_run_completed(spec.run_id, res_dir, output_root, require_eval=require_eval) or hf_client.file_exists(remote_done_path):
         return {"run_id": spec.run_id, "status": "skipped_completed"}
 
     sched = profile.batch_schedule
+    cur_sched = sched
     merged_base = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
     use_bf16 = torch.cuda.is_available()
+
+    if spec.retain_lora_adapter:
+        (out_dir / "retain_adapter.flag").write_text("retain\n", encoding="utf-8")
 
     # Tier-1 check: Did training already finish before a previous preemption?
     local_bundle_ready = (out_dir / "adapter_meta.json").exists()
@@ -1232,7 +1309,6 @@ def run_single_experiment(
             # Keep multi-GB mid-train optimizer states strictly on local node disk to preserve HF quota.
             return None
 
-        cur_sched = sched
         for _ in range(4):
             cfg = TrainKDConfig(
                 student_model=spec.student_model,
@@ -1246,13 +1322,23 @@ def run_single_experiment(
                 parameterization=spec.parameterization,
                 scaling_rule=spec.scaling_rule,
                 lora_rank=spec.lora_rank if spec.lora_rank > 0 else 64,
+                ref_rank=spec.ref_rank,
+                ref_scaling=spec.ref_scaling,
+                amplitude_match_power=spec.amplitude_match_power,
+                ref_lr=spec.ref_lr,
                 loraplus_lr_ratio=spec.loraplus_lr_ratio,
                 init_lora_weights=spec.init_lora_weights,
                 target_modules=spec.target_modules,
                 objective=spec.objective,
                 on_policy_objective=spec.on_policy_objective,
+                on_policy_loss_type=spec.on_policy_loss_type,
+                on_policy_ce_ratio=spec.on_policy_ce_ratio,
+                offline_mixed_loss_control=spec.offline_mixed_loss_control,
                 kd_ratio=spec.kd_ratio,
                 skew_beta=spec.skew_beta,
+                eos_kd_mode=spec.eos_kd_mode,
+                teacher_chat_prefix_align=spec.teacher_chat_prefix_align,
+                teacher_tokenizer_name_or_path=spec.teacher_tokenizer_name_or_path,
                 on_policy_prob=spec.on_policy_prob,
                 use_intruder_damping=spec.use_intruder_damping,
                 damping_mode=spec.damping_mode,
@@ -1287,8 +1373,11 @@ def run_single_experiment(
         bundle_files = [
             out_dir / weights_file,
             out_dir / "adapter_meta.json",
+            out_dir / "train_manifest.json",
+            out_dir / "TRAIN_DONE.json",
             out_dir / "train_metrics.jsonl",
             out_dir / "probe_trace.jsonl",
+            out_dir / "rollout_trace.jsonl",
             out_dir / "dataset_integrity.json",
         ]
         archive_local = out_dir / Path(remote_train_bundle).name
@@ -1313,7 +1402,14 @@ def run_single_experiment(
     if spec.eval_limit == 0:
         if spec.cleanup_model_cache:
             _cleanup_hf_model_cache(spec.student_model)
-        for fp in (out_dir / "DONE.json", out_dir / "train_metrics.jsonl", out_dir / "probe_trace.jsonl", out_dir / "dataset_integrity.json"):
+        for fp in (
+            out_dir / "TRAIN_DONE.json",
+            out_dir / "train_manifest.json",
+            out_dir / "train_metrics.jsonl",
+            out_dir / "probe_trace.jsonl",
+            out_dir / "rollout_trace.jsonl",
+            out_dir / "dataset_integrity.json",
+        ):
             if fp.exists():
                 hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: {spec.run_id}/{fp.name}")
         if not is_lora:
@@ -1325,18 +1421,27 @@ def run_single_experiment(
     def _eval_all(util: float, use_subprocess: bool = False) -> Dict[str, Any]:
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=util)
         last_metrics: Dict[str, Any] = {}
+        variant_ids: List[str] = []
+        last_metrics_path: Optional[Path] = None
+        last_paired_path: Optional[Path] = None
         for lam, tpath in targets:
             sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
+            variant_ids.append(sub_id)
             local_metrics_p = res_dir / f"metrics_{sub_id}.json"
             remote_sub_metrics = f"{run_prefix}/metrics_{sub_id}.json"
+            last_metrics_path = local_metrics_p
 
             # Skip already evaluated WiSE-FT variant if present locally or remotely
             if local_metrics_p.exists():
                 last_metrics = json.loads(local_metrics_p.read_text(encoding="utf-8"))
+                pf_str = last_metrics.get("paired_file")
+                last_paired_path = Path(pf_str) if pf_str else None
                 shutil.rmtree(tpath, ignore_errors=True)
                 continue
             if hf_client.file_exists(remote_sub_metrics) and hf_client.download_file(remote_sub_metrics, local_metrics_p):
                 last_metrics = json.loads(local_metrics_p.read_text(encoding="utf-8"))
+                pf_str = last_metrics.get("paired_file")
+                last_paired_path = Path(pf_str) if pf_str else None
                 shutil.rmtree(tpath, ignore_errors=True)
                 continue
 
@@ -1359,6 +1464,9 @@ def run_single_experiment(
                     cuda_visible_device=gpu_index,
                     parent_run_id=spec.run_id,
                     partial_name=partial_name,
+                    code_eval_protocol=spec.code_eval_protocol,
+                    include_zebralogic=spec.include_zebralogic,
+                    provenance_dir=out_dir,
                 )
             else:
                 last_metrics = run_full_benchmark_suite(
@@ -1373,7 +1481,13 @@ def run_single_experiment(
                     on_benchmark_complete=_on_bench,
                     mcq_evaluator=mcq_evaluator,
                     vllm_evaluator=vllm_evaluator,
+                    code_eval_protocol=spec.code_eval_protocol,
+                    include_zebralogic=spec.include_zebralogic,
+                    zebralogic_cache_jsonl=spec.zebralogic_cache_jsonl,
+                    provenance_dir=out_dir,
                 )
+            pf_str = last_metrics.get("paired_file")
+            last_paired_path = Path(pf_str) if pf_str else None
 
             for fp in (
                 res_dir / f"metrics_{sub_id}.json",
@@ -1384,18 +1498,31 @@ def run_single_experiment(
                     hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: archive {sub_id}/{fp.name}")
             hf_client.delete_file(remote_partial_p, commit_message=f"neo_modern: cleanup partial {sub_id}")
 
-        # All WiSE-FT variants completed -> emit DONE.json & delete temporary adapter/bundle from HF!
-        done_file = out_dir / "DONE.json"
-        done_payload = {
-            "run_id": spec.run_id,
-            "status": "completed",
-            "reused_train_bundle": reused_train_bundle,
-            "variants": [spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}" for lam, _ in targets],
-        }
-        done_file.write_text(json.dumps(done_payload, indent=2), encoding="utf-8")
-        for fp in (done_file, out_dir / "train_metrics.jsonl", out_dir / "probe_trace.jsonl", out_dir / "dataset_integrity.json"):
-            if fp.exists():
-                hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: done {spec.run_id}/{fp.name}")
+        # All WiSE-FT variants completed -> emit authoritative EVAL_DONE.json & VERIFIED.json
+        if last_metrics_path is not None:
+            eval_done_f, verified_f = write_eval_and_verified_markers(
+                out_dir,
+                run_id=spec.run_id,
+                metrics_path=last_metrics_path,
+                paired_path=last_paired_path,
+                provenance={
+                    "reused_train_bundle": reused_train_bundle,
+                    "variants": variant_ids,
+                    "code_eval_protocol": spec.code_eval_protocol,
+                },
+            )
+            for fp in (
+                eval_done_f,
+                verified_f,
+                out_dir / "TRAIN_DONE.json",
+                out_dir / "train_manifest.json",
+                out_dir / "train_metrics.jsonl",
+                out_dir / "probe_trace.jsonl",
+                out_dir / "rollout_trace.jsonl",
+                out_dir / "dataset_integrity.json",
+            ):
+                if fp.exists():
+                    hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: eval_done {spec.run_id}/{fp.name}")
         hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune post-eval bundle {spec.run_id}")
         return last_metrics
 
@@ -1452,8 +1579,12 @@ def run_orchestrator(
     pending = [
         s
         for s in manifest
-        if not is_run_completed(s.run_id, results_dir, output_root)
-        and f"{hf_client.subdir}/runs/{s.run_id}/DONE.json" not in remote_files
+        if not is_run_completed(s.run_id, results_dir, output_root, require_eval=(s.eval_limit != 0))
+        and (
+            (f"{hf_client.subdir}/runs/{s.run_id}/EVAL_DONE.json" not in remote_files)
+            if s.eval_limit != 0
+            else (f"{hf_client.subdir}/runs/{s.run_id}/TRAIN_DONE.json" not in remote_files)
+        )
     ]
     if dry_run:
         return {
@@ -1531,6 +1662,10 @@ def run_orchestrator(
                 eval_cfg=ev_cfg,
                 limit_per_benchmark=spec.eval_limit,
                 cleanup_model_dir=True,
+                code_eval_protocol=spec.code_eval_protocol,
+                include_zebralogic=spec.include_zebralogic,
+                zebralogic_cache_jsonl=spec.zebralogic_cache_jsonl,
+                provenance_dir=Path(output_root) / spec.run_id,
             )
 
     return {"status": "completed", "executed": len(results), "deferred_drained": len(deferred_evals), "results": results}
@@ -1547,6 +1682,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval_partial_name", default="partial_metrics.json")
     p.add_argument("--eval_limit", type=int, default=None)
     p.add_argument("--eval_vllm_mem_util", type=float, default=0.85)
+    p.add_argument("--code_eval_protocol", default="P0_default", choices=["P0_default", "P1_no_fence_stop", "P2_plain_unopened", "P3_chat_template"])
+    p.add_argument("--include_zebralogic", action="store_true")
+    p.add_argument("--provenance_dir", default=None)
     p.add_argument("--save_every_steps", type=int, default=None)
     p.add_argument("--dataset_jsonl", default="data_cache/train_10k.jsonl")
     p.add_argument("--probe_jsonl", default="data_cache/probe.jsonl")
@@ -1577,6 +1715,9 @@ if __name__ == "__main__":
             limit_per_benchmark=args.eval_limit,
             cleanup_model_dir=True,
             partial_metrics_path=local_partial,
+            code_eval_protocol=args.code_eval_protocol,
+            include_zebralogic=args.include_zebralogic,
+            provenance_dir=args.provenance_dir,
             on_benchmark_complete=lambda b, _pl, pf: hf_client.upload_file(
                 pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}"
             ),

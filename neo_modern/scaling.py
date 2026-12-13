@@ -255,6 +255,46 @@ def configure_full_kd(model: nn.Module, freeze_embeddings: bool = False) -> Tupl
     return trainable, total
 
 
+def compute_amplitude_matched_lr(
+    rank: int,
+    scaling: float,
+    *,
+    amplitude_match_power: float,
+    ref_rank: int,
+    ref_lr: float,
+    ref_scaling: float = 2.0,
+) -> float:
+    """
+    Compute amplitude-matched learning rate eta(r) = ref_lr * (ref_rank^gamma * ref_scaling) / (rank^gamma * scaling).
+    Supports gamma in {0.0, 0.5, 1.0}.
+    """
+    if rank <= 0 or ref_rank <= 0 or scaling <= 0.0 or ref_scaling <= 0.0 or ref_lr <= 0.0:
+        raise ValueError("rank, ref_rank, scaling, ref_scaling, and ref_lr must all be positive.")
+    if float(amplitude_match_power) not in (0.0, 0.5, 1.0):
+        raise ValueError(f"amplitude_match_power must be in {{0.0, 0.5, 1.0}}, got {amplitude_match_power}")
+    gamma = float(amplitude_match_power)
+    num = (float(ref_rank) ** gamma) * float(ref_scaling)
+    den = (float(rank) ** gamma) * float(scaling)
+    return float(ref_lr) * (num / den)
+
+
+def compute_update_amplitude_metrics(
+    rank: int,
+    scaling: float,
+    learning_rate: float,
+) -> Dict[str, float]:
+    """Compute exact step-size / update-amplitude invariants u0=s*eta, u05=sqrt(r)*s*eta, u1=r*s*eta."""
+    r = float(max(rank, 1))
+    s = float(scaling)
+    eta = float(learning_rate)
+    return {
+        "effective_lr": eta,
+        "u0_s_eta": s * eta,
+        "u05_sqrtr_s_eta": math.sqrt(r) * s * eta,
+        "u1_r_s_eta": r * s * eta,
+    }
+
+
 def resolve_scaling_spec(
     parameterization: ParameterizationMode,
     scaling_rule: Optional[ScalingRule] = None,

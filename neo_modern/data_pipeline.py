@@ -2270,12 +2270,22 @@ def verify_eval_outputs(
                 f"Paired hit count mismatch for {bname} in {pf}: paired_sum={paired_hits} vs summary={exp_hits}"
             )
 
+    m_prov = mdata.get("provenance") or {}
+    m_w_sha = str(mdata.get("weights_sha256") or m_prov.get("weights_sha256") or "")
+    m_src_w_sha = str(mdata.get("source_weights_sha256") or m_prov.get("source_weights_sha256") or "")
+    m_th = str(mdata.get("training_hash") or m_prov.get("training_hash") or "")
+    m_sh = str(mdata.get("spec_hash") or m_prov.get("spec_hash") or "")
+
     return {
         "verified": True,
         "run_id": got_rid,
         "metrics_file": str(mp),
         "paired_file": str(pf),
         "paired_sha256": compute_file_sha256(pf),
+        "weights_sha256": m_w_sha,
+        "source_weights_sha256": m_src_w_sha,
+        "training_hash": m_th,
+        "spec_hash": m_sh,
         "total_items": len(rows),
         "benchmarks": sorted(benches.keys()),
     }
@@ -2321,6 +2331,8 @@ def write_eval_and_verified_markers(
     zebralogic_eval_hash = None
     weights_sha256 = None
     source_weights_sha256 = None
+    training_hash = None
+    spec_hash = None
     if verified_details:
         first_m = json.loads(Path(verified_details[0]["metrics_file"]).read_text(encoding="utf-8"))
         first_prov = first_m.get("provenance") or {}
@@ -2329,6 +2341,14 @@ def write_eval_and_verified_markers(
         zebralogic_eval_hash = first_m.get("zebralogic_eval_hash") or first_prov.get("zebralogic_eval_hash")
         weights_sha256 = first_m.get("weights_sha256") or first_prov.get("weights_sha256")
         source_weights_sha256 = first_m.get("source_weights_sha256") or first_prov.get("source_weights_sha256")
+        training_hash = first_m.get("training_hash") or first_prov.get("training_hash")
+        spec_hash = first_m.get("spec_hash") or first_prov.get("spec_hash")
+        for key_chk in ("source_weights_sha256", "training_hash", "spec_hash"):
+            vals = {str(d.get(key_chk) or "") for d in verified_details if str(d.get(key_chk) or "")}
+            if len(vals) > 1:
+                verified_ok = False
+                err_msg = f"Cross-variant {key_chk} conflict in {run_id}: {sorted(vals)}"
+                break
     prov_out = dict(provenance or {})
     if core6_eval_hash and "core6_eval_hash" not in prov_out:
         prov_out["core6_eval_hash"] = core6_eval_hash
@@ -2340,6 +2360,16 @@ def write_eval_and_verified_markers(
         prov_out["weights_sha256"] = weights_sha256
     if source_weights_sha256 and "source_weights_sha256" not in prov_out:
         prov_out["source_weights_sha256"] = source_weights_sha256
+    if training_hash and "training_hash" not in prov_out:
+        prov_out["training_hash"] = training_hash
+    if spec_hash and "spec_hash" not in prov_out:
+        prov_out["spec_hash"] = spec_hash
+
+    top_weights_sha256 = str(weights_sha256 or prov_out.get("weights_sha256") or "")
+    top_source_weights_sha256 = str(source_weights_sha256 or prov_out.get("source_weights_sha256") or "")
+    top_training_hash = str(training_hash or prov_out.get("training_hash") or "")
+    top_spec_hash = str(spec_hash or prov_out.get("spec_hash") or "")
+    blind_freeze_skipped = bool(prov_out.get("blind_freeze_barrier_skipped"))
 
     if not verified_ok:
         failed_payload = {
@@ -2349,6 +2379,10 @@ def write_eval_and_verified_markers(
             "core6_eval_hash": core6_eval_hash,
             "zebralogic_eval_hash": zebralogic_eval_hash,
             "eval_hash": eval_hash,
+            "spec_hash": top_spec_hash or None,
+            "training_hash": top_training_hash or None,
+            "weights_sha256": top_weights_sha256 or None,
+            "source_weights_sha256": top_source_weights_sha256 or None,
             "error": err_msg or "no_metrics_provided",
         }
         tmp_v = Path(f"{verified_file}.tmp")
@@ -2356,31 +2390,44 @@ def write_eval_and_verified_markers(
         os.replace(str(tmp_v), str(verified_file))
         raise RuntimeError(f"Evaluation artifact verification failed for {run_id}: {err_msg}")
 
-    eval_payload = {
+    eval_payload: Dict[str, Any] = {
         "run_id": run_id,
         "status": "completed",
         "eval_harness_version": EVAL_HARNESS_VERSION,
         "core6_eval_hash": core6_eval_hash,
         "zebralogic_eval_hash": zebralogic_eval_hash,
         "eval_hash": eval_hash,
+        "spec_hash": top_spec_hash or None,
+        "training_hash": top_training_hash or None,
+        "weights_sha256": top_weights_sha256 or None,
+        "source_weights_sha256": top_source_weights_sha256 or None,
         "metrics_file": str(metrics_path or to_verify[-1]),
         "paired_file": str(paired_path) if paired_path else verified_details[-1]["paired_file"],
         "verified_variants": [d["metrics_file"] for d in verified_details],
         "provenance": prov_out,
     }
+    if blind_freeze_skipped:
+        eval_payload["blind_freeze_barrier_skipped"] = True
     tmp_e = Path(f"{eval_done}.tmp")
     tmp_e.write_text(json.dumps(eval_payload, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(str(tmp_e), str(eval_done))
 
-    verified_payload = {
+    verified_payload: Dict[str, Any] = {
         "run_id": run_id,
         "status": "verified",
         "eval_harness_version": EVAL_HARNESS_VERSION,
         "core6_eval_hash": core6_eval_hash,
         "zebralogic_eval_hash": zebralogic_eval_hash,
         "eval_hash": eval_hash,
+        "spec_hash": top_spec_hash or None,
+        "training_hash": top_training_hash or None,
+        "weights_sha256": top_weights_sha256 or None,
+        "source_weights_sha256": top_source_weights_sha256 or None,
         "variants": verified_details,
+        "provenance": prov_out,
     }
+    if blind_freeze_skipped:
+        verified_payload["blind_freeze_barrier_skipped"] = True
     tmp_v = Path(f"{verified_file}.tmp")
     tmp_v.write_text(json.dumps(verified_payload, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(str(tmp_v), str(verified_file))
@@ -2483,6 +2530,20 @@ def run_full_benchmark_suite(
     eff_source_weights_sha256 = merged_prov.get("source_weights_sha256") or (
         merged_prov.get("weights_sha256") if provenance_dir is not None else None
     )
+    if not eff_source_weights_sha256 and provenance_dir is not None:
+        am_p = Path(provenance_dir) / "adapter_meta.json"
+        if am_p.is_file():
+            try:
+                am_obj = json.loads(am_p.read_text(encoding="utf-8"))
+                wf = str(am_obj.get("weights_file") or "")
+                if wf and (Path(provenance_dir) / wf).is_file():
+                    eff_source_weights_sha256 = compute_model_dir_weights_sha256(Path(provenance_dir) / wf)
+            except Exception:
+                pass
+    if not eff_source_weights_sha256 and provenance_dir is None:
+        eff_source_weights_sha256 = eff_model_weights_sha256
+    if not eff_training_hash and provenance_dir is None and merged_prov.get("eval_only_model_source"):
+        eff_training_hash = "eval_only_hf_repo"
     eff_model_id = str(model_dir)
     if eff_spec_hash:
         merged_prov["spec_hash"] = eff_spec_hash
@@ -2733,6 +2794,8 @@ def run_full_benchmark_suite(
             "core6_eval_hash": core6_eval_hash,
             "zebralogic_eval_hash": zebralogic_eval_hash,
             "eval_hash": eval_hash,
+            "spec_hash": eff_spec_hash,
+            "training_hash": eff_training_hash,
             "weights_sha256": eff_model_weights_sha256,
             "source_weights_sha256": eff_source_weights_sha256,
             "max_tokens": cfg.max_tokens,

@@ -2788,7 +2788,7 @@ def test_b1_multiprocess_spec_json_failure_exit_and_hardware_preflight(monkeypat
 def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """B2: Sequential 1-lambda WiSE-FT export -> eval -> verify -> delete + eval_hash skip invalidation."""
     import json
-    from neo_modern.eval_harness import compute_eval_protocol_hash
+    from neo_modern.eval_harness import compute_eval_protocol_hash, compute_model_dir_weights_sha256
     from neo_modern.orchestrator import (
         BatchSchedule,
         ExperimentSpec,
@@ -2806,7 +2806,11 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
     run_id = "b2_wise_seq_test_s42"
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True)
-    (run_dir / "tuned_weights.safetensors").write_bytes(b"weights")
+    tw_fp = run_dir / "tuned_weights.safetensors"
+    tw_fp.write_bytes(b"weights")
+    tw_sha = compute_model_dir_weights_sha256(tw_fp)
+    b2_th = "b2trainhash01234"
+    b2_ds = "b2datasetsha" + "0" * 52
     spec = ExperimentSpec(
         run_id=run_id,
         tier="tier1",
@@ -2823,12 +2827,48 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
     (run_dir / "adapter_meta.json").write_text(
         json.dumps(
             {
+                "run_id": run_id,
                 "student_model": "toy-stu",
                 "parameterization": "full",
                 "lora_rank": 0,
                 "weights_file": "tuned_weights.safetensors",
+                "weights_sha256": tw_sha,
+                "training_hash": b2_th,
+                "dataset_sha256": b2_ds,
                 "is_lora": False,
                 "spec_hash": spec.spec_hash,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "train_manifest.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "target_steps": 2,
+                "spec_hash": spec.spec_hash,
+                "training_hash": b2_th,
+                "dataset_sha256": b2_ds,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "TRAIN_DONE.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "train_completed",
+                "target_steps": 2,
+                "completed_steps": 2,
+                "weights_sha256": tw_sha,
+                "training_hash": b2_th,
+                "dataset_sha256": b2_ds,
+                "provenance": {
+                    "spec_hash": spec.spec_hash,
+                    "weights_sha256": tw_sha,
+                    "training_hash": b2_th,
+                    "dataset_sha256": b2_ds,
+                },
             }
         ),
         encoding="utf-8",
@@ -4133,6 +4173,8 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     full_cands = {rid: {"run_id": rid, **{sk: float(idx + 1) * 1e-4 for sk in sel_keys}} for idx, rid in enumerate(all_ids_22)}
     full_rankings = {sk: list(all_ids_22) for sk in sel_keys}
     full_spec_hashes = {sp.run_id: sp.spec_hash for sp in real_2d1_all}
+    full_weight_hashes = {sp.run_id: f"{idx:064x}" for idx, sp in enumerate(real_2d1_all)}
+    full_train_hashes = {sp.run_id: f"{idx:016x}" for idx, sp in enumerate(real_2d1_all)}
 
     freeze_f = tmp_path / "freeze.json"
     # (a) Tampered SHA rejected
@@ -4149,18 +4191,18 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     # (c) Duplicate ID in ranking rejected
     dup_ranks = dict(full_rankings)
     dup_ranks["min_u1"] = [all_ids_22[0]] + list(all_ids_22[:-1])
-    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": dup_ranks})), encoding="utf-8")
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": dup_ranks, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})), encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate-free permutation"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # (d) Missing 1 of 6 pre-registered selectors rejected
     five_ranks = {sk: list(all_ids_22) for sk in sel_keys[:-1]}
-    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": five_ranks})), encoding="utf-8")
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": five_ranks, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})), encoding="utf-8")
     with pytest.raises(ValueError, match="!= exact required 6 selectors"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # (e) Mismatched candidate_spec_hashes rejected
     bad_sh = dict(full_spec_hashes)
     bad_sh[s2_2d1.run_id] = "tampered_hash"
-    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": bad_sh})), encoding="utf-8")
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": bad_sh, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})), encoding="utf-8")
     with pytest.raises(ValueError, match="spec_hash mismatch"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
 
@@ -4170,21 +4212,27 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     cands_23 = {**full_cands, extra_id: {"run_id": extra_id, **{sk: 1e-3 for sk in sel_keys}}}
     ranks_23 = {sk: list(ids_23) for sk in sel_keys}
     sh_23 = {**full_spec_hashes, extra_id: "deadbeef"}
-    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_23, "candidates": cands_23, "rankings": ranks_23, "candidate_spec_hashes": sh_23})), encoding="utf-8")
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_23, "candidates": cands_23, "rankings": ranks_23, "candidate_spec_hashes": sh_23, "candidate_weights_sha256": {**full_weight_hashes, extra_id: "a" * 64}, "candidate_training_hashes": {**full_train_hashes, extra_id: "b" * 16}})), encoding="utf-8")
     with pytest.raises(ValueError, match="must strictly equal registry groups"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # (g) Extra 7th un-registered selector MUST fail exact 6-selector equality!
     seven_ranks = {**full_rankings, "extra_unregistered_selector": list(all_ids_22)}
-    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": seven_ranks, "candidate_spec_hashes": full_spec_hashes})), encoding="utf-8")
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": seven_ranks, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})), encoding="utf-8")
     with pytest.raises(ValueError, match="!= exact required 6 selectors"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
-    # (h) Missing mandatory candidate_spec_hashes MUST fail!
-    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings})), encoding="utf-8")
+    # (h) Missing mandatory candidate_spec_hashes / candidate_weights_sha256 / candidate_training_hashes MUST fail!
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})), encoding="utf-8")
     with pytest.raises(ValueError, match="missing mandatory `candidate_spec_hashes`"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_training_hashes": full_train_hashes})), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing mandatory `candidate_weights_sha256`"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes})), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing mandatory `candidate_training_hashes`"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # Valid complete signed freeze
     freeze_f.write_text(
-        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes})),
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})),
         encoding="utf-8",
     )
     run_o = tmp_path / "blind_out"
@@ -4210,12 +4258,19 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
         run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f))
 
-    # Positive E2E: train_only_no_eval -> valid signed 22-candidate freeze -> eval_pending_only succeeds & writes VERIFIED.json
+    # Positive E2E: train_only_no_eval -> valid signed 22-candidate freeze (matching live TRAIN_DONE hashes) -> eval_pending_only succeeds & writes VERIFIED.json
     e2e_out = tmp_path / "e2e_out"
     e2e_res = tmp_path / "e2e_res"
     phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True)
     assert phase1["status"] == "completed" and (e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").exists()
     assert not (e2e_out / s2_2d1.run_id / "EVAL_DONE.json").exists()
+    td_e2e = json.loads((e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    live_weight_hashes = {**full_weight_hashes, s2_2d1.run_id: td_e2e["weights_sha256"]}
+    live_train_hashes = {**full_train_hashes, s2_2d1.run_id: td_e2e["training_hash"]}
+    freeze_f.write_text(
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": live_weight_hashes, "candidate_training_hashes": live_train_hashes})),
+        encoding="utf-8",
+    )
     monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
     phase2 = run_single_experiment(
         s2_2d1,
@@ -4266,25 +4321,52 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     fresh_paired = _read_paired_records_compressed(Path(fresh_m["paired_file"]))
     assert [r["id"] for r in fresh_paired] == ["m1"]
 
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+
     res_tamper = tmp_path / "res_t"
     out_tamper = tmp_path / "out_t"
     res_tamper.mkdir(parents=True, exist_ok=True)
     shutil.copy2(res_e / "metrics_run_6b.json", res_tamper / f"metrics_{s2_2d1.run_id}.json")
     m_obj = json.loads((res_tamper / f"metrics_{s2_2d1.run_id}.json").read_text(encoding="utf-8"))
-    (out_tamper / s2_2d1.run_id).mkdir(parents=True)
+    t_dir = out_tamper / s2_2d1.run_id
+    t_dir.mkdir(parents=True)
+    tw_f = t_dir / "adapter_weights.safetensors"
+    tw_f.write_bytes(b"tamper_base_weights")
+    t_w_sha = compute_model_dir_weights_sha256(tw_f)
+    t_th = "tampertrainhash1"
+    t_ds = "t" * 64
+    (t_dir / "adapter_meta.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "weights_file": "adapter_weights.safetensors", "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "spec_hash": s2_2d1.spec_hash}),
+        encoding="utf-8",
+    )
+    (t_dir / "train_manifest.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "target_steps": 2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "dataset_sha256": t_ds}),
+        encoding="utf-8",
+    )
+    (t_dir / "TRAIN_DONE.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "train_completed", "target_steps": 2, "completed_steps": 2, "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "provenance": {"spec_hash": s2_2d1.spec_hash, "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds}}),
+        encoding="utf-8",
+    )
     eh_s2 = orch_mod._expected_eval_hash_for_spec(s2_2d1)
     c6_s2 = orch_mod._expected_core6_eval_hash_for_spec(s2_2d1)
     mp_t_path = res_tamper / f"metrics_{s2_2d1.run_id}.json"
     # First leave m_obj["run_id"] == "run_6b" != s2_2d1.run_id with valid everything else -> MUST reject!
+    m_obj["spec_hash"] = s2_2d1.spec_hash
+    m_obj["training_hash"] = t_th
+    m_obj["weights_sha256"] = t_w_sha
+    m_obj["source_weights_sha256"] = t_w_sha
     m_obj["provenance"]["spec_hash"] = s2_2d1.spec_hash
+    m_obj["provenance"]["training_hash"] = t_th
+    m_obj["provenance"]["weights_sha256"] = t_w_sha
+    m_obj["provenance"]["source_weights_sha256"] = t_w_sha
     mp_t_path.write_text(json.dumps(m_obj), encoding="utf-8")
     p_sha_valid = verify_eval_outputs(mp_t_path)["paired_sha256"]
-    (out_tamper / s2_2d1.run_id / "EVAL_DONE.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "status": "completed", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "provenance": {"spec_hash": s2_2d1.spec_hash, "eval_hash": eh_s2, "core6_eval_hash": c6_s2}}),
+    (t_dir / "EVAL_DONE.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "completed", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "provenance": {"spec_hash": s2_2d1.spec_hash, "eval_hash": eh_s2, "core6_eval_hash": c6_s2, "training_hash": t_th, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha}}),
         encoding="utf-8",
     )
-    (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "status": "verified", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid}]}),
+    (t_dir / "VERIFIED.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "verified", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "variants": [{"run_id": s2_2d1.run_id, "metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "training_hash": t_th, "spec_hash": s2_2d1.spec_hash}]}),
         encoding="utf-8",
     )
     assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
@@ -4293,14 +4375,14 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     mp_t_path.write_text(json.dumps(m_obj), encoding="utf-8")
     assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2) is True
     # Strip VERIFIED.run_id / core6_eval_hash -> MUST reject!
-    (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
-        json.dumps({"status": "verified", "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid}]}),
+    (t_dir / "VERIFIED.json").write_text(
+        json.dumps({"status": "verified", "eval_hash": eh_s2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "variants": [{"run_id": s2_2d1.run_id, "metrics_file": str(mp_t_path), "paired_sha256": p_sha_valid, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "training_hash": t_th, "spec_hash": s2_2d1.spec_hash}]}),
         encoding="utf-8",
     )
     assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
     # Strip paired_sha256 -> MUST reject!
-    (out_tamper / s2_2d1.run_id / "VERIFIED.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "status": "verified", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "variants": [{"metrics_file": str(mp_t_path), "paired_sha256": ""}]}),
+    (t_dir / "VERIFIED.json").write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "status": "verified", "core6_eval_hash": c6_s2, "eval_hash": eh_s2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "variants": [{"run_id": s2_2d1.run_id, "metrics_file": str(mp_t_path), "paired_sha256": "", "weights_sha256": t_w_sha, "source_weights_sha256": t_w_sha, "training_hash": t_th, "spec_hash": s2_2d1.spec_hash}]}),
         encoding="utf-8",
     )
     assert is_eval_completed(s2_2d1.run_id, res_tamper, out_tamper, expected_spec_hash=s2_2d1.spec_hash, expected_eval_hash=eh_s2, expected_core6_eval_hash=c6_s2) is False
@@ -4530,6 +4612,282 @@ def test_round5_weights_sha256_partial_invalidation_and_retrain_cleanup(
     tm_j["training_hash"] = "wrong_training_hash"
     tm_p.write_text(json.dumps(tm_j), encoding="utf-8")
     assert is_train_completed(sp_ret.run_id, o_ret, expected_spec_hash=sp_ret.spec_hash, require_steps_and_weights=True) is False
+
+
+def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-6 P0-1..P0-4 & P1-1: fault-injection tests for weight swap A->B after VERIFIED, field deletion, WEIGHTS_REAPED, mandatory freeze hashes, HF eval-only & summary cleanup."""
+    import hashlib
+    import json
+    from safetensors.torch import save_file
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        HardwareProfile,
+        is_eval_completed,
+        is_run_completed,
+        is_train_completed,
+        run_single_experiment,
+        validate_blind_freeze_json,
+    )
+    from neo_modern.stage2_packer import Stage2ArtifactCleaner
+    from neo_modern.stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
+
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "_get_api", lambda self: None)
+    monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
+
+    prof = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_r6"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
+    ds = tmp_path / "r6_ds.jsonl"
+    ds.write_text('{"id":"r0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    suites1 = {"mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}]}
+    ok_mcq = lambda _mp, ms: ({"mmlu": {"accuracy": 1.0, "n_items": 1}}, [{"benchmark": "mmlu", "id": "m1", "correct": 1.0}])
+
+    sp_2a = build_stage2_manifest(batch_groups=["2A"])[1]  # non-retained SeqKD or SKL arm
+    sp_unret = next(s for s in build_stage2_manifest(batch_groups=["2B"]) if s.parameterization == "lora")
+    o_dir = tmp_path / "r6_out"
+    r_dir = tmp_path / "r6_res"
+
+    res1 = run_single_experiment(
+        sp_unret,
+        dataset_jsonl=str(ds),
+        probe_jsonl=None,
+        output_root=o_dir,
+        results_dir=r_dir,
+        profile=prof,
+        benchmark_suites=suites1,
+        mcq_evaluator=ok_mcq,
+    )
+    assert res1["status"] == "completed"
+    eh = orch_mod._expected_eval_hash_for_spec(sp_unret)
+    c6 = orch_mod._expected_core6_eval_hash_for_spec(sp_unret)
+    benches = ["mmlu"]
+    run_d = o_dir / sp_unret.run_id
+
+    # P0-2: VERIFIED & EVAL_DONE top-level and EVERY variant contain non-empty 3 fingerprints matching TRAIN_DONE
+    td = json.loads((run_d / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    tm = json.loads((run_d / "train_manifest.json").read_text(encoding="utf-8"))
+    am = json.loads((run_d / "adapter_meta.json").read_text(encoding="utf-8"))
+    ed = json.loads((run_d / "EVAL_DONE.json").read_text(encoding="utf-8"))
+    vf = json.loads((run_d / "VERIFIED.json").read_text(encoding="utf-8"))
+    assert td["weights_sha256"] and td["training_hash"] and td["dataset_sha256"]
+    assert am["training_hash"] == td["training_hash"] and am["dataset_sha256"] == td["dataset_sha256"]
+    assert ed["source_weights_sha256"] == td["weights_sha256"] and ed["training_hash"] == td["training_hash"]
+    assert vf["source_weights_sha256"] == td["weights_sha256"] and vf["training_hash"] == td["training_hash"] and vf["weights_sha256"]
+    assert len(vf["variants"]) == 1
+    assert vf["variants"][0]["source_weights_sha256"] == td["weights_sha256"]
+    assert vf["variants"][0]["training_hash"] == td["training_hash"]
+    assert vf["variants"][0]["weights_sha256"]
+
+    assert is_train_completed(sp_unret.run_id, o_dir, expected_spec_hash=sp_unret.spec_hash) is True
+    assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is True
+
+    # P0-1: In-place weight swap A -> B after VERIFIED MUST reject is_eval_completed AND prevent skipped_completed!
+    w_path = run_d / "adapter_weights.safetensors"
+    orig_bytes = w_path.read_bytes()
+    save_file({"tampered_lora": torch.ones(2, 2)}, str(w_path))
+    assert is_train_completed(sp_unret.run_id, o_dir, expected_spec_hash=sp_unret.spec_hash) is False
+    assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is False
+    assert is_run_completed(sp_unret.run_id, r_dir, o_dir, require_eval=True, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is False
+    rerun_res = run_single_experiment(
+        sp_unret,
+        dataset_jsonl=str(ds),
+        probe_jsonl=None,
+        output_root=o_dir,
+        results_dir=r_dir,
+        profile=prof,
+        benchmark_suites=suites1,
+        mcq_evaluator=ok_mcq,
+    )
+    assert rerun_res["status"] == "completed" and rerun_res["status"] != "skipped_completed"
+    # Restore clean artifacts from rerun for next tamper tests
+    td = json.loads((run_d / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    tm = json.loads((run_d / "train_manifest.json").read_text(encoding="utf-8"))
+    am = json.loads((run_d / "adapter_meta.json").read_text(encoding="utf-8"))
+    vf = json.loads((run_d / "VERIFIED.json").read_text(encoding="utf-8"))
+    ed = json.loads((run_d / "EVAL_DONE.json").read_text(encoding="utf-8"))
+    orig_bytes = w_path.read_bytes()
+
+    # P0-1 WEIGHTS_REAPED.json: Stage2ArtifactCleaner reaps unretained weights & writes WEIGHTS_REAPED -> still valid until tampered!
+    cleaner_strict = Stage2ArtifactCleaner(o_dir, r_dir, merged_temp_root=tmp_path / "m_r6", spec_by_id={sp_unret.run_id: sp_unret})
+    sw_strict = cleaner_strict.sweep_once()
+    assert sp_unret.run_id in sw_strict["skipped_unverified"] and w_path.exists()
+    cleaner_e2e = Stage2ArtifactCleaner(o_dir, r_dir, merged_temp_root=tmp_path / "m_r6")
+    sw_ok = cleaner_e2e.sweep_once()
+    reap_p = run_d / "WEIGHTS_REAPED.json"
+    assert not w_path.exists() and str(w_path) in sw_ok["deleted_paths"] and reap_p.is_file()
+    reap_loaded = json.loads(reap_p.read_text(encoding="utf-8"))
+    assert reap_loaded["reaped_weights_sha256"] == td["weights_sha256"]
+    assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is True
+    reap_orig = reap_p.read_text(encoding="utf-8")
+    reap_bad = json.loads(reap_orig)
+    reap_bad["reaped_weights_sha256"] = "0" * 64
+    reap_p.write_text(json.dumps(reap_bad), encoding="utf-8")
+    assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is False
+    reap_p.unlink()
+    assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is False
+    w_path.write_bytes(orig_bytes)
+
+    # P0-4 deletion matrix across TRAIN_DONE / train_manifest / adapter_meta
+    for fname, obj in (("TRAIN_DONE.json", td), ("train_manifest.json", tm), ("adapter_meta.json", am)):
+        for field in ("training_hash", "dataset_sha256"):
+            bak = (run_d / fname).read_text(encoding="utf-8")
+            mut = json.loads(bak)
+            mut.pop(field, None)
+            if isinstance(mut.get("provenance"), dict):
+                mut["provenance"].pop(field, None)
+            (run_d / fname).write_text(json.dumps(mut), encoding="utf-8")
+            assert is_train_completed(sp_unret.run_id, o_dir, expected_spec_hash=sp_unret.spec_hash) is False, f"{fname}.{field} deletion accepted!"
+            (run_d / fname).write_text(bak, encoding="utf-8")
+    for fname in ("TRAIN_DONE.json", "adapter_meta.json"):
+        bak = (run_d / fname).read_text(encoding="utf-8")
+        mut = json.loads(bak)
+        mut.pop("weights_sha256", None)
+        if isinstance(mut.get("provenance"), dict):
+            mut["provenance"].pop("weights_sha256", None)
+        (run_d / fname).write_text(json.dumps(mut), encoding="utf-8")
+        assert is_train_completed(sp_unret.run_id, o_dir, expected_spec_hash=sp_unret.spec_hash) is False
+        (run_d / fname).write_text(bak, encoding="utf-8")
+
+    # P0-2 deletion matrix across VERIFIED.json & metrics_*.json + eval_only_hf_repo spoof protection
+    for field in ("source_weights_sha256", "training_hash", "weights_sha256"):
+        vf_bak = (run_d / "VERIFIED.json").read_text(encoding="utf-8")
+        mut_vf = json.loads(vf_bak)
+        mut_vf.pop(field, None)
+        if isinstance(mut_vf.get("provenance"), dict):
+            mut_vf["provenance"].pop(field, None)
+        (run_d / "VERIFIED.json").write_text(json.dumps(mut_vf), encoding="utf-8")
+        assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is False
+        (run_d / "VERIFIED.json").write_text(vf_bak, encoding="utf-8")
+
+        mut_v0 = json.loads(vf_bak)
+        mut_v0["variants"][0].pop(field, None)
+        (run_d / "VERIFIED.json").write_text(json.dumps(mut_v0), encoding="utf-8")
+        assert is_eval_completed(sp_unret.run_id, r_dir, o_dir, expected_spec_hash=sp_unret.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=benches) is False
+        (run_d / "VERIFIED.json").write_text(vf_bak, encoding="utf-8")
+
+    # Public HF eval_only provenance & spoof rejection
+    e_hf = next(s for s in build_stage2_eval_only_manifest(batch_groups=["2A"]) if s.eval_only_model_source == "Qwen/Qwen3-1.7B-Base")
+    hf_res = run_single_experiment(
+        e_hf,
+        dataset_jsonl=str(ds),
+        probe_jsonl=None,
+        output_root=o_dir,
+        results_dir=r_dir,
+        profile=prof,
+        benchmark_suites=suites1,
+        mcq_evaluator=ok_mcq,
+    )
+    assert hf_res["status"] == "completed"
+    assert is_eval_completed(
+        e_hf.run_id,
+        r_dir,
+        o_dir,
+        expected_spec_hash=e_hf.spec_hash,
+        expected_eval_hash=orch_mod._expected_eval_hash_for_spec(e_hf),
+        expected_core6_eval_hash=orch_mod._expected_core6_eval_hash_for_spec(e_hf),
+        expected_benchmarks=benches,
+        eval_only_source=e_hf.eval_only_model_source,
+    ) is True
+    # Without eval_only_source (treated as trained run), eval_only_hf_repo is rejected!
+    assert is_eval_completed(
+        e_hf.run_id,
+        r_dir,
+        o_dir,
+        expected_spec_hash=e_hf.spec_hash,
+        expected_eval_hash=orch_mod._expected_eval_hash_for_spec(e_hf),
+        expected_core6_eval_hash=orch_mod._expected_core6_eval_hash_for_spec(e_hf),
+        expected_benchmarks=benches,
+    ) is False
+
+    # P0-3: validate_blind_freeze_json with output_root rejects on-disk weight swap A -> B + --skip_blind_freeze_barrier provenance
+    all_2d1 = build_stage2_manifest(batch_groups=["2D.1"])
+    s2d1_0 = all_2d1[0]
+    o_2d1 = tmp_path / "r6_2d1_out"
+    r_2d1 = tmp_path / "r6_2d1_res"
+    res_skip = run_single_experiment(
+        s2d1_0,
+        dataset_jsonl=str(ds),
+        probe_jsonl=None,
+        output_root=o_2d1,
+        results_dir=r_2d1,
+        profile=prof,
+        skip_blind_freeze_barrier=True,
+        benchmark_suites=suites1,
+        mcq_evaluator=ok_mcq,
+    )
+    assert res_skip["status"] == "completed"
+    ed_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "EVAL_DONE.json").read_text(encoding="utf-8"))
+    vf_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "VERIFIED.json").read_text(encoding="utf-8"))
+    m_2d1 = json.loads((r_2d1 / f"metrics_{s2d1_0.run_id}.json").read_text(encoding="utf-8"))
+    assert ed_2d1.get("blind_freeze_barrier_skipped") is True
+    assert vf_2d1.get("blind_freeze_barrier_skipped") is True
+    assert m_2d1["provenance"].get("blind_freeze_barrier_skipped") is True
+
+    td_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    sel6 = ("min_u1", "min_effective_lr", "min_func_drift_kl", "min_val_fkl", "max_cka_d25", "min_cka_d100")
+    ids22 = [sp.run_id for sp in all_2d1]
+    body_f = {
+        "candidate_run_ids": ids22,
+        "candidates": {rid: {"run_id": rid, **{sk: 0.1 for sk in sel6}} for rid in ids22},
+        "rankings": {sk: list(ids22) for sk in sel6},
+        "candidate_spec_hashes": {sp.run_id: sp.spec_hash for sp in all_2d1},
+        "candidate_weights_sha256": {sp.run_id: (td_2d1["weights_sha256"] if sp.run_id == s2d1_0.run_id else "a" * 64) for sp in all_2d1},
+        "candidate_training_hashes": {sp.run_id: (td_2d1["training_hash"] if sp.run_id == s2d1_0.run_id else "b" * 16) for sp in all_2d1},
+    }
+    f_sha = hashlib.sha256(json.dumps(body_f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    f_path = tmp_path / "r6_freeze.json"
+    f_path.write_text(json.dumps({**body_f, "sha256": f_sha}), encoding="utf-8")
+    validate_blind_freeze_json(f_path, [s2d1_0], output_root=o_2d1)
+    # Swap weights on disk AFTER valid freeze -> validate_blind_freeze_json MUST reject!
+    save_file({"evil": torch.full((2, 2), 9.0)}, str(o_2d1 / s2d1_0.run_id / "adapter_weights.safetensors"))
+    with pytest.raises(ValueError, match="weights mutated on disk"):
+        validate_blind_freeze_json(f_path, [s2d1_0], output_root=o_2d1)
+
+    # P1-1: retrain deletes collector `_summary_<run_id>_partial_metrics.json`, WEIGHTS_REAPED, AND remote stale markers/metrics
+    r_p1 = tmp_path / "r6_p1_res"
+    o_p1 = tmp_path / "r6_p1_out"
+    r_p1.mkdir(parents=True)
+    (o_p1 / sp_unret.run_id).mkdir(parents=True)
+    coll_sum = r_p1 / f"_summary_{sp_unret.run_id}_partial_metrics.json"
+    coll_sum.write_text('{"stale": true}', encoding="utf-8")
+    (o_p1 / sp_unret.run_id / "WEIGHTS_REAPED.json").write_text('{"stale": true}', encoding="utf-8")
+    deleted_remote: List[str] = []
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "available", property(lambda self: True))
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "file_exists", lambda self, p: p.endswith(("EVAL_DONE.json", f"metrics_{sp_unret.run_id}.json", f"paired_{sp_unret.run_id}.jsonl.zst")))
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "delete_file", lambda self, p, **kw: (deleted_remote.append(p) or True))
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "upload_file", lambda self, *a, **kw: True)
+    run_single_experiment(
+        sp_unret,
+        dataset_jsonl=str(ds),
+        probe_jsonl=None,
+        output_root=o_p1,
+        results_dir=r_p1,
+        profile=prof,
+        train_only_no_eval=True,
+    )
+    assert not coll_sum.exists()
+    assert not (o_p1 / sp_unret.run_id / "WEIGHTS_REAPED.json").exists()
+    assert any(p.endswith(f"metrics_{sp_unret.run_id}.json") for p in deleted_remote)
+    assert any(p.endswith(f"paired_{sp_unret.run_id}.jsonl.zst") for p in deleted_remote)
+    assert any(p.endswith("EVAL_DONE.json") for p in deleted_remote)
+
+    # HF delete failure during retrain MUST raise rather than silently leaving stale remote files!
+    (o_p1 / sp_unret.run_id / "adapter_meta.json").unlink()
+    monkeypatch.setattr(orch_mod.PrivateHFSyncClient, "delete_file", lambda self, p, **kw: False)
+    with pytest.raises(RuntimeError, match="Failed to delete stale remote"):
+        run_single_experiment(
+            sp_unret,
+            dataset_jsonl=str(ds),
+            probe_jsonl=None,
+            output_root=o_p1,
+            results_dir=r_p1,
+            profile=prof,
+            train_only_no_eval=True,
+        )
+
 
 
 

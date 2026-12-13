@@ -932,63 +932,74 @@ def is_train_completed(
     require_steps_and_weights: bool = False,
 ) -> bool:
     """
-    Return True only when `TRAIN_DONE.json` AND `train_manifest.json` exist with matching
-    `target_steps == completed_steps > 0`, matching `spec_hash` across both files, and weights file.
+    Return True ONLY when `TRAIN_DONE.json`, `train_manifest.json`, and `adapter_meta.json` exist
+    with matching `target_steps == completed_steps > 0`, non-empty matching `training_hash` &
+    `dataset_sha256` across ALL 3 files, non-empty matching `weights_sha256` across `TRAIN_DONE` /
+    `adapter_meta` / physical weights file on disk, and matching `spec_hash` when specified.
     """
     rdir = Path(output_root) / run_id
     cand = rdir / "TRAIN_DONE.json"
-    if cand.exists():
-        try:
-            data = json.loads(cand.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("status") in ("train_completed", "completed"):
-                prov = data.get("provenance") or {}
-                if expected_spec_hash is not None or require_steps_and_weights:
-                    if data.get("run_id") not in (None, run_id):
-                        return False
-                    t_steps = int(data.get("target_steps") or prov.get("target_steps") or 0)
-                    c_steps = int(data.get("completed_steps", data.get("steps", -1)))
-                    if t_steps <= 0 or c_steps != t_steps:
-                        return False
-                    tm_p = rdir / "train_manifest.json"
-                    if not tm_p.is_file():
-                        return False
-                    tm = json.loads(tm_p.read_text(encoding="utf-8"))
-                    if tm.get("run_id") not in (None, run_id):
-                        return False
-                    tm_target = int(tm.get("target_steps") or 0)
-                    if tm_target <= 0 or tm_target != t_steps:
-                        return False
-                    if expected_spec_hash is not None:
-                        got_sh = prov.get("spec_hash")
-                        tm_sh = tm.get("spec_hash")
-                        if not got_sh or got_sh != expected_spec_hash or not tm_sh or tm_sh != expected_spec_hash:
-                            return False
-                    tm_th = tm.get("training_hash")
-                    td_th = data.get("training_hash") or prov.get("training_hash")
-                    if (tm_th or td_th) and (not tm_th or tm_th != td_th):
-                        return False
-                    tm_ds = tm.get("dataset_sha256")
-                    td_ds = data.get("dataset_sha256") or prov.get("dataset_sha256")
-                    if (tm_ds or td_ds) and (not tm_ds or tm_ds != td_ds):
-                        return False
-                    meta_p = rdir / "adapter_meta.json"
-                    if not meta_p.is_file():
-                        return False
-                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                    w_name = meta.get("weights_file", "")
-                    w_fp = rdir / w_name
-                    if not w_name or not w_fp.is_file():
-                        return False
-                    td_w_sha = data.get("weights_sha256") or prov.get("weights_sha256")
-                    meta_w_sha = meta.get("weights_sha256")
-                    if td_w_sha or meta_w_sha:
-                        actual_w_sha = compute_model_dir_weights_sha256(w_fp)
-                        if not td_w_sha or not meta_w_sha or td_w_sha != meta_w_sha or td_w_sha != actual_w_sha:
-                            return False
-                return True
-        except Exception:
-            pass
-    return False
+    if not cand.is_file():
+        return False
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("status") not in ("train_completed", "completed"):
+            return False
+        prov = data.get("provenance") or {}
+        if data.get("run_id") != run_id:
+            return False
+        t_steps = int(data.get("target_steps") or prov.get("target_steps") or 0)
+        c_steps = int(data.get("completed_steps", data.get("steps", -1)))
+        if t_steps <= 0 or c_steps != t_steps:
+            return False
+
+        tm_p = rdir / "train_manifest.json"
+        meta_p = rdir / "adapter_meta.json"
+        if not tm_p.is_file() or not meta_p.is_file():
+            return False
+        tm = json.loads(tm_p.read_text(encoding="utf-8"))
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if tm.get("run_id") != run_id:
+            return False
+        if meta.get("run_id") not in (None, run_id):
+            return False
+        tm_target = int(tm.get("target_steps") or 0)
+        if tm_target <= 0 or tm_target != t_steps:
+            return False
+
+        if expected_spec_hash:
+            got_sh = str(prov.get("spec_hash") or "")
+            tm_sh = str(tm.get("spec_hash") or "")
+            am_sh = str(meta.get("spec_hash") or "")
+            if not got_sh or got_sh != expected_spec_hash or tm_sh != expected_spec_hash or am_sh != expected_spec_hash:
+                return False
+
+        tm_th = str(tm.get("training_hash") or "")
+        td_th = str(data.get("training_hash") or prov.get("training_hash") or "")
+        am_th = str(meta.get("training_hash") or "")
+        if not tm_th or tm_th != td_th or tm_th != am_th:
+            return False
+
+        tm_ds = str(tm.get("dataset_sha256") or "")
+        td_ds = str(data.get("dataset_sha256") or prov.get("dataset_sha256") or "")
+        am_ds = str(meta.get("dataset_sha256") or "")
+        if not tm_ds or tm_ds != td_ds or tm_ds != am_ds:
+            return False
+
+        w_name = str(meta.get("weights_file") or "")
+        w_fp = rdir / w_name if w_name else Path()
+        if not w_name or not w_fp.is_file():
+            return False
+        td_w_sha = str(data.get("weights_sha256") or prov.get("weights_sha256") or "")
+        meta_w_sha = str(meta.get("weights_sha256") or "")
+        if not td_w_sha or not meta_w_sha or td_w_sha != meta_w_sha:
+            return False
+        actual_w_sha = compute_model_dir_weights_sha256(w_fp)
+        if actual_w_sha != td_w_sha:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def is_eval_completed(
@@ -1001,18 +1012,20 @@ def is_eval_completed(
     expected_core6_eval_hash: Optional[str] = None,
     wise_ft_lambdas: str = "1.0",
     expected_benchmarks: Optional[Sequence[str]] = None,
+    eval_only_source: Optional[str] = None,
 ) -> bool:
     """
     Return True when evaluation completed cleanly.
-    When `expected_spec_hash` or `expected_eval_hash` is supplied (Stage-2 strict verification),
-    requires `EVAL_DONE.json` & `VERIFIED.json` with `run_id == run_id`, non-empty matching
-    `eval_hash` and `core6_eval_hash`, `spec_hash` match across markers and every variant
-    `metrics_*.json`, verified `paired_*.jsonl.zst/.gz`, and non-empty `paired_sha256` per variant.
+    When strict verification is enabled (`expected_spec_hash` / `expected_eval_hash` /
+    `expected_core6_eval_hash` provided), requires non-empty matching `eval_hash`, `core6_eval_hash`,
+    `spec_hash`, `training_hash`, `source_weights_sha256`, `weights_sha256` across markers and
+    every `metrics_*.json`, verified `paired_*.jsonl.zst/.gz`, and live weight / `WEIGHTS_REAPED.json`
+    integrity (or explicit `eval_only_source` integrity).
     """
     eval_done_p = Path(output_root) / run_id / "EVAL_DONE.json"
     verified_p = Path(output_root) / run_id / "VERIFIED.json"
     if expected_spec_hash is not None or expected_eval_hash is not None or expected_core6_eval_hash is not None:
-        if not (eval_done_p.exists() and verified_p.exists()):
+        if not (eval_done_p.is_file() and verified_p.is_file()):
             return False
         try:
             ed = json.loads(eval_done_p.read_text(encoding="utf-8"))
@@ -1022,64 +1035,168 @@ def is_eval_completed(
             if ed.get("run_id") != run_id or vf.get("run_id") != run_id:
                 return False
             prov = ed.get("provenance") or {}
-            ed_c6 = ed.get("core6_eval_hash") or prov.get("core6_eval_hash")
-            vf_c6 = vf.get("core6_eval_hash")
+            vf_prov = vf.get("provenance") or {}
+            ed_c6 = str(ed.get("core6_eval_hash") or prov.get("core6_eval_hash") or "")
+            vf_c6 = str(vf.get("core6_eval_hash") or vf_prov.get("core6_eval_hash") or "")
             if not ed_c6 or not vf_c6 or ed_c6 != vf_c6:
                 return False
             if expected_core6_eval_hash is not None and vf_c6 != expected_core6_eval_hash:
                 return False
-            if expected_eval_hash is not None:
-                got_eh = ed.get("eval_hash") or prov.get("eval_hash")
-                v_eh = vf.get("eval_hash")
-                if not got_eh or got_eh != expected_eval_hash or not v_eh or v_eh != expected_eval_hash:
-                    return False
+            got_eh = str(ed.get("eval_hash") or prov.get("eval_hash") or "")
+            v_eh = str(vf.get("eval_hash") or vf_prov.get("eval_hash") or "")
+            if not got_eh or not v_eh or got_eh != v_eh:
+                return False
+            if expected_eval_hash is not None and v_eh != expected_eval_hash:
+                return False
+            ed_sh = str(ed.get("spec_hash") or prov.get("spec_hash") or "")
+            vf_sh = str(vf.get("spec_hash") or vf_prov.get("spec_hash") or "")
             if expected_spec_hash:
-                if prov.get("spec_hash") != expected_spec_hash:
+                if ed_sh != expected_spec_hash or vf_sh != expected_spec_hash:
                     return False
+
+            ed_th = str(ed.get("training_hash") or prov.get("training_hash") or "")
+            vf_th = str(vf.get("training_hash") or vf_prov.get("training_hash") or "")
+            ed_sw = str(ed.get("source_weights_sha256") or prov.get("source_weights_sha256") or "")
+            vf_sw = str(vf.get("source_weights_sha256") or vf_prov.get("source_weights_sha256") or "")
+            ed_w = str(ed.get("weights_sha256") or prov.get("weights_sha256") or "")
+            vf_w = str(vf.get("weights_sha256") or vf_prov.get("weights_sha256") or "")
+            if not (ed_th and vf_th and ed_sw and vf_sw and ed_w and vf_w):
+                return False
+            if ed_th != vf_th or ed_sw != vf_sw or ed_w != vf_w:
+                return False
+
             vf_variants = vf.get("variants")
             if not isinstance(vf_variants, list) or not vf_variants:
                 return False
-            vf_sha_by_metrics = {
-                str(v.get("metrics_file")): str(v.get("paired_sha256", ""))
+            vf_by_metrics = {
+                str(v.get("metrics_file")): v
                 for v in vf_variants
                 if isinstance(v, dict)
             }
-            td_w_sha: Optional[str] = None
-            td_th: Optional[str] = None
-            td_p = Path(output_root) / run_id / "TRAIN_DONE.json"
-            if td_p.is_file():
-                td_j = json.loads(td_p.read_text(encoding="utf-8"))
-                td_prov = td_j.get("provenance") or {}
-                td_w_sha = td_j.get("weights_sha256") or td_prov.get("weights_sha256")
-                td_th = td_j.get("training_hash") or td_prov.get("training_hash")
             lambdas = [float(x.strip()) for x in wise_ft_lambdas.split(",") if x.strip()]
             variant_ids = [run_id] if len(lambdas) <= 1 else [f"{run_id}_lam{lam:g}" for lam in lambdas]
             for vid in variant_ids:
                 mp = Path(results_dir) / f"metrics_{vid}.json"
-                if not mp.exists():
+                if not mp.is_file():
                     return False
                 v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks, expected_run_id=vid)
-                rec_sha = vf_sha_by_metrics.get(str(mp), "")
+                v_entry = vf_by_metrics.get(str(mp))
+                if not isinstance(v_entry, dict) or v_entry.get("run_id") != vid:
+                    return False
+                rec_sha = str(v_entry.get("paired_sha256") or "")
                 if not rec_sha or rec_sha != v_res["paired_sha256"]:
                     return False
+                v_w = str(v_entry.get("weights_sha256") or "")
+                v_sw = str(v_entry.get("source_weights_sha256") or "")
+                v_th = str(v_entry.get("training_hash") or "")
+                v_sh = str(v_entry.get("spec_hash") or "")
+                if not (v_w and v_sw and v_th) or v_sw != vf_sw or v_th != vf_th:
+                    return False
+
                 cand_m = json.loads(mp.read_text(encoding="utf-8"))
                 if cand_m.get("run_id") != vid:
                     return False
                 m_prov = cand_m.get("provenance") or {}
-                m_c6 = cand_m.get("core6_eval_hash") or m_prov.get("core6_eval_hash")
+                m_c6 = str(cand_m.get("core6_eval_hash") or m_prov.get("core6_eval_hash") or "")
                 if not m_c6 or m_c6 != vf_c6 or (expected_core6_eval_hash is not None and m_c6 != expected_core6_eval_hash):
                     return False
-                if expected_eval_hash is not None:
-                    m_eh = cand_m.get("eval_hash") or m_prov.get("eval_hash")
-                    if not m_eh or m_eh != expected_eval_hash:
+                m_eh = str(cand_m.get("eval_hash") or m_prov.get("eval_hash") or "")
+                if not m_eh or m_eh != v_eh:
+                    return False
+                m_sh = str(cand_m.get("spec_hash") or m_prov.get("spec_hash") or "")
+                if expected_spec_hash and (m_sh != expected_spec_hash or v_sh != expected_spec_hash):
+                    return False
+                m_w = str(cand_m.get("weights_sha256") or m_prov.get("weights_sha256") or "")
+                m_sw = str(cand_m.get("source_weights_sha256") or m_prov.get("source_weights_sha256") or "")
+                m_th = str(cand_m.get("training_hash") or m_prov.get("training_hash") or "")
+                if not (m_w and m_sw and m_th):
+                    return False
+                if m_w != v_w or m_sw != vf_sw or m_th != vf_th:
+                    return False
+
+            rdir = Path(output_root) / run_id
+            has_local_train_dir = any(
+                (rdir / fn).is_file()
+                for fn in (
+                    "TRAIN_DONE.json",
+                    "train_manifest.json",
+                    "adapter_meta.json",
+                    "adapter_weights.safetensors",
+                    "tuned_weights.safetensors",
+                    "WEIGHTS_REAPED.json",
+                )
+            )
+            if eval_only_source is not None and not has_local_train_dir:
+                if "/" not in eval_only_source:
+                    src_dir = Path(output_root) / eval_only_source
+                    if not is_train_completed(eval_only_source, output_root, require_steps_and_weights=True):
                         return False
+                    src_td = json.loads((src_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+                    src_prov = src_td.get("provenance") or {}
+                    src_w = str(src_td.get("weights_sha256") or src_prov.get("weights_sha256") or "")
+                    src_th = str(src_td.get("training_hash") or src_prov.get("training_hash") or "")
+                    if not src_w or not src_th or src_w != vf_sw or src_th != vf_th:
+                        return False
+                else:
+                    exp_hf_w = compute_model_dir_weights_sha256(eval_only_source)
+                    if vf_th != "eval_only_hf_repo" or vf_sw != exp_hf_w or vf_w != exp_hf_w:
+                        return False
+            else:
+                if vf_th == "eval_only_hf_repo":
+                    return False
+                td_p = rdir / "TRAIN_DONE.json"
+                tm_p = rdir / "train_manifest.json"
+                am_p = rdir / "adapter_meta.json"
+                if not (td_p.is_file() and tm_p.is_file() and am_p.is_file()):
+                    return False
+                td_j = json.loads(td_p.read_text(encoding="utf-8"))
+                tm_j = json.loads(tm_p.read_text(encoding="utf-8"))
+                am_j = json.loads(am_p.read_text(encoding="utf-8"))
+                td_prov = td_j.get("provenance") or {}
+                td_th = str(td_j.get("training_hash") or td_prov.get("training_hash") or "")
+                tm_th = str(tm_j.get("training_hash") or "")
+                am_th = str(am_j.get("training_hash") or "")
+                if not td_th or td_th != tm_th or td_th != am_th or td_th != vf_th:
+                    return False
+                td_ds = str(td_j.get("dataset_sha256") or td_prov.get("dataset_sha256") or "")
+                tm_ds = str(tm_j.get("dataset_sha256") or "")
+                am_ds = str(am_j.get("dataset_sha256") or "")
+                if not td_ds or td_ds != tm_ds or td_ds != am_ds:
+                    return False
+                td_w_sha = str(td_j.get("weights_sha256") or td_prov.get("weights_sha256") or "")
+                am_w_sha = str(am_j.get("weights_sha256") or "")
+                if not td_w_sha or td_w_sha != am_w_sha or td_w_sha != vf_sw:
+                    return False
                 if expected_spec_hash:
-                    if m_prov.get("spec_hash") != expected_spec_hash:
+                    if (
+                        str(td_prov.get("spec_hash") or "") != expected_spec_hash
+                        or str(tm_j.get("spec_hash") or "") != expected_spec_hash
+                        or str(am_j.get("spec_hash") or "") != expected_spec_hash
+                    ):
                         return False
-                if td_w_sha and m_prov.get("source_weights_sha256") and m_prov.get("source_weights_sha256") != td_w_sha:
-                    return False
-                if td_th and m_prov.get("training_hash") and m_prov.get("training_hash") != td_th:
-                    return False
+                w_name = str(am_j.get("weights_file") or "")
+                w_fp = (rdir / w_name) if w_name else Path()
+                if w_name and w_fp.is_file():
+                    if not is_train_completed(
+                        run_id,
+                        output_root,
+                        expected_spec_hash=expected_spec_hash,
+                        require_steps_and_weights=True,
+                    ):
+                        return False
+                else:
+                    reap_p = rdir / "WEIGHTS_REAPED.json"
+                    if not reap_p.is_file():
+                        return False
+                    reap_j = json.loads(reap_p.read_text(encoding="utf-8"))
+                    if reap_j.get("run_id") != run_id or reap_j.get("status") != "weights_reaped":
+                        return False
+                    if str(reap_j.get("reaped_weights_sha256") or "") != vf_sw:
+                        return False
+                    if str(reap_j.get("training_hash") or "") != vf_th:
+                        return False
+                    if expected_spec_hash and str(reap_j.get("spec_hash") or "") != expected_spec_hash:
+                        return False
             return True
         except Exception:
             return False
@@ -1122,6 +1239,7 @@ def is_run_completed(
     expected_core6_eval_hash: Optional[str] = None,
     wise_ft_lambdas: str = "1.0",
     expected_benchmarks: Optional[Sequence[str]] = None,
+    eval_only_source: Optional[str] = None,
 ) -> bool:
     """
     Idempotent lifecycle completion check strictly separating `TRAIN_DONE.json` vs `EVAL_DONE.json`.
@@ -1137,8 +1255,9 @@ def is_run_completed(
             expected_core6_eval_hash=expected_core6_eval_hash,
             wise_ft_lambdas=wise_ft_lambdas,
             expected_benchmarks=expected_benchmarks,
+            eval_only_source=eval_only_source,
         )
-    return is_train_completed(run_id, output_root, expected_spec_hash=expected_spec_hash)
+    return is_train_completed(run_id, output_root, expected_spec_hash=expected_spec_hash, require_steps_and_weights=True)
 
 
 def _pack_bundle_tar_zst(files: Sequence[Path], out_archive: Path) -> Path:
@@ -1763,36 +1882,64 @@ def validate_blind_freeze_json(
             )
 
     cand_w_hashes = frozen.get("candidate_weights_sha256")
-    if cand_w_hashes is not None:
-        if not isinstance(cand_w_hashes, dict) or set(cand_w_hashes.keys()) != cand_ids:
-            raise ValueError(f"Blind freeze JSON {fp} `candidate_weights_sha256` keys mismatch.")
-        if any(not str(cand_w_hashes.get(rid) or "") for rid in cand_ids):
-            raise ValueError(f"Blind freeze JSON {fp} `candidate_weights_sha256` contains empty hash.")
+    if not isinstance(cand_w_hashes, dict) or set(cand_w_hashes.keys()) != cand_ids:
+        raise ValueError(
+            f"Blind freeze JSON {fp} missing mandatory `candidate_weights_sha256` covering all {len(cand_ids)} candidates."
+        )
+    for rid in cand_ids:
+        wv = cand_w_hashes.get(rid)
+        if not isinstance(wv, str) or len(wv) != 64 or any(c not in "0123456789abcdefABCDEF" for c in wv):
+            raise ValueError(
+                f"Blind freeze JSON {fp} `candidate_weights_sha256[{rid!r}]` must be a non-empty 64-char hex SHA-256."
+            )
 
     cand_t_hashes = frozen.get("candidate_training_hashes")
-    if cand_t_hashes is not None:
-        if not isinstance(cand_t_hashes, dict) or set(cand_t_hashes.keys()) != cand_ids:
-            raise ValueError(f"Blind freeze JSON {fp} `candidate_training_hashes` keys mismatch.")
+    if not isinstance(cand_t_hashes, dict) or set(cand_t_hashes.keys()) != cand_ids:
+        raise ValueError(
+            f"Blind freeze JSON {fp} missing mandatory `candidate_training_hashes` covering all {len(cand_ids)} candidates."
+        )
+    for rid in cand_ids:
+        tv = cand_t_hashes.get(rid)
+        if not isinstance(tv, str) or len(tv) < 16 or any(c not in "0123456789abcdefABCDEF" for c in tv):
+            raise ValueError(
+                f"Blind freeze JSON {fp} `candidate_training_hashes[{rid!r}]` must be a non-empty hex hash."
+            )
 
     if output_root is not None:
         out_r = Path(output_root)
         for bs in blind_specs:
             td_p = out_r / bs.run_id / "TRAIN_DONE.json"
-            if td_p.is_file():
-                td_j = json.loads(td_p.read_text(encoding="utf-8"))
-                td_prov = td_j.get("provenance") or {}
-                live_w = td_j.get("weights_sha256") or td_prov.get("weights_sha256")
-                live_t = td_j.get("training_hash") or td_prov.get("training_hash")
-                if cand_w_hashes is not None and live_w and cand_w_hashes.get(bs.run_id) != live_w:
-                    raise ValueError(
-                        f"Blind freeze JSON {fp} weights_sha256 stale for {bs.run_id!r}: "
-                        f"frozen={cand_w_hashes.get(bs.run_id)!r} != live={live_w!r}"
-                    )
-                if cand_t_hashes is not None and live_t and cand_t_hashes.get(bs.run_id) != live_t:
-                    raise ValueError(
-                        f"Blind freeze JSON {fp} training_hash stale for {bs.run_id!r}: "
-                        f"frozen={cand_t_hashes.get(bs.run_id)!r} != live={live_t!r}"
-                    )
+            if not td_p.is_file():
+                raise ValueError(
+                    f"Blind freeze JSON {fp} requires TRAIN_DONE.json for {bs.run_id!r} under {out_r}."
+                )
+            td_j = json.loads(td_p.read_text(encoding="utf-8"))
+            td_prov = td_j.get("provenance") or {}
+            live_w = str(td_j.get("weights_sha256") or td_prov.get("weights_sha256") or "")
+            live_t = str(td_j.get("training_hash") or td_prov.get("training_hash") or "")
+            if not live_w or not live_t:
+                raise ValueError(
+                    f"Blind freeze JSON {fp} live TRAIN_DONE.json missing weights_sha256 or training_hash for {bs.run_id!r}."
+                )
+            if cand_w_hashes.get(bs.run_id) != live_w:
+                raise ValueError(
+                    f"Blind freeze JSON {fp} weights_sha256 stale for {bs.run_id!r}: "
+                    f"frozen={cand_w_hashes.get(bs.run_id)!r} != live={live_w!r}"
+                )
+            if cand_t_hashes.get(bs.run_id) != live_t:
+                raise ValueError(
+                    f"Blind freeze JSON {fp} training_hash stale for {bs.run_id!r}: "
+                    f"frozen={cand_t_hashes.get(bs.run_id)!r} != live={live_t!r}"
+                )
+            if not is_train_completed(
+                bs.run_id,
+                out_r,
+                expected_spec_hash=bs.spec_hash,
+                require_steps_and_weights=True,
+            ):
+                raise ValueError(
+                    f"Blind freeze JSON {fp} live training bundle invalid or weights mutated on disk for {bs.run_id!r}."
+                )
     return frozen
 
 
@@ -1833,7 +1980,15 @@ def _run_eval_only_spec(
         )
     owned_ephemeral = False
     eval_model_path: str | Path = source
+    src_w_sha: Optional[str] = None
+    src_th: Optional[str] = None
     if is_retained_adapter:
+        if not is_train_completed(source, output_root, require_steps_and_weights=True):
+            raise RuntimeError(f"{spec.run_id}: retained adapter {source!r} failed is_train_completed integrity check.")
+        src_td = json.loads((adapter_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+        src_prov = src_td.get("provenance") or {}
+        src_w_sha = str(src_td.get("weights_sha256") or src_prov.get("weights_sha256") or "")
+        src_th = str(src_td.get("training_hash") or src_prov.get("training_hash") or "")
         merged_target = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
         merge_saved_bundle_to_export_dir(
             adapter_dir,
@@ -1843,11 +1998,26 @@ def _run_eval_only_spec(
         )
         eval_model_path = merged_target
         owned_ephemeral = True
+    else:
+        src_w_sha = compute_model_dir_weights_sha256(eval_model_path)
+        src_th = "eval_only_hf_repo"
 
     ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
     exp_benches = _expected_benchmarks_for_spec(spec, benchmark_suites)
     eff_zl_cache = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
     local_partial = res_dir / f"{spec.run_id}_partial_metrics.json"
+    eval_prov: Dict[str, Any] = {
+        "spec_hash": spec.spec_hash,
+        "core6_eval_hash": _expected_core6_eval_hash_for_spec(spec),
+        "zebralogic_eval_hash": _expected_zebralogic_eval_hash_for_spec(spec),
+        "eval_hash": expected_eval_hash,
+        "eval_only_model_source": source,
+        "code_eval_protocol": spec.code_eval_protocol,
+        "source_weights_sha256": src_w_sha,
+        "training_hash": src_th,
+    }
+    if not is_retained_adapter:
+        eval_prov["weights_sha256"] = src_w_sha
     metrics = run_full_benchmark_suite(
         eval_model_path,
         spec.run_id,
@@ -1865,7 +2035,7 @@ def _run_eval_only_spec(
         include_zebralogic=spec.include_zebralogic,
         zebralogic_cache_jsonl=eff_zl_cache,
         provenance_dir=adapter_dir if is_retained_adapter else None,
-        provenance={"spec_hash": spec.spec_hash, "eval_hash": expected_eval_hash, "eval_only_model_source": source},
+        provenance=eval_prov,
     )
     m_path = res_dir / f"metrics_{spec.run_id}.json"
     p_path = Path(metrics["paired_file"]) if metrics.get("paired_file") else None
@@ -1876,14 +2046,7 @@ def _run_eval_only_spec(
         paired_path=p_path,
         variant_metrics_paths=[m_path],
         expected_benchmarks=exp_benches,
-        provenance={
-            "spec_hash": spec.spec_hash,
-            "core6_eval_hash": _expected_core6_eval_hash_for_spec(spec),
-            "zebralogic_eval_hash": _expected_zebralogic_eval_hash_for_spec(spec),
-            "eval_hash": expected_eval_hash,
-            "eval_only_model_source": source,
-            "code_eval_protocol": spec.code_eval_protocol,
-        },
+        provenance=eval_prov,
     )
     run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
     for fp in (eval_done_f, verified_f, m_path, p_path):
@@ -1956,6 +2119,7 @@ def run_single_experiment(
         expected_core6_eval_hash=expected_core6_hash,
         wise_ft_lambdas=spec.wise_ft_lambdas,
         expected_benchmarks=exp_benches if benchmark_suites is None else None,
+        eval_only_source=(spec.eval_only_model_source if spec.stage == "stage2_eval_only" else None),
     ):
         return {"run_id": spec.run_id, "status": "skipped_completed"}
     if not is_stage2 and hf_client.file_exists(remote_done_path):
@@ -2041,6 +2205,16 @@ def run_single_experiment(
             f"{spec.run_id}: --eval_pending_only requires valid TRAIN_DONE.json + train_manifest.json "
             f"(completed_steps == target_steps > 0, matching spec_hash) and trained weights at {out_dir}."
         )
+    if (
+        spec.batch_group in ("2D.1", "2D.2")
+        and require_blind_freeze_json
+        and (not train_only_no_eval)
+        and (not skip_blind_freeze_barrier)
+        and (not local_bundle_ready)
+    ):
+        raise RuntimeError(
+            f"{spec.run_id}: refusing to retrain after blind freeze validation; pass --eval_pending_only or restore original trained bundle."
+        )
 
     train_res: Optional[Dict[str, Any]] = None
     reused_train_bundle = False
@@ -2052,12 +2226,11 @@ def run_single_experiment(
             out_dir / "train_manifest.json",
             out_dir / "EVAL_DONE.json",
             out_dir / "VERIFIED.json",
+            out_dir / "WEIGHTS_REAPED.json",
             out_dir / "adapter_meta.json",
             out_dir / weights_file,
         ):
             stale_f.unlink(missing_ok=True)
-        for _, tpath in targets:
-            pass
         for lam, _ in targets:
             sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
             partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
@@ -2065,15 +2238,41 @@ def run_single_experiment(
                 res_dir / f"{sub_id}_{partial_name}",
                 res_dir / f"partial_metrics_{sub_id}.json",
                 res_dir / f"_summary_partial_{sub_id}.json",
+                res_dir / f"_summary_{sub_id}_{partial_name}",
                 res_dir / f"metrics_{sub_id}.json",
                 res_dir / f"paired_{sub_id}.jsonl.zst",
                 res_dir / f"paired_{sub_id}.jsonl.gz",
             ):
                 stale_p.unlink(missing_ok=True)
-            hf_client.delete_file(f"{run_prefix}/{partial_name}", commit_message=f"neo_modern: reset stale partial before retrain {sub_id}")
+            if hf_client.available:
+                for remote_stale in (
+                    f"{run_prefix}/{partial_name}",
+                    f"{run_prefix}/metrics_{sub_id}.json",
+                    f"{run_prefix}/paired_{sub_id}.jsonl.zst",
+                    f"{run_prefix}/paired_{sub_id}.jsonl.gz",
+                ):
+                    if hf_client.file_exists(remote_stale) and not hf_client.delete_file(
+                        remote_stale,
+                        commit_message=f"neo_modern: reset stale remote artifact before retrain {sub_id}",
+                    ):
+                        raise RuntimeError(f"Failed to delete stale remote artifact {remote_stale} before retraining {spec.run_id}")
+        if hf_client.available:
+            for remote_marker in (
+                f"{run_prefix}/TRAIN_DONE.json",
+                f"{run_prefix}/EVAL_DONE.json",
+                f"{run_prefix}/VERIFIED.json",
+                f"{run_prefix}/train_manifest.json",
+                f"{run_prefix}/adapter_meta.json",
+                remote_train_bundle,
+            ):
+                if hf_client.file_exists(remote_marker) and not hf_client.delete_file(
+                    remote_marker,
+                    commit_message=f"neo_modern: reset stale remote marker before retrain {spec.run_id}",
+                ):
+                    raise RuntimeError(f"Failed to delete stale remote marker {remote_marker} before retraining {spec.run_id}")
         for stale_out_p in out_dir.glob("*partial_metrics*.json"):
             stale_out_p.unlink(missing_ok=True)
-        for stale_res_p in res_dir.glob(f"{spec.run_id}*partial_metrics*.json"):
+        for stale_res_p in list(res_dir.glob(f"*{spec.run_id}*partial_metrics*.json")) + list(res_dir.glob(f"_summary_*{spec.run_id}*")):
             stale_res_p.unlink(missing_ok=True)
         local_resume = out_dir / "resume_state.pt"
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
@@ -2366,6 +2565,11 @@ def run_single_experiment(
                         "core6_eval_hash": expected_core6_hash,
                         "zebralogic_eval_hash": expected_zl_hash,
                         "eval_hash": expected_eval_hash,
+                        **(
+                            {"blind_freeze_barrier_skipped": True}
+                            if (spec.batch_group in ("2D.1", "2D.2") and skip_blind_freeze_barrier)
+                            else {}
+                        ),
                     },
                 )
             pf_str = last_metrics.get("paired_file")
@@ -2400,6 +2604,11 @@ def run_single_experiment(
                     "core6_eval_hash": expected_core6_hash,
                     "zebralogic_eval_hash": expected_zl_hash,
                     "eval_hash": expected_eval_hash,
+                    **(
+                        {"blind_freeze_barrier_skipped": True}
+                        if (spec.batch_group in ("2D.1", "2D.2") and skip_blind_freeze_barrier)
+                        else {}
+                    ),
                 },
             )
             marker_upload_ok = True
@@ -2517,6 +2726,7 @@ def run_orchestrator(
             expected_core6_eval_hash=exp_c6,
             wise_ft_lambdas=s.wise_ft_lambdas,
             expected_benchmarks=exp_b,
+            eval_only_source=(s.eval_only_model_source if s.stage == "stage2_eval_only" else None),
         ):
             return True
         if not is_s2:
@@ -2581,13 +2791,11 @@ def run_orchestrator(
         blind_pending = [
             s for s in pending if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"
         ]
-        if blind_pending and (not train_only_no_eval) and (not skip_blind_freeze_barrier):
-            if not require_blind_freeze_json:
-                raise RuntimeError(
-                    "Blind evaluation barrier: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind "
-                    "rankings before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
-                )
-            validate_blind_freeze_json(require_blind_freeze_json, blind_pending, output_root=output_root)
+        if blind_pending and (not train_only_no_eval) and (not skip_blind_freeze_barrier) and not require_blind_freeze_json:
+            raise RuntimeError(
+                "Blind evaluation barrier: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind "
+                "rankings before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
+            )
 
     if pending and eval_pending_only:
         for s in pending:
@@ -2603,6 +2811,13 @@ def run_orchestrator(
                         f"{s.run_id}: --eval_pending_only rejected because TRAIN_DONE.json / train_manifest.json is missing, "
                         f"incomplete (completed_steps != target_steps), or spec_hash mismatched."
                     )
+
+    if pending:
+        blind_pending = [
+            s for s in pending if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"
+        ]
+        if blind_pending and (not train_only_no_eval) and (not skip_blind_freeze_barrier):
+            validate_blind_freeze_json(require_blind_freeze_json, blind_pending, output_root=output_root)
 
     num_workers = max(1, profile.gpu_count)
     task_q: queue.Queue[ExperimentSpec] = queue.Queue()
@@ -2727,6 +2942,11 @@ def run_orchestrator(
                         "core6_eval_hash": expected_c6,
                         "zebralogic_eval_hash": expected_zl_h,
                         "eval_hash": expected_eh,
+                        **(
+                            {"blind_freeze_barrier_skipped": True}
+                            if (spec.batch_group in ("2D.1", "2D.2") and skip_blind_freeze_barrier)
+                            else {}
+                        ),
                     },
                 )
                 mp = Path(results_dir) / f"metrics_{sub_id}.json"
@@ -2748,6 +2968,11 @@ def run_orchestrator(
                         "core6_eval_hash": expected_c6,
                         "zebralogic_eval_hash": expected_zl_h,
                         "eval_hash": expected_eh,
+                        **(
+                            {"blind_freeze_barrier_skipped": True}
+                            if (spec.batch_group in ("2D.1", "2D.2") and skip_blind_freeze_barrier)
+                            else {}
+                        ),
                     },
                 )
         except Exception as exc:

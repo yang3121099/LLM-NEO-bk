@@ -19,6 +19,7 @@ from .data_pipeline import (
     infer_tokenizer_family,
     validate_dataset_identity,
 )
+from .eval_harness import compute_model_dir_weights_sha256
 from .orchestrator import (
     BatchSchedule,
     ExperimentSpec,
@@ -186,10 +187,40 @@ class Stage2ArtifactCleaner:
                     expected_eval_hash=_expected_eval_hash_for_spec(spec),
                     wise_ft_lambdas=spec.wise_ft_lambdas,
                     expected_benchmarks=_expected_benchmarks_for_spec(spec, None),
+                    eval_only_source=(spec.eval_only_model_source if spec.stage == "stage2_eval_only" else None),
                 )
                 and is_run_verified(run_id, self.output_root)
             )
         return is_eval_completed(run_id, self.results_dir, self.output_root) and is_run_verified(run_id, self.output_root)
+
+    def _write_weights_reaped_receipt(self, run_dir: Path, rid: str, weight_path: Path) -> None:
+        td_j: Dict[str, Any] = {}
+        am_j: Dict[str, Any] = {}
+        if (run_dir / "TRAIN_DONE.json").is_file():
+            try:
+                td_j = json.loads((run_dir / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+            except Exception:
+                td_j = {}
+        if (run_dir / "adapter_meta.json").is_file():
+            try:
+                am_j = json.loads((run_dir / "adapter_meta.json").read_text(encoding="utf-8"))
+            except Exception:
+                am_j = {}
+        td_prov = td_j.get("provenance") or {}
+        receipt = {
+            "run_id": rid,
+            "status": "weights_reaped",
+            "reaped_file": weight_path.name,
+            "reaped_weights_sha256": compute_model_dir_weights_sha256(weight_path),
+            "training_hash": str(td_j.get("training_hash") or td_prov.get("training_hash") or am_j.get("training_hash") or ""),
+            "spec_hash": str(td_prov.get("spec_hash") or am_j.get("spec_hash") or ""),
+            "dataset_sha256": str(td_j.get("dataset_sha256") or td_prov.get("dataset_sha256") or am_j.get("dataset_sha256") or ""),
+            "reaped_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        reap_p = run_dir / "WEIGHTS_REAPED.json"
+        tmp_p = run_dir / "WEIGHTS_REAPED.json.tmp"
+        tmp_p.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_p), str(reap_p))
 
     def sweep_once(self) -> Dict[str, Any]:
         """Execute one deterministic cleanup pass and return deleted/protected telemetry."""
@@ -209,13 +240,20 @@ class Stage2ArtifactCleaner:
                     skipped_unverified.append(rid)
                     continue
 
-                for heavy_name in ("resume_state.pt", "tuned_weights.safetensors"):
-                    hp = run_dir / heavy_name
-                    if hp.exists():
-                        sz = hp.stat().st_size
-                        hp.unlink(missing_ok=True)
-                        reclaimed_bytes += sz
-                        deleted_paths.append(str(hp))
+                rs_p = run_dir / "resume_state.pt"
+                if rs_p.exists():
+                    sz = rs_p.stat().st_size
+                    rs_p.unlink(missing_ok=True)
+                    reclaimed_bytes += sz
+                    deleted_paths.append(str(rs_p))
+
+                tw_p = run_dir / "tuned_weights.safetensors"
+                if tw_p.exists():
+                    sz = tw_p.stat().st_size
+                    self._write_weights_reaped_receipt(run_dir, rid, tw_p)
+                    tw_p.unlink(missing_ok=True)
+                    reclaimed_bytes += sz
+                    deleted_paths.append(str(tw_p))
 
                 for sub in list(run_dir.iterdir()):
                     if sub.is_dir() and "merged" in sub.name:
@@ -232,6 +270,7 @@ class Stage2ArtifactCleaner:
                         if sz > self.max_retained_adapter_bytes:
                             oversized_retained.append(rid)
                     else:
+                        self._write_weights_reaped_receipt(run_dir, rid, adapter_p)
                         adapter_p.unlink(missing_ok=True)
                         reclaimed_bytes += sz
                         deleted_paths.append(str(adapter_p))

@@ -2851,6 +2851,7 @@ def test_b2_sequential_wise_ft_eval_hash_and_verified_gate(monkeypatch: pytest.M
                 "spec_hash": spec.spec_hash,
                 "training_hash": b2_th,
                 "dataset_sha256": b2_ds,
+                "weights_sha256": tw_sha,
             }
         ),
         encoding="utf-8",
@@ -4347,7 +4348,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         encoding="utf-8",
     )
     (t_dir / "train_manifest.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "target_steps": 2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "dataset_sha256": t_ds}),
+        json.dumps({"run_id": s2_2d1.run_id, "target_steps": 2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "dataset_sha256": t_ds, "weights_sha256": t_w_sha}),
         encoding="utf-8",
     )
     (t_dir / "TRAIN_DONE.json").write_text(
@@ -4751,7 +4752,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
             (run_d / fname).write_text(json.dumps(mut), encoding="utf-8")
             assert is_train_completed(sp_unret.run_id, o_dir, expected_spec_hash=sp_unret.spec_hash) is False, f"{fname}.{field} deletion accepted!"
             (run_d / fname).write_text(bak, encoding="utf-8")
-    for fname in ("TRAIN_DONE.json", "adapter_meta.json"):
+    for fname in ("TRAIN_DONE.json", "adapter_meta.json", "train_manifest.json"):
         bak = (run_d / fname).read_text(encoding="utf-8")
         mut = json.loads(bak)
         mut.pop("weights_sha256", None)
@@ -5095,7 +5096,7 @@ def test_round8_hf_offline_mutual_exclusion_and_structured_404(
     with pytest.raises(RuntimeError, match="file_exists check failed"):
         cli_404_id.file_exists("some/path.json")
 
-    class RepositoryNotFoundError(Exception):
+    class EntryNotFoundError(Exception):
         pass
 
     class RevisionNotFoundError(Exception):
@@ -5107,7 +5108,7 @@ def test_round8_hf_offline_mutual_exclusion_and_structured_404(
 
     for exc_factory in (
         lambda: FileNotFoundError("no such file"),
-        lambda: RepositoryNotFoundError("repo missing"),
+        lambda: EntryNotFoundError("entry missing"),
         lambda: RevisionNotFoundError("rev missing"),
         lambda: _Structured404HttpErr(404),
     ):
@@ -5128,7 +5129,7 @@ def test_round8_hf_offline_mutual_exclusion_and_structured_404(
         def file_exists(self, **kw):
             raise _Structured404HttpErr(503)
 
-    with pytest.raises(RuntimeError, match="file_exists check failed"):
+    with pytest.raises(RuntimeError, match="HTTP 503 failure"):
         PrivateHFSyncClient(hf_api_factory=lambda: _Api503()).file_exists("x.json")
 
     # 3. HF_HUB_OFFLINE in (1, true, yes) + remote HF sync enabled MUST immediately fail even in --dry_run!
@@ -5165,6 +5166,140 @@ def test_round8_hf_offline_mutual_exclusion_and_structured_404(
     assert dry1["status"] == "dry_run" and dry2["status"] == "dry_run" and dry3["status"] == "dry_run"
     monkeypatch.setattr(sys, "argv", ["stage2_packer", "--batch_groups", "2A", "--dry_run", "--no_strict_arch_check", "--no_hf_sync"])
     runpy.run_module("neo_modern.stage2_packer", run_name="__main__")
+
+
+def test_round9_3x3_9fields_and_hf_401_repository_not_found_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Round-9 R9-01 & R9-02: train_manifest backfills weights_sha256 (9/9 strict check) & HTTP 401 RepositoryNotFoundError / get_paths_info NEVER swallowed as False."""
+    import json
+    import neo_modern.orchestrator as orch_mod
+    from neo_modern.eval_harness import compute_core6_eval_protocol_hash
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        HardwareProfile,
+        PrivateHFSyncClient,
+        is_eval_completed,
+        is_train_completed,
+        run_single_experiment,
+    )
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    assert compute_core6_eval_protocol_hash("P0_default") == "bc4005e786aa9e9668b0f8db3416c361da3bece898d346091b834e1a88471a18"
+
+    # R9-01: 3 files x 3 top-level fields (9/9) strictly written and verified
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
+    monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
+    prof = HardwareProfile(False, 1, [], [], True, None, 64.0, 100.0, str(tmp_path / "m_r9"), False, BatchSchedule(1, 1, 1, 1, False, 0.0))
+    ds = tmp_path / "r9_ds.jsonl"
+    ds.write_text('{"id":"r0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    suites1 = {"mmlu": [{"id": "m1", "question": "Q", "choices": [" A", " B"], "answer_idx": 0}]}
+    ok_mcq = lambda _mp, ms: ({"mmlu": {"accuracy": 1.0, "n_items": 1}}, [{"benchmark": "mmlu", "id": "m1", "correct": 1.0}])
+
+    sp = next(s for s in build_stage2_manifest(batch_groups=["2B"]) if s.parameterization == "lora")
+    o_dir = tmp_path / "r9_out"
+    r_dir = tmp_path / "r9_res"
+    run_single_experiment(sp, dataset_jsonl=str(ds), probe_jsonl=None, output_root=o_dir, results_dir=r_dir, profile=prof, hf_sync=False, benchmark_suites=suites1, mcq_evaluator=ok_mcq)
+
+    run_d = o_dir / sp.run_id
+    tm = json.loads((run_d / "train_manifest.json").read_text(encoding="utf-8"))
+    am = json.loads((run_d / "adapter_meta.json").read_text(encoding="utf-8"))
+    td = json.loads((run_d / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    assert len(tm["weights_sha256"]) == 64
+    for k in ("training_hash", "dataset_sha256", "weights_sha256"):
+        assert tm[k] and am[k] and td[k]
+        assert tm[k] == am[k] == td[k]
+
+    eh = orch_mod._expected_eval_hash_for_spec(sp)
+    c6 = orch_mod._expected_core6_eval_hash_for_spec(sp)
+    assert is_train_completed(sp.run_id, o_dir, expected_spec_hash=sp.spec_hash) is True
+    assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is True
+
+    # Removing weights_sha256 from train_manifest alone MUST fail BOTH is_train_completed and is_eval_completed!
+    tm_bak = (run_d / "train_manifest.json").read_text(encoding="utf-8")
+    tm_bad = dict(tm)
+    tm_bad.pop("weights_sha256")
+    (run_d / "train_manifest.json").write_text(json.dumps(tm_bad), encoding="utf-8")
+    assert is_train_completed(sp.run_id, o_dir, expected_spec_hash=sp.spec_hash) is False
+    assert is_eval_completed(sp.run_id, r_dir, o_dir, expected_spec_hash=sp.spec_hash, expected_eval_hash=eh, expected_core6_eval_hash=c6, expected_benchmarks=["mmlu"]) is False
+    (run_d / "train_manifest.json").write_text(tm_bak, encoding="utf-8")
+
+    # R9-02: RepositoryNotFoundError with HTTP 401 response MUST raise RuntimeError, and get_paths_info(repo_type="model") works without swallowing 401!
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    class RepositoryNotFoundError(Exception):
+        def __init__(self, msg: str, response: Any = None) -> None:
+            super().__init__(msg)
+            self.response = response
+
+    try:
+        import requests  # type: ignore
+
+        resp_401 = requests.Response()
+        resp_401.status_code = 401
+        resp_404 = requests.Response()
+        resp_404.status_code = 404
+    except ImportError:
+        resp_401 = type("Resp", (), {"status_code": 401})()
+        resp_404 = type("Resp", (), {"status_code": 404})()
+
+    class _ApiRepoNotFound401:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def get_paths_info(self, *, repo_id: str, paths: List[str], repo_type: str = "model"):
+            assert repo_type == "model"
+            raise RepositoryNotFoundError("401 Unauthorized masked as RepositoryNotFoundError", response=resp_401)
+
+    cli_401 = PrivateHFSyncClient(hf_api_factory=lambda: _ApiRepoNotFound401())
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        cli_401.file_exists("llm_neo_2027/runs/x.json")
+
+    class _Api401Plain:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def file_exists(self, **kw):
+            raise RepositoryNotFoundError("401 Unauthorized", response=resp_401)
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        PrivateHFSyncClient(hf_api_factory=lambda: _Api401Plain()).file_exists("x.json")
+
+    # Bare RepositoryNotFoundError without status_code MUST also raise RuntimeError (only 404 returns False!)
+    class _ApiBareRepoNotFound:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def file_exists(self, **kw):
+            raise RepositoryNotFoundError("ambiguous")
+
+    with pytest.raises(RuntimeError, match="file_exists check failed"):
+        PrivateHFSyncClient(hf_api_factory=lambda: _ApiBareRepoNotFound()).file_exists("x.json")
+
+    # Genuine get_paths_info empty / non-empty and status_code=404 return False / True cleanly
+    class _ApiPathsInfoOk:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def get_paths_info(self, *, repo_id: str, paths: List[str], repo_type: str = "model"):
+            assert repo_type == "model"
+            if paths == ["exists.json"]:
+                return [type("RepoFile", (), {"path": "exists.json"})()]
+            return []
+
+    cli_ok = PrivateHFSyncClient(hf_api_factory=lambda: _ApiPathsInfoOk())
+    assert cli_ok.file_exists("exists.json") is True
+    assert cli_ok.file_exists("absent.json") is False
+
+    class _ApiRepoNotFound404:
+        def repo_info(self, **kw):
+            return type("Info", (), {"private": True})()
+
+        def get_paths_info(self, **kw):
+            raise RepositoryNotFoundError("actually 404", response=resp_404)
+
+    assert PrivateHFSyncClient(hf_api_factory=lambda: _ApiRepoNotFound404()).file_exists("absent.json") is False
+
 
 
 

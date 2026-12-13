@@ -1767,7 +1767,21 @@ def run_training(
             m_upd["training_hash"] = training_hash
             m_upd["dataset_sha256"] = dataset_sha256
             m_upd["weights_sha256"] = saved_weights_sha256
-            (out_dir / "adapter_meta.json").write_text(json.dumps(m_upd, indent=2), encoding="utf-8")
+            tmp_am = Path(f"{out_dir / 'adapter_meta.json'}.tmp")
+            tmp_am.write_text(json.dumps(m_upd, indent=2), encoding="utf-8")
+            os.replace(str(tmp_am), str(out_dir / "adapter_meta.json"))
+        manifest_path = out_dir / "train_manifest.json"
+        if manifest_path.is_file():
+            man_upd = json.loads(manifest_path.read_text(encoding="utf-8"))
+        else:
+            man_upd = dict(provenance_summary)
+        man_upd["weights_sha256"] = saved_weights_sha256
+        man_upd["completed_steps"] = global_step
+        man_upd["effective_supervised_tokens"] = effective_supervised_tokens
+        man_upd["samples_consumed"] = total_samples_consumed
+        tmp_man = Path(f"{manifest_path}.tmp")
+        tmp_man.write_text(json.dumps(man_upd, indent=2), encoding="utf-8")
+        os.replace(str(tmp_man), str(manifest_path))
 
     if is_main and cfg.export_dir:
         base_stu = student.module if hasattr(student, "module") else student

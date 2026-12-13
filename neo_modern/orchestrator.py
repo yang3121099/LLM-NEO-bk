@@ -997,7 +997,8 @@ def is_train_completed(
         td_w_sha = str(data.get("weights_sha256") or "")
         prov_w_sha = str(prov.get("weights_sha256") or "")
         meta_w_sha = str(meta.get("weights_sha256") or "")
-        if not td_w_sha or not meta_w_sha or td_w_sha != meta_w_sha or (prov_w_sha and prov_w_sha != td_w_sha):
+        tm_w_sha = str(tm.get("weights_sha256") or "")
+        if not td_w_sha or not meta_w_sha or not tm_w_sha or td_w_sha != meta_w_sha or td_w_sha != tm_w_sha or (prov_w_sha and prov_w_sha != td_w_sha):
             return False
         actual_w_sha = compute_model_dir_weights_sha256(w_fp)
         if actual_w_sha != td_w_sha:
@@ -1197,7 +1198,8 @@ def is_eval_completed(
                     return False
                 td_w_sha = str(td_j.get("weights_sha256") or "")
                 am_w_sha = str(am_j.get("weights_sha256") or "")
-                if not td_w_sha or td_w_sha != am_w_sha or td_w_sha != vf_sw:
+                tm_w_sha = str(tm_j.get("weights_sha256") or "")
+                if not td_w_sha or not am_w_sha or not tm_w_sha or td_w_sha != am_w_sha or td_w_sha != tm_w_sha or td_w_sha != vf_sw:
                     return False
                 if td_prov.get("weights_sha256") and td_prov.get("weights_sha256") != td_w_sha:
                     return False
@@ -1432,6 +1434,9 @@ class PrivateHFSyncClient:
             api = self.ensure_private()
             if api is None:
                 return False
+            if hasattr(api, "get_paths_info"):
+                infos = api.get_paths_info(repo_id=self.repo_id, paths=[remote_path], repo_type="model")
+                return bool(infos)
             if hasattr(api, "file_exists"):
                 return bool(api.file_exists(repo_id=self.repo_id, filename=remote_path, repo_type="model"))
             info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
@@ -1444,10 +1449,13 @@ class PrivateHFSyncClient:
         except Exception as exc:
             cls_name = type(exc).__name__
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
-            if (
-                cls_name in ("EntryNotFoundError", "RepositoryNotFoundError", "RevisionNotFoundError")
-                or status_code == 404
-            ):
+            if status_code is not None:
+                if status_code == 404:
+                    return False
+                raise RuntimeError(
+                    f"[hf-sync] file_exists HTTP {status_code} failure ({cls_name}) for {remote_path}: {exc}"
+                ) from exc
+            if cls_name in ("EntryNotFoundError", "RevisionNotFoundError"):
                 return False
             raise RuntimeError(f"[hf-sync] file_exists check failed for {remote_path}: {exc}") from exc
 

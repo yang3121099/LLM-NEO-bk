@@ -1946,7 +1946,7 @@ def test_pissa_residual_base_merge_avoids_double_counting() -> None:
     b0 = u[:, :r] * sqrt_s.unsqueeze(0)
     a0 = sqrt_s.unsqueeze(1) * vh[:r, :]
 
-    lora_lin = StandaloneLoRALinear(base_lin, r=r, scaling=scale)
+    lora_lin = StandaloneLoRALinear(base_lin, r=r, lora_alpha=scale * r)
     with torch.no_grad():
         lora_lin.base_layer.weight.copy_(orig_w0 - scale * (b0 @ a0))
         lora_lin.lora_A["default"].weight.copy_(a0)

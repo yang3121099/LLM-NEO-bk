@@ -75,7 +75,7 @@ def _gpu_has_heavy_single_stream_job(gpu_id: str) -> bool:
             if b"neo_modern.orchestrator" not in cmd_raw:
                 continue
             cmd_str = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-            if (" s2c_" not in cmd_str) and ("_full_" not in cmd_str):
+            if not any(tag in cmd_str for tag in (" s2c_", "4b_fullkd_", "4b_densekd_", "4b_skl_full")):
                 continue
             env_raw = (p / "environ").read_bytes().split(b"\x00")
             for kv in env_raw:
@@ -142,8 +142,8 @@ def _build_candidates(work_root: Path, mode: str):
         for esp in build_stage2_eval_only_manifest(batch_groups=["2A", "2D.2"]):
             if "/" in str(esp.eval_only_model_source or ""):
                 queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
-    elif mode == "h200_node":
-        # While Primary runs 2C (~76 GiB) or 2D.1, Secondary drains 2D.1 4B-LoRA blind train runs whenever free_gib >= 30 GiB!
+    elif mode in ("h200_node", "pro6000_4x_2c_2b_2d1"):
+        # While Primary runs 2C (~76 GiB), 2B Full/Dense (~42 GiB), or 2D.1 Full-KD (~74 GiB), Secondary drains 2D.1 4B-LoRA blind train runs whenever GPU has no heavy single-stream job and free_gib >= 30 GiB!
         for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
@@ -249,6 +249,7 @@ def main() -> None:
             "all_h200",
             "h200_no_q35",
             "only_2d3",
+            "pro6000_4x_2c_2b_2d1",
             "node_pro6000_2d1",
             "node_a100_2a_2b_2d2",
             "a100_node",
@@ -297,7 +298,7 @@ def main() -> None:
 
     def worker(gpu_id: str) -> None:
         tot_g = _gpu_total_gib(int(gpu_id))
-        min_free_req = 30.0 if args.mode in ("all_h200", "h200_no_q35", "h200_node", "pro6000_8x_main", "node_pro6000_2d1") else 24.0
+        min_free_req = 30.0 if args.mode in ("all_h200", "h200_no_q35", "h200_node", "pro6000_4x_2c_2b_2d1", "pro6000_8x_main", "node_pro6000_2d1") else 24.0
         log(f"[GPU-{gpu_id}] Secondary stream active (mode={args.mode}, total={tot_g:.1f}G, min_free={min_free_req}G)")
         while not done_json.is_file():
             Path("/tmp/neo_dual_stream_active.flag").write_text("active\n", encoding="utf-8")

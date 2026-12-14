@@ -127,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
             "h200_no_q35",
             "only_2d3",
             "node_5090_2b_lora",
+            "pro6000_4x_2c_2b_2d1",
             "node_h200_2c",
             "node_pro6000_2d1",
             "node_a100_2a_2b_2d2",
@@ -332,6 +333,13 @@ def main() -> None:
                 "unsloth/Llama-3.2-1B",
             ]
             ev_warm_groups = ["2A", "2D.2"]
+        elif args.mode == "pro6000_4x_2c_2b_2d1":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3-8B",
+            ]
+            ev_warm_groups = ["2C", "2D.1"]
         elif args.mode == "pro6000_8x_main":
             warm_models = [
                 "Qwen/Qwen3-1.7B-Base",
@@ -435,6 +443,10 @@ def main() -> None:
         non_blind_regex = r"^s2b_qwen3_1p7b_(skl_lowlr|skl_full623|u1|u05)_"
         blind_list = []
         eval_only_groups = ""
+    elif args.mode == "pro6000_4x_2c_2b_2d1":
+        non_blind_groups = "2C,2B"
+        blind_list = [("2D.1", "s2d1_", "22")]
+        eval_only_groups = "2C,2D.1"
     elif args.mode == "node_h200_2c":
         non_blind_groups = "2C"
         blind_list = []

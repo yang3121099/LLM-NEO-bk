@@ -188,7 +188,13 @@ def main() -> None:
     _run_step(
         "phase0_pytest_65",
         [py, "-m", "pytest", "-q", str(REPO_ROOT / "neo_modern" / "tests" / "test_invariants.py")],
-        env={**base_env, "HF_HUB_OFFLINE": "1"},
+        env={
+            **base_env,
+            "HF_HUB_OFFLINE": "1",
+            "HF_TOKEN": "",
+            "HUGGING_FACE_HUB_TOKEN": "",
+            "NEO_ALLOW_94G_FOR_130G_SPECS": "0",
+        },
         cwd=REPO_ROOT,
         log_file=log_file,
         dry_run=args.dry_run,

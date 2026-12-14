@@ -3169,15 +3169,40 @@ def run_orchestrator(
     lock = inflight_lock or threading.Lock()
     active_ids = inflight_run_ids if inflight_run_ids is not None else set()
 
+    def _small_card_slot_occupied(gpu_id_str: str) -> bool:
+        proc_p = Path("/proc")
+        if proc_p.is_dir():
+            target_env = f"CUDA_VISIBLE_DEVICES={gpu_id_str}".encode("utf-8")
+            my_pid = str(os.getpid())
+            for entry in proc_p.iterdir():
+                if not entry.name.isdigit() or entry.name == my_pid:
+                    continue
+                try:
+                    cmd_b = (entry / "cmdline").read_bytes()
+                    if b"neo_modern.orchestrator" not in cmd_b and b"vllm" not in cmd_b:
+                        continue
+                    if target_env in (entry / "environ").read_bytes().split(b"\x00"):
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    is_small_multi_gpu = (profile.gpu_count > 1) and (min(profile.vram_gb_per_gpu or [80.0]) < 45.0)
+
     def _worker(logical_idx: int) -> None:
         phys_dev = phys_gpus[logical_idx] if logical_idx < len(phys_gpus) else str(logical_idx)
         consec_failures = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as comp_exec:
             while True:
+                if is_small_multi_gpu:
+                    while not task_q.empty() and _small_card_slot_occupied(str(phys_dev)):
+                        time.sleep(3.0)
                 try:
                     spec = task_q.get_nowait()
                 except queue.Empty:
                     break
+                if _is_done_spec(spec):
+                    continue
                 with lock:
                     active_ids.add(spec.run_id)
                 try:

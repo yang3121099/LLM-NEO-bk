@@ -1786,6 +1786,7 @@ def _run_train_subprocess(
         cmd.append("--enable_companion_stream")
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_device)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or f"returncode={proc.returncode}").strip()
@@ -1847,12 +1848,26 @@ def validate_spec_hardware_and_schedule(
             grad_accum_steps=2,
             world_size=1,
             target_micro_sequences_per_step=16,
-            gradient_checkpointing=False,
+            gradient_checkpointing=True,
             companion_vllm_gpu_mem_util=0.0,
         )
         return sched, False
 
-    if profile.devices and 48.0 <= min_vram < 90.0 and "4B" in spec.student_model and spec.parameterization != "full":
+    if profile.devices and "4B" in spec.student_model and spec.parameterization == "full" and min_vram < 170.0:
+        per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
+        mb_full = min(sched.per_device_batch_size, 4)
+        while mb_full > 1 and per_rank % mb_full != 0:
+            mb_full //= 2
+        sched = BatchSchedule(
+            per_device_batch_size=mb_full,
+            grad_accum_steps=per_rank // mb_full,
+            world_size=sched.world_size,
+            target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
+            gradient_checkpointing=True,
+            companion_vllm_gpu_mem_util=sched.companion_vllm_gpu_mem_util,
+        )
+
+    if profile.devices and 48.0 <= min_vram < 100.0 and "4B" in spec.student_model and spec.parameterization != "full":
         per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
         sched = BatchSchedule(
             per_device_batch_size=1,

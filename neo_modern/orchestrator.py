@@ -1872,7 +1872,7 @@ def validate_spec_hardware_and_schedule(
             companion_vllm_gpu_mem_util=(0.0 if (allow_94g_130 and min_vram < 120.0) else sched.companion_vllm_gpu_mem_util),
         )
 
-    if profile.devices and 48.0 <= min_vram < 100.0 and "4B" in spec.student_model and spec.parameterization != "full":
+    if profile.devices and 48.0 <= min_vram < 90.0 and "4B" in spec.student_model and spec.parameterization != "full":
         per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
         sched = BatchSchedule(
             per_device_batch_size=1,

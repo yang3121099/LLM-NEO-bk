@@ -70,6 +70,25 @@ def _relative_hsic_floor(centered_sq_sum: torch.Tensor, n: int, eps: float) -> f
     return max(eps * mean_var_sq, 1e-30)
 
 
+def _fast_fp64_device(preferred: torch.device) -> torch.device:
+    """
+    Route exact IEEE-754 float64 GEMMs to CUDA only on datacenter 1:2 FP64 TensorCore GPUs
+    (`sm_80` A100, `sm_90` H100/H200, `sm_100` B200). Workstation/consumer architectures
+    (`sm_86`, `sm_89`, `sm_120` RTX PRO 6000 / RTX 5090) throttle FP64 to 1/64 rate, where
+    multi-core CPU AVX-512/OpenBLAS float64 GEMM is ~20x faster with zero PCIe `.item()` sync stalls.
+    """
+    if preferred.type != "cuda" or not torch.cuda.is_available():
+        return preferred
+    try:
+        idx = preferred.index if preferred.index is not None else torch.cuda.current_device()
+        p = torch.cuda.get_device_properties(idx)
+        if (int(p.major), int(p.minor)) in ((8, 0), (9, 0), (10, 0)):
+            return preferred
+    except Exception:
+        pass
+    return torch.device("cpu")
+
+
 @torch.no_grad()
 def debiased_linear_cka_feature(X: torch.Tensor, Y: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """
@@ -84,9 +103,10 @@ def debiased_linear_cka_feature(X: torch.Tensor, Y: torch.Tensor, eps: float = 1
     if n < 4:
         return torch.tensor(float("nan"), dtype=torch.float64, device=X.device)
 
-    with torch.amp.autocast(device_type=X.device.type, enabled=False):
-        X64 = X.detach().to(torch.float64)
-        Y64 = Y.detach().to(torch.float64)
+    c_dev = _fast_fp64_device(X.device)
+    with torch.amp.autocast(device_type=c_dev.type, enabled=False):
+        X64 = X.detach().to(device=c_dev, dtype=torch.float64)
+        Y64 = Y.detach().to(device=c_dev, dtype=torch.float64)
         Xc = X64 - X64.mean(dim=0, keepdim=True)
         Yc = Y64 - Y64.mean(dim=0, keepdim=True)
 
@@ -107,7 +127,7 @@ def debiased_linear_cka_feature(X: torch.Tensor, Y: torch.Tensor, eps: float = 1
         floor_y = _relative_hsic_floor(sum_b, n, eps)
         if not torch.isfinite(u_xx) or not torch.isfinite(u_yy) or u_xx <= floor_x or u_yy <= floor_y:
             return torch.tensor(float("nan"), dtype=torch.float64, device=X.device)
-        return u_xy / torch.sqrt(u_xx * u_yy)
+        return (u_xy / torch.sqrt(u_xx * u_yy)).to(device=X.device)
 
 
 @torch.no_grad()
@@ -136,9 +156,10 @@ def debiased_linear_cka_gram(X: torch.Tensor, Y: torch.Tensor, eps: float = 1e-1
     if n < 4:
         return torch.tensor(float("nan"), dtype=torch.float64, device=X.device)
 
-    with torch.amp.autocast(device_type=X.device.type, enabled=False):
-        X64 = X.detach().to(torch.float64)
-        Y64 = Y.detach().to(torch.float64)
+    c_dev = _fast_fp64_device(X.device)
+    with torch.amp.autocast(device_type=c_dev.type, enabled=False):
+        X64 = X.detach().to(device=c_dev, dtype=torch.float64)
+        Y64 = Y.detach().to(device=c_dev, dtype=torch.float64)
         Xc = X64 - X64.mean(dim=0, keepdim=True)
         Yc = Y64 - Y64.mean(dim=0, keepdim=True)
         K_hat = _u_center_gram(Xc @ Xc.T)
@@ -151,7 +172,7 @@ def debiased_linear_cka_gram(X: torch.Tensor, Y: torch.Tensor, eps: float = 1e-1
         floor_y = _relative_hsic_floor((Yc * Yc).sum(), n, eps)
         if not torch.isfinite(u_xx) or not torch.isfinite(u_yy) or u_xx <= floor_x or u_yy <= floor_y:
             return torch.tensor(float("nan"), dtype=torch.float64, device=X.device)
-        return u_xy / torch.sqrt(u_xx * u_yy)
+        return (u_xy / torch.sqrt(u_xx * u_yy)).to(device=X.device)
 
 
 @torch.no_grad()
@@ -183,17 +204,13 @@ def _jackknife_cka_sufficient_stats(
 
     dev = compute_device
     if dev is None:
-        dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        dev = _fast_fp64_device(torch.device("cuda")) if torch.cuda.is_available() else torch.device("cpu")
 
     def _run_on_device(d: torch.device) -> Dict[str, float]:
         d_s = seq_blocks_x[0].size(1)
         d_t = seq_blocks_y[0].size(1)
 
         with torch.amp.autocast(device_type=d.type, enabled=False):
-            G_xx_tot = torch.zeros((d_s, d_s), dtype=torch.float64, device=d)
-            G_yy_tot = torch.zeros((d_t, d_t), dtype=torch.float64, device=d)
-            G_xy_tot = torch.zeros((d_s, d_t), dtype=torch.float64, device=d)
-
             S_x_tot = torch.zeros(d_s, dtype=torch.float64, device=d)
             S_y_tot = torch.zeros(d_t, dtype=torch.float64, device=d)
             u_x3_tot = torch.zeros(d_s, dtype=torch.float64, device=d)
@@ -209,9 +226,11 @@ def _jackknife_cka_sufficient_stats(
             c_xy_tot = 0.0
 
             b_stats: List[Dict[str, Any]] = []
+            non_empty_x: List[torch.Tensor] = []
+            non_empty_y: List[torch.Tensor] = []
             max_dim = max(d_s, d_t)
 
-            # Pass 1: accumulate global moments + per-block vector sufficient stats
+            # Pass 1: accumulate per-block vector sufficient stats; cache float64 blocks on `d`
             for xb_raw, yb_raw in zip(seq_blocks_x, seq_blocks_y):
                 nb = xb_raw.size(0)
                 if nb != yb_raw.size(0):
@@ -222,6 +241,8 @@ def _jackknife_cka_sufficient_stats(
 
                 xb = xb_raw.detach().to(device=d, dtype=torch.float64)
                 yb = yb_raw.detach().to(device=d, dtype=torch.float64)
+                non_empty_x.append(xb)
+                non_empty_y.append(yb)
 
                 rx = (xb * xb).sum(dim=1)
                 ry = (yb * yb).sum(dim=1)
@@ -238,10 +259,6 @@ def _jackknife_cka_sufficient_stats(
                 cxx_b = float((rx * rx).sum().item())
                 cyy_b = float((ry * ry).sum().item())
                 cxy_b = float((rx * ry).sum().item())
-
-                G_xx_tot.add_(xb.T @ xb)
-                G_yy_tot.add_(yb.T @ yb)
-                G_xy_tot.add_(xb.T @ yb)
 
                 if nb <= max_dim:
                     kx = xb @ xb.T
@@ -271,6 +288,8 @@ def _jackknife_cka_sufficient_stats(
                 b_stats.append(
                     {
                         "n": nb,
+                        "xb": xb,
+                        "yb": yb,
                         "sx": sx_b,
                         "sy": sy_b,
                         "ux3": ux3_b,
@@ -287,6 +306,17 @@ def _jackknife_cka_sufficient_stats(
                         "n2_xy": n2_xy_b,
                     }
                 )
+
+            if non_empty_x:
+                X_cat = torch.cat(non_empty_x, dim=0)
+                Y_cat = torch.cat(non_empty_y, dim=0)
+                G_xx_tot = X_cat.T @ X_cat
+                G_yy_tot = Y_cat.T @ Y_cat
+                G_xy_tot = X_cat.T @ Y_cat
+            else:
+                G_xx_tot = torch.zeros((d_s, d_s), dtype=torch.float64, device=d)
+                G_yy_tot = torch.zeros((d_t, d_t), dtype=torch.float64, device=d)
+                G_xy_tot = torch.zeros((d_s, d_t), dtype=torch.float64, device=d)
 
             norm2_Gxx = float((G_xx_tot * G_xx_tot).sum().item())
             norm2_Gyy = float((G_yy_tot * G_yy_tot).sum().item())
@@ -324,8 +354,8 @@ def _jackknife_cka_sufficient_stats(
                     n2_xx_b = bs["n2_xx"]
                     n2_yy_b = bs["n2_yy"]
                     n2_xy_b = bs["n2_xy"]
-                    xb = seq_blocks_x[k_idx].detach().to(device=d, dtype=torch.float64)
-                    yb = seq_blocks_y[k_idx].detach().to(device=d, dtype=torch.float64)
+                    xb = bs["xb"]
+                    yb = bs["yb"]
                     d_xx_b = float(((xb @ G_xx_tot) * xb).sum().item())
                     d_yy_b = float(((yb @ G_yy_tot) * yb).sum().item())
                     d_xy_b = float(((xb @ G_xy_tot) * yb).sum().item())

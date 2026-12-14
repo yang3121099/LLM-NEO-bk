@@ -986,6 +986,9 @@ def run_training(
     is_main = global_rank == 0
 
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     use_amp_bf16 = cfg.bf16 and torch.cuda.is_available()
     load_dtype = torch.float32 if (use_amp_bf16 and cfg.fp32_master_weights and cfg.parameterization in ("full", "same_module_dense")) else (
         torch.bfloat16 if use_amp_bf16 else torch.float32

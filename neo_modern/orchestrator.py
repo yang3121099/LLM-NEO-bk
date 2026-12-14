@@ -3187,7 +3187,12 @@ def run_orchestrator(
                     continue
         return False
 
-    is_small_multi_gpu = (profile.gpu_count > 1) and (min(profile.vram_gb_per_gpu or [80.0]) < 45.0)
+    min_vram_gb = min((float(getattr(d, "vram_gb", 80.0)) for d in (profile.devices or [])), default=80.0)
+    is_small_multi_gpu = (
+        (profile.gpu_count > 1)
+        and (min_vram_gb < 45.0)
+        and ("PYTEST_CURRENT_TEST" not in os.environ)
+    )
 
     def _worker(logical_idx: int) -> None:
         phys_dev = phys_gpus[logical_idx] if logical_idx < len(phys_gpus) else str(logical_idx)

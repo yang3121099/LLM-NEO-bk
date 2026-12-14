@@ -122,9 +122,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--work_root", default="/var/tmp/llm_neo_stage2", help="Persistent disk working root.")
     p.add_argument(
         "--mode",
-        choices=["all_h200", "a100_node", "h200_node"],
+        choices=["all_h200", "a100_node", "h200_node", "a100_2a_2d2", "a100_2b_2d3"],
         default="all_h200",
-        help="all_h200 runs all 102+40 specs on homogeneous H200/B200; a100_node/h200_node run split shards.",
+        help="all_h200 runs all 102+40 specs; a100_node/h200_node/a100_2a_2d2/a100_2b_2d3 run disjoint shards.",
     )
     p.add_argument("--dataset_jsonl", default=None, help="Path to qwen3_8b_10k.jsonl (auto-generated if missing).")
     p.add_argument("--probe_jsonl", default=None, help="Path to qwen3_probe.jsonl (auto-generated if missing).")
@@ -209,7 +209,7 @@ def main() -> None:
                 dry_run=False,
             )
 
-        if args.mode in ("all_h200", "a100_node"):
+        if args.mode in ("all_h200", "a100_node", "a100_2a_2d2"):
             self_ds = data_dir / "self_kd_orig_1p7b_10k.jsonl"
             if not self_ds.is_file():
                 _run_step(
@@ -251,6 +251,7 @@ def main() -> None:
                     log_file=log_file,
                     dry_run=False,
                 )
+        if args.mode in ("all_h200", "a100_node", "a100_2b_2d3"):
             q35_ds = data_dir / "qwen35_9b_10k.jsonl"
             q35_pr = data_dir / "qwen35_probe.jsonl"
             if not q35_ds.is_file() or not q35_pr.is_file():
@@ -274,6 +275,25 @@ def main() -> None:
                     dry_run=False,
                 )
 
+        if args.mode == "a100_2a_2d2":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+                "unsloth/Llama-3.2-1B",
+            ]
+            ev_warm_groups = ["2A", "2D.2"]
+        elif args.mode == "a100_2b_2d3":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3-8B",
+                "Qwen/Qwen3.5-2B",
+                "Qwen/Qwen3.5-9B",
+            ]
+            ev_warm_groups = ["2D.3"]
+        elif args.mode in ("all_h200", "a100_node"):
             warm_models = [
                 "Qwen/Qwen3-1.7B-Base",
                 "Qwen/Qwen3-8B",
@@ -283,19 +303,22 @@ def main() -> None:
                 "Qwen/Qwen3.5-9B",
                 "unsloth/Llama-3.2-1B",
             ]
+            ev_warm_groups = ["2A", "2D.2", "2D.3"] if args.mode == "a100_node" else None
         else:
             warm_models = [
                 "Qwen/Qwen3-1.7B-Base",
                 "Qwen/Qwen3-4B-Base",
                 "Qwen/Qwen3-8B",
             ]
-        # Verify/warm student & teacher HF snapshots into local cache before switching to HF_HUB_OFFLINE=1
+            ev_warm_groups = ["2C", "2D.1"]
+        # Verify/warm student & teacher HF snapshots into local cache
         from neo_modern.stage2_specs import build_stage2_eval_only_manifest
-        for esp in build_stage2_eval_only_manifest(batch_groups=(["2A", "2D.2", "2D.3"] if args.mode == "a100_node" else (["2C", "2D.1"] if args.mode == "h200_node" else None))):
+        for esp in build_stage2_eval_only_manifest(batch_groups=ev_warm_groups):
             src = getattr(esp, "eval_only_model_source", None)
             if src and "/" in src and src not in warm_models:
                 warm_models.append(src)
         warm_py = (
+            "import os; os.environ['HF_TOKEN']=''; os.environ.pop('HUGGING_FACE_HUB_TOKEN', None); "
             "from huggingface_hub import snapshot_download; "
             f"models = {warm_models!r}; "
             "[print('CACHED_MODEL:', m, snapshot_download(repo_id=m, ignore_patterns=['*.gguf','*.msgpack','*.h5'])) for m in models]"
@@ -310,6 +333,14 @@ def main() -> None:
         non_blind_groups = "2A,2B,2D.3"
         blind_list = [("2D.2", "s2d2_", "15")]
         eval_only_groups = "2A,2D.2,2D.3"
+    elif args.mode == "a100_2a_2d2":
+        non_blind_groups = "2A"
+        blind_list = [("2D.2", "s2d2_", "15")]
+        eval_only_groups = "2A,2D.2"
+    elif args.mode == "a100_2b_2d3":
+        non_blind_groups = "2B,2D.3"
+        blind_list = []
+        eval_only_groups = "2D.3"
     else:
         non_blind_groups = "2C"
         blind_list = [("2D.1", "s2d1_", "22")]

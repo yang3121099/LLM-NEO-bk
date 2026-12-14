@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Universal OOM-Safe Multi-GPU Secondary Companion Stream for Stage-2 Saturation.
+
+Runs 1 companion `neo_modern.orchestrator` worker per physical GPU alongside Primary `stage2_packer`,
+pushing per-GPU VRAM to 80%–92% and SM to 96%–100% across `2× H100 NVL`, `4× A100 80GB`, or `2× H200`
+with per-run `fcntl.flock` coordination, adaptive vLLM memory, and 100-step Private HF checkpoint sync.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from neo_modern.orchestrator import (
+    _expected_benchmarks_for_spec,
+    _expected_core6_eval_hash_for_spec,
+    _expected_eval_hash_for_spec,
+    is_run_completed,
+    is_train_completed,
+)
+from neo_modern.stage2_packer import build_default_dataset_map
+from neo_modern.stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
+
+CLAIM_LOCK = threading.Lock()
+INFLIGHT_SEC: set[str] = set()
+
+
+def _gpu_free_gib(gpu_id: int) -> float:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(gpu_id), "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip()
+        return float(out) / 1024.0
+    except Exception:
+        return 40.0
+
+
+def _build_candidates(work_root: Path, mode: str):
+    cache = work_root / "data_cache"
+    ds_map = build_default_dataset_map(
+        str(cache / "qwen3_8b_10k.jsonl"),
+        str(cache / "qwen3_probe.jsonl"),
+        cache,
+    )
+    queue = []
+    if mode == "h200_node":
+        # While Primary runs 2C (~76 GiB) or 2D.1, Secondary drains 2D.1 4B-LoRA blind train runs whenever free_gib >= 30 GiB!
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
+            if sp.parameterization != "full":
+                queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2C", "2D.1"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    elif mode == "a100_2a_2d2":
+        for sp in build_stage2_manifest(batch_groups=["2D.2"]):
+            queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for sp in reversed(build_stage2_manifest(batch_groups=["2A"])):
+            queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2A", "2D.2"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    elif mode == "a100_2b_2d3":
+        for grp in ("2D.3", "2B"):
+            for sp in reversed(build_stage2_manifest(batch_groups=[grp])):
+                queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2D.3"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    else:
+        for sp in build_stage2_manifest(batch_groups=["2D.2"]):
+            queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for grp in ("2D.3", "2B", "2A"):
+            for sp in reversed(build_stage2_manifest(batch_groups=[grp])):
+                queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2A", "2D.2", "2D.3"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    return queue
+
+
+def _claim_next(work_root: Path, mode: str):
+    runs_dir = work_root / "runs_stage2"
+    res_dir = work_root / "results_stage2"
+    with CLAIM_LOCK:
+        for sp, train_only, (ds_p, pr_p) in _build_candidates(work_root, mode):
+            rid = sp.run_id
+            if rid in INFLIGHT_SEC:
+                continue
+            if not Path(ds_p).is_file():
+                continue
+            rdir = runs_dir / rid
+            if train_only:
+                if is_train_completed(rid, runs_dir, expected_spec_hash=sp.spec_hash, require_steps_and_weights=True):
+                    continue
+            else:
+                if is_run_completed(
+                    rid,
+                    res_dir,
+                    runs_dir,
+                    require_eval=True,
+                    expected_spec_hash=sp.spec_hash,
+                    expected_eval_hash=_expected_eval_hash_for_spec(sp),
+                    expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
+                    wise_ft_lambdas=sp.wise_ft_lambdas,
+                    expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
+                    eval_only_source=(sp.eval_only_model_source if sp.stage == "stage2_eval_only" else None),
+                ):
+                    continue
+            if rdir.exists() and not (rdir / ".secondary_stream.marker").exists():
+                continue
+            INFLIGHT_SEC.add(rid)
+            return sp, train_only, ds_p, pr_p
+    return None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work_root", default="/root/neo_stage2")
+    ap.add_argument("--mode", choices=["a100_node", "h200_node", "a100_2a_2d2", "a100_2b_2d3"], default="a100_node")
+    ap.add_argument("--enable_hf_sync", action="store_true")
+    ap.add_argument("--num_gpus", type=int, default=0)
+    args = ap.parse_args()
+
+    work_root = Path(args.work_root).resolve()
+    runs_dir = work_root / "runs_stage2"
+    res_dir = work_root / "results_stage2"
+    done_json = work_root / "ALL_STAGE2_DONE.json"
+    log_f = work_root / "logs" / "secondary_dual_stream.log"
+    log_f.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.num_gpus > 0:
+        n_gpus = args.num_gpus
+    else:
+        import torch
+
+        n_gpus = max(1, torch.cuda.device_count())
+
+    def log(msg: str) -> None:
+        line = f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}"
+        print(line, flush=True)
+        with log_f.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def worker(gpu_id: int) -> None:
+        min_free_req = 30.0 if args.mode == "h200_node" else 22.0
+        log(f"[GPU-{gpu_id}] Secondary stream active (mode={args.mode}, min_free={min_free_req}G)")
+        while not done_json.is_file():
+            Path("/tmp/neo_dual_stream_active.flag").write_text("active\n", encoding="utf-8")
+            # Wait until Primary stage2_packer has actually started so we never interfere with initial corpus DP generation!
+            out_ps = subprocess.check_output(["ps", "-eo", "args"], text=True, errors="ignore")
+            if "neo_modern.stage2_packer" not in out_ps:
+                time.sleep(10)
+                continue
+            free_g = _gpu_free_gib(gpu_id)
+            if free_g < min_free_req:
+                time.sleep(12)
+                continue
+            claimed = _claim_next(work_root, args.mode)
+            if claimed is None:
+                time.sleep(20)
+                continue
+            sp, train_only, ds_p, pr_p = claimed
+            rid = sp.run_id
+            rdir = runs_dir / rid
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / ".secondary_stream.marker").write_text("1\n", encoding="utf-8")
+
+            max_mb = "1" if ("4B" in sp.student_model and free_g < 40.0) else ("2" if ("4B" in sp.student_model or free_g < 36.0) else "4")
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+            env["PYTHONPATH"] = str(REPO_ROOT)
+            env["TORCH_COMPILE_DISABLE"] = "1"
+            env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+            env["NEO_SECONDARY_STREAM"] = "1"
+            env["NEO_SECONDARY_MAX_MB"] = max_mb
+            env["NEO_NONBLOCK_SKIP_LOCKED"] = "1"
+            env["NEO_EVAL_MAX_UTIL"] = "0.36"
+            if args.enable_hf_sync:
+                env.pop("HF_HUB_OFFLINE", None)
+                env.setdefault("NEO_HF_SUBDIR", "llm_neo_stage2_2027")
+            else:
+                env["HF_TOKEN"] = ""
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "neo_modern.orchestrator",
+                "--manifest",
+                ("stage2_eval_only" if sp.stage == "stage2_eval_only" else "stage2"),
+                "--single_run_id",
+                rid,
+                "--tier",
+                sp.tier,
+                "--spec_json",
+                json.dumps(asdict(sp)),
+                "--dataset_jsonl",
+                ds_p,
+                "--output_root",
+                str(runs_dir),
+                "--results_dir",
+                str(res_dir),
+                "--save_every_steps",
+                "100",
+                *([] if args.enable_hf_sync else ["--no_hf_sync"]),
+            ]
+            if pr_p and sp.stage != "stage2_eval_only":
+                cmd.extend(["--probe_jsonl", pr_p, "--require_probe"])
+            if train_only:
+                cmd.append("--train_only_no_eval")
+
+            log(f"[GPU-{gpu_id}] LAUNCH secondary {rid} (train_only={train_only}, max_mb={max_mb}, free={free_g:.1f}G)")
+            t0 = time.time()
+            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
+            el = round(time.time() - t0, 1)
+            with CLAIM_LOCK:
+                INFLIGHT_SEC.discard(rid)
+            if proc.returncode == 0:
+                log(f"[GPU-{gpu_id}] DONE secondary {rid} in {el}s")
+            else:
+                tail_err = (proc.stderr or proc.stdout or "")[-260:].strip()
+                log(f"[GPU-{gpu_id}] WARN secondary {rid} rc={proc.returncode} after {el}s: {tail_err}")
+                time.sleep(15)
+
+    threads = [threading.Thread(target=worker, args=(g,), daemon=True) for g in range(n_gpus)]
+    for t in threads:
+        t.start()
+        time.sleep(1.5)
+    for t in threads:
+        t.join()
+
+
+if __name__ == "__main__":
+    main()

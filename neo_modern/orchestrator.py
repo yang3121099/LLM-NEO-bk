@@ -47,7 +47,7 @@ from .zebralogic_csp import ZEBRALOGIC_CSP_500_SHA256
 
 TierName = Literal["tier0", "tier1", "tier2", "tier3"]
 DEFAULT_HF_PRIVATE_REPO = "yang31210999/gemini-icml2027-ops"
-DEFAULT_HF_SUBDIR = "llm_neo_2027"
+DEFAULT_HF_SUBDIR = os.environ.get("NEO_HF_SUBDIR", "llm_neo_2027")
 DEFAULT_LRS: Tuple[float, ...] = (2e-5, 7e-5, 2e-4, 6e-4)
 MAX_HF_ADAPTER_BUNDLE_BYTES = 150 * 1024 * 1024
 MAX_RETAINED_HF_ADAPTER_BUNDLE_BYTES = 512 * 1024 * 1024
@@ -1816,7 +1816,9 @@ def validate_spec_hardware_and_schedule(
     Batch 2C GKD+controls; `mb=1` for 4B LoRA on 80G), and disable companion / OOM backoff for 2C.
     """
     min_vram = min((d.vram_gb for d in profile.devices), default=0.0)
-    if spec.require_min_vram_gib > 0 and ((not profile.devices) or min_vram < float(spec.require_min_vram_gib)):
+    allow_94g_130 = os.environ.get("NEO_ALLOW_94G_FOR_130G_SPECS") == "1"
+    eff_req_vram = 90.0 if (allow_94g_130 and spec.require_min_vram_gib == 130) else float(spec.require_min_vram_gib)
+    if spec.require_min_vram_gib > 0 and ((not profile.devices) or min_vram < eff_req_vram):
         raise RuntimeError(
             f"Hardware pre-flight rejected {spec.run_id}: requires >= {spec.require_min_vram_gib} GiB VRAM, "
             f"detected min device VRAM {min_vram:.1f} GiB (devices={len(profile.devices)})."
@@ -1824,8 +1826,9 @@ def validate_spec_hardware_and_schedule(
     sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
-        # Batch 2C is locked to strictly 1 physical GPU (>=130 GiB H200/B200, world_size=1) with exact (mb=8, ga=2)
-        if len(profile.devices) != 1 or min_vram < 130.0:
+        # Batch 2C is locked to strictly 1 physical GPU (>=130 GiB H200/B200, or >=90 GiB H100-NVL/PRO6000 with grad_ckpt+128-chunk, world_size=1) with exact (mb=8, ga=2)
+        eff_2c_min = 90.0 if allow_94g_130 else 130.0
+        if len(profile.devices) != 1 or min_vram < eff_2c_min:
             raise RuntimeError(
                 f"Batch 2C GKD {spec.run_id} requires strictly 1 physical >=130 GiB GPU (H200/B200) for locked (mb=8, ga=2), "
                 f"detected {len(profile.devices)} devices with min VRAM {min_vram:.1f} GiB."
@@ -1856,7 +1859,8 @@ def validate_spec_hardware_and_schedule(
 
     if profile.devices and "4B" in spec.student_model and spec.parameterization == "full" and min_vram < 170.0:
         per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
-        mb_full = min(sched.per_device_batch_size, 4)
+        cap_full = 2 if (allow_94g_130 and min_vram < 120.0) else 4
+        mb_full = min(sched.per_device_batch_size, cap_full)
         while mb_full > 1 and per_rank % mb_full != 0:
             mb_full //= 2
         sched = BatchSchedule(
@@ -1865,7 +1869,7 @@ def validate_spec_hardware_and_schedule(
             world_size=sched.world_size,
             target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
             gradient_checkpointing=True,
-            companion_vllm_gpu_mem_util=sched.companion_vllm_gpu_mem_util,
+            companion_vllm_gpu_mem_util=(0.0 if (allow_94g_130 and min_vram < 120.0) else sched.companion_vllm_gpu_mem_util),
         )
 
     if profile.devices and 48.0 <= min_vram < 100.0 and "4B" in spec.student_model and spec.parameterization != "full":

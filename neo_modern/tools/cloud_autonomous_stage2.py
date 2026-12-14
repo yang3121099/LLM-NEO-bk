@@ -129,6 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset_jsonl", default=None, help="Path to qwen3_8b_10k.jsonl (auto-generated if missing).")
     p.add_argument("--probe_jsonl", default=None, help="Path to qwen3_probe.jsonl (auto-generated if missing).")
     p.add_argument("--auto_poweroff", action="store_true", help="Execute `sync && sudo shutdown -h now` on 100% verified completion.")
+    p.add_argument("--enable_hf_sync", action="store_true", help="Enable Private HF 100-step checkpoint & verified result sync.")
+    p.add_argument("--save_every_steps", type=int, default=100, help="Mid-run rolling checkpoint interval.")
     p.add_argument("--git_vault_branch", default="", help="Optional private git branch to push lightweight <25MB results archive before poweroff.")
     p.add_argument("--dry_run", action="store_true", help="Validate all phases and commands without launching GPU jobs.")
     return p
@@ -154,8 +156,11 @@ def main() -> None:
     base_env = os.environ.copy()
     base_env["PYTHONPATH"] = f"{REPO_ROOT}:{base_env.get('PYTHONPATH', '')}".rstrip(":")
     base_env["NEO_REPO_ROOT"] = str(REPO_ROOT)
-    # Never use HF private storage sync; keep weights/models strictly off HF private quota
-    base_env["HF_TOKEN"] = ""
+    if not args.enable_hf_sync:
+        base_env["HF_TOKEN"] = ""
+    else:
+        base_env.pop("HF_HUB_OFFLINE", None)
+        base_env.setdefault("NEO_HF_SUBDIR", "llm_neo_stage2_2027")
 
     # Phase 0: Strict On-Node Invariant & Core6 Hash Gate
     hash_check_py = (
@@ -316,7 +321,8 @@ def main() -> None:
         "--probe_jsonl", str(pr_jsonl),
         "--output_root", str(runs_dir),
         "--results_dir", str(res_dir),
-        "--no_hf_sync",
+        "--save_every_steps", str(args.save_every_steps),
+        *([] if args.enable_hf_sync else ["--no_hf_sync"]),
     ]
     if args.dry_run:
         common_packer.append("--dry_run")
@@ -332,8 +338,8 @@ def main() -> None:
         dry_run=False if args.dry_run else False,
     )
 
-    # Lock offline mode once public model/dataset caches & family trajectories are staged
-    offline_env = {**base_env, "HF_HUB_OFFLINE": "1"} if not args.dry_run else base_env
+    # Lock offline mode once public model/dataset caches & family trajectories are staged (unless Private HF sync is active)
+    offline_env = ({**base_env, "HF_HUB_OFFLINE": "1"} if (not args.dry_run and not args.enable_hf_sync) else base_env)
 
     # Phase 1B -> Phase 2 -> Phase 3: Strict 3-Stage Blind Isolation per blind batch (`2D.1`, `2D.2`)
     freeze_files: List[Tuple[str, Path, str]] = []
@@ -394,7 +400,7 @@ def main() -> None:
             "--batch_groups", eval_only_groups,
             "--output_root", str(runs_dir),
             "--results_dir", str(res_dir),
-            "--no_hf_sync",
+            *([] if args.enable_hf_sync else ["--no_hf_sync"]),
             *(["--dry_run", "--no_strict_arch_check"] if args.dry_run else []),
         ],
         env=base_env,  # allows pulling Orig/Teacher public HF repos if not yet cached

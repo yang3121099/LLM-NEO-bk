@@ -126,6 +126,9 @@ def build_parser() -> argparse.ArgumentParser:
             "all_h200",
             "h200_no_q35",
             "only_2d3",
+            "node_h200_2c",
+            "node_pro6000_2d1",
+            "node_a100_2a_2b_2d2",
             "a100_node",
             "h200_node",
             "a100_2a_2d2",
@@ -221,7 +224,7 @@ def main() -> None:
                 dry_run=False,
             )
 
-        if args.mode in ("all_h200", "h200_no_q35", "a100_node", "a100_2a_2d2", "pro6000_8x_main"):
+        if args.mode in ("all_h200", "h200_no_q35", "a100_node", "a100_2a_2d2", "pro6000_8x_main", "node_a100_2a_2b_2d2"):
             self_ds = data_dir / "self_kd_orig_1p7b_10k.jsonl"
             if not self_ds.is_file():
                 _run_step(
@@ -241,7 +244,7 @@ def main() -> None:
                     log_file=log_file,
                     dry_run=False,
                 )
-        if args.mode in ("all_h200", "h200_no_q35", "a100_node", "a100_2a_2d2", "pro6000_2x_arch"):
+        if args.mode in ("all_h200", "h200_no_q35", "a100_node", "a100_2a_2d2", "pro6000_2x_arch", "node_a100_2a_2b_2d2"):
             olmo_ds = data_dir / "olmo2_7b_10k.jsonl"
             olmo_pr = data_dir / "olmo2_probe.jsonl"
             if not olmo_ds.is_file() or not olmo_pr.is_file():
@@ -288,7 +291,28 @@ def main() -> None:
                     dry_run=False,
                 )
 
-        if args.mode == "pro6000_8x_main":
+        if args.mode == "node_h200_2c":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+            ]
+            ev_warm_groups = ["2C"]
+        elif args.mode == "node_pro6000_2d1":
+            warm_models = [
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3-8B",
+            ]
+            ev_warm_groups = ["2D.1"]
+        elif args.mode == "node_a100_2a_2b_2d2":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+                "unsloth/Llama-3.2-1B",
+            ]
+            ev_warm_groups = ["2A", "2D.2"]
+        elif args.mode == "pro6000_8x_main":
             warm_models = [
                 "Qwen/Qwen3-1.7B-Base",
                 "Qwen/Qwen3-4B-Base",
@@ -384,6 +408,18 @@ def main() -> None:
         non_blind_groups = "2D.3"
         blind_list = []
         eval_only_groups = "2D.3"
+    elif args.mode == "node_h200_2c":
+        non_blind_groups = "2C"
+        blind_list = []
+        eval_only_groups = "2C"
+    elif args.mode == "node_pro6000_2d1":
+        non_blind_groups = ""
+        blind_list = [("2D.1", "s2d1_", "22")]
+        eval_only_groups = "2D.1"
+    elif args.mode == "node_a100_2a_2b_2d2":
+        non_blind_groups = "2A,2B"
+        blind_list = [("2D.2", "s2d2_", "15")]
+        eval_only_groups = "2A,2D.2"
     elif args.mode == "pro6000_8x_main":
         non_blind_groups = "2A,2B,2C"
         blind_list = [("2D.1", "s2d1_", "22")]
@@ -423,14 +459,15 @@ def main() -> None:
         common_packer.append("--no_strict_arch_check")
 
     # Phase 1A: Non-blind batches (first pass allows --prepare_family_assets_if_missing while public HF cache warms)
-    _run_step(
-        f"phase1a_train_eval_{non_blind_groups}",
-        [*common_packer, "--manifest", "stage2", "--batch_groups", non_blind_groups, "--prepare_family_assets_if_missing"],
-        env=base_env,
-        cwd=REPO_ROOT,
-        log_file=log_file,
-        dry_run=False if args.dry_run else False,
-    )
+    if non_blind_groups:
+        _run_step(
+            f"phase1a_train_eval_{non_blind_groups}",
+            [*common_packer, "--manifest", "stage2", "--batch_groups", non_blind_groups, "--prepare_family_assets_if_missing"],
+            env=base_env,
+            cwd=REPO_ROOT,
+            log_file=log_file,
+            dry_run=False if args.dry_run else False,
+        )
 
     # Lock offline mode once public model/dataset caches & family trajectories are staged (unless Private HF sync is active)
     offline_env = ({**base_env, "HF_HUB_OFFLINE": "1"} if (not args.dry_run and not args.enable_hf_sync) else base_env)

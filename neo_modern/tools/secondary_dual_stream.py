@@ -133,6 +133,7 @@ def main() -> None:
     ap.add_argument("--mode", choices=["a100_node", "h200_node", "a100_2a_2d2", "a100_2b_2d3"], default="a100_node")
     ap.add_argument("--enable_hf_sync", action="store_true")
     ap.add_argument("--num_gpus", type=int, default=0)
+    ap.add_argument("--gpus", default="", help="Optional comma-separated physical GPU IDs (e.g. '1,2,3').")
     args = ap.parse_args()
 
     work_root = Path(args.work_root).resolve()
@@ -142,12 +143,15 @@ def main() -> None:
     log_f = work_root / "logs" / "secondary_dual_stream.log"
     log_f.parent.mkdir(parents=True, exist_ok=True)
 
-    if args.num_gpus > 0:
-        n_gpus = args.num_gpus
+    raw_vis_env = args.gpus.strip() or os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if raw_vis_env:
+        phys_gpus = [g.strip() for g in raw_vis_env.split(",") if g.strip()]
+    elif args.num_gpus > 0:
+        phys_gpus = [str(i) for i in range(args.num_gpus)]
     else:
         import torch
 
-        n_gpus = max(1, torch.cuda.device_count())
+        phys_gpus = [str(i) for i in range(max(1, torch.cuda.device_count()))]
 
     def log(msg: str) -> None:
         line = f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}"
@@ -155,7 +159,7 @@ def main() -> None:
         with log_f.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
 
-    def worker(gpu_id: int) -> None:
+    def worker(gpu_id: str) -> None:
         min_free_req = 30.0 if args.mode == "h200_node" else 22.0
         log(f"[GPU-{gpu_id}] Secondary stream active (mode={args.mode}, min_free={min_free_req}G)")
         while not done_json.is_file():
@@ -165,7 +169,7 @@ def main() -> None:
             if "neo_modern.stage2_packer" not in out_ps:
                 time.sleep(10)
                 continue
-            free_g = _gpu_free_gib(gpu_id)
+            free_g = _gpu_free_gib(int(gpu_id))
             if free_g < min_free_req:
                 time.sleep(12)
                 continue
@@ -236,7 +240,7 @@ def main() -> None:
                 log(f"[GPU-{gpu_id}] WARN secondary {rid} rc={proc.returncode} after {el}s: {tail_err}")
                 time.sleep(15)
 
-    threads = [threading.Thread(target=worker, args=(g,), daemon=True) for g in range(n_gpus)]
+    threads = [threading.Thread(target=worker, args=(g,), daemon=True) for g in phys_gpus]
     for t in threads:
         t.start()
         time.sleep(1.5)

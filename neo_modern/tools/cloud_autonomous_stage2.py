@@ -185,18 +185,23 @@ def main() -> None:
         "print('CORE6_HASH_VERIFIED=' + h)"
     )
     _run_step("phase0_core6_hash", [py, "-c", hash_check_py], env=base_env, cwd=REPO_ROOT, log_file=log_file, dry_run=args.dry_run)
+    pytest_env = {
+        **base_env,
+        "HF_HUB_OFFLINE": "1",
+        "HF_TOKEN": "",
+        "HUGGING_FACE_HUB_TOKEN": "",
+        "NEO_ALLOW_94G_FOR_130G_SPECS": "0",
+        "NEO_HF_SUBDIR": "llm_neo_2027",
+    }
+    first_vis = str(base_env.get("CUDA_VISIBLE_DEVICES", "")).split(",")[0].strip()
+    if first_vis:
+        pytest_env["CUDA_VISIBLE_DEVICES"] = first_vis
+    else:
+        pytest_env.pop("CUDA_VISIBLE_DEVICES", None)
     _run_step(
         "phase0_pytest_65",
         [py, "-m", "pytest", "-q", str(REPO_ROOT / "neo_modern" / "tests" / "test_invariants.py")],
-        env={
-            **base_env,
-            "HF_HUB_OFFLINE": "1",
-            "HF_TOKEN": "",
-            "HUGGING_FACE_HUB_TOKEN": "",
-            "NEO_ALLOW_94G_FOR_130G_SPECS": "0",
-            "NEO_HF_SUBDIR": "llm_neo_2027",
-            "CUDA_VISIBLE_DEVICES": "",
-        },
+        env=pytest_env,
         cwd=REPO_ROOT,
         log_file=log_file,
         dry_run=args.dry_run,

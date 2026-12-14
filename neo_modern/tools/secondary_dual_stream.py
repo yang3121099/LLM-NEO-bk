@@ -307,7 +307,7 @@ def main() -> None:
             if "neo_modern.stage2_packer" not in out_ps:
                 time.sleep(10)
                 continue
-            if tot_g < 125.0 and _gpu_has_heavy_single_stream_job(str(gpu_id)):
+            if tot_g < 125.0 and ("--batch_groups 2C" in out_ps or _gpu_has_heavy_single_stream_job(str(gpu_id))):
                 time.sleep(15)
                 continue
             free_g = _gpu_free_gib(int(gpu_id))

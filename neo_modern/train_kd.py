@@ -989,6 +989,10 @@ def run_training(
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        try:
+            torch.set_num_threads(2)
+        except Exception:
+            pass
     use_amp_bf16 = cfg.bf16 and torch.cuda.is_available()
     load_dtype = torch.float32 if (use_amp_bf16 and cfg.fp32_master_weights and cfg.parameterization in ("full", "same_module_dense")) else (
         torch.bfloat16 if use_amp_bf16 else torch.float32

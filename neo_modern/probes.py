@@ -71,22 +71,8 @@ def _relative_hsic_floor(centered_sq_sum: torch.Tensor, n: int, eps: float) -> f
 
 
 def _fast_fp64_device(preferred: torch.device) -> torch.device:
-    """
-    Route exact IEEE-754 float64 GEMMs to CUDA only on datacenter 1:2 FP64 TensorCore GPUs
-    (`sm_80` A100, `sm_90` H100/H200, `sm_100` B200). Workstation/consumer architectures
-    (`sm_86`, `sm_89`, `sm_120` RTX PRO 6000 / RTX 5090) throttle FP64 to 1/64 rate, where
-    multi-core CPU AVX-512/OpenBLAS float64 GEMM is ~20x faster with zero PCIe `.item()` sync stalls.
-    """
-    if preferred.type != "cuda" or not torch.cuda.is_available():
-        return preferred
-    try:
-        idx = preferred.index if preferred.index is not None else torch.cuda.current_device()
-        p = torch.cuda.get_device_properties(idx)
-        if (int(p.major), int(p.minor)) in ((8, 0), (9, 0), (10, 0)):
-            return preferred
-    except Exception:
-        pass
-    return torch.device("cpu")
+    """Keep batched float64 CKA Gram on CUDA (1.6 TFLOPs = <0.9s even at 1/64 FP64 rate, avoiding multi-worker CPU OpenMP spinlock thrashing and 0% GPU SM stalls)."""
+    return preferred
 
 
 @torch.no_grad()

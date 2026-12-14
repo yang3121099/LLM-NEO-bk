@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import gc
 import hashlib
 import io
@@ -1878,6 +1879,21 @@ def validate_spec_hardware_and_schedule(
             companion_vllm_gpu_mem_util=0.0 if (spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff) else sched.companion_vllm_gpu_mem_util,
         )
     eff_companion = bool(enable_companion_stream)
+    if os.environ.get("NEO_SECONDARY_STREAM") == "1" and not is_batch_2c:
+        per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
+        max_mb = int(os.environ.get("NEO_SECONDARY_MAX_MB", "4") or "4")
+        sec_mb = min(sched.per_device_batch_size, max_mb)
+        while sec_mb > 1 and per_rank % sec_mb != 0:
+            sec_mb //= 2
+        sched = BatchSchedule(
+            per_device_batch_size=sec_mb,
+            grad_accum_steps=per_rank // sec_mb,
+            world_size=sched.world_size,
+            target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
+            gradient_checkpointing=True,
+            companion_vllm_gpu_mem_util=0.0,
+        )
+        eff_companion = False
     if spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff:
         eff_companion = False
         sched = BatchSchedule(
@@ -2099,6 +2115,40 @@ def validate_blind_freeze_json(
     return frozen
 
 
+def _resolve_adaptive_vllm_util(default_cap: float = 0.85) -> float:
+    """Resolve live free-VRAM-aware vLLM utilization so dual/multi-stream workers coexist safely."""
+    dual_flag = Path("/tmp/neo_dual_stream_active.flag").exists()
+    env_cap = os.environ.get("NEO_EVAL_MAX_UTIL")
+    cap = float(env_cap) if env_cap else (0.42 if dual_flag else default_cap)
+    if not torch.cuda.is_available():
+        return cap
+    try:
+        for _ in range(9):
+            free_b, total_b = torch.cuda.mem_get_info()
+            free_gib = free_b / (1024.0**3)
+            if free_gib >= 16.0 or not dual_flag:
+                break
+            time.sleep(10.0)
+        free_ratio = float(free_b) / max(float(total_b), 1.0)
+        return round(max(0.18, min(cap, free_ratio - 0.06)), 3)
+    except Exception:
+        return cap
+
+
+def _is_vllm_mem_startup_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return is_oom_exception(exc) or any(
+        k in msg
+        for k in (
+            "free memory on device",
+            "gpu_memory_utilization",
+            "kv cache",
+            "less than desired",
+            "engine core initialization failed",
+        )
+    )
+
+
 def _run_eval_only_spec(
     spec: ExperimentSpec,
     *,
@@ -2158,7 +2208,6 @@ def _run_eval_only_spec(
         src_w_sha = compute_model_dir_weights_sha256(eval_model_path)
         src_th = "eval_only_hf_repo"
 
-    ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=0.85)
     exp_benches = _expected_benchmarks_for_spec(spec, benchmark_suites)
     eff_zl_cache = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
     local_partial = res_dir / f"{spec.run_id}_partial_metrics.json"
@@ -2174,25 +2223,45 @@ def _run_eval_only_spec(
     }
     if not is_retained_adapter:
         eval_prov["weights_sha256"] = src_w_sha
-    metrics = run_full_benchmark_suite(
-        eval_model_path,
-        spec.run_id,
-        res_dir,
-        eval_cfg=ev_cfg,
-        benchmark_suites=benchmark_suites,
-        limit_per_benchmark=spec.eval_limit,
-        cleanup_model_dir=owned_ephemeral,
-        owned_ephemeral_export=owned_ephemeral,
-        target_benchmarks=spec.target_benchmarks,
-        partial_metrics_path=local_partial,
-        mcq_evaluator=mcq_evaluator,
-        vllm_evaluator=vllm_evaluator,
-        code_eval_protocol=spec.code_eval_protocol,
-        include_zebralogic=spec.include_zebralogic,
-        zebralogic_cache_jsonl=eff_zl_cache,
-        provenance_dir=adapter_dir if is_retained_adapter else None,
-        provenance=eval_prov,
-    )
+    metrics: Optional[Dict[str, Any]] = None
+    last_ev_exc: Optional[BaseException] = None
+    for try_util in (_resolve_adaptive_vllm_util(0.85), 0.34, 0.24):
+        try:
+            ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=try_util)
+            metrics = run_full_benchmark_suite(
+                eval_model_path,
+                spec.run_id,
+                res_dir,
+                eval_cfg=ev_cfg,
+                benchmark_suites=benchmark_suites,
+                limit_per_benchmark=spec.eval_limit,
+                cleanup_model_dir=False,
+                owned_ephemeral_export=owned_ephemeral,
+                target_benchmarks=spec.target_benchmarks,
+                partial_metrics_path=local_partial,
+                mcq_evaluator=mcq_evaluator,
+                vllm_evaluator=vllm_evaluator,
+                code_eval_protocol=spec.code_eval_protocol,
+                include_zebralogic=spec.include_zebralogic,
+                zebralogic_cache_jsonl=eff_zl_cache,
+                provenance_dir=adapter_dir if is_retained_adapter else None,
+                provenance=eval_prov,
+            )
+            break
+        except Exception as exc:
+            last_ev_exc = exc
+            if _is_vllm_mem_startup_error(exc):
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                time.sleep(8.0)
+                continue
+            raise
+    if owned_ephemeral and Path(eval_model_path).is_dir():
+        shutil.rmtree(eval_model_path, ignore_errors=True)
+    if metrics is None:
+        assert last_ev_exc is not None
+        raise last_ev_exc
     m_path = res_dir / f"metrics_{spec.run_id}.json"
     p_path = Path(metrics["paired_file"]) if metrics.get("paired_file") else None
     eval_done_f, verified_f = write_eval_and_verified_markers(
@@ -2243,6 +2312,81 @@ def run_single_experiment(
     """
     if train_only_no_eval and eval_pending_only:
         raise ValueError("--train_only_no_eval and --eval_pending_only are mutually exclusive.")
+
+    lock_dir = Path(output_root) / ".run_locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_fp = (lock_dir / f"{spec.run_id}.lock").open("w")
+    try:
+        if os.environ.get("NEO_NONBLOCK_SKIP_LOCKED") == "1":
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_fp.close()
+                return {"run_id": spec.run_id, "status": "skipped_locked"}
+        else:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        return _run_single_experiment_locked(
+            spec,
+            dataset_jsonl=dataset_jsonl,
+            probe_jsonl=probe_jsonl,
+            output_root=output_root,
+            results_dir=results_dir,
+            profile=profile,
+            gpu_index=gpu_index,
+            enable_companion_stream=enable_companion_stream,
+            companion_executor=companion_executor,
+            deferred_eval_queue=deferred_eval_queue,
+            save_every_steps=save_every_steps,
+            require_probe=require_probe,
+            zebralogic_cache_jsonl=zebralogic_cache_jsonl,
+            train_only_no_eval=train_only_no_eval,
+            eval_pending_only=eval_pending_only,
+            require_blind_freeze_json=require_blind_freeze_json,
+            skip_blind_freeze_barrier=skip_blind_freeze_barrier,
+            hf_sync=hf_sync,
+            hf_repo_id=hf_repo_id,
+            hf_api_factory=hf_api_factory,
+            benchmark_suites=benchmark_suites,
+            mcq_evaluator=mcq_evaluator,
+            vllm_evaluator=vllm_evaluator,
+        )
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
+
+
+def _run_single_experiment_locked(
+    spec: ExperimentSpec,
+    *,
+    dataset_jsonl: str,
+    probe_jsonl: Optional[str],
+    output_root: str | Path,
+    results_dir: str | Path,
+    profile: HardwareProfile,
+    gpu_index: Optional[int | str] = None,
+    enable_companion_stream: bool = False,
+    companion_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None,
+    deferred_eval_queue: Optional[List[Tuple[ExperimentSpec, List[Tuple[float, Path]]]]] = None,
+    save_every_steps: Optional[int] = None,
+    require_probe: bool = False,
+    zebralogic_cache_jsonl: Optional[str] = None,
+    train_only_no_eval: bool = False,
+    eval_pending_only: bool = False,
+    require_blind_freeze_json: Optional[str] = None,
+    skip_blind_freeze_barrier: bool = False,
+    hf_sync: bool = True,
+    hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
+    hf_api_factory: Optional[Callable[[], Any]] = None,
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]],
+    mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]],
+    vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]],
+) -> Dict[str, Any]:
     hf_client = resolve_hf_sync_client(hf_sync=hf_sync, hf_repo_id=hf_repo_id, hf_api_factory=hf_api_factory)
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
@@ -2802,7 +2946,24 @@ def run_single_experiment(
         companion_executor.submit(_companion_job)
         return {"run_id": spec.run_id, "status": "trained_companion_eval_queued", "gpu_index": gpu_index}
 
-    eval_metrics = _eval_all(0.85, use_subprocess=False)
+    eval_metrics: Optional[Dict[str, Any]] = None
+    last_eval_exc: Optional[BaseException] = None
+    for try_util in (_resolve_adaptive_vllm_util(0.85), 0.34, 0.24):
+        try:
+            eval_metrics = _eval_all(try_util, use_subprocess=False)
+            break
+        except Exception as exc:
+            last_eval_exc = exc
+            if _is_vllm_mem_startup_error(exc):
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                time.sleep(8.0)
+                continue
+            raise
+    if eval_metrics is None:
+        assert last_eval_exc is not None
+        raise last_eval_exc
     return {
         "run_id": spec.run_id,
         "status": "completed",

@@ -49,6 +49,44 @@ def _gpu_free_gib(gpu_id: int) -> float:
         return 40.0
 
 
+def _gpu_total_gib(gpu_id: int) -> float:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", str(gpu_id), "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip()
+        return float(out) / 1024.0
+    except Exception:
+        return 80.0
+
+
+def _gpu_has_heavy_single_stream_job(gpu_id: str) -> bool:
+    """Return True if an exclusive >=70 GiB job (Batch 2C `s2c_` or Full-KD `_full_`) is active on `gpu_id`."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    for p in proc_root.iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            cmd_raw = (p / "cmdline").read_bytes()
+            if b"neo_modern.orchestrator" not in cmd_raw:
+                continue
+            cmd_str = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            if (" s2c_" not in cmd_str) and ("_full_" not in cmd_str):
+                continue
+            env_raw = (p / "environ").read_bytes().split(b"\x00")
+            for kv in env_raw:
+                if kv.startswith(b"CUDA_VISIBLE_DEVICES="):
+                    vis = kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                    if vis == str(gpu_id):
+                        return True
+        except Exception:
+            continue
+    return False
+
+
 def _build_candidates(work_root: Path, mode: str):
     cache = work_root / "data_cache"
     ds_map = build_default_dataset_map(
@@ -57,12 +95,62 @@ def _build_candidates(work_root: Path, mode: str):
         cache,
     )
     queue = []
-    if mode == "h200_node":
+    if mode in ("all_h200", "h200_no_q35"):
+        # H200 140G: co-schedule 2D.1 4B-LoRA blind train alongside Primary 2C (~76G + ~36G = 112G/140G!), then 2B/2A/2D.2/(2D.3)
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
+            if sp.parameterization != "full":
+                queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for grp in ("2B", "2A"):
+            for sp in reversed(build_stage2_manifest(batch_groups=[grp])):
+                if sp.parameterization != "full":
+                    queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.2"])):
+            if sp.parameterization != "full":
+                queue.append((sp, True, ds_map[sp.dataset_tag]))
+        ev_grps = ["2C", "2D.1", "2A", "2D.2"]
+        if mode == "all_h200":
+            for sp in reversed(build_stage2_manifest(batch_groups=["2D.3"])):
+                if sp.parameterization != "full":
+                    queue.append((sp, False, ds_map[sp.dataset_tag]))
+            ev_grps.append("2D.3")
+        for esp in build_stage2_eval_only_manifest(batch_groups=ev_grps):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    elif mode == "only_2d3":
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.3"])):
+            if sp.parameterization != "full":
+                queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2D.3"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    elif mode == "h200_node":
         # While Primary runs 2C (~76 GiB) or 2D.1, Secondary drains 2D.1 4B-LoRA blind train runs whenever free_gib >= 30 GiB!
         for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
         for esp in build_stage2_eval_only_manifest(batch_groups=["2C", "2D.1"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    elif mode == "pro6000_8x_main":
+        # Drain 2D.1 LoRA blind train runs + reversed 2B/2A non-blind runs + pure HF base eval-only specs
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
+            if sp.parameterization != "full":
+                queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for grp in ("2B", "2A"):
+            for sp in reversed(build_stage2_manifest(batch_groups=[grp])):
+                if sp.parameterization != "full":
+                    queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2A", "2C", "2D.1"]):
+            if "/" in str(esp.eval_only_model_source or ""):
+                queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
+    elif mode == "pro6000_2x_arch":
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.2"])):
+            if sp.parameterization != "full":
+                queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for sp in reversed(build_stage2_manifest(batch_groups=["2D.3"])):
+            if sp.parameterization != "full":
+                queue.append((sp, False, ds_map[sp.dataset_tag]))
+        for esp in build_stage2_eval_only_manifest(batch_groups=["2D.2", "2D.3"]):
             if "/" in str(esp.eval_only_model_source or ""):
                 queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
     elif mode == "a100_2a_2d2":
@@ -130,7 +218,21 @@ def _claim_next(work_root: Path, mode: str):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work_root", default="/root/neo_stage2")
-    ap.add_argument("--mode", choices=["a100_node", "h200_node", "a100_2a_2d2", "a100_2b_2d3"], default="a100_node")
+    ap.add_argument(
+        "--mode",
+        choices=[
+            "all_h200",
+            "h200_no_q35",
+            "only_2d3",
+            "a100_node",
+            "h200_node",
+            "a100_2a_2d2",
+            "a100_2b_2d3",
+            "pro6000_8x_main",
+            "pro6000_2x_arch",
+        ],
+        default="a100_node",
+    )
     ap.add_argument("--enable_hf_sync", action="store_true")
     ap.add_argument("--num_gpus", type=int, default=0)
     ap.add_argument("--gpus", default="", help="Optional comma-separated physical GPU IDs (e.g. '1,2,3').")
@@ -160,14 +262,18 @@ def main() -> None:
             f.write(line + "\n")
 
     def worker(gpu_id: str) -> None:
-        min_free_req = 30.0 if args.mode == "h200_node" else 22.0
-        log(f"[GPU-{gpu_id}] Secondary stream active (mode={args.mode}, min_free={min_free_req}G)")
+        tot_g = _gpu_total_gib(int(gpu_id))
+        min_free_req = 30.0 if args.mode in ("all_h200", "h200_no_q35", "h200_node", "pro6000_8x_main") else 24.0
+        log(f"[GPU-{gpu_id}] Secondary stream active (mode={args.mode}, total={tot_g:.1f}G, min_free={min_free_req}G)")
         while not done_json.is_file():
             Path("/tmp/neo_dual_stream_active.flag").write_text("active\n", encoding="utf-8")
             # Wait until Primary stage2_packer has actually started so we never interfere with initial corpus DP generation!
             out_ps = subprocess.check_output(["ps", "-eo", "args"], text=True, errors="ignore")
             if "neo_modern.stage2_packer" not in out_ps:
                 time.sleep(10)
+                continue
+            if tot_g < 125.0 and _gpu_has_heavy_single_stream_job(str(gpu_id)):
+                time.sleep(15)
                 continue
             free_g = _gpu_free_gib(int(gpu_id))
             if free_g < min_free_req:

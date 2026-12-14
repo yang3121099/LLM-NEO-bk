@@ -122,9 +122,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--work_root", default="/var/tmp/llm_neo_stage2", help="Persistent disk working root.")
     p.add_argument(
         "--mode",
-        choices=["all_h200", "a100_node", "h200_node", "a100_2a_2d2", "a100_2b_2d3"],
+        choices=[
+            "all_h200",
+            "h200_no_q35",
+            "only_2d3",
+            "a100_node",
+            "h200_node",
+            "a100_2a_2d2",
+            "a100_2b_2d3",
+            "pro6000_8x_main",
+            "pro6000_2x_arch",
+        ],
         default="all_h200",
-        help="all_h200 runs all 102+40 specs; a100_node/h200_node/a100_2a_2d2/a100_2b_2d3 run disjoint shards.",
+        help="all_h200 runs all 102+40 specs; h200_no_q35 + only_2d3 split FlashAttn venv vs Qwen3.5 venv>=5.0.",
     )
     p.add_argument("--dataset_jsonl", default=None, help="Path to qwen3_8b_10k.jsonl (auto-generated if missing).")
     p.add_argument("--probe_jsonl", default=None, help="Path to qwen3_probe.jsonl (auto-generated if missing).")
@@ -132,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable_hf_sync", action="store_true", help="Enable Private HF 100-step checkpoint & verified result sync.")
     p.add_argument("--save_every_steps", type=int, default=100, help="Mid-run rolling checkpoint interval.")
     p.add_argument("--git_vault_branch", default="", help="Optional private git branch to push lightweight <25MB results archive before poweroff.")
+    p.add_argument("--no_final_done_marker", action="store_true", help="Do not emit ALL_STAGE2_DONE.json yet (used when chaining h200_no_q35 -> only_2d3).")
+    p.add_argument("--compile_all_at_end", action="store_true", help="Run full Stage-2 table compilation at end of this phase.")
     p.add_argument("--dry_run", action="store_true", help="Validate all phases and commands without launching GPU jobs.")
     return p
 
@@ -209,7 +221,7 @@ def main() -> None:
                 dry_run=False,
             )
 
-        if args.mode in ("all_h200", "a100_node", "a100_2a_2d2"):
+        if args.mode in ("all_h200", "h200_no_q35", "a100_node", "a100_2a_2d2", "pro6000_8x_main"):
             self_ds = data_dir / "self_kd_orig_1p7b_10k.jsonl"
             if not self_ds.is_file():
                 _run_step(
@@ -229,6 +241,7 @@ def main() -> None:
                     log_file=log_file,
                     dry_run=False,
                 )
+        if args.mode in ("all_h200", "h200_no_q35", "a100_node", "a100_2a_2d2", "pro6000_2x_arch"):
             olmo_ds = data_dir / "olmo2_7b_10k.jsonl"
             olmo_pr = data_dir / "olmo2_probe.jsonl"
             if not olmo_ds.is_file() or not olmo_pr.is_file():
@@ -251,7 +264,7 @@ def main() -> None:
                     log_file=log_file,
                     dry_run=False,
                 )
-        if args.mode in ("all_h200", "a100_node", "a100_2b_2d3"):
+        if args.mode in ("all_h200", "only_2d3", "a100_node", "a100_2b_2d3", "pro6000_2x_arch"):
             q35_ds = data_dir / "qwen35_9b_10k.jsonl"
             q35_pr = data_dir / "qwen35_probe.jsonl"
             if not q35_ds.is_file() or not q35_pr.is_file():
@@ -275,7 +288,23 @@ def main() -> None:
                     dry_run=False,
                 )
 
-        if args.mode == "a100_2a_2d2":
+        if args.mode == "pro6000_8x_main":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3-8B",
+                "unsloth/Llama-3.2-1B",
+            ]
+            ev_warm_groups = ["2A", "2C", "2D.1"]
+        elif args.mode == "pro6000_2x_arch":
+            warm_models = [
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+                "Qwen/Qwen3.5-2B",
+                "Qwen/Qwen3.5-9B",
+            ]
+            ev_warm_groups = ["2D.2", "2D.3"]
+        elif args.mode == "a100_2a_2d2":
             warm_models = [
                 "Qwen/Qwen3-1.7B-Base",
                 "Qwen/Qwen3-8B",
@@ -289,6 +318,22 @@ def main() -> None:
                 "Qwen/Qwen3-1.7B-Base",
                 "Qwen/Qwen3-4B-Base",
                 "Qwen/Qwen3-8B",
+                "Qwen/Qwen3.5-2B",
+                "Qwen/Qwen3.5-9B",
+            ]
+            ev_warm_groups = ["2D.3"]
+        elif args.mode == "h200_no_q35":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3-8B",
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+                "unsloth/Llama-3.2-1B",
+            ]
+            ev_warm_groups = ["2C", "2D.1", "2A", "2D.2"]
+        elif args.mode == "only_2d3":
+            warm_models = [
                 "Qwen/Qwen3.5-2B",
                 "Qwen/Qwen3.5-9B",
             ]
@@ -318,17 +363,35 @@ def main() -> None:
             if src and "/" in src and src not in warm_models:
                 warm_models.append(src)
         warm_py = (
-            "import os; os.environ['HF_TOKEN']=''; os.environ.pop('HUGGING_FACE_HUB_TOKEN', None); "
+            "import concurrent.futures, os; os.environ['HF_TOKEN']=''; os.environ.pop('HUGGING_FACE_HUB_TOKEN', None); "
             "from huggingface_hub import snapshot_download; "
             f"models = {warm_models!r}; "
-            "[print('CACHED_MODEL:', m, snapshot_download(repo_id=m, ignore_patterns=['*.gguf','*.msgpack','*.h5'])) for m in models]"
+            "dl = lambda m: (m, snapshot_download(repo_id=m, ignore_patterns=['*.gguf','*.msgpack','*.h5'], max_workers=8)); "
+            "ex = concurrent.futures.ThreadPoolExecutor(max_workers=4); "
+            "[print('CACHED_MODEL:', m, p, flush=True) for m, p in ex.map(dl, models)]; ex.shutdown(wait=True)"
         )
         _run_step("phase05f_cache_hf_models", [py, "-c", warm_py], env=base_env, cwd=REPO_ROOT, log_file=log_file, dry_run=False)
 
-    if args.mode == "all_h200":
-        non_blind_groups = "2A,2B,2C,2D.3"
+    if args.mode == "all_h200" or args.compile_all_at_end:
+        non_blind_groups = "2C,2B,2A,2D.3"
         blind_list = [("2D.1", "s2d1_", "22"), ("2D.2", "s2d2_", "15")]
-        eval_only_groups = "2A,2C,2D.1,2D.2,2D.3"
+        eval_only_groups = "2C,2D.1,2A,2D.2,2D.3"
+    elif args.mode == "h200_no_q35":
+        non_blind_groups = "2C,2B,2A"
+        blind_list = [("2D.1", "s2d1_", "22"), ("2D.2", "s2d2_", "15")]
+        eval_only_groups = "2C,2D.1,2A,2D.2"
+    elif args.mode == "only_2d3":
+        non_blind_groups = "2D.3"
+        blind_list = []
+        eval_only_groups = "2D.3"
+    elif args.mode == "pro6000_8x_main":
+        non_blind_groups = "2A,2B,2C"
+        blind_list = [("2D.1", "s2d1_", "22")]
+        eval_only_groups = "2A,2C,2D.1"
+    elif args.mode == "pro6000_2x_arch":
+        non_blind_groups = "2D.3"
+        blind_list = [("2D.2", "s2d2_", "15")]
+        eval_only_groups = "2D.2,2D.3"
     elif args.mode == "a100_node":
         non_blind_groups = "2A,2B,2D.3"
         blind_list = [("2D.2", "s2d2_", "15")]
@@ -441,7 +504,7 @@ def main() -> None:
     )
 
     # Phase 4: On-Node Deterministic Statistical Compilation, Blind Regret@k Scoring & Lightweight Vault Packaging
-    if args.mode == "all_h200":
+    if args.mode == "all_h200" or args.compile_all_at_end:
         _run_step(
             "phase4a_compile_stage2_tables",
             [
@@ -474,6 +537,14 @@ def main() -> None:
 
     if args.dry_run:
         _log("ALL CLOUD-AUTONOMOUS STAGE-2 PHASES DRY-RUN PASSED!", log_file)
+        return
+
+    if args.no_final_done_marker:
+        (work_root / f"PHASE_DONE_{args.mode}.json").write_text(
+            json.dumps({"status": "PHASE_DONE", "mode": args.mode, "completed_utc": _utc_now()}, indent=2),
+            encoding="utf-8",
+        )
+        _log(f"Phase {args.mode} completed (--no_final_done_marker set; chaining next phase).", log_file)
         return
 
     vault_info = package_lightweight_vault(work_root, work_root / "stage2_lightweight_vault.tar.gz", log_file)

@@ -9,6 +9,7 @@ with per-run `fcntl.flock` coordination, adaptive vLLM memory, and 100-step Priv
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -264,6 +265,13 @@ def main() -> None:
     done_json = work_root / "ALL_STAGE2_DONE.json"
     log_f = work_root / "logs" / "secondary_dual_stream.log"
     log_f.parent.mkdir(parents=True, exist_ok=True)
+
+    sec_lock_f = open("/tmp/neo_secondary_daemon.lock", "w", encoding="utf-8")
+    try:
+        fcntl.flock(sec_lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[secondary] Another secondary_dual_stream daemon holds /tmp/neo_secondary_daemon.lock; exiting.")
+        return
 
     raw_vis_env = args.gpus.strip() or os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if raw_vis_env:

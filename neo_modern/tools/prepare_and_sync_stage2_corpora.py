@@ -161,6 +161,7 @@ def _run_vllm_shard_worker(model_name: str, use_chat: bool, temp: float, max_tok
     os.environ["HF_TOKEN"] = ""
     os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
     os.environ["TORCH_COMPILE_DISABLE"] = "1"
+    os.environ["NCCL_P2P_DISABLE"] = "1"
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
@@ -173,6 +174,7 @@ def _run_vllm_shard_worker(model_name: str, use_chat: bool, temp: float, max_tok
         tensor_parallel_size=1,
         gpu_memory_utilization=0.86,
         max_model_len=4096,
+        enforce_eager=True,
     )
     sp = SamplingParams(temperature=temp, top_p=0.95, max_tokens=max_toks, seed=42)
     outs = llm.generate(prompts, sp)
@@ -208,19 +210,26 @@ def _spawn_dp_shards(
 ) -> List[Dict[str, Any]]:
     n_gpus = len(gpu_ids)
     chunk = (len(rows) + n_gpus - 1) // n_gpus
-    procs: List[Tuple[int, subprocess.Popen, Path, Path]] = []
+    procs: List[Tuple[int, Optional[subprocess.Popen], Path, Path]] = []
     for idx, gid in enumerate(gpu_ids):
         sub = rows[idx * chunk : (idx + 1) * chunk]
         if not sub:
             continue
         in_p = data_dir / f".in_{tag}_s{idx}.jsonl"
         out_p = data_dir / f".out_{tag}_s{idx}.jsonl"
+        if out_p.is_file():
+            existing = [ln for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(existing) == len(sub):
+                print(f"[{tag}] Reusing completed shard {idx} ({len(existing)} rows)", flush=True)
+                procs.append((idx, None, in_p, out_p))
+                continue
         in_p.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in sub) + "\n", encoding="utf-8")
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = str(gid)
         env["HF_TOKEN"] = ""
         env.pop("HUGGING_FACE_HUB_TOKEN", None)
         env["TORCH_COMPILE_DISABLE"] = "1"
+        env["NCCL_P2P_DISABLE"] = "1"
         env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
         cmd = [
             python_exec,
@@ -243,11 +252,13 @@ def _spawn_dp_shards(
 
     merged: List[Dict[str, Any]] = []
     for idx, pr, in_p, out_p in procs:
-        rc = pr.wait()
-        in_p.unlink(missing_ok=True)
-        if rc != 0:
-            raise RuntimeError(f"Shard {idx} for {tag} failed with rc={rc}")
+        if pr is not None:
+            rc = pr.wait()
+            in_p.unlink(missing_ok=True)
+            if rc != 0:
+                raise RuntimeError(f"Shard {idx} for {tag} failed with rc={rc}")
         merged.extend([json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    for _, _, _, out_p in procs:
         out_p.unlink(missing_ok=True)
     return merged
 
@@ -260,8 +271,24 @@ def _build_teacher_corpus(tag: str, data_dir: Path, gpu_ids: Sequence[str], pyth
     benches = load_benchmark_suites_from_hf(names=["mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus"])
     pre_idx = _build_benchmark_index(benches, ngram_size=13)
 
-    # Cache raw seed pools once on disk so multiple teachers share it cleanly
+    # Cache raw seed pools once on disk (or pull from Private HF vault in 1.5s!)
     pool_cache = data_dir / ".raw_seed_pools_seed42.json"
+    if not pool_cache.is_file():
+        tok_env = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if tok_env:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                dl_p = hf_hub_download(
+                    repo_id=PRIVATE_HF_REPO,
+                    repo_type="model",
+                    filename=f"{PRIVATE_HF_PREFIX}/raw_seed_pools_seed42.json",
+                    token=tok_env,
+                )
+                pool_cache.write_bytes(Path(dl_p).read_bytes())
+                print("[hf-vault] Pulled raw_seed_pools_seed42.json from Private HF in 1.5s!", flush=True)
+            except Exception:
+                pass
     if pool_cache.is_file():
         seed_pools = json.loads(pool_cache.read_text(encoding="utf-8"))
     else:

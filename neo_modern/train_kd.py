@@ -345,7 +345,7 @@ def evaluate_heldout_probe(
     objective: DistillationObjective = "fkl",
     temperature: float = 1.0,
     skew_beta: float = 0.1,
-    chunk_size: int = 512,
+    chunk_size: int = 64,
     ignore_index: int = -100,
     vocab_policy: VocabPolicy = "strict",
     base_snapshot: Optional[Dict[str, Any]] = None,
@@ -634,7 +634,7 @@ class TrainKDConfig:
     intruder_sharpness: float = 4.0
     intruder_min_scale: float = 0.1
     vocab_policy: VocabPolicy = "strict"
-    chunk_size: int = 512
+    chunk_size: int = 64
     cutoff_len: int = 2048
     truncation_policy: TruncationPolicy = "drop"
     ignore_index: int = -100
@@ -1547,6 +1547,7 @@ def run_training(
                             student_eos_token_id=tokenizer.eos_token_id,
                             teacher_eos_token_id=t_eos_id,
                         )
+                        del t_logits
 
                     loss_out.loss.backward()
                 step_ce += float(loss_out.ce_sum.item())
@@ -1899,7 +1900,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--intruder_sharpness", type=float, default=4.0)
     p.add_argument("--intruder_min_scale", type=float, default=0.1)
     p.add_argument("--vocab_policy", default="strict", choices=["strict", "truncate_shared"])
-    p.add_argument("--chunk_size", type=int, default=512)
+    p.add_argument("--chunk_size", type=int, default=64)
     p.add_argument("--cutoff_len", type=int, default=2048)
     p.add_argument("--truncation_policy", default="drop", choices=["drop", "preserve_eos", "warn_only"])
     p.add_argument("--per_device_batch_size", type=int, default=1)

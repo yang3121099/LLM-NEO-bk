@@ -194,6 +194,7 @@ def main() -> None:
             "HF_TOKEN": "",
             "HUGGING_FACE_HUB_TOKEN": "",
             "NEO_ALLOW_94G_FOR_130G_SPECS": "0",
+            "NEO_HF_SUBDIR": "llm_neo_2027",
         },
         cwd=REPO_ROOT,
         log_file=log_file,

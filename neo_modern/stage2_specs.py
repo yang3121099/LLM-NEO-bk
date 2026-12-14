@@ -930,7 +930,7 @@ def build_stage2_eval_only_manifest(
         ("olmo2_7b_teacher", "allenai/OLMo-2-1124-7B-Instruct", "2D.2"),
         ("qwen35_2b_base", "Qwen/Qwen3.5-2B", "2D.3"),
         ("qwen35_9b_teacher", "Qwen/Qwen3.5-9B", "2D.3"),
-        ("llama3_pruned_1b_base", "princeton-nlp/Llama-3-pruned-1B", "2A"),
+        ("llama3_pruned_1b_base", "unsloth/Llama-3.2-1B", "2A"),
     ]
     for slug, model_id, bg in base_models:
         _add(

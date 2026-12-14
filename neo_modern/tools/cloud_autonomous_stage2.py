@@ -276,7 +276,7 @@ def main() -> None:
                 "allenai/OLMo-2-1124-7B-Instruct",
                 "Qwen/Qwen3.5-2B",
                 "Qwen/Qwen3.5-9B",
-                "meta-llama/Llama-3.2-1B",
+                "unsloth/Llama-3.2-1B",
             ]
         else:
             warm_models = [
@@ -286,13 +286,14 @@ def main() -> None:
             ]
         # Verify/warm student & teacher HF snapshots into local cache before switching to HF_HUB_OFFLINE=1
         from neo_modern.stage2_specs import build_stage2_eval_only_manifest
-        for esp in build_stage2_eval_only_manifest(batch_groups=([ "2A", "2D.2", "2D.3"] if args.mode == "a100_node" else (["2C", "2D.1"] if args.mode == "h200_node" else None))):
-            if esp.eval_only_source and "/" in esp.eval_only_source and esp.eval_only_source not in warm_models:
-                warm_models.append(esp.eval_only_source)
+        for esp in build_stage2_eval_only_manifest(batch_groups=(["2A", "2D.2", "2D.3"] if args.mode == "a100_node" else (["2C", "2D.1"] if args.mode == "h200_node" else None))):
+            src = getattr(esp, "eval_only_model_source", None)
+            if src and "/" in src and src not in warm_models:
+                warm_models.append(src)
         warm_py = (
             "from huggingface_hub import snapshot_download; "
             f"models = {warm_models!r}; "
-            "[print('CACHED_MODEL:', m, snapshot_download(repo_id=m, ignore_patterns=['*.gguf','*.msgpack','*.h5'])) for m in models if not m.startswith('meta-llama/')]"
+            "[print('CACHED_MODEL:', m, snapshot_download(repo_id=m, ignore_patterns=['*.gguf','*.msgpack','*.h5'])) for m in models]"
         )
         _run_step("phase05f_cache_hf_models", [py, "-c", warm_py], env=base_env, cwd=REPO_ROOT, log_file=log_file, dry_run=False)
 

@@ -174,26 +174,127 @@ def main() -> None:
         dry_run=args.dry_run,
     )
 
-    # Phase 0.5: Prepare base Qwen3-8B 10k trajectories + probe if not pre-staged on disk (online public pull, HF_TOKEN="")
-    if not args.dry_run and (not ds_jsonl.is_file() or not pr_jsonl.is_file()):
-        _run_step(
-            "phase05_prepare_qwen3_10k",
-            [
-                py, "-m", "neo_modern.data_pipeline",
-                "--mode", "teacher",
-                "--teacher_model", "Qwen/Qwen3-8B",
-                "--dataset_tag", "qwen3_8b_10k",
-                "--probe_tag", "qwen3_probe",
-                "--train_out_jsonl", str(ds_jsonl),
-                "--probe_out_jsonl", str(pr_jsonl),
-                "--expected_count", "10000",
-                "--seed", "42",
-            ],
-            env=base_env,
-            cwd=REPO_ROOT,
-            log_file=log_file,
-            dry_run=False,
+    # Phase 0.5: Prepare all required trajectories, probes & benchmark dataset caches upfront (online public pull, HF_TOKEN="")
+    if not args.dry_run:
+        bench_warm_py = (
+            "from neo_modern.data_pipeline import load_benchmark_suites_from_hf; "
+            "s = load_benchmark_suites_from_hf(names=['mmlu','arc_challenge','gsm8k','math500','humaneval_plus','mbpp_plus']); "
+            "print('BENCHMARKS_CACHED:', {k: len(v) for k, v in s.items()})"
         )
+        _run_step("phase05a_cache_6_benchmarks", [py, "-c", bench_warm_py], env=base_env, cwd=REPO_ROOT, log_file=log_file, dry_run=False)
+
+        if not ds_jsonl.is_file() or not pr_jsonl.is_file():
+            _run_step(
+                "phase05b_prepare_qwen3_10k",
+                [
+                    py, "-m", "neo_modern.data_pipeline",
+                    "--mode", "teacher",
+                    "--model", "Qwen/Qwen3-8B",
+                    "--output_path", str(data_dir),
+                    "--dataset_tag", "qwen3_8b_10k",
+                    "--probe_tag", "qwen3_probe",
+                    "--train_out_jsonl", str(ds_jsonl),
+                    "--probe_out_jsonl", str(pr_jsonl),
+                    "--expected_count", "10000",
+                    "--seed", "42",
+                ],
+                env=base_env,
+                cwd=REPO_ROOT,
+                log_file=log_file,
+                dry_run=False,
+            )
+
+        if args.mode in ("all_h200", "a100_node"):
+            self_ds = data_dir / "self_kd_orig_1p7b_10k.jsonl"
+            if not self_ds.is_file():
+                _run_step(
+                    "phase05c_prepare_self_kd_10k",
+                    [
+                        py, "-m", "neo_modern.data_pipeline",
+                        "--mode", "self_kd",
+                        "--model", "Qwen/Qwen3-1.7B-Base",
+                        "--output_path", str(self_ds),
+                        "--source_train_jsonl", str(ds_jsonl),
+                        "--dataset_tag", "self_kd_orig_1p7b_10k",
+                        "--expected_count", "10000",
+                        "--seed", "42",
+                    ],
+                    env=base_env,
+                    cwd=REPO_ROOT,
+                    log_file=log_file,
+                    dry_run=False,
+                )
+            olmo_ds = data_dir / "olmo2_7b_10k.jsonl"
+            olmo_pr = data_dir / "olmo2_probe.jsonl"
+            if not olmo_ds.is_file() or not olmo_pr.is_file():
+                _run_step(
+                    "phase05d_prepare_olmo2_10k",
+                    [
+                        py, "-m", "neo_modern.data_pipeline",
+                        "--mode", "teacher",
+                        "--model", "allenai/OLMo-2-1124-7B-Instruct",
+                        "--output_path", str(data_dir),
+                        "--dataset_tag", "olmo2_7b_10k",
+                        "--probe_tag", "olmo2_probe",
+                        "--train_out_jsonl", str(olmo_ds),
+                        "--probe_out_jsonl", str(olmo_pr),
+                        "--expected_count", "10000",
+                        "--seed", "42",
+                    ],
+                    env=base_env,
+                    cwd=REPO_ROOT,
+                    log_file=log_file,
+                    dry_run=False,
+                )
+            q35_ds = data_dir / "qwen35_9b_10k.jsonl"
+            q35_pr = data_dir / "qwen35_probe.jsonl"
+            if not q35_ds.is_file() or not q35_pr.is_file():
+                _run_step(
+                    "phase05e_prepare_qwen35_10k",
+                    [
+                        py, "-m", "neo_modern.data_pipeline",
+                        "--mode", "teacher",
+                        "--model", "Qwen/Qwen3.5-9B",
+                        "--output_path", str(data_dir),
+                        "--dataset_tag", "qwen35_9b_10k",
+                        "--probe_tag", "qwen35_probe",
+                        "--train_out_jsonl", str(q35_ds),
+                        "--probe_out_jsonl", str(q35_pr),
+                        "--expected_count", "10000",
+                        "--seed", "42",
+                    ],
+                    env=base_env,
+                    cwd=REPO_ROOT,
+                    log_file=log_file,
+                    dry_run=False,
+                )
+
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+                "Qwen/Qwen3.5-2B",
+                "Qwen/Qwen3.5-9B",
+                "meta-llama/Llama-3.2-1B",
+            ]
+        else:
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3-8B",
+            ]
+        # Verify/warm student & teacher HF snapshots into local cache before switching to HF_HUB_OFFLINE=1
+        from neo_modern.stage2_specs import build_stage2_eval_only_manifest
+        for esp in build_stage2_eval_only_manifest(batch_groups=([ "2A", "2D.2", "2D.3"] if args.mode == "a100_node" else (["2C", "2D.1"] if args.mode == "h200_node" else None))):
+            if esp.eval_only_source and "/" in esp.eval_only_source and esp.eval_only_source not in warm_models:
+                warm_models.append(esp.eval_only_source)
+        warm_py = (
+            "from huggingface_hub import snapshot_download; "
+            f"models = {warm_models!r}; "
+            "[print('CACHED_MODEL:', m, snapshot_download(repo_id=m, ignore_patterns=['*.gguf','*.msgpack','*.h5'])) for m in models if not m.startswith('meta-llama/')]"
+        )
+        _run_step("phase05f_cache_hf_models", [py, "-c", warm_py], env=base_env, cwd=REPO_ROOT, log_file=log_file, dry_run=False)
 
     if args.mode == "all_h200":
         non_blind_groups = "2A,2B,2C,2D.3"

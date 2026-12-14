@@ -126,6 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
             "all_h200",
             "h200_no_q35",
             "only_2d3",
+            "node_5090_2b_lora",
             "node_h200_2c",
             "node_pro6000_2d1",
             "node_a100_2a_2b_2d2",
@@ -310,6 +311,12 @@ def main() -> None:
                 "Qwen/Qwen3-8B",
             ]
             ev_warm_groups = ["2C"]
+        elif args.mode == "node_5090_2b_lora":
+            warm_models = [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+            ]
+            ev_warm_groups = []
         elif args.mode == "node_pro6000_2d1":
             warm_models = [
                 "Qwen/Qwen3-4B-Base",
@@ -395,10 +402,11 @@ def main() -> None:
             ev_warm_groups = ["2C", "2D.1"]
         # Verify/warm student & teacher HF snapshots into local cache
         from neo_modern.stage2_specs import build_stage2_eval_only_manifest
-        for esp in build_stage2_eval_only_manifest(batch_groups=ev_warm_groups):
-            src = getattr(esp, "eval_only_model_source", None)
-            if src and "/" in src and src not in warm_models:
-                warm_models.append(src)
+        if ev_warm_groups != []:
+            for esp in build_stage2_eval_only_manifest(batch_groups=ev_warm_groups):
+                src = getattr(esp, "eval_only_model_source", None)
+                if src and "/" in src and src not in warm_models:
+                    warm_models.append(src)
         warm_py = (
             "import concurrent.futures, os; os.environ['HF_TOKEN']=''; os.environ.pop('HUGGING_FACE_HUB_TOKEN', None); "
             "from huggingface_hub import snapshot_download; "
@@ -409,7 +417,8 @@ def main() -> None:
         )
         _run_step("phase05f_cache_hf_models", [py, "-c", warm_py], env=base_env, cwd=REPO_ROOT, log_file=log_file, dry_run=False)
 
-    if args.mode == "all_h200" or args.compile_all_at_end:
+    non_blind_regex = ""
+    if args.mode == "all_h200":
         non_blind_groups = "2C,2B,2A,2D.3"
         blind_list = [("2D.1", "s2d1_", "22"), ("2D.2", "s2d2_", "15")]
         eval_only_groups = "2C,2D.1,2A,2D.2,2D.3"
@@ -421,6 +430,11 @@ def main() -> None:
         non_blind_groups = "2D.3"
         blind_list = []
         eval_only_groups = "2D.3"
+    elif args.mode == "node_5090_2b_lora":
+        non_blind_groups = "2B"
+        non_blind_regex = r"^s2b_qwen3_1p7b_(skl_lowlr|skl_full623|u1|u05)_"
+        blind_list = []
+        eval_only_groups = ""
     elif args.mode == "node_h200_2c":
         non_blind_groups = "2C"
         blind_list = []
@@ -473,9 +487,12 @@ def main() -> None:
 
     # Phase 1A: Non-blind batches (first pass allows --prepare_family_assets_if_missing while public HF cache warms)
     if non_blind_groups:
+        p1a_cmd = [*common_packer, "--manifest", "stage2", "--batch_groups", non_blind_groups, "--prepare_family_assets_if_missing"]
+        if non_blind_regex:
+            p1a_cmd.extend(["--run_id_regex", non_blind_regex])
         _run_step(
             f"phase1a_train_eval_{non_blind_groups}",
-            [*common_packer, "--manifest", "stage2", "--batch_groups", non_blind_groups, "--prepare_family_assets_if_missing"],
+            p1a_cmd,
             env=base_env,
             cwd=REPO_ROOT,
             log_file=log_file,
@@ -536,22 +553,23 @@ def main() -> None:
         )
 
     # Phase 3B: Pure Evaluation Suite (`stage2_eval_only`: Orig/Teacher 7-bench + 32 P0..P3 code units)
-    _run_step(
-        f"phase3b_eval_only_{eval_only_groups}",
-        [
-            py, "-m", "neo_modern.orchestrator",
-            "--manifest", "stage2_eval_only",
-            "--batch_groups", eval_only_groups,
-            "--output_root", str(runs_dir),
-            "--results_dir", str(res_dir),
-            *([] if args.enable_hf_sync else ["--no_hf_sync"]),
-            *(["--dry_run", "--no_strict_arch_check"] if args.dry_run else []),
-        ],
-        env=base_env,  # allows pulling Orig/Teacher public HF repos if not yet cached
-        cwd=REPO_ROOT,
-        log_file=log_file,
-        dry_run=False,
-    )
+    if eval_only_groups:
+        _run_step(
+            f"phase3b_eval_only_{eval_only_groups}",
+            [
+                py, "-m", "neo_modern.orchestrator",
+                "--manifest", "stage2_eval_only",
+                "--batch_groups", eval_only_groups,
+                "--output_root", str(runs_dir),
+                "--results_dir", str(res_dir),
+                *([] if args.enable_hf_sync else ["--no_hf_sync"]),
+                *(["--dry_run", "--no_strict_arch_check"] if args.dry_run else []),
+            ],
+            env=base_env,  # allows pulling Orig/Teacher public HF repos if not yet cached
+            cwd=REPO_ROOT,
+            log_file=log_file,
+            dry_run=False,
+        )
 
     # Phase 4: On-Node Deterministic Statistical Compilation, Blind Regret@k Scoring & Lightweight Vault Packaging
     if args.mode == "all_h200" or args.compile_all_at_end:

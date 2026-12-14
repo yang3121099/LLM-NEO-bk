@@ -2415,6 +2415,12 @@ def _run_single_experiment_locked(
     )
     remote_mid_ckpt = f"{hf_client.subdir}/rolling_mid_ckpt/{spec.run_id}_latest.pt"
 
+    skip_file = Path(output_root).resolve().parent / "SKIP_OFFLOADED_RUN_IDS.txt"
+    if skip_file.is_file():
+        offloaded_ids = {ln.strip() for ln in skip_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()}
+        if spec.run_id in offloaded_ids:
+            return {"run_id": spec.run_id, "status": "skipped_offloaded_to_peer"}
+
     if is_run_completed(
         spec.run_id,
         res_dir,
@@ -3043,6 +3049,12 @@ def run_orchestrator(
         exp_eh = _expected_eval_hash_for_spec(s) if (is_s2 and req_eval) else None
         exp_sh = s.spec_hash if is_s2 else None
         exp_b = _expected_benchmarks_for_spec(s, None) if req_eval else None
+        skip_file = Path(output_root).resolve().parent / "SKIP_OFFLOADED_RUN_IDS.txt"
+        if skip_file.is_file():
+            offloaded_ids = {ln.strip() for ln in skip_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()}
+            if s.run_id in offloaded_ids:
+                return True
+
         if is_run_completed(
             s.run_id,
             results_dir,

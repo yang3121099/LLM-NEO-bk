@@ -202,10 +202,16 @@ def _build_candidates(work_root: Path, mode: str):
 def _claim_next(work_root: Path, mode: str):
     runs_dir = work_root / "runs_stage2"
     res_dir = work_root / "results_stage2"
+    skip_file = work_root / "SKIP_OFFLOADED_RUN_IDS.txt"
+    offloaded_ids = (
+        {ln.strip() for ln in skip_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()}
+        if skip_file.is_file()
+        else set()
+    )
     with CLAIM_LOCK:
         for sp, train_only, (ds_p, pr_p) in _build_candidates(work_root, mode):
             rid = sp.run_id
-            if rid in INFLIGHT_SEC:
+            if rid in INFLIGHT_SEC or rid in offloaded_ids:
                 continue
             if not Path(ds_p).is_file():
                 continue

@@ -1434,11 +1434,15 @@ def freeze_blind_rankings(
                         if ln.strip():
                             try:
                                 rec_s = json.loads(ln)
-                                if rec_s.get("run_id") and str(rec_s["run_id"]) != rid:
-                                    continue
-                                seen_max_step = max(seen_max_step, int(rec_s.get("step", -1)))
-                            except Exception:
-                                pass
+                                if not isinstance(rec_s, dict) or rec_s.get("run_id") != rid or type(rec_s.get("step")) is not int:
+                                    raise RuntimeError(
+                                        f"Contaminated, anonymous, or malformed record in {step_log} for {rid}"
+                                    )
+                                seen_max_step = max(seen_max_step, int(rec_s["step"]))
+                            except RuntimeError:
+                                raise
+                            except Exception as exc_s:
+                                raise RuntimeError(f"Malformed JSON line in {step_log} for {rid}: {exc_s}") from exc_s
             if seen_max_step < freeze_at_step:
                 incomplete_training.append(f"{rid}(max_step={seen_max_step}<freeze_at_step={freeze_at_step})")
                 continue
@@ -1446,18 +1450,29 @@ def freeze_blind_rankings(
         step_rec = None
         local_probe = mf_path.parent / "probe_trace.jsonl"
         if local_probe.is_file():
-            for ln in local_probe.read_text(encoding="utf-8", errors="ignore").splitlines():
+            seen_probe_steps: set[int] = set()
+            for ln in local_probe.read_text(encoding="utf-8", errors="strict").splitlines():
                 if not ln.strip():
                     continue
                 try:
                     rec = json.loads(ln)
-                    if rec.get("run_id") and str(rec["run_id"]) != rid:
-                        continue
-                    if int(rec.get("step", -1)) == probe_step:
-                        step_rec = rec
-                        break
-                except Exception:
-                    continue
+                except Exception as exc_p:
+                    raise RuntimeError(f"Malformed JSON record in {local_probe} for {rid}: {exc_p}") from exc_p
+                if not isinstance(rec, dict):
+                    raise RuntimeError(f"Non-object JSON record in {local_probe} for {rid}")
+                rec_rid = rec.get("run_id")
+                if not isinstance(rec_rid, str) or rec_rid.strip() != rid:
+                    raise RuntimeError(
+                        f"Anonymous or mismatched run_id={rec_rid!r} in {local_probe} (expected exact {rid!r})"
+                    )
+                rec_st = rec.get("step")
+                if type(rec_st) is not int or rec_st < 0:
+                    raise RuntimeError(f"Missing or non-integer step={rec_st!r} in {local_probe} for {rid}")
+                if rec_st in seen_probe_steps:
+                    raise RuntimeError(f"Duplicate step={rec_st} record in {local_probe} for {rid}")
+                seen_probe_steps.add(rec_st)
+                if rec_st == probe_step:
+                    step_rec = rec
         # Cross-directory probe fallback is strictly forbidden in ALL blind-freeze modes!
 
         if step_rec is None:

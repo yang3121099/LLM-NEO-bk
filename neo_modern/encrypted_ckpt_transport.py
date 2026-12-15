@@ -15,6 +15,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -216,13 +217,40 @@ class LocalDirPublicScratchTransport:
         (self.public_root / blob_rel_path).unlink(missing_ok=True)
         return True
 
+    def private_index_exists(self, rel_path: str) -> bool:
+        return (self.private_root / rel_path).exists()
+
     def write_private_index(self, rel_path: str, payload: Dict[str, Any]) -> bool:
+        raw_new_step = payload.get("step") if isinstance(payload, dict) else None
+        if type(raw_new_step) is not int or raw_new_step <= 0:
+            raise ValueError(f"write_private_index requires positive int step, got {raw_new_step!r}")
         dst = self.private_root / rel_path
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(str(tmp), str(dst))
-        return True
+        lock_p = dst.parent / f".{dst.name}.cas.lock"
+        with open(lock_p, "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                if dst.exists():
+                    cur_obj = json.loads(dst.read_text(encoding="utf-8"))
+                    if not isinstance(cur_obj, dict) or cur_obj.get("scheme") != "AES-256-CTR+HMAC-SHA256":
+                        raise RuntimeError(f"Existing private checkpoint index {dst} is malformed")
+                    cur_step = cur_obj.get("step")
+                    if type(cur_step) is not int or cur_step <= 0:
+                        raise RuntimeError(f"Existing private checkpoint index {dst} has invalid step={cur_step!r}")
+                    if cur_step >= raw_new_step:
+                        return False
+                tmp = dst.parent / f".{dst.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+                try:
+                    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                    os.replace(str(tmp), str(dst))
+                finally:
+                    tmp.unlink(missing_ok=True)
+                return True
+            finally:
+                try:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
 
     def read_private_index(self, rel_path: str) -> Optional[Dict[str, Any]]:
         src = self.private_root / rel_path

@@ -23,6 +23,8 @@ def main() -> None:
     log_dir = work / "logs"
     hf_cache = Path("/dev/shm/neo_hf_cache")
     hf_token = (work / ".hf_token_stage2").read_text().strip()
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
     enc_passphrase = hashlib.sha256((hf_token + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
 
     base_env = dict(os.environ)
@@ -50,6 +52,7 @@ def main() -> None:
     sys.path.insert(0, str(repo))
     from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
     from neo_modern.orchestrator import (
+        _expected_benchmarks_for_spec,
         _expected_core6_eval_hash_for_spec,
         _expected_eval_hash_for_spec,
         is_run_completed,
@@ -73,9 +76,16 @@ def main() -> None:
         if rc != 0:
             raise RuntimeError(f"Wave-3 G1 forensic phase failed with non-zero exit code rc={rc}")
         fdir = work / "forensics_wave3_g1"
+        require_hf = os.environ.get("NEO_ALLOW_OFFLINE_FORENSIC_SYNC") != "1"
+        if require_hf and not hf_client.available:
+            raise RuntimeError(
+                "Private HF sync client is unavailable; refusing to mark Wave-3 G1 complete without durable remote archival!"
+            )
         if fdir.exists():
             for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
                 for jf in sorted(fdir.glob(pat)):
+                    if jf.name.endswith(".tmp"):
+                        continue
                     dst = res_dir / f"forensic_g1_{jf.name}"
                     up_marker = res_dir / f".uploaded_{dst.name}.sha256"
                     jf_sha = compute_bytes_sha256(jf)
@@ -97,6 +107,8 @@ def main() -> None:
         sp = all_train[rid]
         sdir = work / f"runs_gpu7_{tag}_clean"
         sdir.mkdir(parents=True, exist_ok=True)
+        olmo_pr = data_dir / "olmo2_probe.jsonl"
+        exp_olmo_psha = compute_bytes_sha256(olmo_pr) if olmo_pr.is_file() else "__MISSING_SUPPLIED_PROBE__"
         if is_run_completed(
             sp.run_id,
             res_dir,
@@ -106,7 +118,9 @@ def main() -> None:
             expected_eval_hash=_expected_eval_hash_for_spec(sp),
             expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
             wise_ft_lambdas=sp.wise_ft_lambdas,
+            expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
             require_export_probe_gate=True,
+            expected_probe_sha256=exp_olmo_psha,
         ):
             return
         env = dict(base_env)

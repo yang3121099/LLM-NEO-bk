@@ -5896,6 +5896,90 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     assert len(th_g2) == 16 and all(c in "0123456789abcdef" for c in th_g2)
     assert len(CANONICAL_QWEN3_DATASET_SHA256) == 64
 
+    # (i) Round-6 fault-injection checks:
+    # 1. Anonymous final trace record (missing run_id) and missing manifest probe_sha256 MUST be rejected!
+    r5_tm.write_text(
+        json.dumps({"run_id": "r5_run", "target_steps": 625, "completed_steps": 625, "probe_sha256": "e" * 64}),
+        encoding="utf-8",
+    )
+    r5_pt.write_text(
+        json.dumps({"step": 625, "probe/ce": 0.4234, "probe/valid_tokens": 34360.0}) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is False
+    )
+    r5_tm.write_text(
+        json.dumps({"run_id": "r5_run", "target_steps": 625, "completed_steps": 625}),
+        encoding="utf-8",
+    )
+    r5_pt.write_text(
+        json.dumps({"run_id": "r5_run", "step": 625, "probe/ce": 0.4234, "probe/valid_tokens": 34360.0}) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is False
+    )
+
+    # 2. Monotonic CAS write_private_index rejects 600 -> 200 step regression and float step 600.8!
+    cas_tr = LocalDirPublicScratchTransport(tmp_path / "pub_cas", tmp_path / "priv_cas")
+    cas_idx = "llm_neo_2027/manifests/public_ckpt_index/cas_run.json"
+    assert cas_tr.write_private_index(
+        cas_idx,
+        {"scheme": "AES-256-CTR+HMAC-SHA256", "blob_path": "blobs/b600.bin", "step": 600, **meta},
+    )
+    assert (
+        cas_tr.write_private_index(
+            cas_idx,
+            {"scheme": "AES-256-CTR+HMAC-SHA256", "blob_path": "blobs/b200.bin", "step": 200, **meta},
+        )
+        is False
+    )
+    assert cas_tr.read_private_index(cas_idx)["step"] == 600
+    with pytest.raises(ValueError, match="step"):
+        cas_tr.write_private_index(
+            cas_idx,
+            {"scheme": "AES-256-CTR+HMAC-SHA256", "blob_path": "blobs/b_float.bin", "step": 600.8, **meta},
+        )
+
+    # 3. freeze_blind_rankings rejects anonymous probe_trace row preceding valid row!
+    anon_probe_p = bf_root / "node_older" / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42" / "probe_trace.jsonl"
+    anon_probe_p.write_text(
+        json.dumps({"step": 100, "probe/ce": 0.99, "probe/val_fkl": 0.99}) + "\n"
+        + json.dumps(
+            {
+                "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
+                "step": 625,
+                "probe/ce": 0.41,
+                "probe/val_fkl": 0.35,
+                "probe/func_drift_kl_orig": 0.12,
+                "probe/cka_d25": 0.95,
+                "probe/cka_d100": 0.82,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Anonymous|run_id"):
+        freeze_blind_rankings(bf_root, tmp_path / "frozen_anon_fail.json", run_prefix="s2d1_", probe_step=625)
+
+
 
 
 

@@ -69,6 +69,8 @@ else:
 
 _tok_p = (WORK / ".hf_token_stage2") if (WORK / ".hf_token_stage2").is_file() else Path("/root/.hf_token_stage2")
 HF_TOKEN = _tok_p.read_text().strip()
+if HF_TOKEN:
+    os.environ["HF_TOKEN"] = HF_TOKEN
 ENC_PASSPHRASE = hashlib.sha256((HF_TOKEN + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
 
 _is_pro6000 = ROLE.startswith("KR_PRO6000") or ROLE.startswith("JP_PRO6000")
@@ -176,7 +178,9 @@ finally:
 sys.path.insert(0, str(REPO))
 from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
 from neo_modern.stage2_specs import build_stage2_manifest, build_stage2_eval_only_manifest
+from neo_modern.tools.wave3_decisive_verification import build_wave3_specs
 from neo_modern.orchestrator import (
+    _expected_benchmarks_for_spec,
     _expected_core6_eval_hash_for_spec,
     _expected_eval_hash_for_spec,
     is_run_completed,
@@ -185,6 +189,7 @@ from neo_modern.orchestrator import (
 
 ALL_TRAIN = {s.run_id: s for s in build_stage2_manifest()}
 ALL_EVAL = {s.run_id: s for s in build_stage2_eval_only_manifest()}
+W3_G2_RUN_IDS = tuple(s.run_id for s in build_wave3_specs() if s.batch_group == "W3_G2")
 HF_CLIENT = resolve_hf_sync_client(hf_sync=True, hf_repo_id="yang31210999/gemini-icml2027-ops", subdir="llm_neo_stage2_2027")
 
 CORPUS_MAP = {
@@ -214,8 +219,33 @@ def cleanup_run_scratch(rid: str, stream_runs_dir: Path | None = None, completed
             (rdir / "resume_state.pt").unlink(missing_ok=True)
             (rdir / "resume_state.pt.tmp").unlink(missing_ok=True)
             (rdir / "_restored_resume_state.pt.tmp").unlink(missing_ok=True)
-            if (rdir / "EVAL_DONE.json").is_file() and (rdir / "VERIFIED.json").is_file():
-                (rdir / "tuned_weights.safetensors").unlink(missing_ok=True)
+            w_dense = rdir / "tuned_weights.safetensors"
+            if w_dense.is_file() and (rdir / "EVAL_DONE.json").is_file() and (rdir / "VERIFIED.json").is_file():
+                td_p = rdir / "TRAIN_DONE.json"
+                am_p = rdir / "adapter_meta.json"
+                if td_p.is_file() and am_p.is_file():
+                    td_j = json.loads(td_p.read_text(encoding="utf-8"))
+                    am_j = json.loads(am_p.read_text(encoding="utf-8"))
+                    w_name = str(am_j.get("weights_file") or "tuned_weights.safetensors")
+                    td_w_sha = str(td_j.get("weights_sha256") or "")
+                    td_th = str(td_j.get("training_hash") or "")
+                    td_ds = str(td_j.get("dataset_sha256") or "")
+                    if w_name == "tuned_weights.safetensors" and len(td_w_sha) == 64 and td_th and len(td_ds) == 64:
+                        reap_payload = {
+                            "run_id": rid,
+                            "status": "weights_reaped",
+                            "reaped_file": w_name,
+                            "reaped_weights_sha256": td_w_sha,
+                            "training_hash": td_th,
+                            "dataset_sha256": td_ds,
+                            "spec_hash": str(am_j.get("spec_hash") or (td_j.get("provenance") or {}).get("spec_hash") or ""),
+                            "reason": "post_eval_verified_dense_cleanup",
+                            "ts": time.time(),
+                        }
+                        reap_tmp = rdir / "WEIGHTS_REAPED.json.tmp"
+                        reap_tmp.write_text(json.dumps(reap_payload, indent=2), encoding="utf-8")
+                        os.replace(str(reap_tmp), str(rdir / "WEIGHTS_REAPED.json"))
+                        w_dense.unlink(missing_ok=True)
 
 
 WORKER_ERRORS: list[str] = []
@@ -240,9 +270,18 @@ def record_worker_error(msg: str) -> None:
 
 
 def sync_forensic_jsons() -> None:
+    require_hf = os.environ.get("NEO_ALLOW_OFFLINE_FORENSIC_SYNC") != "1"
+    found_any = False
     for fdir in WORK.glob("forensics_wave3*"):
         for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
             for jf in sorted(fdir.glob(pat)):
+                if jf.name.endswith(".tmp"):
+                    continue
+                found_any = True
+                if require_hf and not HF_CLIENT.available:
+                    raise RuntimeError(
+                        "Private HF sync client is unavailable; refusing to mark Wave-3 forensic phase complete without durable remote archival!"
+                    )
                 dst = RES_DIR / f"forensic_{fdir.name}_{jf.name}"
                 up_marker = RES_DIR / f".uploaded_{dst.name}.sha256"
                 jf_sha = compute_bytes_sha256(jf)
@@ -258,18 +297,110 @@ def sync_forensic_jsons() -> None:
                         dst.unlink(missing_ok=True)
                         raise RuntimeError(f"Failed uploading forensic artifact {dst.name} to Private HF")
                     up_marker.write_text(f"{jf_sha}\n", encoding="utf-8")
+    if require_hf and not HF_CLIENT.available and not found_any:
+        raise RuntimeError("Private HF sync client is unavailable during Wave-3 forensic archival check!")
+
+
+def _publish_wave3_phase_marker(phase: str, *, succeeded: bool, detail: str = "") -> None:
+    m_dir = WORK / "forensics_wave3"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    fn = f"PHASE_DONE_{phase}.json" if succeeded else f"PHASE_FAILED_{phase}.json"
+    p = m_dir / fn
+    payload = {"phase": phase, "role": ROLE, "status": "done" if succeeded else "failed", "detail": detail, "ts": time.time()}
+    tmp = m_dir / f".{fn}.tmp"
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(str(tmp), str(p))
+    if succeeded:
+        (m_dir / f"PHASE_FAILED_{phase}.json").unlink(missing_ok=True)
+    if HF_CLIENT.available:
+        if succeeded and HF_CLIENT.file_exists(f"llm_neo_stage2_2027/forensics_wave3/PHASE_FAILED_{phase}.json"):
+            HF_CLIENT.delete_file(
+                f"llm_neo_stage2_2027/forensics_wave3/PHASE_FAILED_{phase}.json",
+                commit_message=f"neo_modern: clear stale PHASE_FAILED_{phase}",
+            )
+        ok = HF_CLIENT.upload_file(
+            p,
+            f"llm_neo_stage2_2027/forensics_wave3/{fn}",
+            commit_message=f"neo_modern: wave3 {fn}",
+        )
+        if succeeded and not ok:
+            raise RuntimeError(f"Failed publishing Wave-3 phase marker {fn} to Private HF!")
+
+
+def _is_cross_role_wave3_predecessor_failed(pred: str) -> bool:
+    if (WORK / "forensics_wave3" / f"PHASE_FAILED_{pred}.json").is_file():
+        return True
+    if HF_CLIENT.available and HF_CLIENT.file_exists(f"llm_neo_stage2_2027/forensics_wave3/PHASE_FAILED_{pred}.json"):
+        return True
+    return False
+
+
+def _is_cross_role_wave3_predecessor_completed(pred: str) -> bool:
+    if (WORK / "forensics_wave3" / f"PHASE_DONE_{pred}.json").is_file():
+        return True
+    if HF_CLIENT.available and HF_CLIENT.file_exists(f"llm_neo_stage2_2027/forensics_wave3/PHASE_DONE_{pred}.json"):
+        return True
+    if pred == "G1":
+        g1_req = (
+            "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json",
+            "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json",
+        )
+        if all(
+            (WORK / "forensics_wave3_g1" / fn).is_file()
+            or (RES_DIR / f"forensic_g1_{fn}").is_file()
+            or (RES_DIR / f"forensic_forensics_wave3_g1_{fn}").is_file()
+            for fn in g1_req
+        ):
+            return True
+        if HF_CLIENT.available and all(
+            HF_CLIENT.file_exists(f"llm_neo_stage2_2027/forensics_wave3_g1/{fn}")
+            or HF_CLIENT.file_exists(f"llm_neo_stage2_2027/results/forensic_g1_{fn}")
+            or HF_CLIENT.file_exists(f"llm_neo_stage2_2027/results/forensic_forensics_wave3_g1_{fn}")
+            for fn in g1_req
+        ):
+            return True
+        return False
+    if pred == "G2":
+        if all((WORK / "forensics_wave3" / f"g2_dual_export_comparison_{rid}.json").is_file() for rid in W3_G2_RUN_IDS):
+            return True
+        if HF_CLIENT.available and all(
+            HF_CLIENT.file_exists(f"llm_neo_stage2_2027/forensics_wave3/g2_dual_export_comparison_{rid}.json")
+            for rid in W3_G2_RUN_IDS
+        ):
+            return True
+        return False
+    return False
 
 
 def wait_for_wave3_predecessors(phase: str, phys_gpu: int, stream_tag: str) -> None:
-    preds = [p for p in WAVE3_PREDECESSORS.get(phase, ()) if p in SCHEDULED_WAVE3_PHASES]
+    preds = list(WAVE3_PREDECESSORS.get(phase, ()))
+    poll_sec = float(os.environ.get("NEO_WAVE3_CROSS_ROLE_POLL_SEC", "5.0"))
+    timeout_sec = float(os.environ.get("NEO_WAVE3_CROSS_ROLE_TIMEOUT_SEC", "21600.0"))
     for pred in preds:
-        ev = WAVE3_PHASE_DONE_EVENTS[pred]
-        while not ev.is_set():
-            if GLOBAL_WAVE3_ABORT.is_set():
-                raise RuntimeError(
-                    f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) aborted because predecessor/fleet phase failed!"
-                )
-            ev.wait(timeout=1.0)
+        if pred in SCHEDULED_WAVE3_PHASES:
+            ev = WAVE3_PHASE_DONE_EVENTS[pred]
+            while not ev.is_set():
+                if GLOBAL_WAVE3_ABORT.is_set():
+                    raise RuntimeError(
+                        f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) aborted because predecessor/fleet phase failed!"
+                    )
+                ev.wait(timeout=1.0)
+        else:
+            t_wait0 = time.time()
+            while True:
+                if GLOBAL_WAVE3_ABORT.is_set() or _is_cross_role_wave3_predecessor_failed(pred):
+                    GLOBAL_WAVE3_ABORT.set()
+                    raise RuntimeError(
+                        f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) aborted because cross-role predecessor {pred} failed!"
+                    )
+                if _is_cross_role_wave3_predecessor_completed(pred):
+                    break
+                if (time.time() - t_wait0) >= timeout_sec:
+                    GLOBAL_WAVE3_ABORT.set()
+                    raise RuntimeError(
+                        f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) timed out waiting for cross-role predecessor {pred}!"
+                    )
+                time.sleep(poll_sec)
     if GLOBAL_WAVE3_ABORT.is_set():
         raise RuntimeError(
             f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) aborted due to fleet-wide WAVE3 failure!"
@@ -296,13 +427,26 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
             rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
         try:
             sync_forensic_jsons()
-        except Exception:
+        except Exception as sync_exc:
             GLOBAL_WAVE3_ABORT.set()
+            try:
+                _publish_wave3_phase_marker(phase, succeeded=False, detail=str(sync_exc))
+            except Exception:
+                pass
             raise
         print(f"[GPU{phys_gpu}-{stream_tag}] DONE WAVE3 PHASE {phase} rc={rc}", flush=True)
         if rc != 0:
             GLOBAL_WAVE3_ABORT.set()
+            try:
+                _publish_wave3_phase_marker(phase, succeeded=False, detail=f"rc={rc}")
+            except Exception:
+                pass
             raise RuntimeError(f"WAVE3 PHASE {phase} on GPU {phys_gpu} failed with rc={rc} (see {log_file})")
+        try:
+            _publish_wave3_phase_marker(phase, succeeded=True, detail="ok")
+        except Exception:
+            GLOBAL_WAVE3_ABORT.set()
+            raise
         if phase in WAVE3_PHASE_DONE_EVENTS:
             WAVE3_PHASE_DONE_EVENTS[phase].set()
         return
@@ -321,6 +465,12 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
     stream_runs_dir.mkdir(parents=True, exist_ok=True)
 
     req_eval = not is_2d1
+    req_ce_gate = bool(is_train and req_eval)
+    exp_probe_sha = (
+        (compute_bytes_sha256(pr_p) if Path(pr_p).is_file() else "__MISSING_SUPPLIED_PROBE__")
+        if req_ce_gate
+        else None
+    )
     if is_run_completed(
         sp.run_id,
         RES_DIR,
@@ -330,8 +480,10 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
         expected_eval_hash=(_expected_eval_hash_for_spec(sp) if req_eval else None),
         expected_core6_eval_hash=(_expected_core6_eval_hash_for_spec(sp) if req_eval else None),
         wise_ft_lambdas=sp.wise_ft_lambdas,
+        expected_benchmarks=(_expected_benchmarks_for_spec(sp, None) if req_eval else None),
         eval_only_source=(sp.eval_only_model_source if not is_train else None),
-        require_export_probe_gate=bool(is_train and req_eval),
+        require_export_probe_gate=req_ce_gate,
+        expected_probe_sha256=exp_probe_sha,
     ):
         print(f"[GPU{phys_gpu}-{stream_tag}] ALREADY_VERIFIED_DONE {rid}", flush=True)
         return
@@ -375,11 +527,16 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
         try:
             time.sleep(delay_sec)
             for rid in q:
-                if GLOBAL_WAVE3_ABORT.is_set() and rid.startswith("WAVE3_PHASE:"):
-                    record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after fleet WAVE3 failure")
+                if GLOBAL_WAVE3_ABORT.is_set():
+                    if rid.startswith("WAVE3_PHASE:"):
+                        record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after fleet WAVE3 failure")
                     break
                 while gpu_free_gib(phys_gpu) < min_free_gib:
+                    if GLOBAL_WAVE3_ABORT.is_set():
+                        break
                     time.sleep(12)
+                if GLOBAL_WAVE3_ABORT.is_set():
+                    break
                 try:
                     run_one_item(phys_gpu, rid, stream_tag=tag, is_companion=True)
                 except BaseException as exc:
@@ -394,8 +551,7 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
             err_outer = f"[GPU{phys_gpu}-{tag}] FATAL WORKER EXCEPTION: {outer_exc}"
             print(err_outer, flush=True)
             record_worker_error(err_outer)
-            if any(x.startswith("WAVE3_PHASE:") for x in q):
-                GLOBAL_WAVE3_ABORT.set()
+            GLOBAL_WAVE3_ABORT.set()
 
     threads: list[threading.Thread] = []
     try:

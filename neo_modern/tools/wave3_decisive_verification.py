@@ -671,6 +671,23 @@ def run_historical_forensic_phase(
     }
 
 
+def _resolve_valid_g2_raw_archives(diag_dir: Path, run_id: str) -> Optional[List[Path]]:
+    """Return the exact 6 finalized non-empty raw generation archives (`.jsonl.zst` or `.jsonl.gz`, never `.tmp`), or None."""
+    found: List[Path] = []
+    for obs_tag in ("obs1_in_process_export", "obs2_saved_bundle_remerge"):
+        for req_iface in G2_REQUIRED_INTERFACES:
+            chosen: Optional[Path] = None
+            for ext in (".jsonl.zst", ".jsonl.gz"):
+                cand = diag_dir / f"forensic_texts_{run_id}_{obs_tag}_{req_iface}{ext}"
+                if cand.is_file() and cand.stat().st_size > 0:
+                    chosen = cand
+                    break
+            if chosen is None:
+                return None
+            found.append(chosen)
+    return found if len(found) == 6 else None
+
+
 def _is_valid_g2_dual_export_record(
     cmp_j: Any,
     m_j: Any,
@@ -681,14 +698,18 @@ def _is_valid_g2_dual_export_record(
     require_local_summaries: bool = True,
     require_hf_archived: bool = False,
 ) -> bool:
-    """Strict validator for G2 dual-export comparison evidence before reuse or G4 consumption."""
-    from neo_modern.orchestrator import validate_export_probe_gate_evidence
+    """Strict shared validator for G2 dual-export comparison evidence before publication, recovery, or G4 consumption."""
+    from neo_modern.orchestrator import is_train_completed, validate_export_probe_gate_evidence
 
     if not isinstance(cmp_j, dict) or not isinstance(m_j, dict):
         return False
     if cmp_j.get("run_id") != sp.run_id:
         return False
     if cmp_j.get("spec_hash") != sp.spec_hash:
+        return False
+    exp_mb = forced_mb_for_wave3_spec(sp.run_id)
+    exp_ga = 16 // exp_mb
+    if cmp_j.get("forced_mb") is not None and cmp_j.get("forced_mb") != exp_mb:
         return False
     if cmp_j.get("obs1_export_mode") != "in_process_export" or cmp_j.get("obs2_export_mode") != "saved_bundle_remerge":
         return False
@@ -711,20 +732,97 @@ def _is_valid_g2_dual_export_record(
         sha_b = str(tc.get("dir_b_weights_sha256") or "")
     except Exception:
         return False
-    if n_t <= 0 or (not math.isfinite(m_diff)) or m_diff < 0.0 or len(sha_a) != 64 or len(sha_b) != 64:
+    if (
+        n_t <= 0
+        or (not math.isfinite(m_diff))
+        or m_diff < 0.0
+        or len(sha_a) != 64
+        or len(sha_b) != 64
+        or any(c not in "0123456789abcdefABCDEF" for c in sha_a + sha_b)
+    ):
         return False
+
+    tm_p_gate: Optional[Path] = None
+    pt_p_gate: Optional[Path] = None
+    if runs_dir is not None:
+        b_dir = runs_dir / sp.run_id
+        w_p = b_dir / "adapter_weights.safetensors"
+        am_p = b_dir / "adapter_meta.json"
+        tm_p = b_dir / "train_manifest.json"
+        td_p = b_dir / "TRAIN_DONE.json"
+        pt_p = b_dir / "probe_trace.jsonl"
+        if not (w_p.is_file() and am_p.is_file() and tm_p.is_file() and td_p.is_file() and pt_p.is_file()):
+            return False
+        if not is_train_completed(
+            sp.run_id,
+            runs_dir,
+            expected_spec_hash=sp.spec_hash,
+            require_steps_and_weights=True,
+        ):
+            return False
+        try:
+            if compute_model_dir_weights_sha256(w_p) != src_w:
+                return False
+            am_j = json.loads(am_p.read_text(encoding="utf-8"))
+            tm_j = json.loads(tm_p.read_text(encoding="utf-8"))
+            td_j = json.loads(td_p.read_text(encoding="utf-8"))
+            if not (isinstance(am_j, dict) and isinstance(tm_j, dict) and isinstance(td_j, dict)):
+                return False
+            if td_j.get("status") != "completed" or td_j.get("run_id") != sp.run_id or tm_j.get("run_id") != sp.run_id:
+                return False
+            if (
+                am_j.get("spec_hash") != sp.spec_hash
+                or tm_j.get("spec_hash") != sp.spec_hash
+                or ((td_j.get("provenance") or {}).get("spec_hash") not in (None, "", sp.spec_hash) and (td_j.get("provenance") or {}).get("spec_hash") != sp.spec_hash)
+            ):
+                return False
+            if am_j.get("weights_sha256") != src_w or tm_j.get("weights_sha256") != src_w or td_j.get("weights_sha256") != src_w:
+                return False
+            if am_j.get("training_hash") != tr_h or tm_j.get("training_hash") != tr_h or td_j.get("training_hash") != tr_h:
+                return False
+            if (
+                am_j.get("dataset_sha256") != CANONICAL_QWEN3_DATASET_SHA256
+                or tm_j.get("dataset_sha256") != CANONICAL_QWEN3_DATASET_SHA256
+                or td_j.get("dataset_sha256") != CANONICAL_QWEN3_DATASET_SHA256
+            ):
+                return False
+            if tm_j.get("probe_sha256") != CANONICAL_QWEN3_PROBE_SHA256:
+                return False
+            if tm_j.get("completed_steps") != 625 or tm_j.get("target_steps") != 625 or td_j.get("completed_steps") != 625:
+                return False
+            tm_cfg = tm_j.get("config") or {}
+            if am_j.get("student_model") != sp.student_model or tm_cfg.get("student_model") != sp.student_model:
+                return False
+            if sp.teacher_model and (
+                (am_j.get("teacher_model") and am_j.get("teacher_model") != sp.teacher_model)
+                or tm_cfg.get("teacher_model") != sp.teacher_model
+            ):
+                return False
+            if tm_cfg.get("per_device_batch_size") != exp_mb or tm_cfg.get("grad_accum_steps") != exp_ga:
+                return False
+        except Exception:
+            return False
+        tm_p_gate = tm_p
+        pt_p_gate = pt_p
+
     g1 = cmp_j.get("obs1_probe_gate")
     g2 = cmp_j.get("obs2_probe_gate")
     if not validate_export_probe_gate_evidence(
         g1,
         expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
         expected_completed_steps=625,
+        train_manifest_path=tm_p_gate,
+        probe_trace_path=pt_p_gate,
+        expected_run_id=sp.run_id,
     ):
         return False
     if not validate_export_probe_gate_evidence(
         g2,
         expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
         expected_completed_steps=625,
+        train_manifest_path=tm_p_gate,
+        probe_trace_path=pt_p_gate,
+        expected_run_id=sp.run_id,
     ):
         return False
     if m_j.get("run_id") != sp.run_id or not m_j.get("benchmarks"):
@@ -735,34 +833,20 @@ def _is_valid_g2_dual_export_record(
         return False
     if m_prov.get("source_weights_sha256") != src_w or m_prov.get("training_hash") != tr_h:
         return False
+    m_exp_w = str(m_j.get("weights_sha256") or m_prov.get("weights_sha256") or "")
+    if not m_exp_w or m_exp_w != sha_a:
+        return False
     if (m_j.get("export_path_mode") or m_prov.get("export_path_mode")) != "in_process_export":
         return False
     if not validate_export_probe_gate_evidence(
         m_prov.get("export_probe_consistency_gate") or m_j.get("export_probe_consistency_gate"),
         expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
         expected_completed_steps=625,
+        train_manifest_path=tm_p_gate,
+        probe_trace_path=pt_p_gate,
+        expected_run_id=sp.run_id,
     ):
         return False
-    if runs_dir is not None:
-        b_dir = runs_dir / sp.run_id
-        w_p = b_dir / "adapter_weights.safetensors"
-        am_p = b_dir / "adapter_meta.json"
-        tm_p = b_dir / "train_manifest.json"
-        if not (w_p.is_file() and am_p.is_file() and tm_p.is_file()):
-            return False
-        try:
-            if compute_model_dir_weights_sha256(w_p) != src_w:
-                return False
-            am_j = json.loads(am_p.read_text(encoding="utf-8"))
-            tm_j = json.loads(tm_p.read_text(encoding="utf-8"))
-            if am_j.get("spec_hash") != sp.spec_hash or tm_j.get("spec_hash") != sp.spec_hash:
-                return False
-            if am_j.get("weights_sha256") != src_w or tm_j.get("weights_sha256") != src_w:
-                return False
-            if am_j.get("training_hash") != tr_h or tm_j.get("training_hash") != tr_h:
-                return False
-        except Exception:
-            return False
     if require_local_summaries:
         s1_f = diag_dir / str(cmp_j.get("obs1_summary_file") or "")
         s2_f = diag_dir / str(cmp_j.get("obs2_summary_file") or "")
@@ -773,6 +857,8 @@ def _is_valid_g2_dual_export_record(
             s2_j = json.loads(s2_f.read_text(encoding="utf-8"))
         except Exception:
             return False
+        if not (isinstance(s1_j, dict) and isinstance(s2_j, dict)):
+            return False
         if (
             s1_j.get("export_path_mode") != "in_process_export"
             or s2_j.get("export_path_mode") != "saved_bundle_remerge"
@@ -782,27 +868,50 @@ def _is_valid_g2_dual_export_record(
             or s2_j.get("training_hash") != tr_h
         ):
             return False
+        s1_exp_w = str(s1_j.get("evaluated_export_weights_sha256") or "")
+        s2_exp_w = str(s2_j.get("evaluated_export_weights_sha256") or "")
+        if s1_exp_w != sha_a or s2_exp_w != sha_b:
+            return False
+        for s_obs in (s1_j, s2_j):
+            tp = s_obs.get("training_provenance")
+            if not isinstance(tp, dict):
+                return False
+            if tp.get("run_id") != sp.run_id or tp.get("spec_hash") != sp.spec_hash:
+                return False
+            if tp.get("completed_steps") != 625 or tp.get("target_steps") != 625:
+                return False
+            if tp.get("per_device_batch_size") != exp_mb or tp.get("grad_accum_steps") != exp_ga:
+                return False
+            if (
+                tp.get("dataset_sha256") != CANONICAL_QWEN3_DATASET_SHA256
+                or tp.get("probe_sha256") != CANONICAL_QWEN3_PROBE_SHA256
+            ):
+                return False
         if not validate_export_probe_gate_evidence(
             s1_j.get("probe_consistency_gate"),
             expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
             expected_completed_steps=625,
+            train_manifest_path=tm_p_gate,
+            probe_trace_path=pt_p_gate,
+            expected_run_id=sp.run_id,
         ):
             return False
         if not validate_export_probe_gate_evidence(
             s2_j.get("probe_consistency_gate"),
             expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
             expected_completed_steps=625,
+            train_manifest_path=tm_p_gate,
+            probe_trace_path=pt_p_gate,
+            expected_run_id=sp.run_id,
         ):
             return False
-        for obs_tag in ("obs1_in_process_export", "obs2_saved_bundle_remerge"):
-            for req_iface in G2_REQUIRED_INTERFACES:
-                matches = [
-                    p
-                    for p in diag_dir.glob(f"forensic_texts_{sp.run_id}_{obs_tag}_{req_iface}.jsonl.*")
-                    if p.is_file() and p.stat().st_size > 0
-                ]
-                if not matches:
-                    return False
+        valid_raw = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id)
+        if valid_raw is None:
+            return False
+        rec_raw_files = cmp_j.get("raw_text_files")
+        if isinstance(rec_raw_files, list):
+            if len(rec_raw_files) != 6 or set(str(x) for x in rec_raw_files) != {p.name for p in valid_raw}:
+                return False
     return True
 
 
@@ -920,24 +1029,11 @@ def _verify_and_record_g2_dual_export(
             raise RuntimeError(f"G2 dual-export training_hash mismatch across observations for {sp.run_id}!")
 
         tensor_cmp = compare_exported_model_dirs(live_inproc_export_dir, remerged_dir)
+        valid_raw_archives = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id)
+        if valid_raw_archives is None:
+            raise RuntimeError(f"G2 dual-export for {sp.run_id} did not produce all 6 finalized raw generation archives!")
+
         hf_c_up = resolve_hf_sync_client(hf_sync=True)
-        obs_artifacts = [
-            diag_dir / f"forensic_summary_{sp.run_id}_obs1_in_process_export.json",
-            diag_dir / f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json",
-            *sorted(diag_dir.glob(f"forensic_texts_{sp.run_id}_obs*.jsonl.*")),
-        ]
-        # Upload all summary JSONs and raw generation archives FIRST before writing/publishing the completion comparison record!
-        if hf_c_up.available:
-            for up_p in obs_artifacts:
-                if not up_p.is_file():
-                    raise RuntimeError(f"Missing expected G2 forensic artifact before upload: {up_p}")
-                ok = hf_c_up.upload_file(
-                    up_p,
-                    f"{hf_c_up.subdir}/forensics_wave3/{up_p.name}",
-                    commit_message=f"neo_modern: archive G2 dual-export forensic {up_p.name}",
-                )
-                if not ok:
-                    raise RuntimeError(f"Failed to archive G2 forensic artifact {up_p.name} to Private HF!")
         pair_record = {
             "run_id": sp.run_id,
             "spec_hash": sp.spec_hash,
@@ -953,9 +1049,87 @@ def _verify_and_record_g2_dual_export(
             "obs2_4shot_math500_acc": ((s2.get("interfaces") or {}).get("4shot_plain") or {}).get("math500", {}).get("core6_fallback_acc"),
             "obs1_summary_file": f"forensic_summary_{sp.run_id}_obs1_in_process_export.json",
             "obs2_summary_file": f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json",
-            "raw_text_files": [p.name for p in sorted(diag_dir.glob(f"forensic_texts_{sp.run_id}_obs*.jsonl.*"))],
-            "hf_archived": bool(hf_c_up.available),
+            "raw_text_files": [p.name for p in valid_raw_archives],
+            "hf_archived": False,
         }
+        if not _is_valid_g2_dual_export_record(
+            pair_record,
+            m_obj,
+            sp,
+            diag_dir,
+            runs_dir=runs_dir,
+            require_local_summaries=True,
+            require_hf_archived=False,
+        ):
+            raise RuntimeError(f"G2 dual-export candidate for {sp.run_id} failed pre-publication canonical validation!")
+
+        obs_artifacts = [
+            diag_dir / f"forensic_summary_{sp.run_id}_obs1_in_process_export.json",
+            diag_dir / f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json",
+            *valid_raw_archives,
+        ]
+        # Upload all underlying run artifacts (retained bundle, metrics, markers, traces) AND forensic summaries/archives
+        # FIRST (requiring every single upload to return True) before setting hf_archived=True and publishing comparison!
+        if hf_c_up.available:
+            from neo_modern.orchestrator import _pack_bundle_tar_zst
+
+            r_run_pref = f"{hf_c_up.subdir}/runs/{sp.run_id}"
+            bund_tmp = bdir / "_g2_verify_train_done_adapter.tar.zst"
+            try:
+                _pack_bundle_tar_zst(
+                    [
+                        bdir / "adapter_meta.json",
+                        bdir / "adapter_weights.safetensors",
+                        bdir / "train_manifest.json",
+                        bdir / "TRAIN_DONE.json",
+                        bdir / "probe_trace.jsonl",
+                    ],
+                    bund_tmp,
+                )
+                if not hf_c_up.upload_file(
+                    bund_tmp,
+                    f"{r_run_pref}/train_done_adapter.tar.zst",
+                    commit_message=f"neo_modern: archive retained G2 bundle {sp.run_id}",
+                ):
+                    raise RuntimeError(f"Failed uploading retained G2 adapter bundle for {sp.run_id} to Private HF!")
+            finally:
+                bund_tmp.unlink(missing_ok=True)
+            req_run_uploads = [
+                m_path,
+                bdir / "TRAIN_DONE.json",
+                bdir / "train_manifest.json",
+                bdir / "adapter_meta.json",
+                bdir / "probe_trace.jsonl",
+            ]
+            for opt_p in (
+                bdir / "EVAL_DONE.json",
+                bdir / "VERIFIED.json",
+                res_dir / f"paired_{sp.run_id}.jsonl.zst",
+                res_dir / f"paired_{sp.run_id}.jsonl.gz",
+            ):
+                if opt_p.is_file():
+                    req_run_uploads.append(opt_p)
+            for run_up_p in req_run_uploads:
+                if not run_up_p.is_file():
+                    raise RuntimeError(f"Missing required G2 underlying run artifact before upload: {run_up_p}")
+                if not hf_c_up.upload_file(
+                    run_up_p,
+                    f"{r_run_pref}/{run_up_p.name}",
+                    commit_message=f"neo_modern: archive G2 run artifact {sp.run_id}/{run_up_p.name}",
+                ):
+                    raise RuntimeError(f"Failed archiving G2 underlying run artifact {run_up_p.name} to Private HF!")
+            for up_p in obs_artifacts:
+                if not up_p.is_file():
+                    raise RuntimeError(f"Missing expected G2 forensic artifact before upload: {up_p}")
+                ok = hf_c_up.upload_file(
+                    up_p,
+                    f"{hf_c_up.subdir}/forensics_wave3/{up_p.name}",
+                    commit_message=f"neo_modern: archive G2 dual-export forensic {up_p.name}",
+                )
+                if not ok:
+                    raise RuntimeError(f"Failed to archive G2 forensic artifact {up_p.name} to Private HF!")
+            pair_record["hf_archived"] = True
+
         cmp_out = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json"
         tmp_c = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json.tmp"
         cmp_out.unlink(missing_ok=True)
@@ -1085,10 +1259,12 @@ def run_wave3_phase(
             hf_c = resolve_hf_sync_client(hf_sync=True)
             # First recover remote completed G2 dual-export evidence on a fresh node BEFORE resetting any local state!
             # Any failure downloading an existing remote comparison, metrics, summary, raw archive, or retained bundle MUST fail closed!
+            remote_cmp_existed = False
             if hf_c.available:
                 r_cmp_p = f"{hf_c.subdir}/forensics_wave3/{cmp_done_p.name}"
                 r_m_p = f"{hf_c.subdir}/runs/{sp.run_id}/metrics_{sp.run_id}.json"
                 if hf_c.file_exists(r_cmp_p):
+                    remote_cmp_existed = True
                     if not cmp_done_p.is_file() and not hf_c.download_file(r_cmp_p, cmp_done_p):
                         raise RuntimeError(f"Remote G2 comparison {r_cmp_p} exists but download failed; failing closed!")
                     if not m_done_p.is_file():
@@ -1097,18 +1273,25 @@ def run_wave3_phase(
                     _rc_doc = json.loads(cmp_done_p.read_text(encoding="utf-8"))
                     if not isinstance(_rc_doc, dict):
                         raise RuntimeError(f"Corrupt remote G2 comparison JSON at {r_cmp_p}")
-                    req_forensic_files = [
-                        str(_rc_doc.get("obs1_summary_file") or ""),
-                        str(_rc_doc.get("obs2_summary_file") or ""),
-                        *[
+                    raw_names = _rc_doc.get("raw_text_files")
+                    if isinstance(raw_names, list) and len(raw_names) == 6 and all(
+                        str(x).endswith((".jsonl.zst", ".jsonl.gz")) for x in raw_names
+                    ):
+                        exp_raw_names = [str(x) for x in raw_names]
+                    else:
+                        exp_raw_names = [
                             f"forensic_texts_{sp.run_id}_{obs_t}_{if_n}.jsonl.zst"
                             for obs_t in ("obs1_in_process_export", "obs2_saved_bundle_remerge")
                             for if_n in G2_REQUIRED_INTERFACES
-                        ],
+                        ]
+                    req_forensic_files = [
+                        str(_rc_doc.get("obs1_summary_file") or ""),
+                        str(_rc_doc.get("obs2_summary_file") or ""),
+                        *exp_raw_names,
                     ]
                     for _fn in req_forensic_files:
-                        if not _fn:
-                            raise RuntimeError(f"Remote G2 comparison {r_cmp_p} missing required summary filename")
+                        if not _fn or Path(_fn).name != _fn or _fn.endswith(".tmp"):
+                            raise RuntimeError(f"Remote G2 comparison {r_cmp_p} contains missing or invalid artifact filename {_fn!r}")
                         if not (diag_dir / _fn).is_file():
                             _rf = f"{hf_c.subdir}/forensics_wave3/{_fn}"
                             if not hf_c.file_exists(_rf) or not hf_c.download_file(_rf, diag_dir / _fn):
@@ -1123,12 +1306,23 @@ def run_wave3_phase(
                             raise RuntimeError(f"Failed downloading retained G2 bundle {r_bund}; failing closed!")
                         _unpack_bundle_tar_zst(_tar_tmp, b_local)
                         _tar_tmp.unlink(missing_ok=True)
+                    for req_meta_fn in ("train_manifest.json", "TRAIN_DONE.json", "adapter_meta.json", "probe_trace.jsonl"):
+                        if not (b_local / req_meta_fn).is_file():
+                            r_meta_f = f"{hf_c.subdir}/runs/{sp.run_id}/{req_meta_fn}"
+                            if not hf_c.file_exists(r_meta_f) or not hf_c.download_file(r_meta_f, b_local / req_meta_fn):
+                                raise RuntimeError(
+                                    f"Remote G2 comparison exists for {sp.run_id}, but required bundle metadata {r_meta_f} is missing or failed to restore!"
+                                )
 
             if cmp_done_p.is_file() and m_done_p.is_file():
                 try:
                     cmp_j = json.loads(cmp_done_p.read_text(encoding="utf-8"))
                     m_j = json.loads(m_done_p.read_text(encoding="utf-8"))
-                except Exception:
+                except Exception as parse_exc:
+                    if remote_cmp_existed:
+                        raise RuntimeError(
+                            f"Remote G2 comparison or metrics for {sp.run_id} failed JSON parsing after restoration: {parse_exc}"
+                        ) from parse_exc
                     cmp_j, m_j = None, None
                 if _is_valid_g2_dual_export_record(
                     cmp_j,
@@ -1141,6 +1335,10 @@ def run_wave3_phase(
                 ):
                     executed.append({"run_id": sp.run_id, "forced_mb": f_mb, "status": "already_verified_dual_export"})
                     continue
+                if remote_cmp_existed:
+                    raise RuntimeError(
+                        f"Restored remote G2 dual-export evidence for {sp.run_id} failed canonical validation (corrupt weights, null metrics, or mismatched evidence); failing closed instead of wiping and retraining!"
+                    )
             # CRITICAL P0-5 NON-DESTRUCTIVE RESTART INTEGRITY:
             # Clear ONLY local incomplete final markers (preserving 100-step encrypted recovery checkpoints AND preserving
             # any remote HF finals until durable replacement!) and set NEO_IGNORE_REMOTE_FINAL_BUNDLE_FOR_G2=1 so

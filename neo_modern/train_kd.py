@@ -1328,6 +1328,11 @@ def run_training(
             raise ValueError(f"Checkpoint world_size {resume_ckpt.get('world_size')} != current {world_size}")
         if resume_ckpt.get("dataset_sha256") != dataset_sha256:
             raise ValueError("Checkpoint dataset_sha256 missing or mismatch; refusing stale cross-dataset resume.")
+        if (probe_sha256 is not None) or cfg.require_probe or (resume_ckpt.get("probe_sha256") is not None):
+            if resume_ckpt.get("probe_sha256") != probe_sha256:
+                raise ValueError(
+                    f"Checkpoint probe_sha256 {resume_ckpt.get('probe_sha256')!r} != current {probe_sha256!r}; refusing cross-probe resume."
+                )
         if resume_ckpt.get("training_hash") != training_hash:
             raise ValueError("Checkpoint training_hash missing or mismatch; refusing inconsistent resume.")
         if cfg.spec_hash and resume_ckpt.get("spec_hash") != cfg.spec_hash:
@@ -1388,25 +1393,46 @@ def run_training(
                 (rollout_log_path, "rollout_trace_jsonl_text"),
             )
             for log_p, ckpt_key in ckpt_log_map:
-                raw_lines: List[str] = []
-                if ckpt_key in resume_ckpt and isinstance(resume_ckpt.get(ckpt_key), str):
-                    raw_lines = str(resume_ckpt[ckpt_key]).splitlines()
-                elif log_p.exists():
-                    raw_lines = log_p.read_text(encoding="utf-8").splitlines()
-                kept_lines = []
+                has_embedded = ckpt_key in resume_ckpt and isinstance(resume_ckpt.get(ckpt_key), str)
+                if ckpt_key == "probe_trace_jsonl_text" and (cfg.require_probe or bool(probe_batches)) and not has_embedded:
+                    raise ValueError(
+                        f"Checkpoint for {cfg.run_id} lacks authenticated probe_trace_jsonl_text; refusing unauthenticated node-local probe fallback."
+                    )
+                # Prohibit unauthenticated node-local log fallback across resumes: restore strictly from authenticated checkpoint state!
+                raw_lines: List[str] = str(resume_ckpt[ckpt_key]).splitlines() if has_embedded else []
+                kept_lines: List[str] = []
+                seen_steps: set[int] = set()
                 for ln in raw_lines:
-                    if ln.strip():
-                        try:
-                            row_j = json.loads(ln)
-                            if row_j.get("run_id") is not None and str(row_j.get("run_id")) != str(cfg.run_id):
-                                continue
-                            st_val = int(row_j.get("step", row_j.get("rollout_step", 0)))
-                            if st_val <= global_step:
-                                kept_lines.append(ln)
-                        except Exception:
-                            continue
-                if kept_lines or log_p.exists() or (ckpt_key in resume_ckpt):
-                    log_p.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
+                    if not ln.strip():
+                        continue
+                    try:
+                        row_j = json.loads(ln)
+                    except Exception as exc_ln:
+                        if ckpt_key == "probe_trace_jsonl_text":
+                            raise ValueError(f"Malformed JSON row in authenticated {ckpt_key}: {exc_ln}") from exc_ln
+                        continue
+                    if not isinstance(row_j, dict):
+                        if ckpt_key == "probe_trace_jsonl_text":
+                            raise ValueError(f"Non-object JSON row in authenticated {ckpt_key}")
+                        continue
+                    row_rid = row_j.get("run_id")
+                    if not isinstance(row_rid, str) or not row_rid.strip() or row_rid.strip() != str(cfg.run_id):
+                        if ckpt_key == "probe_trace_jsonl_text":
+                            raise ValueError(
+                                f"Anonymous or mismatched run_id={row_rid!r} in authenticated probe_trace_jsonl_text for {cfg.run_id}"
+                            )
+                        continue
+                    raw_st = row_j.get("step") if "step" in row_j else row_j.get("rollout_step")
+                    if type(raw_st) is not int or raw_st < 0:
+                        if ckpt_key == "probe_trace_jsonl_text":
+                            raise ValueError(f"Invalid or missing integer step={raw_st!r} in authenticated probe_trace_jsonl_text")
+                        continue
+                    if raw_st <= global_step:
+                        if ckpt_key == "probe_trace_jsonl_text" and raw_st in seen_steps:
+                            raise ValueError(f"Duplicate probe step={raw_st} in authenticated probe_trace_jsonl_text for {cfg.run_id}")
+                        seen_steps.add(raw_st)
+                        kept_lines.append(ln)
+                log_p.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
     elif is_main:
         for log_p in (metrics_log_path, probe_log_path, rollout_log_path):
             if log_p.exists():
@@ -1875,6 +1901,7 @@ def run_training(
                     "total_samples_consumed": total_samples_consumed,
                     "world_size": world_size,
                     "dataset_sha256": dataset_sha256,
+                    "probe_sha256": probe_sha256,
                     "training_hash": training_hash,
                     "effective_batch": cfg.per_device_batch_size * cfg.grad_accum_steps,
                     "saved_micro_batch_size": cfg.per_device_batch_size,

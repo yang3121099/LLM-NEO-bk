@@ -5577,8 +5577,11 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         def download_public_blob(self, blob_rel_path: str, local_out: Path) -> bool:
             return False
 
+    import os as _os_idx
+
     fail_tr = _FailingDownloadTransport(tmp_path / "pub_fail", tmp_path / "priv_fail")
-    idx_rel = f"llm_neo_stage2_2027/runs/{specs[0].run_id}/public_ckpt_index.json"
+    idx_subdir = _os_idx.environ.get("NEO_HF_SUBDIR", "llm_neo_2027")
+    idx_rel = f"{idx_subdir}/manifests/public_ckpt_index/{specs[0].run_id}.json"
     blob_rel = "blobs/step600_secret.bin"
     assert fail_tr.upload_public_blob(dl_ct, blob_rel)
     assert fail_tr.write_private_index(

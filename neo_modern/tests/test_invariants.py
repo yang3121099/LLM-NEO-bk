@@ -4363,8 +4363,10 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     import math as _math_e2e
 
     e2e_pt_rows = [json.loads(ln) for ln in pt_e2e_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not any(int(x.get("step", -1)) == 100 for x in e2e_pt_rows):
-        e2e_pt_rows.append({**dict(e2e_pt_rows[-1]), "step": 100})
+    for _req_st_e2e in (50, 100):
+        if not any(int(x.get("step", -1)) == _req_st_e2e for x in e2e_pt_rows):
+            e2e_pt_rows.append({**dict(e2e_pt_rows[-1]), "step": _req_st_e2e})
+    e2e_pt_rows.sort(key=lambda r: int(r["step"]))
     e2e_step_val = 100
     e2e_comp_steps = max(100, int(td_e2e["completed_steps"]))
     for _r_e2e in e2e_pt_rows:
@@ -4432,7 +4434,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
                     }
                 )
                 + "\n"
-                for _st_p in sorted({0, e2e_step_val})
+                for _st_p in sorted({0, 50, e2e_step_val})
             ),
             encoding="utf-8",
         )
@@ -5137,8 +5139,10 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     import math as _math_r6
 
     r6_pt_rows = [json.loads(ln) for ln in pt_2d1_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not any(int(x.get("step", -1)) == 100 for x in r6_pt_rows):
-        r6_pt_rows.append({**dict(r6_pt_rows[-1]), "step": 100})
+    for _req_st_r6 in (50, 100):
+        if not any(int(x.get("step", -1)) == _req_st_r6 for x in r6_pt_rows):
+            r6_pt_rows.append({**dict(r6_pt_rows[-1]), "step": _req_st_r6})
+    r6_pt_rows.sort(key=lambda r: int(r["step"]))
     r6_comp_steps = max(100, int(td_2d1["completed_steps"]))
     for _rr6 in r6_pt_rows:
         for _pk6, _pv6 in (("probe/cka_d25", 0.99), ("probe/cka_d100", 0.10), ("probe/func_drift_kl_orig", 0.10), ("probe/val_fkl", 0.10)):
@@ -5202,7 +5206,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
                     }
                 )
                 + "\n"
-                for _st6 in ({0, r6_step_val})
+                for _st6 in (0, 50, r6_step_val)
             ),
             encoding="utf-8",
         )
@@ -7337,9 +7341,9 @@ def test_round11_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
     import neo_modern.tools.h200_fleet_runner as fleet_mod
     import neo_modern.tools.wave3_decisive_verification as w3_mod
     from neo_modern.orchestrator import (
+        BatchSchedule,
         CANONICAL_BENCHMARK_ITEM_COUNTS,
         CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256,
-        DeviceInfo,
         HardwareProfile,
         _assert_no_pre_freeze_blind_eval_artifacts,
         _strict_verify_metrics_and_paired,
@@ -7871,14 +7875,17 @@ def test_round11_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
     ed_ev = coh11 / all_2d1[0].run_id / "EVAL_DONE.json"
     ed_ev.write_text('{"run_id": "contam", "status": "completed"}', encoding="utf-8")
     prof_dc = HardwareProfile(
-        gpu_count=1,
-        devices=[DeviceInfo(index=0, name="NVIDIA H200", vram_gb=141.0, compute_capability=(9, 0))],
-        min_vram_gb=141.0,
-        total_vram_gb=141.0,
-        tier="datacenter_80gb",
-        supports_bf16=True,
-        supports_fp8=True,
-        merged_temp_root=str(tmp_path / "m_tmp"),
+        False,
+        1,
+        [],
+        [],
+        True,
+        None,
+        64.0,
+        141.0,
+        str(tmp_path / "m_tmp"),
+        False,
+        BatchSchedule(1, 1, 1, 1, False, 0.0),
     )
     with pytest.raises((FileNotFoundError, ValueError)):
         run_single_experiment(

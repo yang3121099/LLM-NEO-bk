@@ -766,6 +766,7 @@ def _decompress_and_verify_forensic_raw_archive(
     expected_label: Optional[str] = None,
     expected_interface: Optional[str] = None,
     expected_bench_summary: Optional[Dict[str, Any]] = None,
+    require_bench_summary: bool = False,
     out_ids_by_bench: Optional[Dict[str, set[str]]] = None,
     out_gold_by_bench: Optional[Dict[str, Dict[str, str]]] = None,
     rescore_generations: Optional[bool] = None,
@@ -875,42 +876,46 @@ def _decompress_and_verify_forensic_raw_archive(
                 return False
             if _canonical_forensic_gold_sha256(seen_gold) != CANONICAL_FORENSIC_MATH_GSM_GOLD_SHA256:
                 return False
+        if require_bench_summary and not isinstance(expected_bench_summary, dict):
+            return False
         if expected_bench_summary is not None:
             if not isinstance(expected_bench_summary, dict):
                 return False
+            req_all_diag_fields = bool(is_full_canonical_forensic or require_bench_summary)
             for req_bm, exp_n in req_counts.items():
                 bm_sum = expected_bench_summary.get(req_bm)
                 if not isinstance(bm_sum, dict):
                     return False
                 bm_rows = rows_by_bm.get(req_bm, [])
-                if len(bm_rows) != exp_n:
+                if len(bm_rows) != exp_n or exp_n <= 0:
                     return False
-                if "n_items" in bm_sum and (type(bm_sum.get("n_items")) is not int or bm_sum["n_items"] != exp_n):
-                    return False
-                recomp_map: Dict[str, float] = {}
+                if req_all_diag_fields or ("n_items" in bm_sum):
+                    if type(bm_sum.get("n_items")) is not int or bm_sum["n_items"] != exp_n:
+                        return False
+                int_counts: Dict[str, int] = {}
                 for raw_k, sum_k in (
                     ("core6_correct", "core6_fallback_acc"),
                     ("strict_first_box_correct", "strict_first_box_acc"),
                     ("strict_last_box_correct", "strict_last_box_acc"),
                 ):
-                    if sum_k not in bm_sum or isinstance(bm_sum[sum_k], bool):
+                    if sum_k not in bm_sum or isinstance(bm_sum[sum_k], bool) or not isinstance(bm_sum[sum_k], (int, float)):
                         return False
                     exp_acc = float(bm_sum[sum_k])
                     if not math.isfinite(exp_acc) or not (0.0 <= exp_acc <= 1.0):
                         return False
-                    vals: List[float] = []
+                    hit_cnt = 0
                     for r_item in bm_rows:
                         if raw_k not in r_item or isinstance(r_item[raw_k], bool) or not isinstance(r_item[raw_k], (int, float)):
                             return False
                         rv = float(r_item[raw_k])
                         if rv not in (0.0, 1.0):
                             return False
-                        vals.append(rv)
-                    recomp_acc = sum(vals) / float(exp_n)
-                    if abs(recomp_acc - exp_acc) > 1e-6:
+                        hit_cnt += 1 if rv == 1.0 else 0
+                    recomp_acc = float(hit_cnt) / float(exp_n)
+                    if abs(recomp_acc - exp_acc) > 1e-12:
                         return False
-                    recomp_map[sum_k] = recomp_acc
-                if is_full_canonical_forensic and "strict_first_minus_last_pp" not in bm_sum:
+                    int_counts[raw_k] = hit_cnt
+                if req_all_diag_fields and "strict_first_minus_last_pp" not in bm_sum:
                     return False
                 if "strict_first_minus_last_pp" in bm_sum:
                     if isinstance(bm_sum["strict_first_minus_last_pp"], bool) or not isinstance(
@@ -918,10 +923,16 @@ def _decompress_and_verify_forensic_raw_archive(
                     ):
                         return False
                     got_fml = float(bm_sum["strict_first_minus_last_pp"])
-                    exp_fml = (recomp_map["strict_first_box_acc"] - recomp_map["strict_last_box_acc"]) * 100.0
-                    if not math.isfinite(got_fml) or abs(got_fml - exp_fml) > 1e-4:
+                    exp_fml = (
+                        float(int_counts["strict_first_box_correct"] - int_counts["strict_last_box_correct"])
+                        / float(exp_n)
+                        * 100.0
+                    )
+                    if not math.isfinite(got_fml) or abs(got_fml - exp_fml) > 1e-12:
                         return False
                 rs_rows = rescored_by_bm.get(req_bm, [])
+                if req_all_diag_fields and len(rs_rows) != exp_n:
+                    return False
                 if len(rs_rows) == exp_n and exp_n > 0:
                     derived_rates = {
                         "first_right_last_wrong_rate": sum(1.0 for r in rs_rows if r["first_right_last_wrong"]) / exp_n,
@@ -943,11 +954,14 @@ def _decompress_and_verify_forensic_raw_archive(
                         "mean_tokens": sum(float(r["num_tokens"]) for r in rs_rows) / exp_n,
                     }
                     for dk, exp_dv in derived_rates.items():
+                        if req_all_diag_fields and dk not in bm_sum:
+                            return False
                         if dk in bm_sum:
                             if isinstance(bm_sum[dk], bool) or not isinstance(bm_sum[dk], (int, float)):
                                 return False
                             got_dv = float(bm_sum[dk])
-                            if not math.isfinite(got_dv) or abs(got_dv - exp_dv) > 1e-4:
+                            tol_dv = 1e-9 if dk == "mean_tokens" else 1e-12
+                            if not math.isfinite(got_dv) or abs(got_dv - exp_dv) > tol_dv:
                                 return False
         if out_ids_by_bench is not None:
             out_ids_by_bench.clear()
@@ -1032,6 +1046,7 @@ def _resolve_valid_g2_raw_archives(
                     expected_label=exp_label,
                     expected_interface=req_iface,
                     expected_bench_summary=ifaces_map.get(req_iface),
+                    require_bench_summary=True,
                     out_ids_by_bench=cur_ids,
                     out_gold_by_bench=cur_gold,
                 ):

@@ -520,14 +520,23 @@ def verify_exported_model_probe_ce(
             f"Probe dataset SHA-256 mismatch: actual {probe_sha} != expected {eff_expected_probe_sha}"
         )
 
+    exported_model_w_sha = compute_model_dir_weights_sha256(model_dir)
     gate_info: Dict[str, Any] = {
         "probe_sha256": probe_sha,
         "expected_probe_sha256": eff_expected_probe_sha,
+        "exported_weights_sha256": exported_model_w_sha,
         "exported_probe_ce": exported_ce,
         "exported_valid_tokens": exported_valid_toks,
         "cutoff_len": cutoff_len,
         "micro_batch": mb,
     }
+    if train_manifest is not None and isinstance(train_manifest, dict):
+        if train_manifest.get("run_id"):
+            gate_info["run_id"] = str(train_manifest["run_id"])
+        if train_manifest.get("weights_sha256"):
+            gate_info["source_weights_sha256"] = str(train_manifest["weights_sha256"])
+        if train_manifest.get("training_hash"):
+            gate_info["training_hash"] = str(train_manifest["training_hash"])
     if expected_final_probe_rec is not None:
         if "probe/ce" not in expected_final_probe_rec or "probe/valid_tokens" not in expected_final_probe_rec:
             raise KeyError(f"Final probe record missing 'probe/ce' or 'probe/valid_tokens': {list(expected_final_probe_rec.keys())}")

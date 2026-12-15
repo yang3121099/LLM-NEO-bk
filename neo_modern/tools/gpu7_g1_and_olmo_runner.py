@@ -149,7 +149,20 @@ def main() -> None:
                                 up_marker.unlink(missing_ok=True)
                                 raise RuntimeError(f"Failed uploading G1 forensic artifact {dst.name} to Private HF")
                             up_marker.write_text(f"{jf_sha}\n", encoding="utf-8")
-                        if not hf_client.file_exists(rem_fw3_p):
+                        need_g1_fw3_up = True
+                        if hf_client.file_exists(rem_fw3_p):
+                            chk_g1_tmp = fdir / f".chk_rem_g1_{jf.name}.{os.getpid()}.tmp"
+                            try:
+                                if (
+                                    hf_client.download_file(rem_fw3_p, chk_g1_tmp)
+                                    and chk_g1_tmp.is_file()
+                                    and chk_g1_tmp.stat().st_size > 0
+                                    and compute_bytes_sha256(chk_g1_tmp) == jf_sha
+                                ):
+                                    need_g1_fw3_up = False
+                            finally:
+                                chk_g1_tmp.unlink(missing_ok=True)
+                        if need_g1_fw3_up:
                             if not hf_client.upload_file(
                                 jf,
                                 rem_fw3_p,

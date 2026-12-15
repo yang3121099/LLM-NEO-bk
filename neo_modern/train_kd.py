@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -835,6 +836,13 @@ def compute_expected_resume_cursor(
     return exp_epoch, exp_batch_idx, exp_epoch_samples, exp_total_samples
 
 
+def _normalize_python_rng_state(val: Any) -> Any:
+    """Recursively normalize list-serialized Python RNG state back to nested tuples required by `random.setstate`."""
+    if isinstance(val, (list, tuple)):
+        return tuple(_normalize_python_rng_state(x) for x in val)
+    return val
+
+
 def validate_resume_checkpoint_payload(
     resume_ckpt: Any,
     cfg: TrainKDConfig,
@@ -910,6 +918,10 @@ def validate_resume_checkpoint_payload(
             raise ValueError(
                 f"Checkpoint trainable_state_dict parameter set mismatch: missing={missing_p}, extra={extra_p}"
             )
+        if list(tsd.keys()) != list(expected_trainable_shapes.keys()):
+            raise ValueError(
+                "Checkpoint trainable_state_dict parameter ordering does not match canonical model.named_parameters() order!"
+            )
         for tk, exp_shape in expected_trainable_shapes.items():
             if tuple(tsd[tk].shape) != tuple(exp_shape):
                 raise ValueError(f"Checkpoint trainable tensor {tk!r} shape {tuple(tsd[tk].shape)} != expected {tuple(exp_shape)}")
@@ -977,10 +989,134 @@ def validate_resume_checkpoint_payload(
 
     if not isinstance(osd, dict) or not isinstance(osd.get("state"), dict) or not isinstance(osd.get("param_groups"), list) or not osd["param_groups"]:
         raise ValueError("Checkpoint missing or invalid optimizer_state_dict.")
+    _sc_for_lr = resolve_scaling_spec(
+        cfg.parameterization,
+        cfg.scaling_rule,
+        lora_rank=cfg.lora_rank,
+        ref_rank=cfg.ref_rank,
+        ref_scaling=cfg.ref_scaling,
+        init_lora_weights=cfg.init_lora_weights,
+        target_modules=cfg.target_modules,
+    )
+    _eff_base_lr = float(cfg.learning_rate)
+    if cfg.amplitude_match_power is not None and _sc_for_lr is not None:
+        _anchor_lr = float(cfg.ref_lr if cfg.ref_lr is not None else cfg.learning_rate)
+        _eff_base_lr = compute_amplitude_matched_lr(
+            cfg.lora_rank,
+            _sc_for_lr.expected_scaling,
+            amplitude_match_power=float(cfg.amplitude_match_power),
+            ref_rank=cfg.ref_rank,
+            ref_lr=_anchor_lr,
+            ref_scaling=cfg.ref_scaling,
+        )
+    if not math.isfinite(_eff_base_lr) or _eff_base_lr <= 0.0:
+        raise ValueError(f"Invalid effective base learning_rate={_eff_base_lr!r} during checkpoint validation.")
+
+    _no_decay_toks = ("bias", "layernorm", "layer_norm", "rmsnorm", "rms_norm", ".norm.", "lora_magnitude_vector")
+    _sim_groups: Dict[Tuple[str, float, float], List[Tuple[str, Tuple[int, ...]]]] = {}
+    _ordered_source_shapes: List[Tuple[str, Tuple[int, ...]]] = (
+        [(k, tuple(sh)) for k, sh in expected_trainable_shapes.items()]
+        if expected_trainable_shapes is not None
+        else [(k, tuple(v.shape)) for k, v in tsd.items()]
+    )
+    for _tname, _tshape in _ordered_source_shapes:
+        _is_nd = len(_tshape) <= 1 or any(_tok in _tname.lower() for _tok in _no_decay_toks)
+        _wd = 0.0 if _is_nd else float(cfg.weight_decay)
+        if cfg.loraplus_lr_ratio is not None:
+            if "lora_embedding_B" in _tname:
+                _gk = ("lora_emb_b", 1e-6, _wd)
+            elif "lora_B" in _tname and len(_tshape) >= 2:
+                _gk = ("lora_b", float(_eff_base_lr) * float(cfg.loraplus_lr_ratio), _wd)
+            elif "lora_A" in _tname or "lora_embedding_A" in _tname:
+                _gk = ("lora_a", float(_eff_base_lr), _wd)
+            else:
+                _gk = ("other_trainable", float(_eff_base_lr), _wd)
+        else:
+            _gk = ("decay" if _wd > 0 else "no_decay", float(_eff_base_lr), _wd)
+        _sim_groups.setdefault(_gk, []).append((_tname, _tshape))
+    _expected_group_specs: List[Tuple[str, float, float, List[int], List[Tuple[str, Tuple[int, ...]]]]] = []
+    _running_pid = 0
+    for (_gtag, _glr, _gwd), _gitems in _sim_groups.items():
+        if not _gitems:
+            continue
+        _gpids = list(range(_running_pid, _running_pid + len(_gitems)))
+        _running_pid += len(_gitems)
+        _expected_group_specs.append((_gtag, float(_glr), float(_gwd), _gpids, _gitems))
+
+    if len(osd["param_groups"]) != len(_expected_group_specs):
+        raise ValueError(
+            f"Checkpoint optimizer_state_dict group count {len(osd['param_groups'])} != expected {len(_expected_group_specs)} "
+            "(parameter group splitting/merging is forbidden)."
+        )
     opt_param_ids: List[Any] = []
-    for pg in osd["param_groups"]:
+    for _g_idx, (pg, (_exp_gtag, _exp_glr, _exp_gwd, _exp_gpids, _)) in enumerate(
+        zip(osd["param_groups"], _expected_group_specs)
+    ):
         if not isinstance(pg, dict) or not isinstance(pg.get("params"), list) or "lr" not in pg:
-            raise ValueError("Checkpoint optimizer_state_dict contains malformed param_group.")
+            raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] is malformed.")
+        if (
+            len(pg["params"]) != len(_exp_gpids)
+            or any(type(pid) is not int for pid in pg["params"])
+            or pg["params"] != _exp_gpids
+        ):
+            raise ValueError(
+                f"Checkpoint optimizer_state_dict param_group[{_g_idx}] ({_exp_gtag}) parameter boundary mismatch: "
+                f"got {pg['params'][:8]} (len={len(pg['params'])}) != expected {_exp_gpids[:8]} (len={len(_exp_gpids)})."
+            )
+        _pg_lr = pg["lr"]
+        if isinstance(_pg_lr, bool) or not isinstance(_pg_lr, (int, float)) or not math.isfinite(float(_pg_lr)) or float(_pg_lr) < 0.0:
+            raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] has non-finite or negative lr={_pg_lr!r}.")
+        if "initial_lr" in pg:
+            _pg_ilr = pg["initial_lr"]
+            if (
+                isinstance(_pg_ilr, bool)
+                or not isinstance(_pg_ilr, (int, float))
+                or not math.isfinite(float(_pg_ilr))
+                or abs(float(_pg_ilr) - _exp_glr) > max(1e-15, 1e-12 * abs(_exp_glr))
+            ):
+                raise ValueError(
+                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}] initial_lr={_pg_ilr!r} != canonical {_exp_glr}."
+                )
+        if "weight_decay" in pg:
+            _pg_wd = pg["weight_decay"]
+            if (
+                isinstance(_pg_wd, bool)
+                or not isinstance(_pg_wd, (int, float))
+                or not math.isfinite(float(_pg_wd))
+                or abs(float(_pg_wd) - _exp_gwd) > 1e-12
+            ):
+                raise ValueError(
+                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}] weight_decay={_pg_wd!r} != canonical {_exp_gwd}."
+                )
+        if "eps" in pg:
+            _pg_eps = pg["eps"]
+            if isinstance(_pg_eps, bool) or not isinstance(_pg_eps, (int, float)) or not math.isfinite(float(_pg_eps)) or float(_pg_eps) <= 0.0:
+                raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] has invalid eps={_pg_eps!r}.")
+        if "betas" in pg:
+            _pg_betas = pg["betas"]
+            if (
+                not isinstance(_pg_betas, (list, tuple))
+                or len(_pg_betas) != 2
+                or any(
+                    isinstance(_b, bool)
+                    or not isinstance(_b, (int, float))
+                    or not math.isfinite(float(_b))
+                    or not (0.0 <= float(_b) < 1.0)
+                    for _b in _pg_betas
+                )
+            ):
+                raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] has invalid betas={_pg_betas!r}.")
+        if "group_name" in pg and pg["group_name"] != _exp_gtag:
+            raise ValueError(
+                f"Checkpoint optimizer_state_dict param_group[{_g_idx}] group_name={pg['group_name']!r} != expected {_exp_gtag!r}."
+            )
+        for _hk, _hv in pg.items():
+            if _hk == "params" or isinstance(_hv, bool) or _hv is None:
+                continue
+            if isinstance(_hv, (int, float)) and not math.isfinite(float(_hv)):
+                raise ValueError(
+                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}][{_hk!r}]={_hv!r} is non-finite!"
+                )
         opt_param_ids.extend(pg["params"])
     expected_param_ids = list(range(len(tsd)))
     if len(opt_param_ids) != len(tsd) or any(type(pid) is not int for pid in opt_param_ids) or opt_param_ids != expected_param_ids:
@@ -997,24 +1133,7 @@ def validate_resume_checkpoint_payload(
             f"Checkpoint optimizer_state_dict state IDs {sorted(str(k) for k in state_keys)[:8]} (len={len(state_keys)}) "
             f"!= canonical 0..{len(tsd) - 1} at step {raw_gstep}."
         )
-    _no_decay_toks = ("bias", "layernorm", "layer_norm", "rmsnorm", "rms_norm", ".norm.", "lora_magnitude_vector")
-    _sim_groups: Dict[Tuple[str, float, float], List[Tuple[str, Tuple[int, ...]]]] = {}
-    for _tname, _tval in tsd.items():
-        _is_nd = _tval.ndim <= 1 or any(_tok in _tname.lower() for _tok in _no_decay_toks)
-        _wd = 0.0 if _is_nd else float(cfg.weight_decay)
-        if cfg.loraplus_lr_ratio is not None:
-            if "lora_embedding_B" in _tname:
-                _gk = ("lora_emb_b", 1e-6, _wd)
-            elif "lora_B" in _tname and _tval.ndim >= 2:
-                _gk = ("lora_b", float(cfg.learning_rate) * float(cfg.loraplus_lr_ratio), _wd)
-            elif "lora_A" in _tname or "lora_embedding_A" in _tname:
-                _gk = ("lora_a", float(cfg.learning_rate), _wd)
-            else:
-                _gk = ("other_trainable", float(cfg.learning_rate), _wd)
-        else:
-            _gk = ("decay" if _wd > 0 else "no_decay", float(cfg.learning_rate), _wd)
-        _sim_groups.setdefault(_gk, []).append((_tname, tuple(_tval.shape)))
-    _ordered_opt_shapes = [_item for _grp in _sim_groups.values() if _grp for _item in _grp]
+    _ordered_opt_shapes = [_item for _, _, _, _, _grp_items in _expected_group_specs for _item in _grp_items]
     for _pid in expected_param_ids:
         _pst = osd["state"].get(_pid)
         if not isinstance(_pst, dict) or "step" not in _pst or "exp_avg" not in _pst or "exp_avg_sq" not in _pst:
@@ -1054,17 +1173,101 @@ def validate_resume_checkpoint_payload(
             if _mk == "exp_avg_sq" and _mt.numel() > 0 and bool((_mt < 0).any().item()):
                 raise ValueError(f"Checkpoint optimizer_state_dict[{_pid}]['exp_avg_sq'] contains negative variance!")
 
+    from transformers import get_cosine_schedule_with_warmup as _get_cos_sched_chk
+
+    _sched_tot_steps = int(expected_total_steps if expected_total_steps is not None else raw_tstep)
+    _sched_warmup = int(_sched_tot_steps * float(cfg.warmup_ratio))
+    _ref_opt = torch.optim.AdamW(
+        [
+            {"params": [torch.nn.Parameter(torch.zeros(1))], "lr": _eg_lr, "weight_decay": _eg_wd}
+            for _, _eg_lr, _eg_wd, _, _ in _expected_group_specs
+        ]
+    )
+    _ref_sched = _get_cos_sched_chk(
+        _ref_opt,
+        num_warmup_steps=_sched_warmup,
+        num_training_steps=_sched_tot_steps,
+    )
+    _allowed_sched_keys = set(_ref_sched.state_dict().keys()) | {
+        "last_epoch",
+        "base_lrs",
+        "_last_lr",
+        "verbose",
+        "_step_count",
+        "_get_lr_called_within_step",
+        "lr_lambdas",
+        "_is_initial",
+    }
     if (
         not isinstance(ssd, dict)
         or not ssd
+        or not set(ssd.keys()).issubset(_allowed_sched_keys)
         or type(ssd.get("last_epoch")) is not int
         or ssd["last_epoch"] != raw_gstep
         or not isinstance(ssd.get("base_lrs"), list)
-        or not ssd["base_lrs"]
+        or len(ssd["base_lrs"]) != len(_expected_group_specs)
         or not isinstance(ssd.get("_last_lr"), list)
-        or len(ssd["_last_lr"]) != len(ssd["base_lrs"])
+        or len(ssd["_last_lr"]) != len(_expected_group_specs)
     ):
-        raise ValueError("Checkpoint missing, empty, or step-inconsistent scheduler_state_dict.")
+        raise ValueError("Checkpoint missing, empty, or group/step-inconsistent scheduler_state_dict.")
+    if "lr_lambdas" in ssd and ssd["lr_lambdas"] is not None:
+        _n_grp_sched = len(_expected_group_specs)
+        if not isinstance(ssd["lr_lambdas"], list) or ssd["lr_lambdas"] not in (
+            [None] * _n_grp_sched,
+            [{}] * _n_grp_sched,
+        ):
+            raise ValueError("Checkpoint scheduler_state_dict contains unexpected serialized lr_lambdas.")
+
+    for _ in range(raw_gstep):
+        _ref_sched.step()
+    _exp_base_lrs = [float(x) for x in _ref_sched.base_lrs]
+    _exp_cur_lrs = [float(pg["lr"]) for pg in _ref_opt.param_groups]
+    _ref_sched.step()
+    _exp_next_lrs = [float(pg["lr"]) for pg in _ref_opt.param_groups]
+
+    for _gi, (_got_blr, _got_llr, _exp_blr, _exp_clr) in enumerate(
+        zip(ssd["base_lrs"], ssd["_last_lr"], _exp_base_lrs, _exp_cur_lrs)
+    ):
+        if isinstance(_got_blr, bool) or not isinstance(_got_blr, (int, float)) or not math.isfinite(float(_got_blr)):
+            raise ValueError(f"Checkpoint scheduler_state_dict base_lrs[{_gi}]={_got_blr!r} is non-finite.")
+        if abs(float(_got_blr) - _exp_blr) > max(1e-15, 1e-12 * abs(_exp_blr)):
+            raise ValueError(
+                f"Checkpoint scheduler_state_dict base_lrs[{_gi}]={_got_blr!r} != canonical {_exp_blr}!"
+            )
+        if isinstance(_got_llr, bool) or not isinstance(_got_llr, (int, float)) or not math.isfinite(float(_got_llr)):
+            raise ValueError(f"Checkpoint scheduler_state_dict _last_lr[{_gi}]={_got_llr!r} is non-finite.")
+        if abs(float(_got_llr) - _exp_clr) > max(1e-15, 1e-9 * max(1e-12, abs(_exp_clr))):
+            raise ValueError(
+                f"Checkpoint scheduler_state_dict _last_lr[{_gi}]={_got_llr!r} != canonical step-{raw_gstep} LR {_exp_clr}!"
+            )
+        _pg_cur_lr = float(osd["param_groups"][_gi]["lr"])
+        if abs(_pg_cur_lr - _exp_clr) > max(1e-15, 1e-9 * max(1e-12, abs(_exp_clr))):
+            raise ValueError(
+                f"Checkpoint optimizer_state_dict param_group[{_gi}]['lr']={_pg_cur_lr!r} != canonical step-{raw_gstep} LR {_exp_clr}!"
+            )
+
+    try:
+        _probe_opt = torch.optim.AdamW(
+            [
+                {"params": [torch.nn.Parameter(torch.zeros(1))], "lr": _eg_lr, "weight_decay": _eg_wd}
+                for _, _eg_lr, _eg_wd, _, _ in _expected_group_specs
+            ]
+        )
+        _probe_sched = _get_cos_sched_chk(
+            _probe_opt,
+            num_warmup_steps=_sched_warmup,
+            num_training_steps=_sched_tot_steps,
+        )
+        _probe_sched.load_state_dict(copy.deepcopy(ssd))
+        _probe_sched.step()
+        _got_next_lrs = [float(pg["lr"]) for pg in _probe_opt.param_groups]
+    except Exception as _sched_exc:
+        raise ValueError(f"Checkpoint scheduler_state_dict failed restoration/step probe: {_sched_exc}") from _sched_exc
+    for _gi, (_gn_lr, _en_lr) in enumerate(zip(_got_next_lrs, _exp_next_lrs)):
+        if not math.isfinite(_gn_lr) or abs(_gn_lr - _en_lr) > max(1e-15, 1e-9 * max(1e-12, abs(_en_lr))):
+            raise ValueError(
+                f"Checkpoint scheduler trajectory mismatch at step {raw_gstep + 1} for group {_gi}: got {_gn_lr} != canonical {_en_lr}!"
+            )
 
     if (
         type(raw_epoch) is not int
@@ -1127,9 +1330,10 @@ def validate_resume_checkpoint_payload(
         if not isinstance(p_st, (tuple, list)) or len(p_st) != 3:
             raise ValueError(f"Checkpoint missing or malformed Python RNG state {req_py_rng!r}.")
         try:
-            _py_norm = _normalize_py_rng_tuple(p_st)
+            _py_norm = _normalize_python_rng_state(p_st)
             _py_chk = random.Random()
             _py_chk.setstate(_py_norm)
+            resume_ckpt[req_py_rng] = _py_norm
         except Exception as exc_pyrng:
             raise ValueError(
                 f"Checkpoint Python RNG state {req_py_rng!r} failed random.Random().setstate(): {exc_pyrng}"
@@ -1937,8 +2141,8 @@ def run_training(
                     if batch["input_ids"].size(0) == 0:
                         continue
             if pending_inner_rng_restore is not None:
-                random.setstate(pending_inner_rng_restore["python_rng_state"])
-                rollout_rng.setstate(pending_inner_rng_restore["rollout_rng_state"])
+                random.setstate(_normalize_python_rng_state(pending_inner_rng_restore["python_rng_state"]))
+                rollout_rng.setstate(_normalize_python_rng_state(pending_inner_rng_restore["rollout_rng_state"]))
                 torch.set_rng_state(pending_inner_rng_restore["torch_cpu_rng_state"])
                 data_gen.set_state(pending_inner_rng_restore["data_gen_state"])
                 if torch.cuda.is_available() and pending_inner_rng_restore.get("torch_cuda_rng_state") is not None:

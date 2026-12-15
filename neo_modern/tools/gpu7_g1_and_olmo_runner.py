@@ -13,6 +13,11 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from neo_modern.tools.h200_fleet_runner import (
+    _is_cross_role_wave3_predecessor_completed,
+    _is_valid_phase_done_marker_doc,
+)
+
 
 def main() -> None:
     py = "/opt/opd-env/venv-fa/bin/python3"
@@ -82,6 +87,8 @@ def main() -> None:
         }
         if succeeded:
             payload["artifacts_sha256"] = dict(artifacts_sha256 or {})
+            if not _is_valid_phase_done_marker_doc("G1", payload):
+                raise RuntimeError("Refusing to publish incomplete PHASE_DONE_G1.json payload!")
         tmp = m_dir / f".{fn}.tmp"
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(p))

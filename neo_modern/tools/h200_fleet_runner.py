@@ -23,162 +23,9 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
-ROLE = sys.argv[1]  # "H200_8X_GPUS_2_7", "H200_1X_GPU_0", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0", or "JP_PRO6000_GPU_0"
-PY = "/opt/opd-env/venv-fa/bin/python3"
-if ROLE == "JP_PRO6000_GPU_0":
-    WORK = Path("/root/neo_stage2")
-    REPO = Path("/root/LLM-Neo")
-    MERGED_ROOT = Path("/dev/shm/neo_jp_merged")
-elif ROLE.startswith("KR_PRO6000"):
-    WORK = Path("/var/tmp/neo_kr")
-    REPO = WORK / "LLM-Neo"
-    MERGED_ROOT = Path("/dev/shm/neo_kr_merged")
-else:
-    WORK = Path("/var/tmp/neo_h200")
-    REPO = WORK / "LLM-Neo"
-    MERGED_ROOT = Path("/dev/shm/neo_h200_merged")
-RUNS_DIR = WORK / "runs_stage2"
-RES_DIR = WORK / "results_stage2"
-DATA_DIR = WORK / "data_cache"
-LOG_DIR = WORK / "logs"
-
-for d in (WORK, RUNS_DIR, RES_DIR, DATA_DIR, LOG_DIR, MERGED_ROOT):
-    d.mkdir(parents=True, exist_ok=True)
-
-# Point results_wave3 directly to results_stage2 so tiny_json_collector streams all Wave-3 metrics!
-w3_res_link = WORK / "results_wave3"
-if not w3_res_link.exists():
-    w3_res_link.symlink_to(RES_DIR)
-
-shm_total_gb = shutil.disk_usage("/dev/shm").total / (1024 ** 3)
-if ROLE == "JP_PRO6000_GPU_0" and shm_total_gb >= 80.0:
-    HF_CACHE = Path("/dev/shm/neo_hf_cache")
-else:
-    HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
-HF_CACHE.mkdir(parents=True, exist_ok=True)
-SHM_TMP = Path("/dev/shm/neo_tmp")
-SHM_TMP.mkdir(parents=True, exist_ok=True)
-
-if ROLE == "H200_8X_GPUS_2_7":
-    ASSIGNED_GPUS = [2, 3, 4, 5, 6, 7]
-elif ROLE == "KR_PRO6000_GPU_1":
-    ASSIGNED_GPUS = [1]
-else:
-    ASSIGNED_GPUS = [0]
-
-_tok_p = (WORK / ".hf_token_stage2") if (WORK / ".hf_token_stage2").is_file() else Path("/root/.hf_token_stage2")
-HF_TOKEN = _tok_p.read_text().strip()
-if HF_TOKEN:
-    os.environ["HF_TOKEN"] = HF_TOKEN
-ENC_PASSPHRASE = hashlib.sha256((HF_TOKEN + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
-
-_is_pro6000 = ROLE.startswith("KR_PRO6000") or ROLE.startswith("JP_PRO6000")
-BASE_ENV = dict(os.environ)
-BASE_ENV.update({
-    "PYTHONPATH": str(REPO),
-    "NEO_REPO_ROOT": str(REPO),
-    "HF_HOME": str(HF_CACHE),
-    "TMPDIR": str(SHM_TMP),
-    "HF_TOKEN": HF_TOKEN,
-    "NEO_HF_SUBDIR": "llm_neo_stage2_2027",
-    "NEO_ALLOW_80G_ALL_STAGE2": "1",
-    "NEO_FORCE_SAVED_BUNDLE_MERGE": "1",
-    "NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT": "1",
-    "NEO_CKPT_PASSPHRASE": ENC_PASSPHRASE,
-    "NEO_PUBLIC_CKPT_REPO": "yang31210999/tmp-ckpt-scratch-a",
-    "NEO_ORCH_VLLM_UTIL": "0.35" if _is_pro6000 else "0.38",
-    "NEO_FORENSIC_VLLM_UTIL": "0.33" if _is_pro6000 else "0.34",
-    "HF_HUB_ENABLE_HF_TRANSFER": "1",
-    "NCCL_P2P_DISABLE": "1",
-    "TORCH_COMPILE_DISABLE": "1",
-    "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-})
-
-# 1. Start lightweight keepalive ONLY on ASSIGNED_GPUS during 60-90s shared prewarm
-KeepaliveProcs: list[subprocess.Popen] = []
-keep_code = (
-    "import time, torch; "
-    "x = torch.randn(4096, 4096, device='cuda:0', dtype=torch.bfloat16); "
-    "t0 = time.time()\n"
-    "while time.time() - t0 < 600:\n"
-    "    torch.mm(x, x); torch.cuda.synchronize(); time.sleep(0.03)\n"
-)
-for gid in ASSIGNED_GPUS:
-    ek = dict(BASE_ENV)
-    ek["CUDA_VISIBLE_DEVICES"] = str(gid)
-    KeepaliveProcs.append(subprocess.Popen([PY, "-c", keep_code], env=ek))
-
-print(f"[{ROLE}] Keepalive active on GPUs {ASSIGNED_GPUS} (HF_HOME={HF_CACHE}). Pre-staging corpora + models...", flush=True)
-
-try:
-    corpora_csv = (
-        "qwen3_8b_10k,self_kd_orig_1p7b_10k,olmo2_7b_10k"
-        if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0")
-        else "qwen3_8b_10k,self_kd_orig_1p7b_10k"
-        if ROLE == "JP_PRO6000_GPU_0"
-        else "qwen3_8b_10k"
-    )
-    gpus_csv = ",".join(str(g) for g in ASSIGNED_GPUS)
-    subprocess.run(
-        [PY, "-m", "neo_modern.tools.prepare_and_sync_stage2_corpora", "--data_dir", str(DATA_DIR), "--corpora", corpora_csv, "--gpus", gpus_csv],
-        cwd=str(REPO),
-        env=BASE_ENV,
-        check=True,
-    )
-    subprocess.run(
-        [
-            PY, "-c",
-            "from neo_modern.data_pipeline import load_benchmark_suites_from_hf; "
-            "s = load_benchmark_suites_from_hf(names=['mmlu','arc_challenge','gsm8k','math500','humaneval_plus','mbpp_plus']); "
-            "print('BENCH_OK', len(s))"
-        ],
-        cwd=str(REPO),
-        env=BASE_ENV,
-        check=True,
-    )
-    env_pub = dict(BASE_ENV)
-    env_pub["HF_TOKEN"] = ""
-    env_pub.pop("HUGGING_FACE_HUB_TOKEN", None)
-    models_to_warm = (
-        [
-            "Qwen/Qwen3-1.7B-Base",
-            "Qwen/Qwen3-8B",
-            "Qwen/Qwen3-4B-Base",
-            "allenai/OLMo-2-0425-1B",
-            "allenai/OLMo-2-1124-7B-Instruct",
-        ]
-        if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_0")
-        else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B"]
-        if ROLE == "KR_PRO6000_GPU_1"
-        else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-4B-Base"]
-    )
-    subprocess.run(
-        [
-            PY, "-c",
-            "import concurrent.futures; from huggingface_hub import snapshot_download; "
-            f"models = {models_to_warm!r}; "
-            "ex = concurrent.futures.ThreadPoolExecutor(max_workers=3); "
-            "list(ex.map(lambda m: snapshot_download(m, ignore_patterns=['*.gguf','*.msgpack','*.h5'], max_workers=8), models)); "
-            "print('MODELS_WARMED', len(models))"
-        ],
-        cwd=str(REPO),
-        env=env_pub,
-        check=True,
-    )
-finally:
-    for kp in KeepaliveProcs:
-        try:
-            kp.terminate()
-            kp.wait(timeout=5)
-        except Exception:
-            pass
-
-sys.path.insert(0, str(REPO))
 from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
-from neo_modern.stage2_specs import build_stage2_manifest, build_stage2_eval_only_manifest
-from neo_modern.tools.wave3_decisive_verification import build_wave3_specs
 from neo_modern.orchestrator import (
     _expected_benchmarks_for_spec,
     _expected_core6_eval_hash_for_spec,
@@ -186,11 +33,181 @@ from neo_modern.orchestrator import (
     is_run_completed,
     resolve_hf_sync_client,
 )
+from neo_modern.stage2_specs import build_stage2_eval_only_manifest, build_stage2_manifest
+from neo_modern.tools.wave3_decisive_verification import build_wave3_specs
 
-ALL_TRAIN = {s.run_id: s for s in build_stage2_manifest()}
-ALL_EVAL = {s.run_id: s for s in build_stage2_eval_only_manifest()}
+PY = "/opt/opd-env/venv-fa/bin/python3"
 W3_G2_RUN_IDS = tuple(s.run_id for s in build_wave3_specs() if s.batch_group == "W3_G2")
-HF_CLIENT = resolve_hf_sync_client(hf_sync=True, hf_repo_id="yang31210999/gemini-icml2027-ops", subdir="llm_neo_stage2_2027")
+
+if __name__ == "__main__":
+    ROLE = sys.argv[1]  # "H200_8X_GPUS_2_7", "H200_1X_GPU_0", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0", or "JP_PRO6000_GPU_0"
+    if ROLE == "JP_PRO6000_GPU_0":
+        WORK = Path("/root/neo_stage2")
+        REPO = Path("/root/LLM-Neo")
+        MERGED_ROOT = Path("/dev/shm/neo_jp_merged")
+    elif ROLE.startswith("KR_PRO6000"):
+        WORK = Path("/var/tmp/neo_kr")
+        REPO = WORK / "LLM-Neo"
+        MERGED_ROOT = Path("/dev/shm/neo_kr_merged")
+    else:
+        WORK = Path("/var/tmp/neo_h200")
+        REPO = WORK / "LLM-Neo"
+        MERGED_ROOT = Path("/dev/shm/neo_h200_merged")
+    RUNS_DIR = WORK / "runs_stage2"
+    RES_DIR = WORK / "results_stage2"
+    DATA_DIR = WORK / "data_cache"
+    LOG_DIR = WORK / "logs"
+
+    for d in (WORK, RUNS_DIR, RES_DIR, DATA_DIR, LOG_DIR, MERGED_ROOT):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Point results_wave3 directly to results_stage2 so tiny_json_collector streams all Wave-3 metrics!
+    w3_res_link = WORK / "results_wave3"
+    if not w3_res_link.exists():
+        w3_res_link.symlink_to(RES_DIR)
+
+    shm_total_gb = shutil.disk_usage("/dev/shm").total / (1024 ** 3)
+    if ROLE == "JP_PRO6000_GPU_0" and shm_total_gb >= 80.0:
+        HF_CACHE = Path("/dev/shm/neo_hf_cache")
+    else:
+        HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
+    HF_CACHE.mkdir(parents=True, exist_ok=True)
+    SHM_TMP = Path("/dev/shm/neo_tmp")
+    SHM_TMP.mkdir(parents=True, exist_ok=True)
+
+    if ROLE == "H200_8X_GPUS_2_7":
+        ASSIGNED_GPUS = [2, 3, 4, 5, 6, 7]
+    elif ROLE == "KR_PRO6000_GPU_1":
+        ASSIGNED_GPUS = [1]
+    else:
+        ASSIGNED_GPUS = [0]
+
+    _tok_p = (WORK / ".hf_token_stage2") if (WORK / ".hf_token_stage2").is_file() else Path("/root/.hf_token_stage2")
+    HF_TOKEN = _tok_p.read_text().strip()
+    if HF_TOKEN:
+        os.environ["HF_TOKEN"] = HF_TOKEN
+    ENC_PASSPHRASE = hashlib.sha256((HF_TOKEN + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
+
+    _is_pro6000 = ROLE.startswith("KR_PRO6000") or ROLE.startswith("JP_PRO6000")
+    BASE_ENV = dict(os.environ)
+    BASE_ENV.update({
+        "PYTHONPATH": str(REPO),
+        "NEO_REPO_ROOT": str(REPO),
+        "HF_HOME": str(HF_CACHE),
+        "TMPDIR": str(SHM_TMP),
+        "HF_TOKEN": HF_TOKEN,
+        "NEO_HF_SUBDIR": "llm_neo_stage2_2027",
+        "NEO_ALLOW_80G_ALL_STAGE2": "1",
+        "NEO_FORCE_SAVED_BUNDLE_MERGE": "1",
+        "NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT": "1",
+        "NEO_CKPT_PASSPHRASE": ENC_PASSPHRASE,
+        "NEO_PUBLIC_CKPT_REPO": "yang31210999/tmp-ckpt-scratch-a",
+        "NEO_ORCH_VLLM_UTIL": "0.35" if _is_pro6000 else "0.38",
+        "NEO_FORENSIC_VLLM_UTIL": "0.33" if _is_pro6000 else "0.34",
+        "HF_HUB_ENABLE_HF_TRANSFER": "1",
+        "NCCL_P2P_DISABLE": "1",
+        "TORCH_COMPILE_DISABLE": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    })
+
+    # 1. Start lightweight keepalive ONLY on ASSIGNED_GPUS during 60-90s shared prewarm
+    KeepaliveProcs: list[subprocess.Popen] = []
+    keep_code = (
+        "import time, torch; "
+        "x = torch.randn(4096, 4096, device='cuda:0', dtype=torch.bfloat16); "
+        "t0 = time.time()\n"
+        "while time.time() - t0 < 600:\n"
+        "    torch.mm(x, x); torch.cuda.synchronize(); time.sleep(0.03)\n"
+    )
+    for gid in ASSIGNED_GPUS:
+        ek = dict(BASE_ENV)
+        ek["CUDA_VISIBLE_DEVICES"] = str(gid)
+        KeepaliveProcs.append(subprocess.Popen([PY, "-c", keep_code], env=ek))
+
+    print(f"[{ROLE}] Keepalive active on GPUs {ASSIGNED_GPUS} (HF_HOME={HF_CACHE}). Pre-staging corpora + models...", flush=True)
+
+    try:
+        corpora_csv = (
+            "qwen3_8b_10k,self_kd_orig_1p7b_10k,olmo2_7b_10k"
+            if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0")
+            else "qwen3_8b_10k,self_kd_orig_1p7b_10k"
+            if ROLE == "JP_PRO6000_GPU_0"
+            else "qwen3_8b_10k"
+        )
+        gpus_csv = ",".join(str(g) for g in ASSIGNED_GPUS)
+        subprocess.run(
+            [PY, "-m", "neo_modern.tools.prepare_and_sync_stage2_corpora", "--data_dir", str(DATA_DIR), "--corpora", corpora_csv, "--gpus", gpus_csv],
+            cwd=str(REPO),
+            env=BASE_ENV,
+            check=True,
+        )
+        subprocess.run(
+            [
+                PY, "-c",
+                "from neo_modern.data_pipeline import load_benchmark_suites_from_hf; "
+                "s = load_benchmark_suites_from_hf(names=['mmlu','arc_challenge','gsm8k','math500','humaneval_plus','mbpp_plus']); "
+                "print('BENCH_OK', len(s))"
+            ],
+            cwd=str(REPO),
+            env=BASE_ENV,
+            check=True,
+        )
+        env_pub = dict(BASE_ENV)
+        env_pub["HF_TOKEN"] = ""
+        env_pub.pop("HUGGING_FACE_HUB_TOKEN", None)
+        models_to_warm = (
+            [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+                "Qwen/Qwen3-4B-Base",
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+            ]
+            if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_0")
+            else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B"]
+            if ROLE == "KR_PRO6000_GPU_1"
+            else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-4B-Base"]
+        )
+        subprocess.run(
+            [
+                PY, "-c",
+                "import concurrent.futures; from huggingface_hub import snapshot_download; "
+                f"models = {models_to_warm!r}; "
+                "ex = concurrent.futures.ThreadPoolExecutor(max_workers=3); "
+                "list(ex.map(lambda m: snapshot_download(m, ignore_patterns=['*.gguf','*.msgpack','*.h5'], max_workers=8), models)); "
+                "print('MODELS_WARMED', len(models))"
+            ],
+            cwd=str(REPO),
+            env=env_pub,
+            check=True,
+        )
+    finally:
+        for kp in KeepaliveProcs:
+            try:
+                kp.terminate()
+                kp.wait(timeout=5)
+            except Exception:
+                pass
+
+    sys.path.insert(0, str(REPO))
+    ALL_TRAIN = {s.run_id: s for s in build_stage2_manifest()}
+    ALL_EVAL = {s.run_id: s for s in build_stage2_eval_only_manifest()}
+    HF_CLIENT: Any = resolve_hf_sync_client(hf_sync=True, hf_repo_id="yang31210999/gemini-icml2027-ops", subdir="llm_neo_stage2_2027")
+else:
+    ROLE = "IMPORTED_LIB"
+    WORK = Path("/var/tmp/neo_h200")
+    REPO = WORK / "LLM-Neo"
+    MERGED_ROOT = Path("/dev/shm/neo_h200_merged")
+    RUNS_DIR = WORK / "runs_stage2"
+    RES_DIR = WORK / "results_stage2"
+    DATA_DIR = WORK / "data_cache"
+    LOG_DIR = WORK / "logs"
+    ASSIGNED_GPUS = [0]
+    BASE_ENV = dict(os.environ)
+    ALL_TRAIN = {}
+    ALL_EVAL = {}
+    HF_CLIENT = None
 
 CORPUS_MAP = {
     "qwen3_8b_10k": (str(DATA_DIR / "qwen3_8b_10k.jsonl"), str(DATA_DIR / "qwen3_probe.jsonl")),
@@ -348,7 +365,7 @@ def _is_valid_phase_done_marker_doc(pred: str, doc: Any) -> bool:
     if not isinstance(doc, dict) or doc.get("phase") != pred or doc.get("status") != "done":
         return False
     arts = doc.get("artifacts_sha256")
-    if not isinstance(arts, dict):
+    if not isinstance(arts, dict) or not arts:
         return False
     for k, v in arts.items():
         if not isinstance(k, str) or not k or not isinstance(v, str) or len(v) != 64:
@@ -409,8 +426,10 @@ def _publish_wave3_phase_marker(
             raise RuntimeError(f"Failed publishing Wave-3 phase marker {fn} to Private HF!")
 
 
-def _read_phase_marker_doc(fn: str) -> dict | None:
-    local_p = WORK / "forensics_wave3" / fn
+def _read_phase_marker_doc(fn: str, *, hf_client: Any = None, work_dir: Path | None = None) -> dict | None:
+    eff_work = Path(work_dir) if work_dir is not None else WORK
+    eff_hf = hf_client if hf_client is not None else HF_CLIENT
+    local_p = eff_work / "forensics_wave3" / fn
     if local_p.is_file():
         try:
             obj = json.loads(local_p.read_text(encoding="utf-8"))
@@ -418,11 +437,11 @@ def _read_phase_marker_doc(fn: str) -> dict | None:
         except Exception:
             return {"status": "malformed"}
     remote_p = f"llm_neo_stage2_2027/forensics_wave3/{fn}"
-    if HF_CLIENT.available and HF_CLIENT.file_exists(remote_p):
-        dl_tmp = WORK / "forensics_wave3" / f".remote_check_{fn}.{os.getpid()}.tmp"
+    if eff_hf is not None and eff_hf.available and eff_hf.file_exists(remote_p):
+        dl_tmp = eff_work / "forensics_wave3" / f".remote_check_{fn}.{os.getpid()}.tmp"
         dl_tmp.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if not HF_CLIENT.download_file(remote_p, dl_tmp):
+            if not eff_hf.download_file(remote_p, dl_tmp):
                 return None
             obj = json.loads(dl_tmp.read_text(encoding="utf-8"))
             return obj if isinstance(obj, dict) else {"status": "malformed"}
@@ -433,17 +452,17 @@ def _read_phase_marker_doc(fn: str) -> dict | None:
     return None
 
 
-def _is_cross_role_wave3_predecessor_failed(pred: str) -> bool:
-    if _read_phase_marker_doc(f"PHASE_FAILED_{pred}.json") is not None:
+def _is_cross_role_wave3_predecessor_failed(pred: str, hf_client: Any = None, work_dir: Path | None = None) -> bool:
+    if _read_phase_marker_doc(f"PHASE_FAILED_{pred}.json", hf_client=hf_client, work_dir=work_dir) is not None:
         return True
-    done_doc = _read_phase_marker_doc(f"PHASE_DONE_{pred}.json")
+    done_doc = _read_phase_marker_doc(f"PHASE_DONE_{pred}.json", hf_client=hf_client, work_dir=work_dir)
     if done_doc is not None and not _is_valid_phase_done_marker_doc(pred, done_doc):
         return True
     return False
 
 
-def _is_cross_role_wave3_predecessor_completed(pred: str) -> bool:
-    done_doc = _read_phase_marker_doc(f"PHASE_DONE_{pred}.json")
+def _is_cross_role_wave3_predecessor_completed(pred: str, hf_client: Any = None, work_dir: Path | None = None) -> bool:
+    done_doc = _read_phase_marker_doc(f"PHASE_DONE_{pred}.json", hf_client=hf_client, work_dir=work_dir)
     return _is_valid_phase_done_marker_doc(pred, done_doc)
 
 
@@ -885,7 +904,7 @@ elif ROLE == "JP_PRO6000_GPU_0":
         )
     }
 else:
-    # 1x H200 NVL (vast-66043164): Fast Batch 2C completion (allowing UK slow PCIe A100 retirement!) + remaining 2B/2D.1 support
+    # 1x H200 NVL (vast-66043164): Fast Batch 2C completion (allowing UK slow PCIe A100 retirement!) + remaining 2D.1 support
     GPU_PLAN = {
         0: (
             [
@@ -896,7 +915,6 @@ else:
                 "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr2e-05_s42",
             ],
             [
-                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s42",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s42",
                 "s2d1_qwen3_4b_fkl_r64_lr2e-05_s42",
                 "s2d1_qwen3_4b_seqkd_r64_lr2e-05_s42",
@@ -905,28 +923,29 @@ else:
         )
     }
 
-for _gid, (_pq, _c1q, _c2q) in GPU_PLAN.items():
-    for _item in (*_pq, *_c1q, *(_c2q or [])):
-        if _item.startswith("WAVE3_PHASE:"):
-            SCHEDULED_WAVE3_PHASES.add(_item.split(":", 1)[1])
+if __name__ == "__main__":
+    for _gid, (_pq, _c1q, _c2q) in GPU_PLAN.items():
+        for _item in (*_pq, *_c1q, *(_c2q or [])):
+            if _item.startswith("WAVE3_PHASE:"):
+                SCHEDULED_WAVE3_PHASES.add(_item.split(":", 1)[1])
 
-gpu_threads = []
-for g_id, (p_q, c1_q, c2_q) in GPU_PLAN.items():
-    th = threading.Thread(target=run_gpu_dual_triple_streams, args=(g_id, p_q, c1_q, c2_q), daemon=False)
-    th.start()
-    gpu_threads.append(th)
+    gpu_threads = []
+    for g_id, (p_q, c1_q, c2_q) in GPU_PLAN.items():
+        th = threading.Thread(target=run_gpu_dual_triple_streams, args=(g_id, p_q, c1_q, c2_q), daemon=False)
+        th.start()
+        gpu_threads.append(th)
 
-for th in gpu_threads:
-    th.join()
+    for th in gpu_threads:
+        th.join()
 
-if WORKER_ERRORS:
-    (WORK / "ALL_H200_DONE.json").unlink(missing_ok=True)
-    (WORK / "ALL_H200_FAILED.json").write_text(
-        json.dumps({"role": ROLE, "status": "failed", "errors": WORKER_ERRORS, "ts": time.time()}, indent=2),
-        encoding="utf-8",
-    )
-    print(f"[{ROLE}] FAILED WITH {len(WORKER_ERRORS)} ERRORS: {WORKER_ERRORS[:5]}", flush=True)
-    sys.exit(1)
+    if WORKER_ERRORS:
+        (WORK / "ALL_H200_DONE.json").unlink(missing_ok=True)
+        (WORK / "ALL_H200_FAILED.json").write_text(
+            json.dumps({"role": ROLE, "status": "failed", "errors": WORKER_ERRORS, "ts": time.time()}, indent=2),
+            encoding="utf-8",
+        )
+        print(f"[{ROLE}] FAILED WITH {len(WORKER_ERRORS)} ERRORS: {WORKER_ERRORS[:5]}", flush=True)
+        sys.exit(1)
 
-(WORK / "ALL_H200_DONE.json").write_text(json.dumps({"role": ROLE, "status": "done", "ts": time.time()}), encoding="utf-8")
-print(f"[{ROLE}] ALL_H200_DONE!", flush=True)
+    (WORK / "ALL_H200_DONE.json").write_text(json.dumps({"role": ROLE, "status": "done", "ts": time.time()}), encoding="utf-8")
+    print(f"[{ROLE}] ALL_H200_DONE!", flush=True)

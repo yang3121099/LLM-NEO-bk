@@ -6152,10 +6152,17 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             return True
 
     w3_tmp = tmp_path / "w3_pred_r7"
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "failed", "artifacts_sha256": {"a": "1" * 64}}), w3_tmp) is False
+    valid_g1_arts = {
+        "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json": "a" * 64,
+        "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json": "b" * 64,
+        "forensic_texts_g1_hist_orig_qwen3_1p7b_base_4shot_plain.jsonl.zst": "c" * 64,
+        "forensic_texts_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100_4shot_plain.jsonl.zst": "d" * 64,
+    }
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "failed", "artifacts_sha256": valid_g1_arts}), w3_tmp) is False
     assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {}}), w3_tmp) is False
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}), w3_tmp) is True
-    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}), w3_tmp) is True
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": valid_g1_arts}), w3_tmp) is True
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": valid_g1_arts}), w3_tmp) is True
 
 
 

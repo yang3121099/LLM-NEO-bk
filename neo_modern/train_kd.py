@@ -1502,15 +1502,15 @@ def run_training(
                                 t_in: Dict[str, torch.Tensor] = {"input_ids": mb_dev["teacher_input_ids"]}
                                 if "teacher_attention_mask" in mb_dev:
                                     t_in["attention_mask"] = mb_dev["teacher_attention_mask"]
-                                t_logits = teacher(**t_in, use_cache=False, output_hidden_states=False, return_dict=True).logits
+                                t_logits = teacher(**t_in, output_hidden_states=False, return_dict=True).logits
                                 t_labels = mb_dev.get("teacher_labels")
                             else:
-                                t_logits = teacher(**stu_inputs, use_cache=False, output_hidden_states=False, return_dict=True).logits
+                                t_logits = teacher(**stu_inputs, output_hidden_states=False, return_dict=True).logits
                         if small_vram_card and t_logits is not None:
                             t_logits = t_logits.to("cpu")
 
                     with amp_ctx:
-                        stu_out = student(**stu_inputs, use_cache=False, output_hidden_states=False, return_dict=True)
+                        stu_out = student(**stu_inputs, output_hidden_states=False, return_dict=True)
                     stu_logits = stu_out.logits
                     del stu_out
 

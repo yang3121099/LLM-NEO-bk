@@ -5500,7 +5500,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     prov_dir.mkdir(parents=True)
     pr_file = tmp_path / "probe_r3.jsonl"
     pr_file.write_text('{"id":"p0","prompt":"2+2?","response":"4"}\n', encoding="utf-8")
-    from neo_modern.data_pipeline import sha256_file as _sha256_f
+    from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256 as _sha256_f
 
     pr_sha = _sha256_f(pr_file)
     tm_obj = {

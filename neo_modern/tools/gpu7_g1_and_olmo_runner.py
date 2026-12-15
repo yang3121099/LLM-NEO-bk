@@ -1,0 +1,134 @@
+"""Dedicated GPU 7 H200 Triple-Stream Runner: Wave-3 G1 (vllm_util=0.34) + Clean Batch 2D.2 OLMo-2 Dual-Stream."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+
+def main() -> None:
+    py = "/opt/opd-env/venv-fa/bin/python3"
+    work = Path("/var/tmp/neo_h200")
+    repo = work / "LLM-Neo"
+    res_dir = work / "results_stage2"
+    data_dir = work / "data_cache"
+    log_dir = work / "logs"
+    hf_cache = Path("/dev/shm/neo_hf_cache")
+    hf_token = (work / ".hf_token_stage2").read_text().strip()
+    enc_passphrase = hashlib.sha256((hf_token + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
+
+    base_env = dict(os.environ)
+    base_env.update({
+        "CUDA_VISIBLE_DEVICES": "7",
+        "PYTHONPATH": str(repo),
+        "NEO_REPO_ROOT": str(repo),
+        "HF_HOME": str(hf_cache),
+        "HF_TOKEN": hf_token,
+        "NEO_HF_SUBDIR": "llm_neo_stage2_2027",
+        "NEO_ALLOW_80G_ALL_STAGE2": "1",
+        "NEO_FORCE_SAVED_BUNDLE_MERGE": "1",
+        "NEO_FORCE_MB": "4",
+        "NEO_FORENSIC_VLLM_UTIL": "0.34",
+        "NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT": "1",
+        "NEO_CKPT_PASSPHRASE": enc_passphrase,
+        "NEO_PUBLIC_CKPT_REPO": "yang31210999/tmp-ckpt-scratch-a",
+        "HF_HUB_ENABLE_HF_TRANSFER": "1",
+        "NCCL_P2P_DISABLE": "1",
+        "TORCH_COMPILE_DISABLE": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    })
+
+    sys.path.insert(0, str(repo))
+    from neo_modern.orchestrator import resolve_hf_sync_client
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    all_train = {s.run_id: s for s in build_stage2_manifest()}
+    hf_client = resolve_hf_sync_client(hf_sync=True, hf_repo_id="yang31210999/gemini-icml2027-ops", subdir="llm_neo_stage2_2027")
+
+    def run_g1() -> None:
+        print("[GPU7-G1] LAUNCH WAVE3 G1 (vllm_util=0.34)", flush=True)
+        with (log_dir / "gpu7_G1_forensics.log").open("w") as lf:
+            rc = subprocess.call(
+                [py, "-m", "neo_modern.tools.wave3_decisive_verification", "--phase", "G1", "--work_root", str(work)],
+                cwd=str(repo),
+                env=base_env,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+            )
+        fdir = work / "forensics_wave3_g1"
+        if fdir.exists():
+            for jf in fdir.glob("*.json"):
+                dst = res_dir / f"forensic_g1_{jf.name}"
+                shutil.copy2(jf, dst)
+                hf_client.upload_file(dst, f"llm_neo_stage2_2027/results/{dst.name}")
+        print(f"[GPU7-G1] DONE rc={rc}", flush=True)
+
+    def run_olmo(rid: str, tag: str, is_comp: bool = False) -> None:
+        if (res_dir / f"metrics_{rid}.json").is_file():
+            return
+        sp = all_train[rid]
+        env = dict(base_env)
+        if is_comp:
+            env["NEO_SECONDARY_STREAM"] = "1"
+        sdir = work / f"runs_gpu7_{tag}_clean"
+        sdir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            py, "-m", "neo_modern.orchestrator",
+            "--manifest", "stage2",
+            "--single_run_id", sp.run_id,
+            "--tier", sp.tier,
+            "--spec_json", json.dumps(asdict(sp)),
+            "--dataset_jsonl", str(data_dir / "olmo2_7b_10k.jsonl"),
+            "--probe_jsonl", str(data_dir / "olmo2_probe.jsonl"),
+            "--require_probe",
+            "--skip_blind_freeze_barrier",
+            "--output_root", str(sdir),
+            "--results_dir", str(res_dir),
+            "--save_every_steps", "100",
+        ]
+        print(f"[GPU7-{tag}] LAUNCH {rid}", flush=True)
+        with (log_dir / f"gpu7_{tag}_clean_{rid}.log").open("w") as lf:
+            rc = subprocess.call(cmd, cwd=str(repo), env=env, stdout=lf, stderr=subprocess.STDOUT)
+        print(f"[GPU7-{tag}] DONE {rid} rc={rc}", flush=True)
+
+    olmo_a = [
+        "s2d2_olmo2_fkl_r64_lr2e-05_s42",
+        "s2d2_olmo2_fkl_r64_lr2e-05_s43",
+        "s2d2_olmo2_fkl_r64_lr2e-05_s44",
+        "s2d2_olmo2_fkl_r64_lr7e-05_s42",
+        "s2d2_olmo2_rkl_r64_lr2e-05_s42",
+        "s2d2_olmo2_rkl_r64_lr2e-05_s43",
+        "s2d2_olmo2_rkl_r64_lr2e-05_s44",
+        "s2d2_olmo2_rkl_r64_lr7e-05_s42",
+    ]
+    olmo_b = [
+        "s2d2_olmo2_rkl_r8_lr2e-05_s42",
+        "s2d2_olmo2_rkl_r8_lr2e-05_s43",
+        "s2d2_olmo2_rkl_r8_lr2e-05_s44",
+        "s2d2_olmo2_rkl_r256_lr2e-05_s42",
+        "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
+        "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
+        "s2d2_olmo2_skl_r64_lr2e-05_s42",
+    ]
+
+    t_a = threading.Thread(target=lambda: [run_olmo(r, "OLMO_A", False) for r in olmo_a], daemon=False)
+    t_b = threading.Thread(target=lambda: (time.sleep(10), [run_olmo(r, "OLMO_B", True) for r in olmo_b]), daemon=False)
+    t_a.start()
+    t_b.start()
+    run_g1()
+    t_a.join()
+    t_b.join()
+    print("[GPU7] ALL DONE!", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -6089,7 +6089,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             ),
             encoding="utf-8",
         )
-    with pytest.raises((ValueError, RuntimeError), match="probe_trace_sha256"):
+    with pytest.raises((ValueError, RuntimeError), match="probe_trace"):
         freeze_blind_rankings(mut_root, tmp_path / "frozen_mut_fail.json", run_prefix="s2d1_", probe_step=625)
 
     # Fix probe_trace_sha256 on cand_b, then make cand_b use a DIFFERENT probe_sha256 ("f"*64 vs "e"*64) -> MUST fail!

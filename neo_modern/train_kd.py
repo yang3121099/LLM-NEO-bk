@@ -1071,6 +1071,8 @@ def run_training(
         torch_dtype=load_dtype,
         attn_implementation=cfg.attn_implementation,
     ).to(device)
+    if hasattr(student, "config"):
+        student.config.use_cache = False
     if cfg.gradient_checkpointing and hasattr(student, "gradient_checkpointing_enable"):
         student.config.use_cache = False
         try:
@@ -1135,8 +1137,23 @@ def run_training(
             attn_implementation=cfg.attn_implementation,
         ).to(device)
         teacher.eval()
+        if hasattr(teacher, "config"):
+            teacher.config.use_cache = False
         for p in teacher.parameters():
             p.requires_grad_(False)
+
+    small_vram_card = False
+    if torch.cuda.is_available():
+        try:
+            small_vram_card = float(torch.cuda.get_device_properties(device).total_memory) < (36.0 * (1024.0**3))
+        except Exception:
+            small_vram_card = False
+    teacher_probe_only = (
+        teacher is not None
+        and cfg.objective == "ce"
+        and cfg.on_policy_prob == 0.0
+        and (not cfg.offline_mixed_loss_control)
+    )
 
     dataset = JsonlDistillDataset(train_items)
     sampler = DistributedSampler(dataset, shuffle=True, seed=cfg.seed) if is_dist else None
@@ -1318,6 +1335,9 @@ def run_training(
             pf.write(json.dumps({"run_id": cfg.run_id, "step": 0, **step0_probe}) + "\n")
     if is_dist and probe_batches and global_step == 0:
         dist.barrier()
+    if small_vram_card and teacher_probe_only and teacher is not None:
+        teacher.to("cpu")
+        torch.cuda.empty_cache()
 
     eff_on_policy_obj: DistillationObjective = cfg.on_policy_loss_type or cfg.on_policy_objective
     save_interval = cfg.save_every_steps if cfg.save_every_steps is not None else (total_steps // 4)
@@ -1463,21 +1483,6 @@ def run_training(
                                 tok_weights[b_idx, 1:][active] = vals[perm]
 
                 with sync_ctx:
-                    with amp_ctx:
-                        stu_out = student(**stu_inputs, output_hidden_states=False, return_dict=True)
-
-                    if cfg.use_seven_zone_weights and cfg.token_weight_mode == "dft":
-                        with torch.no_grad():
-                            s_logits_det = stu_out.logits.detach().float()
-                            tok_weights = torch.zeros_like(labels, dtype=torch.float32)
-                            if labels.size(1) >= 2:
-                                valid_mask = labels[:, 1:].ne(cfg.ignore_index)
-                                safe_y = labels[:, 1:].clamp_min(0)
-                                probs_y = torch.softmax(s_logits_det[:, :-1, :], dim=-1).gather(
-                                    -1, safe_y.unsqueeze(-1)
-                                ).squeeze(-1)
-                                tok_weights[:, 1:] = torch.where(valid_mask, probs_y, torch.zeros_like(probs_y))
-
                     if is_on_policy:
                         mb_obj = eff_on_policy_obj
                         mb_kd_ratio = 1.0 - cfg.on_policy_ce_ratio
@@ -1488,12 +1493,46 @@ def run_training(
                         mb_obj = cfg.objective
                         mb_kd_ratio = cfg.kd_ratio
 
+                    use_offline_topk = ("teacher_topk_indices" in mb_dev) and (not is_on_policy)
+                    t_logits = None
+                    t_labels = None
+                    if (not use_offline_topk) and teacher is not None and mb_obj != "ce" and mb_kd_ratio > 0.0:
+                        with torch.no_grad(), amp_ctx:
+                            if "teacher_input_ids" in mb_dev:
+                                t_in: Dict[str, torch.Tensor] = {"input_ids": mb_dev["teacher_input_ids"]}
+                                if "teacher_attention_mask" in mb_dev:
+                                    t_in["attention_mask"] = mb_dev["teacher_attention_mask"]
+                                t_logits = teacher(**t_in, use_cache=False, output_hidden_states=False, return_dict=True).logits
+                                t_labels = mb_dev.get("teacher_labels")
+                            else:
+                                t_logits = teacher(**stu_inputs, use_cache=False, output_hidden_states=False, return_dict=True).logits
+                        if small_vram_card and t_logits is not None:
+                            t_logits = t_logits.to("cpu")
+
+                    with amp_ctx:
+                        stu_out = student(**stu_inputs, use_cache=False, output_hidden_states=False, return_dict=True)
+                    stu_logits = stu_out.logits
+                    del stu_out
+
+                    if cfg.use_seven_zone_weights and cfg.token_weight_mode == "dft":
+                        with torch.no_grad():
+                            s_logits_det = stu_logits.detach().float()
+                            tok_weights = torch.zeros_like(labels, dtype=torch.float32)
+                            if labels.size(1) >= 2:
+                                valid_mask = labels[:, 1:].ne(cfg.ignore_index)
+                                safe_y = labels[:, 1:].clamp_min(0)
+                                probs_y = torch.softmax(s_logits_det[:, :-1, :], dim=-1).gather(
+                                    -1, safe_y.unsqueeze(-1)
+                                ).squeeze(-1)
+                                tok_weights[:, 1:] = torch.where(valid_mask, probs_y, torch.zeros_like(probs_y))
+                            del s_logits_det
+
                     eff_weight_scope = "both" if (cfg.use_seven_zone_weights and cfg.token_weight_mode == "dft") else cfg.weight_scope
-                    if "teacher_topk_indices" in mb_dev and not is_on_policy:
+                    if use_offline_topk:
                         if mb_obj not in ("fkl", "rkl", "skl", "srkl"):
                             raise ValueError(f"Offline top-K cache does not support objective={mb_obj!r}")
                         loss_out = compute_offline_topk_kd_loss(
-                            stu_out.logits,
+                            stu_logits,
                             labels,
                             mb_dev["teacher_topk_indices"],
                             mb_dev["teacher_topk_logprobs"],
@@ -1513,20 +1552,8 @@ def run_training(
                             eos_token_id=tokenizer.eos_token_id,
                         )
                     else:
-                        t_logits = None
-                        t_labels = None
-                        if teacher is not None and mb_obj != "ce" and mb_kd_ratio > 0.0:
-                            with torch.no_grad(), amp_ctx:
-                                if "teacher_input_ids" in mb_dev:
-                                    t_in: Dict[str, torch.Tensor] = {"input_ids": mb_dev["teacher_input_ids"]}
-                                    if "teacher_attention_mask" in mb_dev:
-                                        t_in["attention_mask"] = mb_dev["teacher_attention_mask"]
-                                    t_logits = teacher(**t_in, output_hidden_states=False, return_dict=True).logits
-                                    t_labels = mb_dev.get("teacher_labels")
-                                else:
-                                    t_logits = teacher(**stu_inputs, output_hidden_states=False, return_dict=True).logits
                         loss_out = compute_chunked_kd_loss(
-                            stu_out.logits,
+                            stu_logits,
                             labels,
                             teacher_logits=t_logits,
                             teacher_labels=t_labels,
@@ -1548,6 +1575,7 @@ def run_training(
                             teacher_eos_token_id=t_eos_id,
                         )
                         del t_logits
+                    del stu_logits
 
                     loss_out.loss.backward()
                 step_ce += float(loss_out.ce_sum.item())
@@ -1696,6 +1724,8 @@ def run_training(
                 rec.update(damp_metrics)
 
                 if probe_batches and (global_step % cfg.eval_probe_every == 0 or global_step == total_steps):
+                    if small_vram_card and teacher_probe_only and teacher is not None:
+                        teacher.to(device)
                     base_stu = student.module if hasattr(student, "module") else student
                     probe_res = evaluate_heldout_probe(
                         base_stu,
@@ -1713,6 +1743,9 @@ def run_training(
                         teacher_eos_token_id=t_eos_id,
                         use_bf16=use_amp_bf16,
                     )
+                    if small_vram_card and teacher_probe_only and teacher is not None:
+                        teacher.to("cpu")
+                        torch.cuda.empty_cache()
                     rec.update(probe_res)
                     with open(probe_log_path, "a", encoding="utf-8") as pf:
                         pf.write(json.dumps({"run_id": cfg.run_id, "step": global_step, **probe_res}) + "\n")

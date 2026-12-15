@@ -345,8 +345,10 @@ def compute_chunked_kd_loss(
                 ce_log_sum = ce_log_sum + F.cross_entropy(s_chunk, y_chunk, reduction="sum")
 
         if kd_weight > 0.0 and t_flat is not None and t_coords is not None:
+            t_idx = t_coords[start:end].to(t_flat.device)
+            t_raw = t_flat[t_idx].to(device=s_chunk.device, dtype=torch.float32)
             t_chunk = remap_teacher_eos_logits(
-                t_flat[t_coords[start:end]].float(),
+                t_raw,
                 student_eos_token_id=student_eos_token_id,
                 teacher_eos_token_id=teacher_eos_token_id,
             )

@@ -176,8 +176,14 @@ def main() -> None:
     if not args.enable_hf_sync:
         base_env["HF_TOKEN"] = ""
     else:
+        import importlib.util
+
         base_env.pop("HF_HUB_OFFLINE", None)
         base_env.setdefault("NEO_HF_SUBDIR", "llm_neo_stage2_2027")
+        if importlib.util.find_spec("hf_transfer") is not None:
+            base_env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        else:
+            base_env.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
     # Phase 0: Strict On-Node Invariant & Core6 Hash Gate
     hash_check_py = (

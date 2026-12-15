@@ -97,8 +97,8 @@ def _build_candidates(work_root: Path, mode: str):
     )
     queue = []
     if mode in ("all_h200", "h200_no_q35"):
-        # H200 140G: co-schedule 2D.1 4B-LoRA blind train alongside Primary 2C (~76G + ~36G = 112G/140G!), then 2B/2A/2D.2/(2D.3)
-        for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
+        # H200 140G: co-schedule 2D.1 4B-LoRA blind train alongside Primary 2C (~76G + ~36G = 112G/140G!), banking smallest ranks first
+        for sp in sorted(build_stage2_manifest(batch_groups=["2D.1"]), key=lambda s: (s.lora_rank, s.run_id)):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
         for grp in ("2B", "2A"):
@@ -143,8 +143,8 @@ def _build_candidates(work_root: Path, mode: str):
             if "/" in str(esp.eval_only_model_source or ""):
                 queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
     elif mode in ("h200_node", "pro6000_4x_2c_2b_2d1"):
-        # While Primary runs 2C (~69 GiB), 2B Full/Dense (~42 GiB), or 2D.1 Full-KD (~74 GiB), Secondary drains 2D.1 4B-LoRA blind train + 2B r=512 runs whenever GPU has no heavy single-stream job and free_gib >= 30 GiB!
-        for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
+        # Bank fast low/mid-rank 2D.1 4B-LoRA blind train runs first (resuming any rolling_mid_ckpt), then r=256 and 2B LoRA fallback
+        for sp in sorted(build_stage2_manifest(batch_groups=["2D.1"]), key=lambda s: (s.lora_rank, s.run_id)):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
         for sp in reversed(build_stage2_manifest(batch_groups=["2B"])):
@@ -346,8 +346,14 @@ def main() -> None:
             env["NEO_NONBLOCK_SKIP_LOCKED"] = "1"
             env["NEO_EVAL_MAX_UTIL"] = "0.36"
             if args.enable_hf_sync:
+                import importlib.util
+
                 env.pop("HF_HUB_OFFLINE", None)
                 env.setdefault("NEO_HF_SUBDIR", "llm_neo_stage2_2027")
+                if importlib.util.find_spec("hf_transfer") is not None:
+                    env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+                else:
+                    env.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
             else:
                 env["HF_TOKEN"] = ""
 

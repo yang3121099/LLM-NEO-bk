@@ -2677,7 +2677,7 @@ def _run_single_experiment_locked(
                 return None
             try:
                 sz = ckpt_file.stat().st_size
-                if 0 < sz <= 850 * 1024 * 1024:
+                if 0 < sz <= 3200 * 1024 * 1024:
                     hf_client.upload_file(
                         ckpt_file,
                         remote_mid_ckpt,

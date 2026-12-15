@@ -5327,6 +5327,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     import json
     from dataclasses import asdict
 
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("WORLD_SIZE", raising=False)
 

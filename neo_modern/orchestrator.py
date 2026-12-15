@@ -1816,8 +1816,9 @@ def validate_spec_hardware_and_schedule(
     Batch 2C GKD+controls; `mb=1` for 4B LoRA on 80G), and disable companion / OOM backoff for 2C.
     """
     min_vram = min((d.vram_gb for d in profile.devices), default=0.0)
-    allow_80g_all = os.environ.get("NEO_ALLOW_80G_ALL_STAGE2") == "1"
-    allow_94g_130 = allow_80g_all or (os.environ.get("NEO_ALLOW_94G_FOR_130G_SPECS") == "1")
+    in_pytest = "PYTEST_CURRENT_TEST" in os.environ
+    allow_80g_all = (os.environ.get("NEO_ALLOW_80G_ALL_STAGE2") == "1") and (not in_pytest)
+    allow_94g_130 = allow_80g_all or ((os.environ.get("NEO_ALLOW_94G_FOR_130G_SPECS") == "1") and (not in_pytest))
     eff_req_vram = (
         75.0
         if (allow_80g_all and spec.require_min_vram_gib == 130)

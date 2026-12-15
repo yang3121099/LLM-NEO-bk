@@ -5320,10 +5320,15 @@ def test_round9_3x3_9fields_and_hf_401_repository_not_found_not_swallowed(
     assert PrivateHFSyncClient(hf_api_factory=lambda: _ApiRepoNotFound404()).file_exists("absent.json") is False
 
 
-def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: Path) -> None:
+def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """End-to-end invariant check for Wave-3 specs, encrypted public scratch transport, forensic scorer, and 5090 rejection."""
     import json
     from dataclasses import asdict
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
 
     from neo_modern.encrypted_ckpt_transport import (
         LocalDirPublicScratchTransport,
@@ -5452,12 +5457,13 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
 
     # 5. Round-3 Astra @ ultra P0-2..P0-7 hardening checks:
     # (a) Positive datacenter GPU allowlist rejects synthetic unlisted accelerator even with >=75 GiB VRAM
-    from neo_modern.orchestrator import validate_wave3_datacenter_hardware
+    from neo_modern.orchestrator import run_single_experiment, validate_wave3_datacenter_hardware
     from neo_modern.tools.compile_master_results import freeze_blind_rankings
     from neo_modern.tools.diag_math_forensics import (
         COUNTERBALANCED_GSM8K_FEWSHOT_PREFIX,
         compare_exported_model_dirs,
         extract_all_boxed_with_malformed,
+        run_forensic_eval_on_target,
         verify_exported_model_probe_ce,
     )
 
@@ -5475,15 +5481,21 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
         batch_schedule=BatchSchedule(4, 4, 1, 16, False, 0.25),
     )
     with pytest.raises(RuntimeError, match="allowlist"):
-        validate_wave3_datacenter_hardware(prof_unlisted, context="unit_test")
+        validate_wave3_datacenter_hardware(prof_unlisted, context_label="unit_test")
     with pytest.raises(RuntimeError, match="allowlist"):
         validate_spec_hardware_and_schedule(specs[0], prof_unlisted, enable_companion_stream=False)
+    # Multi-GPU or empty CUDA_VISIBLE_DEVICES string MUST also be rejected for Wave-3!
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    with pytest.raises(RuntimeError, match="CUDA_VISIBLE_DEVICES"):
+        validate_wave3_datacenter_hardware(prof_a100, context_label="unit_test")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
     # (b) extract_all_boxed_with_malformed never drops later balanced boxes after an unclosed \boxed{
     assert extract_all_boxed_with_malformed("draft \\boxed{x+1 then final \\boxed{42}") == (["42"], 1)
     assert "#### 19" in COUNTERBALANCED_GSM8K_FEWSHOT_PREFIX and "#### 135" in COUNTERBALANCED_GSM8K_FEWSHOT_PREFIX
 
-    # (c) Fail-closed verify_exported_model_probe_ce rejects missing probe_trace, stale step-100 trace, and NaN tokens
+    # (c) Fail-closed verify_exported_model_probe_ce & run_forensic_eval_on_target reject missing probe_trace, stale step-100 trace, and NaN tokens
+    _install_toy_transformers_for_resume(monkeypatch, tmp_path)
     prov_dir = tmp_path / "prov_r3"
     prov_dir.mkdir(parents=True)
     pr_file = tmp_path / "probe_r3.jsonl"
@@ -5491,50 +5503,56 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
     from neo_modern.data_pipeline import sha256_file as _sha256_f
 
     pr_sha = _sha256_f(pr_file)
-    (prov_dir / "train_manifest.json").write_text(
-        json.dumps(
-            {
-                "run_id": "r3_run",
-                "completed_steps": 625,
-                "target_steps": 625,
-                "probe_sha256": pr_sha,
-            }
-        ),
-        encoding="utf-8",
-    )
+    tm_obj = {
+        "run_id": "r3_run",
+        "completed_steps": 625,
+        "target_steps": 625,
+        "probe_sha256": pr_sha,
+        "config": {"cutoff_len": 128, "per_device_batch_size": 1},
+    }
+    (prov_dir / "train_manifest.json").write_text(json.dumps(tm_obj), encoding="utf-8")
     exp_model_dir = tmp_path / "exp_m_r3"
     exp_model_dir.mkdir()
-    # Missing probe_trace.jsonl -> fail-closed RuntimeError
-    with pytest.raises(RuntimeError, match="probe_trace.jsonl"):
+    # Missing expected_final_probe_rec when enforce_gate=True -> fail-closed RuntimeError
+    with pytest.raises(RuntimeError, match="expected_final_probe_rec"):
         verify_exported_model_probe_ce(
             exp_model_dir,
-            probe_jsonl=pr_file,
+            pr_file,
+            train_manifest=tm_obj,
+            expected_final_probe_rec=None,
+            enforce_gate=True,
+        )
+    # Missing probe_trace.jsonl in provenance_dir on run_forensic_eval_on_target -> fail-closed RuntimeError
+    with pytest.raises(RuntimeError, match="probe_trace.jsonl"):
+        run_forensic_eval_on_target(
+            "r3_missing_trace",
+            str(exp_model_dir),
+            tmp_path / "f_out_r3",
+            is_bundle=False,
+            interfaces=["4shot_plain"],
+            benchmarks=["math500"],
+            probe_jsonl=str(pr_file),
             provenance_dir=prov_dir,
-            expected_run_id="r3_run",
+            enforce_probe_gate=True,
+            enforce_hardware_gate=False,
         )
     # Stale step-100 trace when completed_steps == 625 -> fail-closed RuntimeError
-    (prov_dir / "probe_trace.jsonl").write_text(
-        json.dumps({"step": 100, "probe/ce": 0.45, "probe/valid_tokens": 128.0}) + "\n",
-        encoding="utf-8",
-    )
     with pytest.raises(RuntimeError, match="step"):
         verify_exported_model_probe_ce(
             exp_model_dir,
-            probe_jsonl=pr_file,
-            provenance_dir=prov_dir,
-            expected_run_id="r3_run",
+            pr_file,
+            train_manifest=tm_obj,
+            expected_final_probe_rec={"run_id": "r3_run", "step": 100, "probe/ce": 0.45, "probe/valid_tokens": 2.0},
+            enforce_gate=True,
         )
     # NaN valid_tokens in final step-625 trace -> fail-closed RuntimeError
-    (prov_dir / "probe_trace.jsonl").write_text(
-        json.dumps({"step": 625, "probe/ce": 0.45, "probe/valid_tokens": float("nan")}) + "\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(RuntimeError, match="valid_tokens"):
+    with pytest.raises(RuntimeError, match="valid_tokens|toks"):
         verify_exported_model_probe_ce(
             exp_model_dir,
-            probe_jsonl=pr_file,
-            provenance_dir=prov_dir,
-            expected_run_id="r3_run",
+            pr_file,
+            train_manifest=tm_obj,
+            expected_final_probe_rec={"run_id": "r3_run", "step": 625, "probe/ce": 0.45, "probe/valid_tokens": float("nan")},
+            enforce_gate=True,
         )
 
     # (d) compare_exported_model_dirs detects exact 0.0 tensor diff vs nonzero perturbation
@@ -5548,43 +5566,47 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
     _st_save({"model.layers.0.weight": t0}, str(dir_a / "model.safetensors"))
     _st_save({"model.layers.0.weight": t0.clone()}, str(dir_b / "model.safetensors"))
     cmp_eq = compare_exported_model_dirs(dir_a, dir_b)
-    assert cmp_eq["exact_byte_match"] is True and cmp_eq["max_abs_diff"] == 0.0
+    assert cmp_eq["exact_zero_diff"] is True and cmp_eq["weights_sha256_equal"] is True and cmp_eq["max_abs_diff"] == 0.0
     _st_save({"model.layers.0.weight": t0 + 0.5}, str(dir_b / "model.safetensors"))
     cmp_ne = compare_exported_model_dirs(dir_a, dir_b)
-    assert cmp_ne["exact_byte_match"] is False and cmp_ne["max_abs_diff"] == pytest.approx(0.5)
+    assert cmp_ne["exact_zero_diff"] is False and cmp_ne["weights_sha256_equal"] is False and cmp_ne["max_abs_diff"] == pytest.approx(0.5)
 
     # (e) Encrypted checkpoint recovery preserves remote step-600 blob and raises on download failure (no step-0 overwrite!)
-    import neo_modern.orchestrator as _orch_r3
-
     class _FailingDownloadTransport(LocalDirPublicScratchTransport):
-        def download_public_blob(self, remote_rel_path: str, local_dest: Path) -> bool:
+        def download_public_blob(self, blob_rel_path: str, local_out: Path) -> bool:
             return False
 
     fail_tr = _FailingDownloadTransport(tmp_path / "pub_fail", tmp_path / "priv_fail")
-    idx_rel = "runs/w3_r3_test/encrypted_ckpt_index.json"
+    idx_rel = f"llm_neo_stage2_2027/runs/{specs[0].run_id}/public_ckpt_index.json"
     blob_rel = "blobs/step600_secret.bin"
     assert fail_tr.upload_public_blob(dl_ct, blob_rel)
-    fail_tr.write_private_json(
+    assert fail_tr.write_private_index(
         idx_rel,
         {
-            "run_id": specs[0].run_id,
-            "spec_hash": specs[0].spec_hash,
-            "latest_step": 600,
-            "blob_rel_path": blob_rel,
-            "enc_key_hex": meta["enc_key_hex"],
-            "mac_key_hex": meta["mac_key_hex"],
-            "ciphertext_sha256": meta["ciphertext_sha256"],
-            "plaintext_sha256": meta["plaintext_sha256"],
+            "scheme": "AES-256-CTR+HMAC-SHA256",
+            "public_repo": "yang31210999/tmp-ckpt-scratch-a",
+            "blob_path": blob_rel,
+            "step": 600,
+            **meta,
         },
     )
-    with pytest.raises(RuntimeError, match="Failed to download|encrypted checkpoint"):
-        _orch_r3._maybe_restore_encrypted_public_checkpoint(
+    ds_r3 = tmp_path / "ds_r3.jsonl"
+    ds_r3.write_text('{"id":"d0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    monkeypatch.setenv("NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT", "1")
+    with pytest.raises(RuntimeError, match="encrypted-ckpt"):
+        run_single_experiment(
             specs[0],
-            run_out_dir=tmp_path / "r3_restore_out",
-            transport=fail_tr,
+            dataset_jsonl=str(ds_r3),
+            probe_jsonl=str(pr_file),
+            output_root=tmp_path / "r3_restore_out",
+            results_dir=tmp_path / "r3_restore_res",
+            profile=prof_a100,
+            hf_sync=False,
+            public_scratch_transport=fail_tr,
         )
-    # Step-600 blob MUST still be intact in public scratch after failed download!
+    # Step-600 blob and private index MUST still be intact after failed download!
     assert (tmp_path / "pub_fail" / blob_rel).is_file()
+    assert fail_tr.read_private_index(idx_rel)["step"] == 600
 
     # (f) mtime-independent freeze_blind_rankings emits candidate_probe_trace_sha256 deterministically
     import os as _os_r3

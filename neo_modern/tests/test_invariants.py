@@ -5650,7 +5650,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                     "training_hash": th_hex,
                     "weights_sha256": w_hex,
                     "dataset_sha256": "6" * 64,
-                    "amplitude_metrics": {"u1": 1.6e-4, "u_half": 5.65685e-5, "effective_lr": 4.0e-5},
+                    "amplitude_metrics": {"scaling_s": 2.0, "u1": 3.2e-4, "effective_lr": 4.0e-5},
                     "config": {
                         "parameterization": "lora",
                         "lora_rank": 8,

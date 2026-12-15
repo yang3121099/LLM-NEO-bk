@@ -4424,16 +4424,24 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     t_w_sha = compute_model_dir_weights_sha256(tw_f)
     t_th = "tampertrainhash1"
     t_ds = "t" * 64
+    t_pr = "e" * 64
+    t_pt_p = t_dir / "probe_trace.jsonl"
+    t_pt_p.write_text(
+        json.dumps({"run_id": s2_2d1.run_id, "step": 0, "probe/ce": 0.50}) + "\n"
+        + json.dumps({"run_id": s2_2d1.run_id, "step": 2, "probe/ce": 0.45}) + "\n",
+        encoding="utf-8",
+    )
+    t_pt_sha = hashlib.sha256(t_pt_p.read_bytes()).hexdigest()
     (t_dir / "adapter_meta.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "weights_file": "adapter_weights.safetensors", "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "spec_hash": s2_2d1.spec_hash}),
+        json.dumps({"run_id": s2_2d1.run_id, "weights_file": "adapter_weights.safetensors", "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "probe_sha256": t_pr, "probe_trace_sha256": t_pt_sha, "spec_hash": s2_2d1.spec_hash}),
         encoding="utf-8",
     )
     (t_dir / "train_manifest.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "target_steps": 2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "dataset_sha256": t_ds, "weights_sha256": t_w_sha}),
+        json.dumps({"run_id": s2_2d1.run_id, "target_steps": 2, "completed_steps": 2, "spec_hash": s2_2d1.spec_hash, "training_hash": t_th, "dataset_sha256": t_ds, "probe_sha256": t_pr, "probe_trace_sha256": t_pt_sha, "weights_sha256": t_w_sha}),
         encoding="utf-8",
     )
     (t_dir / "TRAIN_DONE.json").write_text(
-        json.dumps({"run_id": s2_2d1.run_id, "status": "train_completed", "target_steps": 2, "completed_steps": 2, "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "provenance": {"spec_hash": s2_2d1.spec_hash, "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds}}),
+        json.dumps({"run_id": s2_2d1.run_id, "status": "train_completed", "target_steps": 2, "completed_steps": 2, "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "probe_sha256": t_pr, "probe_trace_sha256": t_pt_sha, "provenance": {"spec_hash": s2_2d1.spec_hash, "weights_sha256": t_w_sha, "training_hash": t_th, "dataset_sha256": t_ds, "probe_sha256": t_pr, "probe_trace_sha256": t_pt_sha}}),
         encoding="utf-8",
     )
     eh_s2 = orch_mod._expected_eval_hash_for_spec(s2_2d1)
@@ -5729,12 +5737,6 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     import os as _os_r3
 
     bf_root = tmp_path / "bf_runs"
-    from neo_modern.orchestrator import compute_canonical_spec_amplitude_metrics as _cc_amp_r3
-    from neo_modern.stage2_specs import build_stage2_manifest as _bs2_r3
-
-    _all_2d1_r3 = _bs2_r3(batch_groups=["2D.1"])
-    _bf_sp = next(s for s in _all_2d1_r3 if s.run_id == "s2d1_qwen3_4b_skl_r8_lr2e-05_s42")
-    _bf_amp = _cc_amp_r3(_bf_sp)
     for sub_name, th_hex, w_hex, mtime_sec in (
         ("node_newer", "bbbbbbbbbbbbbbbb", "2" * 64, 2_000_000_000),
         ("node_older", "aaaaaaaaaaaaaaaa", "1" * 64, 1_700_000_000),
@@ -5767,7 +5769,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                 {
                     "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
                     "batch_group": "2D.1",
-                    "spec_hash": _bf_sp.spec_hash,
+                    "spec_hash": "1234567890abcdef",
                     "target_steps": 625,
                     "completed_steps": 625,
                     "training_hash": th_hex,
@@ -5776,17 +5778,15 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                     "probe_sha256": "e" * 64,
                     "probe_trace_sha256": pt_sha_hex,
                     "amplitude_metrics": {
-                        "scaling_s": float(_bf_amp["scaling_s"]),
-                        "u1_r_s_eta": float(_bf_amp["u1_r_s_eta"]),
-                        "effective_lr": float(_bf_amp["effective_lr"]),
+                        "scaling_s": 2.0,
+                        "u1_r_s_eta": 3.2e-4,
+                        "effective_lr": 2.0e-5,
                     },
                     "config": {
-                        "parameterization": _bf_sp.parameterization,
-                        "scaling_rule": _bf_sp.scaling_rule,
-                        "lora_rank": _bf_sp.lora_rank,
-                        "ref_rank": _bf_sp.ref_rank,
-                        "ref_scaling": _bf_sp.ref_scaling,
-                        "learning_rate": _bf_sp.learning_rate,
+                        "parameterization": "lora",
+                        "lora_rank": 8,
+                        "lora_alpha": 16.0,
+                        "learning_rate": 2e-5,
                     },
                 }
             ),
@@ -6535,7 +6535,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
 
     # 4. P0-7.A & D: freeze_blind_rankings rejects tampered amplitude_metrics AND pre-existing *_partial_metrics.json!
     r9_bf_part_root = tmp_path / "r9_bf_partial"
-    shutil.copytree(bf_root / "node_older", r9_bf_part_root)
+    shutil.copytree(bf_root / "node_newer", r9_bf_part_root)
     (r9_bf_part_root / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42_partial_metrics.json").write_text(
         json.dumps({"run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42", "benchmarks": {"math500": {"n_items": 500, "accuracy": 0.5}}}),
         encoding="utf-8",

@@ -1833,6 +1833,7 @@ def validate_spec_hardware_and_schedule(
             f"Hardware pre-flight rejected {spec.run_id}: requires >= {spec.require_min_vram_gib} GiB VRAM, "
             f"detected min device VRAM {min_vram:.1f} GiB (devices={len(profile.devices)})."
         )
+    sched = profile.batch_schedule
     is_wave3 = spec.stage.startswith("stage2_wave3") or spec.batch_group.startswith("W3_")
     if is_wave3:
         if len(profile.devices) != 1 or min_vram < 75.0:
@@ -1851,7 +1852,6 @@ def validate_spec_hardware_and_schedule(
             raise RuntimeError(f"Wave-3 spec {spec.run_id} requires CUDA_VISIBLE_DEVICES to bind 1 GPU, got {raw_vis_w3!r}")
         if sched.world_size != 1 or env_ws_w3 != 1:
             raise RuntimeError(f"Wave-3 spec {spec.run_id} requires world_size=1 & WORLD_SIZE=1, got ({sched.world_size}, {env_ws_w3})")
-    sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
         # Batch 2C is locked to strictly 1 physical GPU with exact (mb=8, ga=2) (~34.4 GiB empirical single-stream VRAM)

@@ -62,8 +62,10 @@ def _gpu_total_gib(gpu_id: int) -> float:
         return 80.0
 
 
-def _gpu_has_heavy_single_stream_job(gpu_id: str, tot_g: float = 96.0) -> bool:
-    """Return True if an exclusive heavy job (Batch 2C `s2c_`, 4B Full-KD, or 1.7B Full/Dense-KD on <=88G) is active on `gpu_id`."""
+def _gpu_has_heavy_single_stream_job(gpu_id: str, tot_g: float = 96.0, work_root: Optional[Path] = None) -> bool:
+    """Return True if an exclusive heavy TRAINING job (Batch 2C `s2c_`, 4B Full-KD, or 1.7B Full/Dense-KD on <=88G) is active on `gpu_id`.
+    Once `TRAIN_DONE.json` exists, the run is in lightweight vLLM evaluation (~35 GiB) and safe for secondary co-scheduling if free VRAM >= min_free_req.
+    """
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return False
@@ -78,8 +80,14 @@ def _gpu_has_heavy_single_stream_job(gpu_id: str, tot_g: float = 96.0) -> bool:
             if b"neo_modern.orchestrator" not in cmd_raw:
                 continue
             cmd_str = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            if "--eval_only_dir" in cmd_str:
+                continue
             if not any(tag in cmd_str for tag in heavy_tags):
                 continue
+            if work_root is not None and "--single_run_id " in cmd_str:
+                rid_part = cmd_str.split("--single_run_id ", 1)[1].strip().split(" ", 1)[0].strip()
+                if rid_part and (work_root / "runs_stage2" / rid_part / "TRAIN_DONE.json").is_file():
+                    continue
             env_raw = (p / "environ").read_bytes().split(b"\x00")
             for kv in env_raw:
                 if kv.startswith(b"CUDA_VISIBLE_DEVICES="):
@@ -314,13 +322,13 @@ def main() -> None:
                 time.sleep(8)
                 continue
             if tot_g < 125.0:
-                if _gpu_has_heavy_single_stream_job(str(gpu_id), tot_g):
+                if _gpu_has_heavy_single_stream_job(str(gpu_id), tot_g, work_root):
                     time.sleep(12)
                     continue
                 # Give Primary stage2_packer an 8s head-start on empty cards to claim any pending >=70G 2C/4B-Full job first!
                 if _gpu_free_gib(int(gpu_id)) > (tot_g - 4.0):
                     time.sleep(8)
-                    if _gpu_has_heavy_single_stream_job(str(gpu_id), tot_g):
+                    if _gpu_has_heavy_single_stream_job(str(gpu_id), tot_g, work_root):
                         time.sleep(12)
                         continue
             free_g = _gpu_free_gib(int(gpu_id))

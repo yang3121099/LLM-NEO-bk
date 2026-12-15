@@ -788,7 +788,7 @@ def test_eval_extractors_cif_repetition_and_tokenizer_cache_regression() -> None
     class TinyGen(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.config = type("Cfg", (), {"use_cache": False})()
+            self.config = type("Cfg", (), {"use_cache": False, "model_type": "qwen3"})()
 
         def generate(self, input_ids: torch.Tensor, **kwargs) -> torch.Tensor:
             return torch.cat([input_ids, torch.full((input_ids.size(0), 2), 2, dtype=torch.long)], dim=1)
@@ -816,7 +816,7 @@ def test_train_kd_tail_batch_and_method_a_integration(tmp_path: Path, monkeypatc
     class ToyCausalLM(nn.Module):
         def __init__(self, vocab: int = 32, dim: int = 8) -> None:
             super().__init__()
-            self.config = type("Cfg", (), {"use_cache": True})()
+            self.config = type("Cfg", (), {"use_cache": True, "model_type": "qwen3"})()
             self.emb = nn.Embedding(vocab, dim)
             self.q_proj = nn.Linear(dim, dim, bias=False)
             self.lm_head = nn.Linear(dim, vocab, bias=False)
@@ -1228,7 +1228,7 @@ def _install_toy_transformers_for_resume(monkeypatch: pytest.MonkeyPatch, tmp_pa
     class ToyCausalLM(nn.Module):
         def __init__(self, vocab: int = 32, dim: int = 8) -> None:
             super().__init__()
-            self.config = type("Cfg", (), {"use_cache": True})()
+            self.config = type("Cfg", (), {"use_cache": True, "model_type": "qwen3"})()
             g = torch.Generator(device="cpu").manual_seed(1337)
             self.emb = nn.Embedding(vocab, dim)
             self.q_proj = nn.Linear(dim, dim, bias=False)
@@ -3356,7 +3356,7 @@ def test_gate_qwen35_gated_deltanet_grad_coverage(monkeypatch: pytest.MonkeyPatc
             self.in_proj_qkv = torch.nn.Linear(hidden, hidden, bias=False)
             self.out_proj = torch.nn.Linear(hidden, hidden, bias=False)
             self.lm_head = torch.nn.Linear(hidden, vocab_size, bias=False)
-            self.config = type("Cfg", (), {"use_cache": False})()
+            self.config = type("Cfg", (), {"use_cache": False, "model_type": "qwen3"})()
 
         def forward(self, input_ids, attention_mask=None, output_hidden_states=False, return_dict=True, **kw):
             h = self.embed(input_ids)

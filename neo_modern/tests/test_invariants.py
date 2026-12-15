@@ -5332,11 +5332,11 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
     )
     from neo_modern.orchestrator import (
         BatchSchedule,
-        DeviceInfo,
         ExperimentSpec,
+        GPUDeviceSpec,
         HardwareProfile,
         compute_spec_hash,
-        validate_and_lock_stage2_hardware,
+        validate_spec_hardware_and_schedule,
     )
     from neo_modern.tools.diag_math_forensics import score_forensic_math_item
     from neo_modern.tools.wave3_decisive_verification import build_wave3_specs
@@ -5351,19 +5351,35 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
 
     # 2. Consumer RTX 5090 hardware rejection vs Datacenter A100-80GB acceptance
     prof_5090 = HardwareProfile(
-        devices=[DeviceInfo(index=0, name="NVIDIA GeForce RTX 5090", vram_gb=31.8, compute_capability=(12, 0), supports_bf16=True)],
+        cuda_available=True,
+        gpu_count=1,
+        devices=[GPUDeviceSpec(0, "NVIDIA GeForce RTX 5090", 31.8, 12, 0)],
+        cuda_arch_list=["sm_120"],
+        arch_supported=True,
+        upgrade_hint=None,
+        shm_free_gb=64.0,
+        var_tmp_free_gb=200.0,
+        merged_temp_root=str(tmp_path / "merged"),
+        shm_fallback_used=False,
         batch_schedule=BatchSchedule(per_device_batch_size=1, grad_accum_steps=16, world_size=1),
-        merged_temp_root=str(tmp_path),
     )
     with pytest.raises(RuntimeError, match="75 GiB|5090"):
-        validate_and_lock_stage2_hardware(specs[0], prof_5090, enable_companion_stream=False)
+        validate_spec_hardware_and_schedule(specs[0], prof_5090, enable_companion_stream=False)
 
     prof_a100 = HardwareProfile(
-        devices=[DeviceInfo(index=0, name="NVIDIA A100-SXM4-80GB", vram_gb=80.0, compute_capability=(8, 0), supports_bf16=True)],
+        cuda_available=True,
+        gpu_count=1,
+        devices=[GPUDeviceSpec(0, "NVIDIA A100-SXM4-80GB", 80.0, 8, 0)],
+        cuda_arch_list=["sm_80"],
+        arch_supported=True,
+        upgrade_hint=None,
+        shm_free_gb=64.0,
+        var_tmp_free_gb=200.0,
+        merged_temp_root=str(tmp_path / "merged"),
+        shm_fallback_used=False,
         batch_schedule=BatchSchedule(per_device_batch_size=4, grad_accum_steps=4, world_size=1),
-        merged_temp_root=str(tmp_path),
     )
-    locked_sched, _ = validate_and_lock_stage2_hardware(specs[0], prof_a100, enable_companion_stream=False)
+    locked_sched, _ = validate_spec_hardware_and_schedule(specs[0], prof_a100, enable_companion_stream=False)
     assert locked_sched.world_size == 1
 
     # 3. Forensic scorer edge cases (zero boxes, malformed box, GSM8K vs MATH demo sets)

@@ -6114,10 +6114,10 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     cas_cli_legacy = _PrivHF_R7(repo_id="org/priv", hf_api_factory=lambda: _LegacyNoCasApi())
     cas_tmp_f = tmp_path / "cas_idx_r7.json"
     cas_tmp_f.write_text('{"step": 200}', encoding="utf-8")
-    with pytest.raises(RuntimeError, match="parent_commit"):
-        cas_cli_legacy.upload_file(cas_tmp_f, "idx.json", "cas msg", parent_commit=None, require_cas=True)
-    with pytest.raises(RuntimeError, match="parent_commit"):
-        cas_cli_legacy.upload_file(cas_tmp_f, "idx.json", "cas msg", parent_commit="deadbeef", require_cas=True)
+    with pytest.warns(UserWarning, match="missing parent_commit|lacks parent_commit"):
+        assert cas_cli_legacy.upload_file(cas_tmp_f, "idx.json", "cas msg", parent_commit=None, require_cas=True) is False
+    with pytest.warns(UserWarning, match="lacks parent_commit"):
+        assert cas_cli_legacy.upload_file(cas_tmp_f, "idx.json", "cas msg", parent_commit="deadbeef", require_cas=True) is False
 
     # 3. Verify float step (625.8) is rejected strictly by validate_export_probe_gate_evidence (type is int)
     r5_ev_float = dict(r5_ev)

@@ -1257,6 +1257,15 @@ CANONICAL_BENCHMARK_ITEM_COUNTS: Dict[str, int] = {
     "mbpp_plus": 378,
     "zebralogic": 500,
 }
+CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256: Dict[str, str] = {
+    "mmlu": "a261770e5f6eff0e9beaeafbd56f554f98d18936240d898f5f0ee021dcf93a28",
+    "arc_challenge": "d5a3c69ca548f65231314e8a6bc7eb42c247626297ba6ba9cf4226300c5e5dd9",
+    "gsm8k": "46634dd693c455ff72d314e78dd814d5ce143062a178bc418a116c6f76b83626",
+    "math500": "c8781412615bb1bf2fb3435138cd637b3bec0997806e3fb429a855560d192d6f",
+    "humaneval_plus": "8c4a9413be6b6b793de94b702ab733ca734db2f5d6bca361605f1d7f71dd9ebe",
+    "mbpp_plus": "3de794768dcec000edaad8c3749ace0be1ad59e6ab9a93c05acf0583ad8b8497",
+    "zebralogic": "f856b3f2abeae732caab13431bd56f2a325c9109f1c87bcb801e0f4e92b10b37",
+}
 CORE6_BENCHMARK_NAMES: Tuple[str, ...] = (
     "mmlu",
     "arc_challenge",
@@ -1265,6 +1274,132 @@ CORE6_BENCHMARK_NAMES: Tuple[str, ...] = (
     "humaneval_plus",
     "mbpp_plus",
 )
+
+
+def _compute_item_id_set_sha256(item_ids: Sequence[str]) -> str:
+    return hashlib.sha256(
+        json.dumps(sorted(str(x).strip() for x in item_ids), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _expected_benchmark_item_ids_for_suites(
+    benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]],
+    eval_limit: Optional[int],
+) -> Optional[Dict[str, Set[str]]]:
+    if benchmark_suites is None:
+        return None
+    out: Dict[str, Set[str]] = {}
+    for bname, suite in benchmark_suites.items():
+        sliced = list(suite)[: int(eval_limit)] if (eval_limit is not None and int(eval_limit) > 0) else list(suite)
+        out[str(bname)] = {str(it.get("id") or "").strip() for it in sliced if isinstance(it, dict) and str(it.get("id") or "").strip()}
+    return out
+
+
+def _canonical_partial_paired_sha256(p_by_b: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(p_by_b or {}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def validate_authenticated_partial_metrics_files(
+    part_p: Path,
+    auth_p: Path,
+    *,
+    expected_run_id: str,
+    expected_eval_limit: Optional[int],
+    expected_benchmarks: Optional[Sequence[str]] = None,
+    expected_benchmark_counts: Optional[Dict[str, int]] = None,
+    expected_benchmark_item_ids: Optional[Dict[str, Set[str]]] = None,
+    expected_weights_sha256: Optional[str] = None,
+    expected_source_weights_sha256: Optional[str] = None,
+    expected_training_hash: Optional[str] = None,
+    expected_spec_hash: Optional[str] = None,
+    expected_eval_hash: Optional[str] = None,
+    expected_core6_eval_hash: Optional[str] = None,
+    require_all_identity_fields: bool = False,
+) -> bool:
+    """Shared strict validator for partial evaluation caches + `.auth.json` sidecars across in-process, eval-only, and CLI subprocess paths."""
+    if not (part_p.is_file() and auth_p.is_file()):
+        return False
+    try:
+        p_bytes = part_p.read_bytes()
+        p_sha = hashlib.sha256(p_bytes).hexdigest()
+        p_obj = json.loads(p_bytes.decode("utf-8", errors="strict"), parse_constant=_reject_nonfinite_json_constant)
+        a_obj = json.loads(auth_p.read_text(encoding="utf-8"))
+        if not isinstance(p_obj, dict) or not isinstance(a_obj, dict):
+            return False
+        if a_obj.get("run_id") != expected_run_id or p_obj.get("run_id") != expected_run_id:
+            return False
+        if "eval_limit" not in a_obj or a_obj.get("eval_limit") != expected_eval_limit:
+            return False
+        if a_obj.get("partial_sha256") != p_sha:
+            return False
+        if require_all_identity_fields:
+            for req_id_k in ("weights_sha256", "source_weights_sha256", "training_hash", "spec_hash", "eval_hash", "core6_eval_hash"):
+                id_v = a_obj.get(req_id_k)
+                if not isinstance(id_v, str) or not id_v.strip():
+                    return False
+        for exp_k, exp_v in (
+            ("weights_sha256", expected_weights_sha256),
+            ("source_weights_sha256", expected_source_weights_sha256),
+            ("training_hash", expected_training_hash),
+            ("spec_hash", expected_spec_hash),
+            ("eval_hash", expected_eval_hash),
+            ("core6_eval_hash", expected_core6_eval_hash),
+        ):
+            if exp_v:
+                got_v = a_obj.get(exp_k)
+                if not isinstance(got_v, str) or got_v.strip() != str(exp_v).strip():
+                    return False
+        p_paired = p_obj.get("paired_by_benchmark")
+        if not isinstance(p_paired, dict):
+            return False
+        if a_obj.get("paired_by_benchmark_sha256") != _canonical_partial_paired_sha256(p_paired):
+            return False
+        p_benches = p_obj.get("benchmarks")
+        if not isinstance(p_benches, dict) or set(p_benches.keys()) != set(p_paired.keys()):
+            return False
+        if expected_benchmarks and not set(p_benches.keys()).issubset(set(expected_benchmarks)):
+            return False
+        eff_counts = CANONICAL_BENCHMARK_ITEM_COUNTS if expected_benchmark_counts is None else expected_benchmark_counts
+        for _bn, _bi in p_benches.items():
+            if not isinstance(_bi, dict):
+                return False
+            _nit = _bi.get("n_items")
+            _acc = _bi.get("accuracy")
+            if type(_nit) is not int or _nit <= 0:
+                return False
+            if _bn in eff_counts and _nit != int(eff_counts[_bn]):
+                return False
+            if isinstance(_acc, bool) or not isinstance(_acc, (int, float)) or not math.isfinite(float(_acc)) or not (0.0 <= float(_acc) <= 1.0):
+                return False
+            _brows = p_paired.get(_bn)
+            if not isinstance(_brows, list) or len(_brows) != _nit:
+                return False
+            _bids = [str(r.get("id") or "").strip() for r in _brows if isinstance(r, dict)]
+            if len(_bids) != _nit or any(not i for i in _bids) or len(set(_bids)) != _nit:
+                return False
+            if expected_benchmark_item_ids is not None and _bn in expected_benchmark_item_ids:
+                if set(_bids) != set(expected_benchmark_item_ids[_bn]):
+                    return False
+            elif (
+                _bn in CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256
+                and _nit == int(CANONICAL_BENCHMARK_ITEM_COUNTS[_bn])
+                and (expected_benchmark_counts is None or expected_benchmark_counts.get(_bn) == CANONICAL_BENCHMARK_ITEM_COUNTS[_bn])
+            ):
+                if _compute_item_id_set_sha256(_bids) != CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256[_bn]:
+                    return False
+            _hits = 0.0
+            for _r in _brows:
+                _cv = _r.get("correct")
+                if isinstance(_cv, bool) or not isinstance(_cv, (int, float)) or not math.isfinite(float(_cv)) or not (0.0 <= float(_cv) <= 1.0):
+                    return False
+                _hits += float(_cv)
+            if abs(_hits - float(_acc) * _nit) > 1e-4:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def _reject_nonfinite_json_constant(const_str: str) -> Any:
@@ -1277,6 +1412,7 @@ def _strict_verify_metrics_and_paired(
     expected_benchmarks: Optional[Sequence[str]] = None,
     expected_run_id: Optional[str] = None,
     expected_benchmark_counts: Optional[Dict[str, int]] = None,
+    expected_benchmark_item_ids: Optional[Dict[str, Set[str]]] = None,
 ) -> Dict[str, Any]:
     """
     Hardened orchestration wrapper around frozen `verify_eval_outputs`:
@@ -1336,12 +1472,37 @@ def _strict_verify_metrics_and_paired(
     v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks, expected_run_id=expected_run_id)
     pf = Path(str(mdata["paired_file"]))
     p_rows = _read_paired_records_compressed(pf)
+    paired_ids_by_b: Dict[str, List[str]] = {}
     for prow in p_rows:
         if not isinstance(prow, dict):
             raise ValueError(f"Non-object paired record in {pf}")
         cv = prow.get("correct")
         if isinstance(cv, bool) or not isinstance(cv, (int, float)) or not math.isfinite(float(cv)) or not (0.0 <= float(cv) <= 1.0):
             raise ValueError(f"Invalid non-finite or non-numeric paired `correct`={cv!r} in {pf}")
+        p_bn = str(prow.get("benchmark") or "").strip()
+        p_id = str(prow.get("id") or "").strip()
+        if not p_bn or not p_id:
+            raise ValueError(f"Paired record missing benchmark or id in {pf}")
+        paired_ids_by_b.setdefault(p_bn, []).append(p_id)
+    for bname, binfo in benches.items():
+        b_ids = paired_ids_by_b.get(bname, [])
+        n_it = int(binfo["n_items"])
+        if len(b_ids) != n_it or len(set(b_ids)) != n_it:
+            raise ValueError(f"Paired record item-ID count/uniqueness mismatch on {bname!r} in {pf}: got {len(b_ids)} ({len(set(b_ids))} unique) != {n_it}")
+        if expected_benchmark_item_ids is not None and bname in expected_benchmark_item_ids:
+            if set(b_ids) != set(expected_benchmark_item_ids[bname]):
+                raise ValueError(f"Paired item IDs on {bname!r} in {pf} do not match expected benchmark suite item IDs!")
+        elif (
+            bname in CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256
+            and n_it == int(CANONICAL_BENCHMARK_ITEM_COUNTS[bname])
+            and (expected_benchmark_counts is None or expected_benchmark_counts.get(bname) == CANONICAL_BENCHMARK_ITEM_COUNTS[bname])
+        ):
+            got_id_sha = _compute_item_id_set_sha256(b_ids)
+            if got_id_sha != CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256[bname]:
+                raise ValueError(
+                    f"Paired item-ID population digest mismatch on canonical {bname!r} ({n_it} items) in {pf}: "
+                    f"{got_id_sha} != {CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256[bname]}"
+                )
     out_res = dict(v_res)
     out_res["metrics_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
     return out_res
@@ -2360,6 +2521,12 @@ def _run_eval_subprocess(
     hf_sync: bool = True,
     hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
     no_remote_partial_recovery: bool = False,
+    expected_weights_sha256: Optional[str] = None,
+    expected_source_weights_sha256: Optional[str] = None,
+    expected_training_hash: Optional[str] = None,
+    expected_spec_hash: Optional[str] = None,
+    expected_eval_hash: Optional[str] = None,
+    expected_core6_eval_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run benchmark evaluation in a clean subprocess (isolating VRAM and CUDA_VISIBLE_DEVICES)."""
     cmd = [
@@ -2401,6 +2568,16 @@ def _run_eval_subprocess(
         cmd.extend(["--eval_parent_run_id", parent_run_id])
     if eval_limit is not None:
         cmd.extend(["--eval_limit", str(eval_limit)])
+    for flag_n, flag_v in (
+        ("--expected_weights_sha256", expected_weights_sha256),
+        ("--expected_source_weights_sha256", expected_source_weights_sha256),
+        ("--expected_training_hash", expected_training_hash),
+        ("--expected_spec_hash", expected_spec_hash),
+        ("--expected_eval_hash", expected_eval_hash),
+        ("--expected_core6_eval_hash", expected_core6_eval_hash),
+    ):
+        if flag_v:
+            cmd.extend([flag_n, str(flag_v)])
     env = dict(os.environ)
     if cuda_visible_device is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_device)
@@ -2857,6 +3034,11 @@ def validate_blind_freeze_json(
     if type(raw_probe_step) is not int or raw_probe_step <= 0:
         raise ValueError(f"Blind freeze JSON {fp} requires positive integer `probe_step`, got {raw_probe_step!r}.")
     probe_step_val = int(raw_probe_step)
+    if touched_groups and probe_step_val != 100:
+        raise ValueError(
+            f"Blind freeze JSON {fp} has probe_step={probe_step_val}; registered Stage-2 cohorts {touched_groups} "
+            "strictly mandate preregistered `probe_step=100`!"
+        )
     expected_specs_all = build_stage2_manifest(batch_groups=touched_groups) if touched_groups else []
     expected_ids_all = {gs.run_id for gs in expected_specs_all}
     if touched_groups and cand_ids != expected_ids_all:
@@ -2872,6 +3054,7 @@ def validate_blind_freeze_json(
         raise ValueError(
             f"Blind freeze JSON {fp} missing mandatory `candidate_spec_hashes` covering all {len(cand_ids)} candidates."
         )
+    canon_amp_by_rid: Dict[str, Dict[str, float]] = {}
     for gs in expected_specs_all:
         if not cand_spec_hashes.get(gs.run_id) or cand_spec_hashes.get(gs.run_id) != gs.spec_hash:
             raise ValueError(
@@ -2883,11 +3066,25 @@ def validate_blind_freeze_json(
         got_elr = float(cands_dict[gs.run_id]["min_effective_lr"])
         exp_u1 = float(canon_amp["u1_r_s_eta"])
         exp_elr = float(canon_amp["effective_lr"])
+        canon_amp_by_rid[gs.run_id] = {"min_u1": exp_u1, "min_effective_lr": exp_elr}
         if abs(got_u1 - exp_u1) > max(1e-12, 1e-8 * abs(exp_u1)) or abs(got_elr - exp_elr) > max(1e-12, 1e-8 * abs(exp_elr)):
             raise ValueError(
                 f"Blind freeze JSON {fp} unauthenticated amplitude mismatch for {gs.run_id!r}: "
                 f"got (u1={got_u1}, lr={got_elr}) != canonical ({exp_u1}, {exp_elr})"
             )
+    if expected_specs_all and set(canon_amp_by_rid.keys()) == cand_ids:
+        for amp_sel_k in ("min_u1", "min_effective_lr"):
+            exp_amp_order = [
+                r_id
+                for r_id, _ in sorted(
+                    ((r_id, canon_amp_by_rid[r_id][amp_sel_k]) for r_id in sorted(cand_ids)),
+                    key=lambda kv: (kv[1], kv[0]),
+                )
+            ]
+            if rankings.get(amp_sel_k) != exp_amp_order:
+                raise ValueError(
+                    f"Blind freeze JSON {fp} ranking {amp_sel_k!r} disagrees with exact canonical registry amplitude tie-break order!"
+                )
     for bs in blind_specs:
         if cand_spec_hashes.get(bs.run_id) != bs.spec_hash:
             raise ValueError(
@@ -2986,6 +3183,7 @@ def validate_blind_freeze_json(
                         return sv, fv
             return None, None
 
+        regen_all_feats: Dict[str, Dict[str, float]] = {}
         for bs in cohort_specs_to_verify:
             td_p = out_r / bs.run_id / "TRAIN_DONE.json"
             if not td_p.is_file():
@@ -3010,6 +3208,11 @@ def validate_blind_freeze_json(
                     f"Blind freeze JSON {fp} training_hash stale for {bs.run_id!r}: "
                     f"frozen={cand_t_hashes.get(bs.run_id)!r} != live={live_t!r}"
                 )
+            bs_canon_amp = compute_canonical_spec_amplitude_metrics(bs)
+            bs_regen_map: Dict[str, float] = {
+                "min_u1": float(bs_canon_amp["u1_r_s_eta"]),
+                "min_effective_lr": float(bs_canon_amp["effective_lr"]),
+            }
             pt_p = out_r / bs.run_id / "probe_trace.jsonl"
             if isinstance(cand_p_hashes, dict) or require_probe_hash:
                 if not pt_p.is_file():
@@ -3053,6 +3256,7 @@ def validate_blind_freeze_json(
                     "max_cka_d25": float(cka_s_live),
                     "min_cka_d100": float(cka_f_live),
                 }
+                bs_regen_map.update(live_probe_feats)
                 frozen_c_feats = cands_dict[bs.run_id]
                 for fk, fval_live in live_probe_feats.items():
                     fval_froz = float(frozen_c_feats[fk])
@@ -3061,6 +3265,7 @@ def validate_blind_freeze_json(
                             f"Blind freeze JSON {fp} tampered selector feature {fk!r} for {bs.run_id!r}: "
                             f"frozen={fval_froz} != authenticated probe_trace={fval_live}"
                         )
+            regen_all_feats[bs.run_id] = bs_regen_map
             cand_pr_hashes = frozen.get("candidate_probe_sha256")
             exp_bs_psha = cand_pr_hashes.get(bs.run_id) if isinstance(cand_pr_hashes, dict) else None
             if not is_train_completed(
@@ -3074,6 +3279,19 @@ def validate_blind_freeze_json(
                 raise ValueError(
                     f"Blind freeze JSON {fp} live training bundle invalid or weights mutated on disk for {bs.run_id!r}."
                 )
+        if set(regen_all_feats.keys()) == cand_ids and all(len(v) == 6 for v in regen_all_feats.values()):
+            for sel_key_rg, lower_better_rg in BLIND_FREEZE_SELECTOR_DIRECTIONS:
+                exp_regen_order = [
+                    r_id
+                    for r_id, _ in sorted(
+                        ((r_id, float(regen_all_feats[r_id][sel_key_rg])) for r_id in sorted(cand_ids)),
+                        key=lambda kv: (kv[1], kv[0]) if lower_better_rg else (-kv[1], kv[0]),
+                    )
+                ]
+                if rankings.get(sel_key_rg) != exp_regen_order:
+                    raise ValueError(
+                        f"Blind freeze JSON {fp} ranking {sel_key_rg!r} disagrees with exact regenerated canonical feature order!"
+                    )
     return frozen
 
 
@@ -3171,6 +3389,7 @@ def _run_eval_only_spec(
     benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]],
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]],
     vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]],
+    had_prior_eval_evidence: bool = False,
 ) -> Dict[str, Any]:
     out_dir = Path(output_root) / spec.run_id
     res_dir = Path(results_dir)
@@ -3219,20 +3438,133 @@ def _run_eval_only_spec(
 
     exp_benches = _expected_benchmarks_for_spec(spec, benchmark_suites)
     exp_bench_counts = _expected_benchmark_counts_for_spec(spec, benchmark_suites)
+    exp_bench_item_ids = _expected_benchmark_item_ids_for_suites(benchmark_suites, spec.eval_limit)
     eff_zl_cache = zebralogic_cache_jsonl or spec.zebralogic_cache_jsonl
+    expected_core6_hash = _expected_core6_eval_hash_for_spec(spec)
+    eval_weights_sha = compute_model_dir_weights_sha256(eval_model_path)
+    run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
     local_partial = res_dir / f"{spec.run_id}_partial_metrics.json"
+    local_partial_auth = Path(f"{local_partial}.auth.json")
+    alt_partial = res_dir / f"partial_metrics_{spec.run_id}.json"
+    alt_partial_auth = Path(f"{alt_partial}.auth.json")
+    remote_partial_eo = f"{run_prefix}/partial_metrics.json"
+    remote_partial_eo_auth = f"{remote_partial_eo}.auth.json"
+    remote_has_prior_eo = bool(
+        hf_client.available
+        and any(
+            hf_client.file_exists(_rp_eo)
+            for _rp_eo in (
+                f"{run_prefix}/VERIFIED.json",
+                f"{run_prefix}/EVAL_DONE.json",
+                f"{run_prefix}/metrics_{spec.run_id}.json",
+                f"{run_prefix}/paired_{spec.run_id}.jsonl.zst",
+                f"{run_prefix}/paired_{spec.run_id}.jsonl.gz",
+            )
+        )
+    )
+    eo_cache_invalidated = bool(
+        had_prior_eval_evidence
+        or remote_has_prior_eo
+        or (res_dir / f"metrics_{spec.run_id}.json").exists()
+        or any((res_dir / f"paired_{spec.run_id}{_ext}").exists() for _ext in (".jsonl.zst", ".jsonl.gz"))
+    )
+    # Default frozen-pipeline filename `partial_metrics_<rid>.json` is never used by authenticated eval-only runs; purge it unconditionally.
+    alt_partial.unlink(missing_ok=True)
+    alt_partial_auth.unlink(missing_ok=True)
+    if eo_cache_invalidated:
+        for _bad_eo in (
+            res_dir / f"metrics_{spec.run_id}.json",
+            res_dir / f"paired_{spec.run_id}.jsonl.zst",
+            res_dir / f"paired_{spec.run_id}.jsonl.gz",
+            local_partial,
+            local_partial_auth,
+        ):
+            _bad_eo.unlink(missing_ok=True)
+        if hf_client.available:
+            for _rem_bad_eo in (remote_partial_eo, remote_partial_eo_auth):
+                if hf_client.file_exists(_rem_bad_eo):
+                    hf_client.delete_file(_rem_bad_eo, commit_message=f"neo_modern: purge invalidated eval_only partial {spec.run_id}")
+    else:
+        if local_partial.exists() and not validate_authenticated_partial_metrics_files(
+            local_partial,
+            local_partial_auth,
+            expected_run_id=spec.run_id,
+            expected_eval_limit=spec.eval_limit,
+            expected_benchmarks=exp_benches,
+            expected_benchmark_counts=exp_bench_counts,
+            expected_benchmark_item_ids=exp_bench_item_ids,
+            expected_weights_sha256=eval_weights_sha,
+            expected_source_weights_sha256=src_w_sha,
+            expected_training_hash=src_th,
+            expected_spec_hash=spec.spec_hash,
+            expected_eval_hash=expected_eval_hash,
+            expected_core6_eval_hash=expected_core6_hash,
+            require_all_identity_fields=True,
+        ):
+            local_partial.unlink(missing_ok=True)
+            local_partial_auth.unlink(missing_ok=True)
+        if (
+            not local_partial.exists()
+            and hf_client.available
+            and hf_client.file_exists(remote_partial_eo)
+            and hf_client.file_exists(remote_partial_eo_auth)
+        ):
+            if hf_client.download_file(remote_partial_eo, local_partial) and hf_client.download_file(
+                remote_partial_eo_auth, local_partial_auth
+            ):
+                if not validate_authenticated_partial_metrics_files(
+                    local_partial,
+                    local_partial_auth,
+                    expected_run_id=spec.run_id,
+                    expected_eval_limit=spec.eval_limit,
+                    expected_benchmarks=exp_benches,
+                    expected_benchmark_counts=exp_bench_counts,
+                    expected_benchmark_item_ids=exp_bench_item_ids,
+                    expected_weights_sha256=eval_weights_sha,
+                    expected_source_weights_sha256=src_w_sha,
+                    expected_training_hash=src_th,
+                    expected_spec_hash=spec.spec_hash,
+                    expected_eval_hash=expected_eval_hash,
+                    expected_core6_eval_hash=expected_core6_hash,
+                    require_all_identity_fields=True,
+                ):
+                    local_partial.unlink(missing_ok=True)
+                    local_partial_auth.unlink(missing_ok=True)
+            else:
+                local_partial.unlink(missing_ok=True)
+                local_partial_auth.unlink(missing_ok=True)
+
     eval_prov: Dict[str, Any] = {
         "spec_hash": spec.spec_hash,
-        "core6_eval_hash": _expected_core6_eval_hash_for_spec(spec),
+        "core6_eval_hash": expected_core6_hash,
         "zebralogic_eval_hash": _expected_zebralogic_eval_hash_for_spec(spec),
         "eval_hash": expected_eval_hash,
         "eval_only_model_source": source,
         "code_eval_protocol": spec.code_eval_protocol,
+        "weights_sha256": eval_weights_sha,
         "source_weights_sha256": src_w_sha,
         "training_hash": src_th,
     }
-    if not is_retained_adapter:
-        eval_prov["weights_sha256"] = src_w_sha
+
+    def _on_eval_only_bench(_bname: str, _payload: Dict[str, Any], pf: Path) -> None:
+        auth_doc = {
+            "run_id": spec.run_id,
+            "eval_limit": spec.eval_limit,
+            "partial_sha256": compute_bytes_sha256(pf),
+            "paired_by_benchmark_sha256": _canonical_partial_paired_sha256(_payload.get("paired_by_benchmark")),
+            "weights_sha256": eval_weights_sha,
+            "source_weights_sha256": src_w_sha,
+            "training_hash": src_th,
+            "spec_hash": spec.spec_hash,
+            "eval_hash": expected_eval_hash,
+            "core6_eval_hash": expected_core6_hash,
+        }
+        tmp_ap = Path(f"{local_partial_auth}.tmp")
+        tmp_ap.write_text(json.dumps(auth_doc, indent=2), encoding="utf-8")
+        os.replace(str(tmp_ap), str(local_partial_auth))
+        hf_client.upload_file(pf, remote_partial_eo, commit_message=f"neo_modern: eval_only partial {_bname} {spec.run_id}")
+        hf_client.upload_file(local_partial_auth, remote_partial_eo_auth, commit_message=f"neo_modern: eval_only partial auth {_bname} {spec.run_id}")
+
     metrics: Optional[Dict[str, Any]] = None
     last_ev_exc: Optional[BaseException] = None
     for try_util in (_resolve_adaptive_vllm_util(0.85), 0.34, 0.24):
@@ -3249,6 +3581,7 @@ def _run_eval_only_spec(
                 owned_ephemeral_export=owned_ephemeral,
                 target_benchmarks=spec.target_benchmarks,
                 partial_metrics_path=local_partial,
+                on_benchmark_complete=_on_eval_only_bench,
                 mcq_evaluator=_resolve_oom_safe_mcq_evaluator(mcq_evaluator),
                 vllm_evaluator=vllm_evaluator,
                 code_eval_protocol=spec.code_eval_protocol,
@@ -3289,7 +3622,9 @@ def _run_eval_only_spec(
         expected_benchmarks=exp_benches if benchmark_suites is None else None,
         expected_benchmark_counts=exp_bench_counts,
     )
-    run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
+    hf_client.delete_file(remote_partial_eo, commit_message=f"neo_modern: cleanup eval_only partial {spec.run_id}")
+    hf_client.delete_file(remote_partial_eo_auth, commit_message=f"neo_modern: cleanup eval_only partial auth {spec.run_id}")
+    local_partial_auth.unlink(missing_ok=True)
     for fp in (eval_done_f, verified_f, m_path, p_path):
         if fp is not None and Path(fp).exists():
             hf_client.upload_file(fp, f"{run_prefix}/{Path(fp).name}", commit_message=f"neo_modern: eval_only {spec.run_id}/{Path(fp).name}")
@@ -3417,6 +3752,8 @@ def _assert_no_pre_freeze_blind_eval_artifacts(
             f"paired_{spec.run_id}.jsonl*",
             f"paired_{spec.run_id}_lam*.jsonl*",
             f"*{spec.run_id}*partial*.json",
+            f"partial_metrics_{spec.run_id}*.json",
+            f"*partial*{spec.run_id}*.json",
             f"_summary_*{spec.run_id}*.json",
         ):
             for fp in sorted(res_d.glob(pat)):
@@ -3444,6 +3781,8 @@ def _assert_no_pre_freeze_blind_eval_artifacts(
             f"{r_pref}/paired_{spec.run_id}.jsonl.gz",
             f"{r_pref}/partial_metrics.json",
             f"{r_pref}/partial_metrics.json.auth.json",
+            f"{r_pref}/partial_metrics_{spec.run_id}.json",
+            f"{r_pref}/partial_metrics_{spec.run_id}.json.auth.json",
         ):
             if f"hf://{direct_rp}" not in found and hf_client.file_exists(direct_rp):
                 found.append(f"hf://{direct_rp}")
@@ -3509,17 +3848,30 @@ def _run_single_experiment_locked(
     )
     remote_mid_ckpt = f"{hf_client.subdir}/rolling_mid_ckpt/{spec.run_id}_latest.pt"
 
-    if (
-        spec.batch_group in ("2D.1", "2D.2")
-        and spec.stage != "stage2_eval_only"
-        and (train_only_no_eval or (not skip_blind_freeze_barrier and not require_blind_freeze_json))
-    ):
-        _assert_no_pre_freeze_blind_eval_artifacts(
-            spec,
-            output_root=output_root,
-            results_dir=res_dir,
-            hf_client=hf_client,
-        )
+    if spec.batch_group in ("2D.1", "2D.2") and spec.stage != "stage2_eval_only":
+        from .stage2_specs import build_stage2_manifest as _build_reg_s2
+
+        _reg_blind_ids = {s.run_id for s in _build_reg_s2(batch_groups=["2D.1", "2D.2"])}
+        if skip_blind_freeze_barrier and spec.run_id in _reg_blind_ids:
+            raise RuntimeError(
+                f"{spec.run_id}: --skip_blind_freeze_barrier is strictly forbidden for registered Stage-2 blind cohorts (2D.1 / 2D.2)!"
+            )
+        if train_only_no_eval or (not skip_blind_freeze_barrier and not require_blind_freeze_json):
+            _assert_no_pre_freeze_blind_eval_artifacts(
+                spec,
+                output_root=output_root,
+                results_dir=res_dir,
+                hf_client=hf_client,
+            )
+        if (not train_only_no_eval) and (not skip_blind_freeze_barrier):
+            if not require_blind_freeze_json:
+                raise RuntimeError(
+                    f"{spec.run_id}: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind rankings "
+                    "before evaluation (--require_blind_freeze_json <path>)."
+                )
+            # Validate blind freeze JSON BEFORE any completion check or stale-marker unlinking so invalid/missing
+            # freeze paths NEVER destroy pre-existing EVAL_DONE / VERIFIED contamination evidence!
+            validate_blind_freeze_json(require_blind_freeze_json, [spec], output_root=output_root)
 
     skip_file = Path(output_root).resolve().parent / "SKIP_OFFLOADED_RUN_IDS.txt"
     if skip_file.is_file():
@@ -3615,15 +3967,8 @@ def _run_single_experiment_locked(
             benchmark_suites=benchmark_suites,
             mcq_evaluator=mcq_evaluator,
             vllm_evaluator=vllm_evaluator,
+            had_prior_eval_evidence=had_prior_eval_evidence,
         )
-
-    if spec.batch_group in ("2D.1", "2D.2") and (not train_only_no_eval) and (not skip_blind_freeze_barrier):
-        if not require_blind_freeze_json:
-            raise RuntimeError(
-                f"{spec.run_id}: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind rankings "
-                "before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
-            )
-        validate_blind_freeze_json(require_blind_freeze_json, [spec], output_root=output_root)
 
     cur_sched, eff_companion = validate_spec_hardware_and_schedule(
         spec, profile, enable_companion_stream=enable_companion_stream
@@ -3789,7 +4134,9 @@ def _run_single_experiment_locked(
             partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
             for stale_p in (
                 res_dir / f"{sub_id}_{partial_name}",
+                res_dir / f"{sub_id}_{partial_name}.auth.json",
                 res_dir / f"partial_metrics_{sub_id}.json",
+                res_dir / f"partial_metrics_{sub_id}.json.auth.json",
                 res_dir / f"_summary_partial_{sub_id}.json",
                 res_dir / f"_summary_{sub_id}_{partial_name}",
                 res_dir / f"metrics_{sub_id}.json",
@@ -3797,14 +4144,14 @@ def _run_single_experiment_locked(
                 res_dir / f"paired_{sub_id}.jsonl.gz",
             ):
                 stale_p.unlink(missing_ok=True)
-            if hf_client.available and not ignore_remote_final_for_g2:
-                # Preserve prior remote results through G2 dual-export replacement; for ordinary retrains clear only stale partial files!
-                remote_partial_stale = f"{run_prefix}/{partial_name}"
-                if hf_client.file_exists(remote_partial_stale) and not hf_client.delete_file(
-                    remote_partial_stale,
-                    commit_message=f"neo_modern: reset stale remote partial before retrain {sub_id}",
-                ):
-                    raise RuntimeError(f"Failed to delete stale remote partial {remote_partial_stale} before retraining {spec.run_id}")
+            if hf_client.available:
+                # Always clear stale remote partial caches (including during G2 replacement!) while preserving remote final bundles/metrics.
+                for remote_partial_stale in (f"{run_prefix}/{partial_name}", f"{run_prefix}/{partial_name}.auth.json"):
+                    if hf_client.file_exists(remote_partial_stale) and not hf_client.delete_file(
+                        remote_partial_stale,
+                        commit_message=f"neo_modern: reset stale remote partial before retrain {sub_id}",
+                    ):
+                        raise RuntimeError(f"Failed to delete stale remote partial {remote_partial_stale} before retraining {spec.run_id}")
         # Never pre-delete remote final training bundles, metrics, paired archives, EVAL_DONE.json, or VERIFIED.json
         # before replacement training & evaluation durably succeed!
         for stale_out_p in out_dir.glob("*partial_metrics*.json"):
@@ -4369,21 +4716,26 @@ def _run_single_experiment_locked(
                 prev_local_resume_bak.unlink(missing_ok=True)
                 break
             except Exception as exc:
-                # If a newly promoted remote checkpoint fails during trainer state loading before advancing past local_resume_step,
-                # roll back to the previous validated local fallback checkpoint so recoverable progress is never destroyed!
+                # Preserve the best validated checkpoint across all exceptions (NEVER unlink prev_local_resume_bak in except,
+                # and NEVER overwrite a valid newer local_resume with an older backup!).
                 if prev_local_resume_bak.is_file():
-                    should_rollback_bak = True
-                    if local_resume.is_file():
-                        try:
-                            _cur_ck = torch.load(str(local_resume), map_location="cpu", weights_only=False)
-                            if isinstance(_cur_ck, dict) and type(_cur_ck.get("global_step")) is int and _cur_ck["global_step"] > local_resume_step:
-                                should_rollback_bak = False
-                        except Exception:
-                            should_rollback_bak = True
-                    if should_rollback_bak:
-                        shutil.copy2(str(prev_local_resume_bak), str(local_resume))
-                    else:
-                        prev_local_resume_bak.unlink(missing_ok=True)
+                    try:
+                        _bak_ck = torch.load(str(prev_local_resume_bak), map_location="cpu", weights_only=False)
+                        _bak_valid_st = _validate_ckpt_obj_strict(_bak_ck, f"Backup local ({prev_local_resume_bak})")
+                    except Exception:
+                        _bak_valid_st = None
+                    if _bak_valid_st is not None:
+                        should_rollback_bak = not local_resume.is_file()
+                        if local_resume.is_file():
+                            try:
+                                _cur_ck = torch.load(str(local_resume), map_location="cpu", weights_only=False)
+                                _cur_valid_st = _validate_ckpt_obj_strict(_cur_ck, f"Current local ({local_resume})")
+                                if _cur_valid_st < _bak_valid_st:
+                                    should_rollback_bak = True
+                            except Exception:
+                                should_rollback_bak = True
+                        if should_rollback_bak:
+                            shutil.copy2(str(prev_local_resume_bak), str(local_resume))
                 allow_backoff = not (spec.disallow_oom_mb_backoff or spec.on_policy_prob > 0.0)
                 if allow_backoff and is_oom_exception(exc) and cur_sched.per_device_batch_size > 1:
                     should_retry_oom = True
@@ -4632,7 +4984,6 @@ def _run_single_experiment_locked(
             remote_ed_path = f"{run_prefix}/EVAL_DONE.json"
             remote_has_prior_variant_eval = bool(
                 hf_client.available
-                and (not ignore_remote_final_for_g2)
                 and any(
                     hf_client.file_exists(_rp_ev)
                     for _rp_ev in (
@@ -4645,7 +4996,8 @@ def _run_single_experiment_locked(
                 )
             )
             variant_cache_invalidated = bool(
-                had_prior_eval_evidence
+                ignore_remote_final_for_g2
+                or had_prior_eval_evidence
                 or remote_has_prior_variant_eval
                 or (sub_id in prior_verified_variants)
                 or local_metrics_p.exists()
@@ -4658,6 +5010,8 @@ def _run_single_experiment_locked(
                     local_metrics_p,
                     res_dir / f"paired_{sub_id}.jsonl.zst",
                     res_dir / f"paired_{sub_id}.jsonl.gz",
+                    res_dir / f"partial_metrics_{sub_id}.json",
+                    res_dir / f"partial_metrics_{sub_id}.json.auth.json",
                     res_dir / f"{sub_id}_partial_metrics.json",
                     res_dir / f"{sub_id}_partial_metrics_{sub_id}.json",
                     local_partial_p,
@@ -4693,7 +5047,8 @@ def _run_single_experiment_locked(
                 continue
 
             if (
-                not (keep_merged_export and not tpath.exists())
+                not ignore_remote_final_for_g2
+                and not (keep_merged_export and not tpath.exists())
                 and hf_client.file_exists(remote_vf_path)
                 and hf_client.file_exists(remote_sub_metrics)
             ):
@@ -4807,76 +5162,28 @@ def _run_single_experiment_locked(
                         f"Fresh export_probe_consistency_gate for {sub_id} failed strict canonical validation: {export_probe_gate_meta}"
                     )
 
-            def _canonical_partial_paired_sha256(p_by_b: Any) -> str:
-                return hashlib.sha256(
-                    json.dumps(p_by_b or {}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-                ).hexdigest()
+            cur_export_w_sha = compute_model_dir_weights_sha256(tpath)
+            exp_bench_item_ids = _expected_benchmark_item_ids_for_suites(benchmark_suites, spec.eval_limit)
+            (res_dir / f"partial_metrics_{sub_id}.json").unlink(missing_ok=True)
+            (res_dir / f"partial_metrics_{sub_id}.json.auth.json").unlink(missing_ok=True)
 
             def _validate_authenticated_partial_files(part_p: Path, auth_p: Path) -> bool:
-                if not (part_p.is_file() and auth_p.is_file()):
-                    return False
-                try:
-                    p_bytes = part_p.read_bytes()
-                    p_sha = hashlib.sha256(p_bytes).hexdigest()
-                    p_obj = json.loads(p_bytes.decode("utf-8", errors="strict"), parse_constant=_reject_nonfinite_json_constant)
-                    a_obj = json.loads(auth_p.read_text(encoding="utf-8"))
-                    if not isinstance(p_obj, dict) or not isinstance(a_obj, dict):
-                        return False
-                    if a_obj.get("run_id") != sub_id or p_obj.get("run_id") != sub_id:
-                        return False
-                    if "eval_limit" not in a_obj or a_obj.get("eval_limit") != spec.eval_limit:
-                        return False
-                    if a_obj.get("partial_sha256") != p_sha:
-                        return False
-                    if is_stage2:
-                        if (
-                            a_obj.get("spec_hash") != expected_spec_hash
-                            or a_obj.get("eval_hash") != expected_eval_hash
-                            or a_obj.get("core6_eval_hash") != expected_core6_hash
-                        ):
-                            return False
-                    if cur_train_hash and a_obj.get("training_hash") not in (None, cur_train_hash):
-                        return False
-                    if cur_src_w_sha and a_obj.get("source_weights_sha256") not in (None, cur_src_w_sha):
-                        return False
-                    p_paired = p_obj.get("paired_by_benchmark")
-                    if not isinstance(p_paired, dict):
-                        return False
-                    if a_obj.get("paired_by_benchmark_sha256") != _canonical_partial_paired_sha256(p_paired):
-                        return False
-                    p_benches = p_obj.get("benchmarks")
-                    if not isinstance(p_benches, dict) or set(p_benches.keys()) != set(p_paired.keys()):
-                        return False
-                    if exp_benches and not set(p_benches.keys()).issubset(set(exp_benches)):
-                        return False
-                    for _bn, _bi in p_benches.items():
-                        if not isinstance(_bi, dict):
-                            return False
-                        _nit = _bi.get("n_items")
-                        _acc = _bi.get("accuracy")
-                        if type(_nit) is not int or _nit <= 0:
-                            return False
-                        if _bn in exp_bench_counts and _nit != int(exp_bench_counts[_bn]):
-                            return False
-                        if isinstance(_acc, bool) or not isinstance(_acc, (int, float)) or not math.isfinite(float(_acc)) or not (0.0 <= float(_acc) <= 1.0):
-                            return False
-                        _brows = p_paired.get(_bn)
-                        if not isinstance(_brows, list) or len(_brows) != _nit:
-                            return False
-                        _bids = [str(r.get("id") or "") for r in _brows if isinstance(r, dict)]
-                        if len(_bids) != _nit or any(not i for i in _bids) or len(set(_bids)) != _nit:
-                            return False
-                        _hits = 0.0
-                        for _r in _brows:
-                            _cv = _r.get("correct")
-                            if isinstance(_cv, bool) or not isinstance(_cv, (int, float)) or not math.isfinite(float(_cv)) or not (0.0 <= float(_cv) <= 1.0):
-                                return False
-                            _hits += float(_cv)
-                        if abs(_hits - float(_acc) * _nit) > 1e-4:
-                            return False
-                    return True
-                except Exception:
-                    return False
+                return validate_authenticated_partial_metrics_files(
+                    part_p,
+                    auth_p,
+                    expected_run_id=sub_id,
+                    expected_eval_limit=spec.eval_limit,
+                    expected_benchmarks=exp_benches,
+                    expected_benchmark_counts=exp_bench_counts,
+                    expected_benchmark_item_ids=exp_bench_item_ids,
+                    expected_weights_sha256=cur_export_w_sha,
+                    expected_source_weights_sha256=cur_src_w_sha,
+                    expected_training_hash=cur_train_hash,
+                    expected_spec_hash=(expected_spec_hash if is_stage2 else None),
+                    expected_eval_hash=(expected_eval_hash if is_stage2 else None),
+                    expected_core6_eval_hash=(expected_core6_hash if is_stage2 else None),
+                    require_all_identity_fields=bool(is_stage2),
+                )
 
             if variant_cache_invalidated:
                 local_partial_p.unlink(missing_ok=True)
@@ -4913,7 +5220,7 @@ def _run_single_experiment_locked(
                     "eval_limit": spec.eval_limit,
                     "partial_sha256": compute_bytes_sha256(pf),
                     "paired_by_benchmark_sha256": _canonical_partial_paired_sha256(_payload.get("paired_by_benchmark")),
-                    "weights_sha256": _payload.get("weights_sha256"),
+                    "weights_sha256": _payload.get("weights_sha256") or cur_export_w_sha,
                     "source_weights_sha256": _payload.get("source_weights_sha256") or cur_src_w_sha,
                     "training_hash": _payload.get("training_hash") or cur_train_hash,
                     "spec_hash": _payload.get("spec_hash") or expected_spec_hash,
@@ -4950,6 +5257,12 @@ def _run_single_experiment_locked(
                     hf_sync=hf_sync,
                     hf_repo_id=hf_repo_id,
                     no_remote_partial_recovery=variant_cache_invalidated,
+                    expected_weights_sha256=cur_export_w_sha,
+                    expected_source_weights_sha256=cur_src_w_sha,
+                    expected_training_hash=cur_train_hash,
+                    expected_spec_hash=expected_spec_hash,
+                    expected_eval_hash=expected_eval_hash,
+                    expected_core6_eval_hash=expected_core6_hash,
                 )
                 # Ensure subprocess metrics JSON carries actual_export_mode and export_probe_consistency_gate!
                 if local_metrics_p.is_file():
@@ -5327,10 +5640,19 @@ def run_orchestrator(
         blind_pending = [
             s for s in pending if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"
         ]
+        if blind_pending and skip_blind_freeze_barrier:
+            from .stage2_specs import build_stage2_manifest as _build_reg_s2_orch
+
+            _reg_blind_orch_ids = {s.run_id for s in _build_reg_s2_orch(batch_groups=["2D.1", "2D.2"])}
+            _illegal_skip = [s.run_id for s in blind_pending if s.run_id in _reg_blind_orch_ids]
+            if _illegal_skip:
+                raise RuntimeError(
+                    f"--skip_blind_freeze_barrier is strictly forbidden for registered Stage-2 blind cohorts: {_illegal_skip[:5]}"
+                )
         if blind_pending and (not train_only_no_eval) and (not skip_blind_freeze_barrier) and not require_blind_freeze_json:
             raise RuntimeError(
                 "Blind evaluation barrier: 2D.1/2D.2 must run with --train_only_no_eval first, then freeze blind "
-                "rankings before evaluation (--require_blind_freeze_json <path>), unless --skip_blind_freeze_barrier is set."
+                "rankings before evaluation (--require_blind_freeze_json <path>)."
             )
 
     if pending and eval_pending_only:
@@ -5565,6 +5887,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--owned_ephemeral_export", action="store_true")
     p.add_argument("--cleanup_model_dir", action="store_true")
     p.add_argument("--provenance_dir", default=None)
+    p.add_argument("--expected_weights_sha256", default=None)
+    p.add_argument("--expected_source_weights_sha256", default=None)
+    p.add_argument("--expected_training_hash", default=None)
+    p.add_argument("--expected_spec_hash", default=None)
+    p.add_argument("--expected_eval_hash", default=None)
+    p.add_argument("--expected_core6_eval_hash", default=None)
     p.add_argument("--save_every_steps", type=int, default=None)
     p.add_argument("--require_probe", action="store_true")
     p.add_argument("--dataset_jsonl", default="data_cache/train_10k.jsonl")
@@ -5597,60 +5925,56 @@ if __name__ == "__main__":
             b: (min(n, int(args.eval_limit)) if args.eval_limit is not None else n)
             for b, n in CANONICAL_BENCHMARK_ITEM_COUNTS.items()
         }
+        t_benches = [x.strip() for x in args.target_benchmarks.split(",") if x.strip()] if args.target_benchmarks else None
+        _cli_export_w_sha = args.expected_weights_sha256 or compute_model_dir_weights_sha256(args.eval_only_dir)
+        _cli_src_w_sha = args.expected_source_weights_sha256
+        _cli_tr_hash = args.expected_training_hash
+        _cli_spec_hash = args.expected_spec_hash
+        if args.provenance_dir and Path(args.provenance_dir).is_dir():
+            _pdir_cli = Path(args.provenance_dir)
+            if (_pdir_cli / "adapter_meta.json").is_file():
+                try:
+                    _am_cli = json.loads((_pdir_cli / "adapter_meta.json").read_text(encoding="utf-8"))
+                    _cli_src_w_sha = _cli_src_w_sha or _am_cli.get("weights_sha256")
+                    _cli_tr_hash = _cli_tr_hash or _am_cli.get("training_hash")
+                    _cli_spec_hash = _cli_spec_hash or _am_cli.get("spec_hash")
+                except Exception:
+                    pass
+        _cli_core6_hash = args.expected_core6_eval_hash or compute_eval_protocol_hash(
+            EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util),
+            code_eval_protocol=args.code_eval_protocol,
+            include_zebralogic=False,
+        )
+        _cli_eval_hash = args.expected_eval_hash or compute_eval_protocol_hash(
+            EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util),
+            code_eval_protocol=args.code_eval_protocol,
+            include_zebralogic=bool(args.include_zebralogic),
+        )
+        _cli_require_all_ids = bool(
+            rid.startswith(("s2", "w3_"))
+            or args.expected_spec_hash
+            or args.expected_source_weights_sha256
+            or args.expected_training_hash
+        )
+        (Path(args.results_dir) / f"partial_metrics_{rid}.json").unlink(missing_ok=True)
+        (Path(args.results_dir) / f"partial_metrics_{rid}.json.auth.json").unlink(missing_ok=True)
 
         def _validate_cli_partial(part_f: Path, auth_f: Path) -> bool:
-            if not (part_f.is_file() and auth_f.is_file()):
-                return False
-            try:
-                _pa = json.loads(auth_f.read_text(encoding="utf-8"))
-                _pp = json.loads(part_f.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json_constant)
-                if not isinstance(_pa, dict) or not isinstance(_pp, dict):
-                    return False
-                if _pa.get("run_id") != rid or _pp.get("run_id") != rid:
-                    return False
-                if "eval_limit" not in _pa or _pa.get("eval_limit") != args.eval_limit:
-                    return False
-                if _pa.get("partial_sha256") != compute_bytes_sha256(part_f):
-                    return False
-                _pbyb = _pp.get("paired_by_benchmark")
-                if not isinstance(_pbyb, dict):
-                    return False
-                _exp_psha = hashlib.sha256(
-                    json.dumps(_pbyb, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-                ).hexdigest()
-                if _pa.get("paired_by_benchmark_sha256") != _exp_psha:
-                    return False
-                _pbenches = _pp.get("benchmarks")
-                if not isinstance(_pbenches, dict) or set(_pbenches.keys()) != set(_pbyb.keys()):
-                    return False
-                for _bn, _bi in _pbenches.items():
-                    if not isinstance(_bi, dict):
-                        return False
-                    _nit = _bi.get("n_items")
-                    _acc = _bi.get("accuracy")
-                    if type(_nit) is not int or _nit <= 0:
-                        return False
-                    if _bn in _cli_exp_counts and _nit != _cli_exp_counts[_bn]:
-                        return False
-                    if isinstance(_acc, bool) or not isinstance(_acc, (int, float)) or not math.isfinite(float(_acc)) or not (0.0 <= float(_acc) <= 1.0):
-                        return False
-                    _rows = _pbyb.get(_bn)
-                    if not isinstance(_rows, list) or len(_rows) != _nit:
-                        return False
-                    _ids = [str(r.get("id") or "") for r in _rows if isinstance(r, dict)]
-                    if len(_ids) != _nit or any(not i for i in _ids) or len(set(_ids)) != _nit:
-                        return False
-                    _hits = 0.0
-                    for _r in _rows:
-                        _cv = _r.get("correct")
-                        if isinstance(_cv, bool) or not isinstance(_cv, (int, float)) or not math.isfinite(float(_cv)) or not (0.0 <= float(_cv) <= 1.0):
-                            return False
-                        _hits += float(_cv)
-                    if abs(_hits - float(_acc) * _nit) > 1e-4:
-                        return False
-                return True
-            except Exception:
-                return False
+            return validate_authenticated_partial_metrics_files(
+                part_f,
+                auth_f,
+                expected_run_id=rid,
+                expected_eval_limit=args.eval_limit,
+                expected_benchmarks=t_benches,
+                expected_benchmark_counts=(_cli_exp_counts if args.eval_limit is not None else None),
+                expected_weights_sha256=_cli_export_w_sha,
+                expected_source_weights_sha256=_cli_src_w_sha,
+                expected_training_hash=_cli_tr_hash,
+                expected_spec_hash=_cli_spec_hash,
+                expected_eval_hash=_cli_eval_hash,
+                expected_core6_eval_hash=_cli_core6_hash,
+                require_all_identity_fields=_cli_require_all_ids,
+            )
 
         if args.no_remote_partial_recovery:
             local_partial.unlink(missing_ok=True)
@@ -5674,18 +5998,23 @@ if __name__ == "__main__":
                     local_partial.unlink(missing_ok=True)
                     local_partial_auth.unlink(missing_ok=True)
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util)
-        t_benches = [x.strip() for x in args.target_benchmarks.split(",") if x.strip()] if args.target_benchmarks else None
 
         def _on_subproc_bench(b: str, _pl: Dict[str, Any], pf: Path) -> None:
             _auth_doc = {
                 "run_id": rid,
                 "eval_limit": args.eval_limit,
                 "partial_sha256": compute_bytes_sha256(pf),
-                "paired_by_benchmark_sha256": hashlib.sha256(
-                    json.dumps(_pl.get("paired_by_benchmark") or {}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-                ).hexdigest(),
+                "paired_by_benchmark_sha256": _canonical_partial_paired_sha256(_pl.get("paired_by_benchmark")),
+                "weights_sha256": _pl.get("weights_sha256") or _cli_export_w_sha,
+                "source_weights_sha256": _pl.get("source_weights_sha256") or _cli_src_w_sha,
+                "training_hash": _pl.get("training_hash") or _cli_tr_hash,
+                "spec_hash": _pl.get("spec_hash") or _cli_spec_hash,
+                "eval_hash": _pl.get("eval_hash") or _cli_eval_hash,
+                "core6_eval_hash": _pl.get("core6_eval_hash") or _cli_core6_hash,
             }
-            local_partial_auth.write_text(json.dumps(_auth_doc, indent=2), encoding="utf-8")
+            tmp_cli_ap = Path(f"{local_partial_auth}.tmp")
+            tmp_cli_ap.write_text(json.dumps(_auth_doc, indent=2), encoding="utf-8")
+            os.replace(str(tmp_cli_ap), str(local_partial_auth))
             hf_client.upload_file(pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}")
             hf_client.upload_file(local_partial_auth, remote_partial_auth, commit_message=f"neo_modern: partial auth {b} {rid}")
 

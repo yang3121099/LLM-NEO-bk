@@ -19,9 +19,11 @@ Hardened after `gpt-6.3-astra @ ultra` Round-1 & Round-2 Pre-Flight Audits (`17_
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +45,15 @@ from neo_modern.train_kd import TrainKDConfig, _compute_training_hash
 
 CANONICAL_QWEN3_DATASET_SHA256 = "61bf48ffb9dc3cca725b786a5b3631ac681f6da0f61c2866504dcf8ea1ef1bd5"
 CANONICAL_QWEN3_PROBE_SHA256 = "e1d7ccb2723d2ef8c5ebfe7e885ce370af5c1c193db86345772fce219ad891a5"
+CANONICAL_FORENSIC_MATH_GSM_GOLD_SHA256 = "30a3a759afff8f362e00e3c97394dade8d736b8eca2c7b811b46a019b523f23b"
 G2_REQUIRED_INTERFACES: Tuple[str, ...] = ("4shot_plain", "0shot_template_only", "chat_template")
+G4_REQUIRED_INTERFACES: Tuple[str, ...] = (
+    "4shot_plain",
+    "4shot_counterbalanced",
+    "0shot_cot_instruct",
+    "0shot_template_only",
+    "chat_template",
+)
 
 
 def expected_training_hash_for_wave3_spec(sp: ExperimentSpec, *, dataset_sha256: str = CANONICAL_QWEN3_DATASET_SHA256, total_steps: int = 625) -> str:
@@ -477,7 +487,7 @@ def run_historical_forensic_phase(
     ifaces = (
         "4shot_plain"
         if phase == "G1"
-        else "4shot_plain,0shot_template_only,4shot_counterbalanced,0shot_cot_instruct,chat_template"
+        else ",".join(G4_REQUIRED_INTERFACES)
     )
     key_flag = "in_g1" if phase == "G1" else "in_g4"
 
@@ -711,24 +721,20 @@ def run_historical_forensic_phase(
     }
 
 
-def _decompress_and_verify_forensic_raw_archive(
-    path: Path,
-    *,
-    expected_counts: Optional[Dict[str, int]] = None,
-) -> bool:
-    """Decompress `.jsonl.zst` / `.jsonl.gz` raw forensic archive and verify valid JSON records & item counts."""
 _CACHED_CANONICAL_FORENSIC_GOLD: Optional[Dict[str, Dict[str, str]]] = None
-_CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED: bool = False
+
+
+def _canonical_forensic_gold_sha256(gold_by_bench: Dict[str, Dict[str, str]]) -> str:
+    return hashlib.sha256(
+        json.dumps(gold_by_bench, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _try_get_cached_canonical_forensic_gold() -> Optional[Dict[str, Dict[str, str]]]:
-    """Return canonical gold answers for `math500` (500) and `gsm8k` (1319) if available locally without failing offline synthetic tests."""
-    global _CACHED_CANONICAL_FORENSIC_GOLD, _CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED
+    """Return SHA-256-authenticated canonical gold answers for `math500` (500) and `gsm8k` (1319) if available locally."""
+    global _CACHED_CANONICAL_FORENSIC_GOLD
     if _CACHED_CANONICAL_FORENSIC_GOLD is not None:
         return _CACHED_CANONICAL_FORENSIC_GOLD
-    if _CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED:
-        return None
-    _CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED = True
     try:
         prev_off = os.environ.get("HF_HUB_OFFLINE")
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -742,12 +748,14 @@ def _try_get_cached_canonical_forensic_gold() -> Optional[Dict[str, Dict[str, st
             else:
                 os.environ["HF_HUB_OFFLINE"] = prev_off
         if len(suites.get("math500", ())) == 500 and len(suites.get("gsm8k", ())) == 1319:
-            _CACHED_CANONICAL_FORENSIC_GOLD = {
-                bm: {str(it["id"]): str(it["answer"]).strip() for it in suites[bm]}
+            cand_gold = {
+                bm: {str(it["id"]).strip(): str(it["answer"]).strip() for it in suites[bm]}
                 for bm in ("math500", "gsm8k")
             }
+            if _canonical_forensic_gold_sha256(cand_gold) == CANONICAL_FORENSIC_MATH_GSM_GOLD_SHA256:
+                _CACHED_CANONICAL_FORENSIC_GOLD = cand_gold
     except Exception:
-        _CACHED_CANONICAL_FORENSIC_GOLD = None
+        pass
     return _CACHED_CANONICAL_FORENSIC_GOLD
 
 
@@ -759,17 +767,15 @@ def _decompress_and_verify_forensic_raw_archive(
     expected_interface: Optional[str] = None,
     expected_bench_summary: Optional[Dict[str, Any]] = None,
     out_ids_by_bench: Optional[Dict[str, set[str]]] = None,
+    out_gold_by_bench: Optional[Dict[str, Dict[str, str]]] = None,
     rescore_generations: Optional[bool] = None,
 ) -> bool:
-    """Verify compressed JSONL archive is non-tmp, cleanly decompresses, has unique benchmark IDs, rescored binary generation accuracy, and bound label/interface/scores."""
+    """Verify compressed JSONL archive is non-tmp, cleanly decompresses, binds canonical gold SHA-256, and regenerates all summary & decision metrics."""
     if not path.is_file() or path.name.endswith(".tmp") or path.stat().st_size <= 0:
         return False
     req_counts = expected_counts if expected_counts is not None else {"math500": 500, "gsm8k": 1319}
-    canon_gold = (
-        _try_get_cached_canonical_forensic_gold()
-        if req_counts == {"math500": 500, "gsm8k": 1319}
-        else None
-    )
+    is_full_canonical_forensic = req_counts == {"math500": 500, "gsm8k": 1319}
+    canon_gold = _try_get_cached_canonical_forensic_gold() if is_full_canonical_forensic else None
     try:
         if path.name.endswith(".jsonl.gz"):
             import gzip
@@ -790,7 +796,9 @@ def _decompress_and_verify_forensic_raw_archive(
             return False
 
         seen_ids: Dict[str, set[str]] = {}
+        seen_gold: Dict[str, Dict[str, str]] = {}
         rows_by_bm: Dict[str, List[Dict[str, Any]]] = {}
+        rescored_by_bm: Dict[str, List[Dict[str, Any]]] = {}
         line_count = 0
         for ln in raw_text.splitlines():
             if not ln.strip():
@@ -816,7 +824,8 @@ def _decompress_and_verify_forensic_raw_archive(
                 rescore_generations
                 if rescore_generations is not None
                 else bool(
-                    expected_bench_summary is not None
+                    is_full_canonical_forensic
+                    or expected_bench_summary is not None
                     or ("gold" in rec)
                     or ("gold_raw" in rec)
                     or ("core6_correct" in rec)
@@ -824,17 +833,13 @@ def _decompress_and_verify_forensic_raw_archive(
             )
             if must_rescore and bm in ("math500", "gsm8k"):
                 raw_gold = rec.get("gold") if rec.get("gold") is not None else rec.get("gold_raw")
+                if not isinstance(raw_gold, str) or not raw_gold.strip():
+                    return False
+                gold_str = raw_gold.strip()
                 if canon_gold is not None and bm in canon_gold:
-                    if iid not in canon_gold[bm]:
+                    if iid not in canon_gold[bm] or gold_str != canon_gold[bm][iid]:
                         return False
-                    exp_gold = canon_gold[bm][iid]
-                    if raw_gold is not None and str(raw_gold).strip() != exp_gold:
-                        return False
-                    gold_str = exp_gold
-                else:
-                    if not isinstance(raw_gold, str) or not raw_gold.strip():
-                        return False
-                    gold_str = raw_gold.strip()
+                seen_gold.setdefault(bm, {})[iid] = gold_str
                 rescored = score_forensic_math_item(
                     bname=bm,
                     gold_raw=gold_str,
@@ -852,6 +857,7 @@ def _decompress_and_verify_forensic_raw_archive(
                         return False
                     if abs(rv_chk - float(rescored[raw_k])) > 1e-9:
                         return False
+                rescored_by_bm.setdefault(bm, []).append(rescored)
 
             rows_by_bm.setdefault(bm, []).append(rec)
             line_count += 1
@@ -861,6 +867,13 @@ def _decompress_and_verify_forensic_raw_archive(
             return False
         for req_bm, exp_n in req_counts.items():
             if len(seen_ids.get(req_bm, set())) != exp_n:
+                return False
+        if is_full_canonical_forensic:
+            if set(seen_gold.keys()) != {"math500", "gsm8k"}:
+                return False
+            if len(seen_gold["math500"]) != 500 or len(seen_gold["gsm8k"]) != 1319:
+                return False
+            if _canonical_forensic_gold_sha256(seen_gold) != CANONICAL_FORENSIC_MATH_GSM_GOLD_SHA256:
                 return False
         if expected_bench_summary is not None:
             if not isinstance(expected_bench_summary, dict):
@@ -872,6 +885,9 @@ def _decompress_and_verify_forensic_raw_archive(
                 bm_rows = rows_by_bm.get(req_bm, [])
                 if len(bm_rows) != exp_n:
                     return False
+                if "n_items" in bm_sum and (type(bm_sum.get("n_items")) is not int or bm_sum["n_items"] != exp_n):
+                    return False
+                recomp_map: Dict[str, float] = {}
                 for raw_k, sum_k in (
                     ("core6_correct", "core6_fallback_acc"),
                     ("strict_first_box_correct", "strict_first_box_acc"),
@@ -893,10 +909,54 @@ def _decompress_and_verify_forensic_raw_archive(
                     recomp_acc = sum(vals) / float(exp_n)
                     if abs(recomp_acc - exp_acc) > 1e-6:
                         return False
+                    recomp_map[sum_k] = recomp_acc
+                if is_full_canonical_forensic and "strict_first_minus_last_pp" not in bm_sum:
+                    return False
+                if "strict_first_minus_last_pp" in bm_sum:
+                    if isinstance(bm_sum["strict_first_minus_last_pp"], bool) or not isinstance(
+                        bm_sum["strict_first_minus_last_pp"], (int, float)
+                    ):
+                        return False
+                    got_fml = float(bm_sum["strict_first_minus_last_pp"])
+                    exp_fml = (recomp_map["strict_first_box_acc"] - recomp_map["strict_last_box_acc"]) * 100.0
+                    if not math.isfinite(got_fml) or abs(got_fml - exp_fml) > 1e-4:
+                        return False
+                rs_rows = rescored_by_bm.get(req_bm, [])
+                if len(rs_rows) == exp_n and exp_n > 0:
+                    derived_rates = {
+                        "first_right_last_wrong_rate": sum(1.0 for r in rs_rows if r["first_right_last_wrong"]) / exp_n,
+                        "first_wrong_last_right_rate": sum(1.0 for r in rs_rows if r["first_wrong_last_right"]) / exp_n,
+                        "zero_box_rate": sum(1.0 for r in rs_rows if r["num_balanced_boxes"] == 0) / exp_n,
+                        "multi_box_rate": sum(1.0 for r in rs_rows if r["num_balanced_boxes"] >= 2) / exp_n,
+                        "malformed_box_rate": sum(1.0 for r in rs_rows if r["malformed_unclosed_boxes"] > 0) / exp_n,
+                        "demo_literal_wrong_rate": sum(1.0 for r in rs_rows if r["demo_literal_wrong"]) / exp_n,
+                        "demo_normalized_wrong_rate": sum(1.0 for r in rs_rows if r["demo_normalized_wrong"]) / exp_n,
+                        "counterbalanced_demo_wrong_rate": sum(
+                            1.0 for r in rs_rows if r["counterbalanced_demo_normalized_wrong"]
+                        )
+                        / exp_n,
+                        "legacy_e0_wrong_rate": sum(1.0 for r in rs_rows if r["legacy_e0_wrong"]) / exp_n,
+                        "natural_eos_rate": sum(
+                            1.0 for r in rs_rows if r["finish_reason"] == "stop" and r["stop_reason"] is None
+                        )
+                        / exp_n,
+                        "mean_tokens": sum(float(r["num_tokens"]) for r in rs_rows) / exp_n,
+                    }
+                    for dk, exp_dv in derived_rates.items():
+                        if dk in bm_sum:
+                            if isinstance(bm_sum[dk], bool) or not isinstance(bm_sum[dk], (int, float)):
+                                return False
+                            got_dv = float(bm_sum[dk])
+                            if not math.isfinite(got_dv) or abs(got_dv - exp_dv) > 1e-4:
+                                return False
         if out_ids_by_bench is not None:
             out_ids_by_bench.clear()
             for k_bm, v_set in seen_ids.items():
                 out_ids_by_bench[k_bm] = set(v_set)
+        if out_gold_by_bench is not None:
+            out_gold_by_bench.clear()
+            for k_bm, g_map in seen_gold.items():
+                out_gold_by_bench[k_bm] = dict(g_map)
         return True
     except Exception:
         return False
@@ -934,9 +994,10 @@ def _resolve_valid_g2_raw_archives(
     s1_summary: Optional[Dict[str, Any]] = None,
     s2_summary: Optional[Dict[str, Any]] = None,
 ) -> Optional[List[Path]]:
-    """Return the exact 6 finalized raw generation archives bound to producer filename, label, interface, item IDs, and summary scores."""
+    """Return the exact 6 finalized raw generation archives bound to producer filename, label, interface, item IDs, canonical gold, and summary scores."""
     found: List[Path] = []
     canonical_ids_by_bench: Optional[Dict[str, set[str]]] = None
+    canonical_gold_by_bench: Optional[Dict[str, Dict[str, str]]] = None
     obs_pairs: Tuple[Tuple[str, Optional[Dict[str, Any]]], ...] = (
         ("obs1_in_process_export", s1_summary),
         ("obs2_saved_bundle_remerge", s2_summary),
@@ -957,6 +1018,7 @@ def _resolve_valid_g2_raw_archives(
             stem = f"forensic_texts_{exp_label}_{req_iface}"
             chosen: Optional[Path] = None
             cur_ids: Dict[str, set[str]] = {}
+            cur_gold: Dict[str, Dict[str, str]] = {}
             if raw_map is not None and ifaces_map is not None:
                 rec_arc = str(raw_map.get(req_iface) or "").strip()
                 if not rec_arc:
@@ -971,6 +1033,7 @@ def _resolve_valid_g2_raw_archives(
                     expected_interface=req_iface,
                     expected_bench_summary=ifaces_map.get(req_iface),
                     out_ids_by_bench=cur_ids,
+                    out_gold_by_bench=cur_gold,
                 ):
                     chosen = cand
             else:
@@ -981,6 +1044,7 @@ def _resolve_valid_g2_raw_archives(
                         expected_label=exp_label,
                         expected_interface=req_iface,
                         out_ids_by_bench=cur_ids,
+                        out_gold_by_bench=cur_gold,
                     ):
                         chosen = cand
                         break
@@ -990,8 +1054,97 @@ def _resolve_valid_g2_raw_archives(
                 canonical_ids_by_bench = {k: set(v) for k, v in cur_ids.items()}
             elif cur_ids != canonical_ids_by_bench:
                 return None
+            if cur_gold:
+                if canonical_gold_by_bench is None:
+                    canonical_gold_by_bench = {k: dict(v) for k, v in cur_gold.items()}
+                elif cur_gold != canonical_gold_by_bench:
+                    return None
             found.append(chosen)
     return found if len(found) == 6 else None
+
+
+def validate_g2_immutable_manifest(
+    sp: ExperimentSpec,
+    cmp_j: Any,
+    *,
+    expected_subdir: Optional[str] = None,
+) -> Optional[Tuple[str, Dict[str, str], str, set[str]]]:
+    """Shared strict validator for immutable attempt-scoped Wave-3 G2 17-artifact manifests across publication, collection, and recovery."""
+    if not isinstance(cmp_j, dict) or cmp_j.get("hf_archived") is not True:
+        return None
+    imm_pref = str(cmp_j.get("immutable_attempt_prefix") or "").strip().strip("/")
+    imm_shas = cmp_j.get("immutable_artifacts_sha256")
+    if not imm_pref or not isinstance(imm_shas, dict) or len(imm_shas) != 17:
+        return None
+    if ".." in imm_pref.split("/"):
+        return None
+    if expected_subdir is not None and str(expected_subdir).strip():
+        sub_clean = str(expected_subdir).strip().strip("/")
+        pref_pat = rf"^{re.escape(sub_clean)}/forensics_wave3/g2_attempts/{re.escape(sp.run_id)}/[A-Za-z0-9._-]+$"
+    else:
+        pref_pat = rf"^([A-Za-z0-9._-]+/)?forensics_wave3/g2_attempts/{re.escape(sp.run_id)}/[A-Za-z0-9._-]+$"
+    if not re.match(pref_pat, imm_pref):
+        return None
+    rec_raw_list = cmp_j.get("raw_text_files")
+    if not isinstance(rec_raw_list, list) or len(rec_raw_list) != 6 or len(set(str(x) for x in rec_raw_list)) != 6:
+        return None
+    exp_raw_set: set[str] = set()
+    for obs_t in ("obs1_in_process_export", "obs2_saved_bundle_remerge"):
+        for req_if in G2_REQUIRED_INTERFACES:
+            stem_if = f"forensic_texts_{sp.run_id}_{obs_t}_{req_if}"
+            matches_if = [str(x) for x in rec_raw_list if str(x) in (f"{stem_if}.jsonl.zst", f"{stem_if}.jsonl.gz")]
+            if len(matches_if) != 1:
+                return None
+            exp_raw_set.add(matches_if[0])
+    paired_candidates = [
+        k for k in imm_shas.keys() if k in (f"paired_{sp.run_id}.jsonl.zst", f"paired_{sp.run_id}.jsonl.gz")
+    ]
+    rec_paired_fn = str(cmp_j.get("verified_paired_file") or "").strip()
+    if rec_paired_fn:
+        if rec_paired_fn not in (f"paired_{sp.run_id}.jsonl.zst", f"paired_{sp.run_id}.jsonl.gz"):
+            return None
+        paired_fn = rec_paired_fn
+    elif len(paired_candidates) == 1:
+        paired_fn = paired_candidates[0]
+    else:
+        return None
+    rec_paired_sha = str(cmp_j.get("verified_paired_sha256") or "").strip()
+    if rec_paired_sha and imm_shas.get(paired_fn) != rec_paired_sha:
+        return None
+    obs1_sum_fn = f"forensic_summary_{sp.run_id}_obs1_in_process_export.json"
+    obs2_sum_fn = f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json"
+    if cmp_j.get("obs1_summary_file") != obs1_sum_fn or cmp_j.get("obs2_summary_file") != obs2_sum_fn:
+        return None
+    expected_17_keys = {
+        "train_done_adapter.tar.zst",
+        f"metrics_{sp.run_id}.json",
+        paired_fn,
+        "TRAIN_DONE.json",
+        "train_manifest.json",
+        "adapter_meta.json",
+        "probe_trace.jsonl",
+        "EVAL_DONE.json",
+        "VERIFIED.json",
+        obs1_sum_fn,
+        obs2_sum_fn,
+        *exp_raw_set,
+    }
+    if len(expected_17_keys) != 17 or set(imm_shas.keys()) != expected_17_keys:
+        return None
+    clean_shas: Dict[str, str] = {}
+    for fn, exp_sha in sorted(imm_shas.items()):
+        if (
+            not isinstance(fn, str)
+            or not fn
+            or Path(fn).name != fn
+            or fn.endswith(".tmp")
+            or not isinstance(exp_sha, str)
+            or len(exp_sha) != 64
+            or any(c not in "0123456789abcdefABCDEF" for c in exp_sha)
+        ):
+            return None
+        clean_shas[fn] = exp_sha
+    return imm_pref, clean_shas, paired_fn, expected_17_keys
 
 
 def _expected_lora_alpha_for_spec(sp: ExperimentSpec) -> float:
@@ -1044,11 +1197,7 @@ def _is_valid_g2_dual_export_record(
     if tr_h != expected_th:
         return False
     if require_hf_archived:
-        if cmp_j.get("hf_archived") is not True:
-            return False
-        imm_p_chk = str(cmp_j.get("immutable_attempt_prefix") or "").strip()
-        imm_s_chk = cmp_j.get("immutable_artifacts_sha256")
-        if not imm_p_chk or not isinstance(imm_s_chk, dict) or len(imm_s_chk) != 17:
+        if validate_g2_immutable_manifest(sp, cmp_j) is None:
             return False
     tc = cmp_j.get("tensor_comparison")
     if not isinstance(tc, dict):
@@ -1090,7 +1239,7 @@ def _is_valid_g2_dual_export_record(
         return False
     if raw_ez != (m_diff == 0.0 and raw_mtc == 0):
         return False
-    if (not raw_ez) and raw_weq:
+    if raw_ez != raw_weq:
         return False
     if "mismatched_keys_sample" in tc:
         mks = tc.get("mismatched_keys_sample")
@@ -1774,86 +1923,38 @@ def _reconcile_remote_g2_artifacts(
     runs_dir: Path,
     res_dir: Path,
 ) -> None:
-    """Authenticate and reconcile exact G2 filenames & SHA-256 digests from immutable attempt storage (or legacy paths)."""
+    """Authenticate and reconcile exact G2 filenames & SHA-256 digests from immutable attempt-scoped storage with crash-durable promotion."""
     diag_dir.mkdir(parents=True, exist_ok=True)
     res_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
     b_local = runs_dir / sp.run_id
+    b_bak = runs_dir / f".prev_g2_promote_backup_{sp.run_id}"
+
+    # Crash-durable startup recovery BEFORE creating b_local or deleting any backup directory:
+    # If an earlier process died (e.g., SIGKILL) between os.replace(b_local, b_bak) and os.replace(st_bdir, b_local),
+    # recover b_bak -> b_local immediately so resume_state.pt is NEVER stranded or wiped on same-PID retry!
+    if b_bak.is_dir():
+        if not b_local.exists():
+            os.replace(str(b_bak), str(b_local))
+        else:
+            for _rescue_fn in ("resume_state.pt", "_prev_valid_local_resume_state.pt.bak", "retain_adapter.flag"):
+                if (b_bak / _rescue_fn).is_file() and not (b_local / _rescue_fn).is_file():
+                    shutil.copy2(str(b_bak / _rescue_fn), str(b_local / _rescue_fn))
+            shutil.rmtree(b_bak, ignore_errors=True)
     b_local.mkdir(parents=True, exist_ok=True)
 
-    imm_pref = str(rc_doc.get("immutable_attempt_prefix") or "").strip()
-    imm_shas = rc_doc.get("immutable_artifacts_sha256")
+    exp_sub = getattr(hf_c, "subdir", None)
+    validated_imm = validate_g2_immutable_manifest(sp, rc_doc, expected_subdir=exp_sub)
+    if validated_imm is None:
+        raise RuntimeError(
+            f"Refusing non-immutable or malformed G2 recovery for {sp.run_id}: authoritative Wave-3 G2 records MUST carry "
+            f"attempt-scoped `{exp_sub or '<subdir>'}/forensics_wave3/g2_attempts/{sp.run_id}/<attempt>` and exact 17-entry "
+            f"64-hex `immutable_artifacts_sha256` (got prefix={rc_doc.get('immutable_attempt_prefix')!r})!"
+        )
+    imm_pref, imm_shas, paired_fn, expected_17_keys = validated_imm
     exp_src_w = str(rc_doc.get("source_weights_sha256") or "").strip()
 
-    if not imm_pref or not isinstance(imm_shas, dict) or not imm_shas:
-        raise RuntimeError(
-            f"Refusing non-immutable G2 recovery for {sp.run_id}: authoritative Wave-3 G2 records MUST carry "
-            f"non-empty immutable_attempt_prefix and 17-entry immutable_artifacts_sha256 (got prefix={imm_pref!r}, shas={type(imm_shas).__name__})!"
-        )
     if True:
-        rec_raw_list = rc_doc.get("raw_text_files")
-        if not isinstance(rec_raw_list, list) or len(rec_raw_list) != 6 or len(set(str(x) for x in rec_raw_list)) != 6:
-            raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} missing exact 6 raw_text_files: {rec_raw_list!r}")
-        exp_raw_set: set[str] = set()
-        for obs_t in ("obs1_in_process_export", "obs2_saved_bundle_remerge"):
-            for req_if in G2_REQUIRED_INTERFACES:
-                stem_if = f"forensic_texts_{sp.run_id}_{obs_t}_{req_if}"
-                matches_if = [str(x) for x in rec_raw_list if str(x) in (f"{stem_if}.jsonl.zst", f"{stem_if}.jsonl.gz")]
-                if len(matches_if) != 1:
-                    raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} missing exact raw archive for {stem_if}: {rec_raw_list!r}")
-                exp_raw_set.add(matches_if[0])
-        paired_candidates = [
-            k for k in imm_shas.keys() if k in (f"paired_{sp.run_id}.jsonl.zst", f"paired_{sp.run_id}.jsonl.gz")
-        ]
-        rec_paired_fn = str(rc_doc.get("verified_paired_file") or "").strip()
-        if rec_paired_fn:
-            if rec_paired_fn not in (f"paired_{sp.run_id}.jsonl.zst", f"paired_{sp.run_id}.jsonl.gz"):
-                raise RuntimeError(f"Invalid verified_paired_file={rec_paired_fn!r} in G2 comparison for {sp.run_id}")
-            paired_fn = rec_paired_fn
-        elif len(paired_candidates) == 1:
-            paired_fn = paired_candidates[0]
-        else:
-            raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} must contain exactly 1 paired archive, got {paired_candidates!r}")
-        rec_paired_sha = str(rc_doc.get("verified_paired_sha256") or "").strip()
-        if rec_paired_sha and imm_shas.get(paired_fn) != rec_paired_sha:
-            raise RuntimeError(
-                f"Immutable G2 manifest paired digest mismatch for {sp.run_id}: {imm_shas.get(paired_fn)!r} != {rec_paired_sha!r}"
-            )
-        obs1_sum_fn = f"forensic_summary_{sp.run_id}_obs1_in_process_export.json"
-        obs2_sum_fn = f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json"
-        if rc_doc.get("obs1_summary_file") != obs1_sum_fn or rc_doc.get("obs2_summary_file") != obs2_sum_fn:
-            raise RuntimeError(f"Immutable G2 manifest summary filename mismatch for {sp.run_id}")
-        expected_17_keys = {
-            "train_done_adapter.tar.zst",
-            f"metrics_{sp.run_id}.json",
-            paired_fn,
-            "TRAIN_DONE.json",
-            "train_manifest.json",
-            "adapter_meta.json",
-            "probe_trace.jsonl",
-            "EVAL_DONE.json",
-            "VERIFIED.json",
-            obs1_sum_fn,
-            obs2_sum_fn,
-            *exp_raw_set,
-        }
-        if len(expected_17_keys) != 17 or set(imm_shas.keys()) != expected_17_keys:
-            missing_k = sorted(expected_17_keys - set(imm_shas.keys()))
-            extra_k = sorted(set(imm_shas.keys()) - expected_17_keys)
-            raise RuntimeError(
-                f"Immutable G2 manifest for {sp.run_id} must contain exact 17 required artifacts: "
-                f"missing={missing_k}, extra={extra_k}"
-            )
-        for fn, exp_sha in sorted(imm_shas.items()):
-            if (
-                not fn
-                or Path(fn).name != fn
-                or fn.endswith(".tmp")
-                or not isinstance(exp_sha, str)
-                or len(exp_sha) != 64
-                or any(c not in "0123456789abcdefABCDEF" for c in exp_sha)
-            ):
-                raise RuntimeError(f"Invalid immutable G2 artifact manifest entry {fn!r}: {exp_sha!r}")
-
         # Always authenticate EVERY remote immutable artifact into an isolated staging tree (including cached retries!),
         # unpack train_done_adapter.tar.zst FIRST, restore sidecars AFTERWARDS, rewrite staged paired_file path if needed,
         # validate the complete staged evidence, and atomically promote!
@@ -1975,9 +2076,13 @@ def _reconcile_remote_g2_artifacts(
                 if (b_local / keep_ckpt_fn).is_file() and not (st_bdir / keep_ckpt_fn).exists():
                     shutil.copy2(str(b_local / keep_ckpt_fn), str(st_bdir / keep_ckpt_fn))
 
-            # Recoverable generation-level promotion: atomic directory rename for b_local + rollback on any mid-promotion failure!
-            b_bak = runs_dir / f".g2_bak_{sp.run_id}_{os.getpid()}"
-            shutil.rmtree(b_bak, ignore_errors=True)
+            # Durable PID-independent generation-level promotion:
+            # b_bak was already drained at entry; never wipe b_bak unless b_local is intact!
+            if b_bak.is_dir() and b_local.is_dir():
+                for _rescue_fn in ("resume_state.pt", "_prev_valid_local_resume_state.pt.bak", "retain_adapter.flag"):
+                    if (b_bak / _rescue_fn).is_file() and not (st_bdir / _rescue_fn).exists():
+                        shutil.copy2(str(b_bak / _rescue_fn), str(st_bdir / _rescue_fn))
+                shutil.rmtree(b_bak, ignore_errors=True)
             had_b_local = b_local.exists()
             res_baks: List[Tuple[Path, Optional[bytes]]] = []
             diag_baks: List[Tuple[Path, Optional[bytes]]] = []
@@ -2020,7 +2125,7 @@ def _reconcile_remote_g2_artifacts(
                         pass
                 raise
             finally:
-                if b_swapped and b_bak.exists():
+                if b_swapped and b_local.is_dir() and b_bak.exists():
                     shutil.rmtree(b_bak, ignore_errors=True)
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)

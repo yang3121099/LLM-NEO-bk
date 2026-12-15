@@ -1473,6 +1473,10 @@ def freeze_blind_rankings(
                 f"Registered Stage-2 blind cohort(s) {sorted(touched_reg_groups)} strictly forbid step-level/partial freeze "
                 f"(freeze_at_step={freeze_at_step!r}, require_train_done={require_train_done!r}); full completed 3-file bundles are mandatory."
             )
+        if type(probe_step) is not int or probe_step != 100:
+            raise ValueError(
+                f"Registered Stage-2 blind cohort(s) {sorted(touched_reg_groups)} strictly mandate preregistered `probe_step=100` (got {probe_step!r})!"
+            )
     for rid, (sel_pt_sha, sel_pt_bytes, mf_path, mf) in sorted(manifest_by_rid.items()):
         if rid in reg_blind_by_id:
             r_grp = reg_blind_by_id[rid]
@@ -1627,9 +1631,15 @@ def freeze_blind_rankings(
         if val_fkl is None:
             val_fkl = step_rec.get("probe/kd")
 
+        canon_u1_exact = float(amp_parsed["u1"])
+        canon_elr_exact = float(amp_parsed["effective_lr"])
+        if rid in reg_specs_by_id:
+            _ca_exact = compute_canonical_spec_amplitude_metrics(reg_specs_by_id[rid])
+            canon_u1_exact = float(_ca_exact["u1_r_s_eta"])
+            canon_elr_exact = float(_ca_exact["effective_lr"])
         feat_map = {
-            "min_u1": float(amp_parsed["u1"]),
-            "min_effective_lr": float(amp_parsed["effective_lr"]),
+            "min_u1": canon_u1_exact,
+            "min_effective_lr": canon_elr_exact,
             "min_func_drift_kl": float(kl_orig) if kl_orig is not None else float("nan"),
             "min_val_fkl": float(val_fkl) if val_fkl is not None else float("nan"),
             "max_cka_d25": float(sh) if sh is not None else float("nan"),
@@ -2002,8 +2012,9 @@ def score_blind_rankings(
             if map_name in ("candidate_spec_hashes", "candidate_training_hashes") and not _is_valid_id_hash(hv):
                 raise ValueError(f"Frozen blind rankings `{map_name}` for {cid!r} must be >=16-char lowercase hex, got {hv!r}.")
 
-    # R8-R10 closure: in default strict mode, bind candidate set, freeze_at_step=None, spec_hashes, probe homogeneity,
-    # canonical amplitude, AND co-located 3-file + probe_trace.jsonl step-100 feature regeneration against stage2_specs!
+    regen_all_sc: Dict[str, Dict[str, float]] = {}
+    auth_specs_by_rid_sc: Dict[str, Any] = {}
+    verified_markers_by_rid_sc: Dict[str, Dict[str, Any]] = {}
     if not allow_partial:
         from neo_modern.orchestrator import compute_canonical_spec_amplitude_metrics
 
@@ -2013,9 +2024,11 @@ def score_blind_rankings(
                 "requires full-cohort completed training freeze (`freeze_at_step=None`)."
             )
         raw_ps_sc = frozen.get("probe_step", 100)
-        if type(raw_ps_sc) is not int or raw_ps_sc <= 0:
-            raise ValueError(f"Strict blind scoring requires positive integer `probe_step`, got {raw_ps_sc!r}.")
-        probe_step_sc = int(raw_ps_sc)
+        if type(raw_ps_sc) is not int or raw_ps_sc != 100:
+            raise ValueError(
+                f"Strict blind scoring mandates preregistered `probe_step == 100` for registered cohorts, got {raw_ps_sc!r}."
+            )
+        probe_step_sc = 100
 
         all_auth_specs = _load_authoritative_stage2_specs()
         prefixes_in_frozen = _parse_blind_prefixes(frozen.get("run_prefix"), frozen.get("run_prefixes"))
@@ -2080,8 +2093,19 @@ def score_blind_rankings(
             elif rid_sc not in sc_bundles_by_rid:
                 sc_bundles_by_rid[rid_sc] = (rdir_sc, mf_sc, td_sc, am_sc, pt_sc_b)
 
+        for vf_sc_p in sorted(results_root.rglob("VERIFIED.json")):
+            try:
+                vf_sc_obj = json.loads(vf_sc_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(vf_sc_obj, dict) and vf_sc_obj.get("status") == "verified":
+                vf_rid = str(vf_sc_obj.get("run_id") or vf_sc_p.parent.name)
+                if vf_rid in auth_ids:
+                    verified_markers_by_rid_sc[vf_rid] = vf_sc_obj
+
         for sp in auth_group_specs:
             rid = str(sp.run_id)
+            auth_specs_by_rid_sc[rid] = sp
             exp_sh = str(getattr(sp, "spec_hash", "") or "")
             if not exp_sh or cand_spec_hashes[rid] != exp_sh:
                 raise ValueError(
@@ -2193,6 +2217,18 @@ def score_blind_rankings(
                     raise ValueError(
                         f"Blind scoring tampered frozen feature {fk_sc!r} for {rid!r}: frozen={got_fv} != authenticated probe_trace={fv_sc}"
                     )
+            regen_all_sc[rid] = {
+                "min_u1": exp_u1_sc,
+                "min_effective_lr": exp_elr_sc,
+                **regen_feats_sc,
+            }
+            if (rdir_b / "VERIFIED.json").is_file():
+                try:
+                    _coloc_vf = json.loads((rdir_b / "VERIFIED.json").read_text(encoding="utf-8"))
+                    if isinstance(_coloc_vf, dict) and _coloc_vf.get("status") == "verified" and _coloc_vf.get("run_id") == rid:
+                        verified_markers_by_rid_sc[rid] = _coloc_vf
+                except Exception:
+                    pass
 
     rankings_dict = frozen.get("rankings")
     expected_sel_keys = {k for k, _, _ in BLIND_SELECTORS}
@@ -2218,17 +2254,18 @@ def score_blind_rankings(
             exp_sel_order = [
                 r_id
                 for r_id, _ in sorted(
-                    ((r_id, float(cands_dict[r_id][sel_key])) for r_id in sorted(expected_cand_set)),
+                    ((r_id, float(regen_all_sc[r_id][sel_key])) for r_id in sorted(expected_cand_set)),
                     key=lambda kv: (kv[1], kv[0]) if lower_better else (-kv[1], kv[0]),
                 )
             ]
             if raw_ranked != exp_sel_order:
                 raise ValueError(
-                    f"Frozen ranking for '{sel_key}' does not match canonical ordering of frozen candidate features!"
+                    f"Frozen ranking for '{sel_key}' disagrees with exact regenerated canonical feature order!"
                 )
         resolved: List[Tuple[str, Dict[str, Any]]] = []
         missing: List[str] = []
         for rid in raw_ranked:
+            eval_rid = rid if rid in runs else f"{rid}_lam1"
             rm = runs.get(rid) or runs.get(f"{rid}_lam1")
             if rm is not None and "macro_avg" in rm:
                 if rid not in verified_cands:
@@ -2326,6 +2363,96 @@ def score_blind_rankings(
                             raise ValueError(
                                 f"Blind scoring probe_trace_sha256 mismatch for {rid!r}: metrics={got_pt_m!r} vs frozen={cand_pt_hashes[rid]!r}"
                             )
+                    if not allow_partial:
+                        from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256 as _cb_sha_sc
+                        from neo_modern.orchestrator import (
+                            _expected_benchmarks_for_spec as _exp_b_sc,
+                            _expected_core6_eval_hash_for_spec as _exp_c6_sc,
+                            _expected_eval_hash_for_spec as _exp_eh_sc,
+                            _strict_verify_metrics_and_paired as _strict_v_sc,
+                        )
+
+                        sp_auth_sc = auth_specs_by_rid_sc[rid]
+                        vf_rec_sc = verified_markers_by_rid_sc.get(rid)
+                        if not isinstance(vf_rec_sc, dict) or vf_rec_sc.get("run_id") != rid or vf_rec_sc.get("status") != "verified":
+                            raise ValueError(
+                                f"Strict blind scoring requires authenticated `VERIFIED.json` receipt for {rid!r} under {results_root}!"
+                            )
+                        vf_prov_sc = vf_rec_sc.get("provenance") or {}
+                        vf_c6_sc = str(vf_rec_sc.get("core6_eval_hash") or vf_prov_sc.get("core6_eval_hash") or "")
+                        vf_eh_sc = str(vf_rec_sc.get("eval_hash") or vf_prov_sc.get("eval_hash") or "")
+                        vf_sh_sc = str(vf_rec_sc.get("spec_hash") or vf_prov_sc.get("spec_hash") or "")
+                        if (
+                            vf_sh_sc != sp_auth_sc.spec_hash
+                            or vf_c6_sc != _exp_c6_sc(sp_auth_sc)
+                            or vf_eh_sc != _exp_eh_sc(sp_auth_sc)
+                            or str(vf_rec_sc.get("source_weights_sha256") or "") != cand_w_hashes[rid]
+                            or str(vf_rec_sc.get("training_hash") or "") != cand_t_hashes[rid]
+                        ):
+                            raise ValueError(
+                                f"Strict blind scoring `VERIFIED.json` protocol/identity mismatch for {rid!r}!"
+                            )
+                        vf_vars_sc = vf_rec_sc.get("variants")
+                        matched_ve_sc = [
+                            ve for ve in (vf_vars_sc if isinstance(vf_vars_sc, list) else ())
+                            if isinstance(ve, dict) and ve.get("run_id") == eval_rid
+                        ]
+                        if len(matched_ve_sc) != 1:
+                            raise ValueError(
+                                f"Strict blind scoring `VERIFIED.json` missing variant entry for {eval_rid!r}!"
+                            )
+                        ve_sc = matched_ve_sc[0]
+                        exp_msha_sc = str(ve_sc.get("metrics_sha256") or "").strip()
+                        exp_psha_sc = str(ve_sc.get("paired_sha256") or "").strip()
+                        exp_vw_sc = str(ve_sc.get("weights_sha256") or "").strip()
+                        m_w_sc = str(rm.get("weights_sha256") or prov.get("weights_sha256") or "").strip()
+                        if (
+                            not _is_hex64(exp_msha_sc)
+                            or not _is_hex64(exp_psha_sc)
+                            or not _is_hex64(exp_vw_sc)
+                            or m_w_sc != exp_vw_sc
+                        ):
+                            raise ValueError(
+                                f"Strict blind scoring `VERIFIED.json` missing/mismatched variant SHA-256 digests for {eval_rid!r}!"
+                            )
+                        src_rel_sc = str(rm.get("_source_path") or "")
+                        mp_disk_sc = results_root / src_rel_sc
+                        if not mp_disk_sc.is_file() or _cb_sha_sc(mp_disk_sc) != exp_msha_sc:
+                            raise ValueError(
+                                f"Strict blind scoring metrics file {mp_disk_sc} missing or SHA-256 != VERIFIED.json metrics_sha256 ({exp_msha_sc})!"
+                            )
+                        rec_pf_sc = Path(str(rm.get("paired_file") or ""))
+                        pf_disk_sc: Optional[Path] = None
+                        if rec_pf_sc.is_file() and _cb_sha_sc(rec_pf_sc) == exp_psha_sc:
+                            pf_disk_sc = rec_pf_sc
+                        else:
+                            for _p_ext_sc in (".jsonl.zst", ".jsonl.gz"):
+                                for _cand_pf_sc in (
+                                    mp_disk_sc.parent / f"paired_{eval_rid}{_p_ext_sc}",
+                                    results_root / f"paired_{eval_rid}{_p_ext_sc}",
+                                    *sorted(results_root.rglob(f"paired_{eval_rid}{_p_ext_sc}")),
+                                ):
+                                    if _cand_pf_sc.is_file() and _cb_sha_sc(_cand_pf_sc) == exp_psha_sc:
+                                        pf_disk_sc = _cand_pf_sc
+                                        break
+                                if pf_disk_sc is not None:
+                                    break
+                        if pf_disk_sc is None:
+                            raise ValueError(
+                                f"Strict blind scoring paired archive for {eval_rid!r} missing or SHA-256 != VERIFIED.json paired_sha256 ({exp_psha_sc})!"
+                            )
+                        exp_benches_sc = _exp_b_sc(sp_auth_sc, None)
+                        if pf_disk_sc == rec_pf_sc:
+                            _strict_v_sc(mp_disk_sc, expected_benchmarks=exp_benches_sc, expected_run_id=eval_rid)
+                        else:
+                            tmp_rebound_mp = mp_disk_sc.parent / f".verify_rebound_{mp_disk_sc.name}.{os.getpid()}.tmp"
+                            try:
+                                rebound_m = json.loads(mp_disk_sc.read_text(encoding="utf-8"))
+                                rebound_m["paired_file"] = str(pf_disk_sc)
+                                tmp_rebound_mp.write_text(json.dumps(rebound_m), encoding="utf-8")
+                                _strict_v_sc(tmp_rebound_mp, expected_benchmarks=exp_benches_sc, expected_run_id=eval_rid)
+                            finally:
+                                tmp_rebound_mp.unlink(missing_ok=True)
                     verified_cands.add(rid)
                 resolved.append((rid, rm))
             else:

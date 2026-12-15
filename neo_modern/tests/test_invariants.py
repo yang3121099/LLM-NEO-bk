@@ -4363,8 +4363,10 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     import math as _math_e2e
 
     e2e_pt_rows = [json.loads(ln) for ln in pt_e2e_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    e2e_step_val = int(e2e_pt_rows[-1]["step"])
-    e2e_comp_steps = int(td_e2e["completed_steps"])
+    if not any(int(x.get("step", -1)) == 100 for x in e2e_pt_rows):
+        e2e_pt_rows.append({**dict(e2e_pt_rows[-1]), "step": 100})
+    e2e_step_val = 100
+    e2e_comp_steps = max(100, int(td_e2e["completed_steps"]))
     for _r_e2e in e2e_pt_rows:
         for _pk_e, _pv_e in (("probe/cka_d25", 0.95), ("probe/cka_d100", 0.85), ("probe/func_drift_kl_orig", 0.10), ("probe/val_fkl", 0.10)):
             if _r_e2e.get(_pk_e) is None or not _math_e2e.isfinite(float(_r_e2e[_pk_e])):
@@ -4378,8 +4380,13 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     for _fn_u in ("train_manifest.json", "adapter_meta.json", "TRAIN_DONE.json"):
         _jo = json.loads((e2e_out / s2_2d1.run_id / _fn_u).read_text(encoding="utf-8"))
         _jo["probe_trace_sha256"] = pt_e2e_sha
+        if _fn_u in ("train_manifest.json", "TRAIN_DONE.json"):
+            _jo["target_steps"] = e2e_comp_steps
+            _jo["completed_steps"] = e2e_comp_steps
         if isinstance(_jo.get("provenance"), dict):
             _jo["provenance"]["probe_trace_sha256"] = pt_e2e_sha
+            _jo["provenance"]["target_steps"] = e2e_comp_steps
+            _jo["provenance"]["completed_steps"] = e2e_comp_steps
         (e2e_out / s2_2d1.run_id / _fn_u).write_text(json.dumps(_jo), encoding="utf-8")
     e2e_last_rec = e2e_pt_rows[-1]
     full_cands_live = dict(full_cands)
@@ -5052,7 +5059,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         expected_benchmark_counts={"mmlu": 1},
     ) is False
 
-    # P0-3: validate_blind_freeze_json with output_root rejects on-disk weight swap A -> B + --skip_blind_freeze_barrier provenance
+    # P0-3 / P0-7: Registered 2D.1 specs FORBID --skip_blind_freeze_barrier, while unregistered custom subsets stamp provenance
     all_2d1 = build_stage2_manifest(batch_groups=["2D.1"])
     s2d1_0 = all_2d1[0]
     o_2d1 = tmp_path / "r6_2d1_out"
@@ -5060,8 +5067,24 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     r6_pr = tmp_path / "r6_probe.jsonl"
     r6_pr.write_text('{"id":"p0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
     r6_pr_sha = hashlib.sha256(r6_pr.read_bytes()).hexdigest()
+    with pytest.raises(RuntimeError, match="skip_blind_freeze_barrier"):
+        run_single_experiment(
+            s2d1_0,
+            dataset_jsonl=str(ds),
+            probe_jsonl=str(r6_pr),
+            output_root=o_2d1,
+            results_dir=r_2d1,
+            profile=prof,
+            skip_blind_freeze_barrier=True,
+            hf_sync=False,
+            benchmark_suites=suites1,
+            mcq_evaluator=ok_mcq,
+        )
+    from dataclasses import replace as _dc_replace_r6
+
+    unreg_2d1_sp = _dc_replace_r6(s2d1_0, run_id="custom_unreg_2d1_skip_test", spec_hash="")
     res_skip = run_single_experiment(
-        s2d1_0,
+        unreg_2d1_sp,
         dataset_jsonl=str(ds),
         probe_jsonl=str(r6_pr),
         output_root=o_2d1,
@@ -5073,12 +5096,23 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         mcq_evaluator=ok_mcq,
     )
     assert res_skip["status"] == "completed"
-    ed_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "EVAL_DONE.json").read_text(encoding="utf-8"))
-    vf_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "VERIFIED.json").read_text(encoding="utf-8"))
-    m_2d1 = json.loads((r_2d1 / f"metrics_{s2d1_0.run_id}.json").read_text(encoding="utf-8"))
+    ed_2d1 = json.loads((o_2d1 / unreg_2d1_sp.run_id / "EVAL_DONE.json").read_text(encoding="utf-8"))
+    vf_2d1 = json.loads((o_2d1 / unreg_2d1_sp.run_id / "VERIFIED.json").read_text(encoding="utf-8"))
+    m_2d1 = json.loads((r_2d1 / f"metrics_{unreg_2d1_sp.run_id}.json").read_text(encoding="utf-8"))
     assert ed_2d1.get("blind_freeze_barrier_skipped") is True
     assert vf_2d1.get("blind_freeze_barrier_skipped") is True
     assert m_2d1["provenance"].get("blind_freeze_barrier_skipped") is True
+    res_train_2d1 = run_single_experiment(
+        s2d1_0,
+        dataset_jsonl=str(ds),
+        probe_jsonl=str(r6_pr),
+        output_root=o_2d1,
+        results_dir=r_2d1,
+        profile=prof,
+        train_only_no_eval=True,
+        hf_sync=False,
+    )
+    assert res_train_2d1["status"] == "completed_train_only"
 
     td_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
     pt_2d1_p = o_2d1 / s2d1_0.run_id / "probe_trace.jsonl"
@@ -5103,6 +5137,9 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     import math as _math_r6
 
     r6_pt_rows = [json.loads(ln) for ln in pt_2d1_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not any(int(x.get("step", -1)) == 100 for x in r6_pt_rows):
+        r6_pt_rows.append({**dict(r6_pt_rows[-1]), "step": 100})
+    r6_comp_steps = max(100, int(td_2d1["completed_steps"]))
     for _rr6 in r6_pt_rows:
         for _pk6, _pv6 in (("probe/cka_d25", 0.99), ("probe/cka_d100", 0.10), ("probe/func_drift_kl_orig", 0.10), ("probe/val_fkl", 0.10)):
             if _rr6.get(_pk6) is None or not _math_r6.isfinite(float(_rr6[_pk6])):
@@ -5116,10 +5153,16 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     for _f6u in ("train_manifest.json", "adapter_meta.json", "TRAIN_DONE.json"):
         _j6u = json.loads((o_2d1 / s2d1_0.run_id / _f6u).read_text(encoding="utf-8"))
         _j6u["probe_trace_sha256"] = pt_2d1_sha
+        if _f6u in ("train_manifest.json", "TRAIN_DONE.json"):
+            _j6u["target_steps"] = r6_comp_steps
+            _j6u["completed_steps"] = r6_comp_steps
         if isinstance(_j6u.get("provenance"), dict):
             _j6u["provenance"]["probe_trace_sha256"] = pt_2d1_sha
+            _j6u["provenance"]["target_steps"] = r6_comp_steps
+            _j6u["provenance"]["completed_steps"] = r6_comp_steps
         (o_2d1 / s2d1_0.run_id / _f6u).write_text(json.dumps(_j6u), encoding="utf-8")
-    r6_step_val = int(r6_pt_rows[-1]["step"])
+    td_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    r6_step_val = 100
     cands_r6[s2d1_0.run_id].update(
         {
             "min_func_drift_kl": float(r6_pt_rows[-1].get("probe/func_drift_kl_orig_top64_tail", r6_pt_rows[-1]["probe/func_drift_kl_orig"])),
@@ -6110,7 +6153,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             _os_r3.utime(tm_p, (mtime_sec, mtime_sec))
 
     fb_out = tmp_path / "frozen_blind_2d1.json"
-    fb_doc = freeze_blind_rankings(bf_root, fb_out, run_prefix="s2d1_", probe_step=625)
+    fb_doc = freeze_blind_rankings(bf_root, fb_out, run_prefix="s2d1_", probe_step=100)
     # Even though node_newer has a much newer mtime, lexicographically smaller training_hash ('aaaa...') MUST win!
     assert fb_doc["candidate_training_hashes"][target_rid_r3] == "aaaaaaaaaaaaaaaa"
     assert fb_doc["candidate_weights_sha256"][target_rid_r3] == "1" * 64
@@ -6401,7 +6444,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         encoding="utf-8",
     )
     with pytest.raises((ValueError, RuntimeError), match="Anonymous|run_id"):
-        freeze_blind_rankings(bf_root, tmp_path / "frozen_anon_fail.json", run_prefix="s2d1_", probe_step=625)
+        freeze_blind_rankings(bf_root, tmp_path / "frozen_anon_fail.json", run_prefix="s2d1_", probe_step=100)
 
     # (j) Round-7 fault-injection checks:
     # 1. freeze_blind_rankings rejects post-finalization probe_trace.jsonl mutation (probe_trace_sha256 mismatch)
@@ -6512,7 +6555,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             encoding="utf-8",
         )
     with pytest.raises((ValueError, RuntimeError), match="probe_trace"):
-        freeze_blind_rankings(mut_root, tmp_path / "frozen_mut_fail.json", run_prefix="s2d1_", probe_step=625)
+        freeze_blind_rankings(mut_root, tmp_path / "frozen_mut_fail.json", run_prefix="s2d1_", probe_step=100)
 
     # Fix probe_trace_sha256 on cand_b, then make cand_b use a DIFFERENT probe_sha256 ("f"*64 vs "e"*64) -> MUST fail!
     cb_dir = mut_root / "s2d1_cand_b"
@@ -6526,7 +6569,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             jb["provenance"]["probe_sha256"] = "f" * 64
         (cb_dir / fn_b).write_text(json.dumps(jb), encoding="utf-8")
     with pytest.raises((ValueError, RuntimeError), match="probe_sha256"):
-        freeze_blind_rankings(mut_root, tmp_path / "frozen_het_probe_fail.json", run_prefix="s2d1_", probe_step=625)
+        freeze_blind_rankings(mut_root, tmp_path / "frozen_het_probe_fail.json", run_prefix="s2d1_", probe_step=100)
 
     # 2. PrivateHFSyncClient.upload_file(require_cas=True) fails closed when parent_commit is omitted
     #    or when hf_api.upload_file lacks parent_commit support!
@@ -6729,7 +6772,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             encoding="utf-8",
         )
     with pytest.raises(ValueError, match="sub-cohort prefix slicing"):
-        freeze_blind_rankings(sub_slice_root, tmp_path / "frozen_subslice_fail.json", run_prefix="s2d1_qwen3_4b_skl_", probe_step=625)
+        freeze_blind_rankings(sub_slice_root, tmp_path / "frozen_subslice_fail.json", run_prefix="s2d1_qwen3_4b_skl_", probe_step=100)
 
     # (l) Round-9 fault-injection checks (Astra @ ultra Round-8 findings P0-1..P0-5, P0-7):
     # 1. P0-1.A: compute_bytes_sha256 is imported in wave3_decisive_verification and _select_verified_paired_archive selects valid archive
@@ -6858,14 +6901,14 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="evaluation outputs already exist"):
-        freeze_blind_rankings(r9_bf_part_root, tmp_path / "r9_part_fail.json", run_prefix="s2d1_", probe_step=625)
+        freeze_blind_rankings(r9_bf_part_root, tmp_path / "r9_part_fail.json", run_prefix="s2d1_", probe_step=100)
     (r9_bf_part_root / f"{target_rid_r3}_partial_metrics.json").unlink()
     _tm_tamper_p = r9_bf_part_root / target_rid_r3 / "train_manifest.json"
     _tm_t_obj = json.loads(_tm_tamper_p.read_text(encoding="utf-8"))
     _tm_t_obj["amplitude_metrics"]["u1_r_s_eta"] = 1e-9
     _tm_tamper_p.write_text(json.dumps(_tm_t_obj), encoding="utf-8")
     with pytest.raises(ValueError, match="Tampered or inconsistent amplitude_metrics"):
-        freeze_blind_rankings(r9_bf_part_root, tmp_path / "r9_amp_fail.json", run_prefix="s2d1_", probe_step=625)
+        freeze_blind_rankings(r9_bf_part_root, tmp_path / "r9_amp_fail.json", run_prefix="s2d1_", probe_step=100)
 
 
 def test_round10_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -6971,6 +7014,15 @@ def test_round10_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
         eval_probe_every=100,
         spec_hash="1234567890abcdef",
     )
+    import random as _rnd_r10
+    from torch.utils.data import DataLoader as _DL_R10
+
+    _g_r10 = torch.Generator(device="cpu").manual_seed(rcfg.seed + 30013)
+    _ep_gen_r10 = _g_r10.get_state().clone()
+    next(iter(_DL_R10(range(10000), batch_size=4, shuffle=True, generator=_g_r10)))
+    _ld_gen_r10 = _g_r10.get_state().clone()
+    _dg_r10 = torch.Generator(device="cpu").manual_seed(rcfg.seed + 20011).get_state().clone()
+    _py_r10 = _rnd_r10.Random(rcfg.seed).getstate()
     base_ckpt = {
         "run_id": "r10_resume_test",
         "spec_hash": "1234567890abcdef",
@@ -6998,16 +7050,19 @@ def test_round10_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
             "model.layers.0.self_attn.q_proj.lora_B.default.weight": torch.zeros(16, 8),
         },
         "optimizer_state_dict": {
-            "state": {0: {"step": torch.tensor(600)}, 1: {"step": torch.tensor(600)}},
+            "state": {
+                0: {"step": torch.tensor(600), "exp_avg": torch.zeros(8, 16), "exp_avg_sq": torch.zeros(8, 16)},
+                1: {"step": torch.tensor(600), "exp_avg": torch.zeros(16, 8), "exp_avg_sq": torch.zeros(16, 8)},
+            },
             "param_groups": [{"params": [0, 1], "lr": 1e-5}],
         },
         "scheduler_state_dict": {"last_epoch": 600, "base_lrs": [1e-5], "_last_lr": [1e-6]},
-        "loader_gen_state": torch.ByteTensor([1, 2, 3]),
-        "epoch_loader_gen_state": torch.ByteTensor([1, 2, 3]),
-        "data_gen_state": torch.ByteTensor([1, 2, 3]),
+        "loader_gen_state": _ld_gen_r10,
+        "epoch_loader_gen_state": _ep_gen_r10,
+        "data_gen_state": _dg_r10,
         "torch_cpu_rng_state": torch.get_rng_state(),
-        "python_rng_state": (3, (1, 2, 3), None),
-        "rollout_rng_state": (3, (1, 2, 3), None),
+        "python_rng_state": _py_r10,
+        "rollout_rng_state": _py_r10,
     }
     assert (
         validate_resume_checkpoint_payload(
@@ -7258,6 +7313,587 @@ def test_round10_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
     shutil.copy2(str(sum_part), str(coh_root / sum_part.name))
     with pytest.raises(RuntimeError, match="evaluation outputs already exist"):
         freeze_blind_rankings(coh_root, tmp_path / "contam_frz.json", run_prefix="s2d1_", probe_step=100)
+
+
+def test_round11_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """
+    Round-11 fault-injection closure for ALL Astra @ ultra Round-10 findings (P0-1..P0-5, P0-7):
+      - P0-1.A/B/C: Shared G4_REQUIRED_INTERFACES; post-cleanup ownership/IN_PROGRESS absence; historical SeqKD summary identity & probe receipt.
+      - P0-2.A/B/C: G2 replacement (`NEO_IGNORE_REMOTE_FINAL_BUNDLE_FOR_G2=1`) invalidates remote partial caches; eval-only requires `.auth.json`; canonical item-ID population digest rejects substituted item IDs.
+      - P0-3.A/B/C: Default `target_modules=None` passes all 10 Wave-3 canonical specs; optimizer ID `0->999`, 3-byte RNG, and substituted `epoch_loader_gen_state` all rejected; backup preserved across exceptions.
+      - P0-4.A/B/C: 1,819-item archive with substituted gold rejected offline by `CANONICAL_FORENSIC_MATH_GSM_GOLD_SHA256`; tampered `strict_first_minus_last_pp` rejected; `exact_zero_diff=True` with unequal export digests rejected.
+      - P0-5.A/B: Shared `validate_g2_immutable_manifest` rejects mutable prefixes/missing manifests; PID-independent `.prev_g2_promote_backup_<rid>` recovers stranded `resume_state.pt` across same-PID retries.
+      - P0-7.A/B/C/D: Registered `2D.1`/`2D.2` mandate `probe_step == 100`; `1e-13` `min_effective_lr` tie-flip rejected; strict `score_blind_rankings` rejects unverified/empty metrics; `partial_metrics_<rid>.json` & `EVAL_DONE.json` preserved across bad freeze paths and registered `--skip_blind_freeze_barrier` rejected.
+    """
+    import gzip
+    import hashlib
+    import json
+    import random
+    import shutil
+    import torch
+    from torch.utils.data import DataLoader
+    from safetensors.torch import save_file
+
+    import neo_modern.tools.h200_fleet_runner as fleet_mod
+    import neo_modern.tools.wave3_decisive_verification as w3_mod
+    from neo_modern.orchestrator import (
+        CANONICAL_BENCHMARK_ITEM_COUNTS,
+        CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256,
+        DeviceInfo,
+        HardwareProfile,
+        _assert_no_pre_freeze_blind_eval_artifacts,
+        _strict_verify_metrics_and_paired,
+        compute_canonical_spec_amplitude_metrics,
+        run_single_experiment,
+        validate_authenticated_partial_metrics_files,
+        validate_blind_freeze_json,
+    )
+    from neo_modern.stage2_specs import build_stage2_manifest
+    from neo_modern.tools.compile_master_results import freeze_blind_rankings, score_blind_rankings
+    from neo_modern.train_kd import TrainKDConfig, validate_resume_checkpoint_payload
+
+    # 1. P0-1.A & C: Producer and fleet validator share exact G4_REQUIRED_INTERFACES; spoofed historical SeqKD summary rejected!
+    assert fleet_mod.G4_REQUIRED_INTERFACES == w3_mod.G4_REQUIRED_INTERFACES == (
+        "4shot_plain",
+        "4shot_counterbalanced",
+        "0shot_cot_instruct",
+        "0shot_template_only",
+        "chat_template",
+    )
+    w3_specs = w3_mod.build_wave3_specs()
+    w3_by_id = {s.run_id: s for s in w3_specs}
+    valid_seqkd_sum = {
+        "label": "g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100",
+        "is_bundle": True,
+        "source": "/var/tmp/neo_h200/runs_stage2/s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42",
+        "bundle_weights_sha256": "e1e83d458a0dd31c294171be9c6f661f6b24b0987eee2d2ffea9401b8c82e4ee",
+        "probe_consistency_gate": {
+            "probe_sha256": w3_mod.CANONICAL_QWEN3_PROBE_SHA256,
+            "exported_probe_ce": 0.4248,
+            "exported_valid_tokens": 34360.0,
+            "inproc_final_probe_ce": 0.4234,
+            "inproc_valid_tokens": 34360.0,
+            "inproc_final_step": 625,
+            "abs_probe_ce_diff": 0.0014,
+            "passed": True,
+        },
+    }
+    fleet_mod._validate_forensic_target_summary_identity(
+        "G1", "g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100", valid_seqkd_sum, w3_specs_by_id=w3_by_id, eff_work=tmp_path
+    )
+    with pytest.raises(RuntimeError, match="spoofed|source"):
+        fleet_mod._validate_forensic_target_summary_identity(
+            "G1",
+            "g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100",
+            {**valid_seqkd_sum, "source": "Qwen/Qwen3-1.7B-Base"},
+            w3_specs_by_id=w3_by_id,
+            eff_work=tmp_path,
+        )
+    with pytest.raises(RuntimeError, match="probe_consistency_gate"):
+        fleet_mod._validate_forensic_target_summary_identity(
+            "G1",
+            "g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100",
+            {**valid_seqkd_sum, "probe_consistency_gate": {**valid_seqkd_sum["probe_consistency_gate"], "passed": False}},
+            w3_specs_by_id=w3_by_id,
+            eff_work=tmp_path,
+        )
+
+    # 2. P0-3.A & B: ALL 10 Wave-3 canonical specs (target_modules=None) pass pre-instantiation resume validation;
+    #    optimizer ID 0->999, 3-byte RNG, and substituted epoch_loader_gen_state all fail closed!
+    seven_mods = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+    for sp10 in w3_specs:
+        assert sp10.target_modules is None
+        f_mb = w3_mod.forced_mb_for_wave3_spec(sp10.run_id)
+        f_ga = 16 // f_mb
+        cfg10 = TrainKDConfig(
+            student_model=sp10.student_model,
+            teacher_model=sp10.teacher_model,
+            dataset_jsonl="d.jsonl",
+            output_dir=str(tmp_path / sp10.run_id),
+            run_id=sp10.run_id,
+            parameterization=sp10.parameterization,
+            scaling_rule=sp10.scaling_rule,
+            lora_rank=sp10.lora_rank,
+            ref_rank=sp10.ref_rank,
+            ref_scaling=sp10.ref_scaling,
+            amplitude_match_power=sp10.amplitude_match_power,
+            ref_lr=sp10.ref_lr,
+            target_modules=sp10.target_modules,
+            objective=sp10.objective,
+            per_device_batch_size=f_mb,
+            grad_accum_steps=f_ga,
+            learning_rate=sp10.learning_rate,
+            seed=sp10.seed,
+            eval_probe_every=100,
+            spec_hash=sp10.spec_hash,
+        )
+        tsd10 = {}
+        for m_n in seven_mods:
+            tsd10[f"model.layers.0.self_attn.{m_n}.lora_A.default.weight"] = torch.zeros(sp10.lora_rank, 16)
+            tsd10[f"model.layers.0.self_attn.{m_n}.lora_B.default.weight"] = torch.zeros(16, sp10.lora_rank)
+        g10 = torch.Generator(device="cpu").manual_seed(cfg10.seed + 30013)
+        ep_g10 = g10.get_state().clone()
+        next(iter(DataLoader(range(10000), batch_size=f_mb, shuffle=True, generator=g10)))
+        ld_g10 = g10.get_state().clone()
+        dg10 = torch.Generator(device="cpu").manual_seed(cfg10.seed + 20011).get_state().clone()
+        py10 = random.Random(cfg10.seed).getstate()
+        opt_st10 = {
+            pid: {"step": torch.tensor(600), "exp_avg": torch.zeros_like(tv), "exp_avg_sq": torch.zeros_like(tv)}
+            for pid, tv in enumerate(tsd10.values())
+        }
+        ck10 = {
+            "run_id": sp10.run_id,
+            "spec_hash": sp10.spec_hash,
+            "training_hash": w3_mod.expected_training_hash_for_wave3_spec(sp10),
+            "dataset_sha256": w3_mod.CANONICAL_QWEN3_DATASET_SHA256,
+            "probe_sha256": w3_mod.CANONICAL_QWEN3_PROBE_SHA256,
+            "probe_trace_jsonl_text": "".join(
+                json.dumps({"run_id": sp10.run_id, "step": st, "probe/ce": 0.4}) + "\n"
+                for st in (0, 100, 200, 300, 400, 500, 600)
+            ),
+            "world_size": 1,
+            "effective_batch": 16,
+            "saved_micro_batch_size": f_mb,
+            "saved_grad_accum_steps": f_ga,
+            "global_step": 600,
+            "total_steps": 625,
+            "start_epoch": 0,
+            "epoch": 0,
+            "resume_batch_idx": 9600 // f_mb,
+            "epoch_samples_consumed": 9600,
+            "total_samples_consumed": 9600,
+            "samples_consumed": 9600,
+            "trainable_state_dict": tsd10,
+            "optimizer_state_dict": {
+                "state": opt_st10,
+                "param_groups": [{"params": list(range(len(tsd10))), "lr": cfg10.learning_rate}],
+            },
+            "scheduler_state_dict": {"last_epoch": 600, "base_lrs": [cfg10.learning_rate], "_last_lr": [1e-6]},
+            "loader_gen_state": ld_g10,
+            "epoch_loader_gen_state": ep_g10,
+            "data_gen_state": dg10,
+            "torch_cpu_rng_state": torch.get_rng_state(),
+            "python_rng_state": py10,
+            "rollout_rng_state": py10,
+        }
+        assert (
+            validate_resume_checkpoint_payload(
+                ck10,
+                cfg10,
+                expected_dataset_sha256=w3_mod.CANONICAL_QWEN3_DATASET_SHA256,
+                expected_total_steps=625,
+                expected_training_hash=w3_mod.expected_training_hash_for_wave3_spec(sp10),
+                expected_probe_sha256=w3_mod.CANONICAL_QWEN3_PROBE_SHA256,
+                expected_num_train_items=10000,
+                require_probe_history=True,
+            )
+            == 600
+        )
+        # Fault A: optimizer state ID 0 -> 999
+        bad_opt = dict(ck10)
+        bad_st_map = dict(opt_st10)
+        bad_st_map[999] = bad_st_map.pop(0)
+        bad_opt["optimizer_state_dict"] = {"state": bad_st_map, "param_groups": ck10["optimizer_state_dict"]["param_groups"]}
+        with pytest.raises(ValueError, match="state IDs"):
+            validate_resume_checkpoint_payload(bad_opt, cfg10, expected_num_train_items=10000, expected_total_steps=625)
+        # Fault B: 3-byte invalid generator state & malformed Python RNG tuple
+        with pytest.raises(ValueError, match="cannot be restored into torch.Generator"):
+            validate_resume_checkpoint_payload(
+                {**ck10, "data_gen_state": torch.ByteTensor([1, 2, 3])}, cfg10, expected_num_train_items=10000, expected_total_steps=625
+            )
+        with pytest.raises(ValueError, match="failed random.Random\\(\\).setstate"):
+            validate_resume_checkpoint_payload(
+                {**ck10, "python_rng_state": (3, (1, 2, 3), None)}, cfg10, expected_num_train_items=10000, expected_total_steps=625
+            )
+        # Fault C: substituted epoch_loader_gen_state with valid cursor
+        other_ep_g = torch.Generator(device="cpu").manual_seed(999999).get_state()
+        with pytest.raises(ValueError, match="epoch_loader_gen_state does not match deterministic epoch shuffle"):
+            validate_resume_checkpoint_payload(
+                {**ck10, "epoch_loader_gen_state": other_ep_g}, cfg10, expected_num_train_items=10000, expected_total_steps=625
+            )
+
+    # 3. P0-2.C: Substituted item ID in full-count canonical benchmark archive MUST be rejected offline!
+    assert len(CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256) == 7
+    fake_he_pf = tmp_path / "paired_fake_he.jsonl.gz"
+    with gzip.open(fake_he_pf, "wt", encoding="utf-8") as gzf:
+        for idx_he in range(CANONICAL_BENCHMARK_ITEM_COUNTS["humaneval_plus"]):
+            gzf.write(json.dumps({"benchmark": "humaneval_plus", "id": f"SUBSTITUTED_ID_{idx_he}", "correct": 1.0}) + "\n")
+    fake_he_mp = tmp_path / "metrics_fake_he.json"
+    fake_he_mp.write_text(
+        json.dumps(
+            {
+                "run_id": "fake_he",
+                "macro_avg": 1.0,
+                "paired_file": str(fake_he_pf),
+                "benchmarks": {"humaneval_plus": {"n_items": 164, "accuracy": 1.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="item-ID population digest mismatch"):
+        _strict_verify_metrics_and_paired(fake_he_mp, expected_benchmarks=["humaneval_plus"])
+
+    # Bare partial without `.auth.json` or missing identity fields in `.auth.json` MUST be rejected!
+    bare_part = tmp_path / "bare_partial.json"
+    bare_part.write_text(
+        json.dumps(
+            {
+                "run_id": "s2eval_test",
+                "benchmarks": {"math500": {"n_items": 1, "accuracy": 1.0}},
+                "paired_by_benchmark": {"math500": [{"id": "m0", "correct": 1.0}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        validate_authenticated_partial_metrics_files(
+            bare_part,
+            tmp_path / "missing.auth.json",
+            expected_run_id="s2eval_test",
+            expected_eval_limit=1,
+            expected_benchmark_counts={"math500": 1},
+            require_all_identity_fields=True,
+        )
+        is False
+    )
+
+    # 4. P0-4.A, B, C & P0-5.A, B:
+    #    - 1,819-item archive with substituted gold rejected offline even with _try_get_cached_canonical_forensic_gold=None!
+    monkeypatch.setattr(w3_mod, "_try_get_cached_canonical_forensic_gold", lambda: None)
+    sub_gold_gz = tmp_path / "sub_gold_1819.jsonl.gz"
+    with gzip.open(sub_gold_gz, "wt", encoding="utf-8") as gzf:
+        for i in range(500):
+            gzf.write(
+                json.dumps(
+                    {
+                        "label": "obs1",
+                        "interface": "4shot_plain",
+                        "benchmark": "math500",
+                        "id": f"m_{i}",
+                        "gold": "999",
+                        "text": "\\boxed{999}",
+                        "core6_correct": 1.0,
+                        "strict_first_box_correct": 1.0,
+                        "strict_last_box_correct": 1.0,
+                    }
+                )
+                + "\n"
+            )
+        for j in range(1319):
+            gzf.write(
+                json.dumps(
+                    {
+                        "label": "obs1",
+                        "interface": "4shot_plain",
+                        "benchmark": "gsm8k",
+                        "id": f"g_{j}",
+                        "gold": "999",
+                        "text": "#### 999",
+                        "core6_correct": 1.0,
+                        "strict_first_box_correct": 1.0,
+                        "strict_last_box_correct": 1.0,
+                    }
+                )
+                + "\n"
+            )
+    assert w3_mod._decompress_and_verify_forensic_raw_archive(sub_gold_gz, expected_label="obs1", expected_interface="4shot_plain") is False
+
+    #    - P0-4.B: Tampering `strict_first_minus_last_pp` from 0.0 -> 20.0 MUST be rejected!
+    fml_gz = tmp_path / "fml_1item.jsonl.gz"
+    with gzip.open(fml_gz, "wt", encoding="utf-8") as gzf:
+        gzf.write(
+            json.dumps(
+                {
+                    "label": "g4_t",
+                    "interface": "4shot_plain",
+                    "benchmark": "math500",
+                    "id": "m0",
+                    "gold": "4",
+                    "text": "\\boxed{4}",
+                    "core6_correct": 1.0,
+                    "strict_first_box_correct": 1.0,
+                    "strict_last_box_correct": 1.0,
+                }
+            )
+            + "\n"
+        )
+    assert (
+        w3_mod._decompress_and_verify_forensic_raw_archive(
+            fml_gz,
+            expected_counts={"math500": 1},
+            expected_label="g4_t",
+            expected_interface="4shot_plain",
+            expected_bench_summary={
+                "math500": {
+                    "core6_fallback_acc": 1.0,
+                    "strict_first_box_acc": 1.0,
+                    "strict_last_box_acc": 1.0,
+                    "strict_first_minus_last_pp": 20.0,
+                }
+            },
+        )
+        is False
+    )
+
+    #    - P0-4.C: `exact_zero_diff=True` with unequal export digests MUST be rejected!
+    g2_sp0 = [s for s in w3_specs if s.batch_group == "W3_G2"][0]
+    bad_ez_cmp = {
+        "run_id": g2_sp0.run_id,
+        "spec_hash": g2_sp0.spec_hash,
+        "forced_mb": 1,
+        "obs1_export_mode": "in_process_export",
+        "obs2_export_mode": "saved_bundle_remerge",
+        "source_weights_sha256": "1" * 64,
+        "training_hash": w3_mod.expected_training_hash_for_wave3_spec(g2_sp0),
+        "tensor_comparison": {
+            "n_tensors": 311,
+            "mismatched_tensor_count": 0,
+            "max_abs_diff": 0.0,
+            "exact_zero_diff": True,
+            "weights_sha256_equal": False,
+            "dir_a_weights_sha256": "a" * 64,
+            "dir_b_weights_sha256": "b" * 64,
+        },
+    }
+    assert w3_mod._is_valid_g2_dual_export_record(bad_ez_cmp, {"run_id": g2_sp0.run_id}, g2_sp0, tmp_path, require_local_summaries=False) is False
+
+    #    - P0-5.A & B: Mutable prefix rejected by `validate_g2_immutable_manifest`; stranded `.prev_g2_promote_backup_<rid>` recovered on same-PID retry!
+    raw6_g2 = [
+        f"forensic_texts_{g2_sp0.run_id}_{obs}_{ifc}.jsonl.zst"
+        for obs in ("obs1_in_process_export", "obs2_saved_bundle_remerge")
+        for ifc in w3_mod.G2_REQUIRED_INTERFACES
+    ]
+    shas17 = {
+        k: "c" * 64
+        for k in (
+            "train_done_adapter.tar.zst",
+            f"metrics_{g2_sp0.run_id}.json",
+            f"paired_{g2_sp0.run_id}.jsonl.zst",
+            "TRAIN_DONE.json",
+            "train_manifest.json",
+            "adapter_meta.json",
+            "probe_trace.jsonl",
+            "EVAL_DONE.json",
+            "VERIFIED.json",
+            f"forensic_summary_{g2_sp0.run_id}_obs1_in_process_export.json",
+            f"forensic_summary_{g2_sp0.run_id}_obs2_saved_bundle_remerge.json",
+            *raw6_g2,
+        )
+    }
+    good_imm_doc = {
+        "hf_archived": True,
+        "immutable_attempt_prefix": f"llm_neo_stage2_2027/forensics_wave3/g2_attempts/{g2_sp0.run_id}/att_01",
+        "immutable_artifacts_sha256": shas17,
+        "raw_text_files": raw6_g2,
+        "verified_paired_file": f"paired_{g2_sp0.run_id}.jsonl.zst",
+        "obs1_summary_file": f"forensic_summary_{g2_sp0.run_id}_obs1_in_process_export.json",
+        "obs2_summary_file": f"forensic_summary_{g2_sp0.run_id}_obs2_saved_bundle_remerge.json",
+    }
+    assert w3_mod.validate_g2_immutable_manifest(g2_sp0, good_imm_doc, expected_subdir="llm_neo_stage2_2027") is not None
+    assert (
+        w3_mod.validate_g2_immutable_manifest(
+            g2_sp0,
+            {**good_imm_doc, "immutable_attempt_prefix": f"llm_neo_stage2_2027/runs/{g2_sp0.run_id}"},
+            expected_subdir="llm_neo_stage2_2027",
+        )
+        is None
+    )
+    rec_runs = tmp_path / "g2_crash_runs"
+    stranded_bak = rec_runs / f".prev_g2_promote_backup_{g2_sp0.run_id}"
+    stranded_bak.mkdir(parents=True)
+    (stranded_bak / "resume_state.pt").write_bytes(b"PRECIOUS_STEP_600_CHECKPOINT")
+    with pytest.raises(RuntimeError):
+        w3_mod._reconcile_remote_g2_artifacts(
+            type("DummyHF", (), {"subdir": "llm_neo_stage2_2027"})(),
+            g2_sp0,
+            {},
+            diag_dir=tmp_path / "g2_crash_diag",
+            runs_dir=rec_runs,
+            res_dir=tmp_path / "g2_crash_res",
+        )
+    assert (rec_runs / g2_sp0.run_id / "resume_state.pt").read_bytes() == b"PRECIOUS_STEP_600_CHECKPOINT"
+
+    # 5. P0-7.A, B, C, D:
+    #    - `probe_step=625` rejected on registered 2D.1 cohort
+    #    - `1e-13` `min_effective_lr` tie-flip rejected
+    #    - strict `score_blind_rankings` rejects unverified/empty metrics
+    #    - `partial_metrics_<rid>.json` & `EVAL_DONE.json` preserved across nonexistent freeze path!
+    all_2d1 = build_stage2_manifest(batch_groups=["2D.1"])
+    coh11 = tmp_path / "coh_r11_2d1"
+    for idx_2d, sp_2d in enumerate(all_2d1):
+        d2 = coh11 / sp_2d.run_id
+        d2.mkdir(parents=True)
+        w_fn = "tuned_weights.safetensors" if sp_2d.parameterization == "full" else "adapter_weights.safetensors"
+        save_file({"w": torch.full((2, 2), float(idx_2d + 1))}, str(d2 / w_fn))
+        w_sha = w3_mod.compute_model_dir_weights_sha256(d2 / w_fn)
+        pt2 = d2 / "probe_trace.jsonl"
+        pt2.write_text(
+            "".join(
+                json.dumps(
+                    {
+                        "run_id": sp_2d.run_id,
+                        "step": st2,
+                        "probe/ce": 0.40,
+                        "probe/val_fkl": (0.30 + idx_2d * 0.01) if st2 == 100 else (0.90 - idx_2d * 0.01),
+                        "probe/func_drift_kl_orig": 0.10 + idx_2d * 0.005,
+                        "probe/cka_d25": 0.98 - idx_2d * 0.002,
+                        "probe/cka_d100": 0.85 - idx_2d * 0.002,
+                    }
+                )
+                + "\n"
+                for st2 in (0, 100, 200, 300, 400, 500, 600, 625)
+            ),
+            encoding="utf-8",
+        )
+        pt2_sha = hashlib.sha256(pt2.read_bytes()).hexdigest()
+        ca2 = compute_canonical_spec_amplitude_metrics(sp_2d)
+        th2 = f"{(800 + idx_2d):016x}"
+        for fn2, extra2 in (
+            (
+                "train_manifest.json",
+                {
+                    "batch_group": "2D.1",
+                    "target_steps": 625,
+                    "completed_steps": 625,
+                    "amplitude_metrics": {
+                        "scaling_s": float(ca2["scaling_s"]),
+                        "u1_r_s_eta": float(ca2["u1_r_s_eta"]),
+                        "effective_lr": float(ca2["effective_lr"]),
+                    },
+                    "config": {
+                        "parameterization": sp_2d.parameterization,
+                        "lora_rank": sp_2d.lora_rank,
+                        "learning_rate": sp_2d.learning_rate,
+                    },
+                },
+            ),
+            ("adapter_meta.json", {"weights_file": w_fn}),
+            (
+                "TRAIN_DONE.json",
+                {
+                    "status": "train_completed",
+                    "target_steps": 625,
+                    "completed_steps": 625,
+                    "provenance": {
+                        "spec_hash": sp_2d.spec_hash,
+                        "training_hash": th2,
+                        "weights_sha256": w_sha,
+                        "dataset_sha256": "6" * 64,
+                        "probe_sha256": "e" * 64,
+                        "probe_trace_sha256": pt2_sha,
+                    },
+                },
+            ),
+        ):
+            (d2 / fn2).write_text(
+                json.dumps(
+                    {
+                        "run_id": sp_2d.run_id,
+                        "spec_hash": sp_2d.spec_hash,
+                        "training_hash": th2,
+                        "weights_sha256": w_sha,
+                        "dataset_sha256": "6" * 64,
+                        "probe_sha256": "e" * 64,
+                        "probe_trace_sha256": pt2_sha,
+                        **extra2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+    # P0-7.A: probe_step=625 MUST be rejected!
+    with pytest.raises(ValueError, match="probe_step=100"):
+        freeze_blind_rankings(coh11, tmp_path / "bad_ps625.json", run_prefix="s2d1_", probe_step=625)
+
+    frz11_p = tmp_path / "valid_r11_frz.json"
+    freeze_blind_rankings(coh11, frz11_p, run_prefix="s2d1_", probe_step=100)
+
+    # P0-7.B: Lowering a tied min_effective_lr candidate by 1e-13 and re-sorting MUST be rejected by BOTH validators!
+    frz_tie = json.loads(frz11_p.read_text(encoding="utf-8"))
+    frz_tie.pop("sha256", None)
+    orig_elr_order = list(frz_tie["rankings"]["min_effective_lr"])
+    tied_second = orig_elr_order[1]
+    assert abs(frz_tie["candidates"][orig_elr_order[0]]["min_effective_lr"] - frz_tie["candidates"][tied_second]["min_effective_lr"]) == 0.0
+    frz_tie["candidates"][tied_second]["min_effective_lr"] -= 1e-13
+    frz_tie["rankings"]["min_effective_lr"] = [
+        r_id
+        for r_id, _ in sorted(
+            ((r_id, float(frz_tie["candidates"][r_id]["min_effective_lr"])) for r_id in frz_tie["candidate_run_ids"]),
+            key=lambda kv: (kv[1], kv[0]),
+        )
+    ]
+    assert frz_tie["rankings"]["min_effective_lr"][0] == tied_second
+    frz_tie["sha256"] = hashlib.sha256(
+        json.dumps(frz_tie, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    frz_tie_p = tmp_path / "tie_flip_1e13.json"
+    frz_tie_p.write_text(json.dumps(frz_tie), encoding="utf-8")
+    with pytest.raises(ValueError, match="tie-break|regenerated canonical feature order"):
+        validate_blind_freeze_json(frz_tie_p, [all_2d1[0]], output_root=coh11)
+    with pytest.raises(ValueError, match="regenerated canonical feature order"):
+        score_blind_rankings(frz_tie_p, coh11)
+
+    # P0-7.C: Strict score_blind_rankings MUST reject unverified/empty-benchmark metrics!
+    unver_root = tmp_path / "unver_score_root"
+    shutil.copytree(coh11, unver_root)
+    for idx_u, sp_u in enumerate(all_2d1):
+        (unver_root / f"metrics_{sp_u.run_id}.json").write_text(
+            json.dumps(
+                {
+                    "run_id": sp_u.run_id,
+                    "status": "ok",
+                    "macro_avg": 0.50 + idx_u * 0.001,
+                    "benchmarks": {},
+                    "spec_hash": sp_u.spec_hash,
+                    "source_weights_sha256": frz_tie["candidate_weights_sha256"][sp_u.run_id],
+                    "training_hash": frz_tie["candidate_training_hashes"][sp_u.run_id],
+                    "probe_sha256": "e" * 64,
+                    "probe_trace_sha256": frz_tie["candidate_probe_trace_sha256"][sp_u.run_id],
+                    "core6_eval_hash": "bc4005e786aa9e9668b0f8db3416c361da3bece898d346091b834e1a88471a18",
+                    "eval_hash": "bc4005e786aa9e9668b0f8db3416c361da3bece898d346091b834e1a88471a18",
+                }
+            ),
+            encoding="utf-8",
+        )
+    with pytest.raises(ValueError, match="VERIFIED.json"):
+        score_blind_rankings(frz11_p, unver_root)
+
+    # P0-7.D: `partial_metrics_<rid>.json` detected before cleanup, AND nonexistent freeze path preserves existing `EVAL_DONE.json`!
+    res_p7 = tmp_path / "res_p7"
+    res_p7.mkdir()
+    def_part = res_p7 / f"partial_metrics_{all_2d1[0].run_id}.json"
+    def_part.write_text('{"run_id": "x"}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Blind evaluation contamination detected"):
+        _assert_no_pre_freeze_blind_eval_artifacts(all_2d1[0], output_root=coh11, results_dir=res_p7)
+    assert def_part.is_file()
+    def_part.unlink()
+
+    ed_ev = coh11 / all_2d1[0].run_id / "EVAL_DONE.json"
+    ed_ev.write_text('{"run_id": "contam", "status": "completed"}', encoding="utf-8")
+    prof_dc = HardwareProfile(
+        gpu_count=1,
+        devices=[DeviceInfo(index=0, name="NVIDIA H200", vram_gb=141.0, compute_capability=(9, 0))],
+        min_vram_gb=141.0,
+        total_vram_gb=141.0,
+        tier="datacenter_80gb",
+        supports_bf16=True,
+        supports_fp8=True,
+        merged_temp_root=str(tmp_path / "m_tmp"),
+    )
+    with pytest.raises((FileNotFoundError, ValueError)):
+        run_single_experiment(
+            all_2d1[0],
+            dataset_jsonl="d.jsonl",
+            probe_jsonl=None,
+            output_root=coh11,
+            results_dir=res_p7,
+            profile=prof_dc,
+            eval_pending_only=True,
+            require_blind_freeze_json=str(tmp_path / "DOES_NOT_EXIST_FREEZE.json"),
+            hf_sync=False,
+        )
+    assert ed_ev.is_file(), "Existing EVAL_DONE.json contamination evidence MUST NOT be deleted when freeze validation fails!"
+
 
 
 

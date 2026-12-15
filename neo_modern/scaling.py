@@ -663,6 +663,7 @@ def export_wise_ft_model(
         if hasattr(base_model, "config"):
             base_model.config.dtype = out_dtype
             base_model.config.torch_dtype = out_dtype
+            base_model.config.use_cache = True
         base_model.save_pretrained(str(out_path), state_dict=merged_sd, safe_serialization=True)
     else:
         from safetensors.torch import save_file

@@ -350,9 +350,16 @@ def compare_exported_model_dirs(dir_a: str | Path, dir_b: str | Path) -> Dict[st
         diff = float((va.to(torch.float32) - vb.to(torch.float32)).abs().max().item()) if va.numel() > 0 else 0.0
         if not math.isfinite(diff):
             raise RuntimeError(f"Non-finite exported tensor diff on {k}: {diff}")
+        bitwise_eq = (
+            bool(torch.equal(va.detach().cpu().contiguous().view(torch.uint8), vb.detach().cpu().contiguous().view(torch.uint8)))
+            if va.numel() > 0
+            else True
+        )
+        if not bitwise_eq and diff == 0.0:
+            diff = float.fromhex("0x1.0p-149")
         if diff > max_abs_diff:
             max_abs_diff = diff
-        if diff > 0.0:
+        if diff > 0.0 or (not bitwise_eq):
             mismatched_keys.append(k)
     sha_a = compute_model_dir_weights_sha256(pa)
     sha_b = compute_model_dir_weights_sha256(pb)

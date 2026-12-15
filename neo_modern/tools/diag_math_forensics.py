@@ -536,8 +536,14 @@ def run_forensic_eval_on_target(
     )
     from transformers import AutoTokenizer
 
-    diag_profile = detect_hardware_profile(strict_arch_check=False)
+    try:
+        diag_profile: Optional[Any] = detect_hardware_profile(strict_arch_check=False)
+    except RuntimeError:
+        if enforce_hardware_gate:
+            raise
+        diag_profile = None
     if enforce_hardware_gate:
+        assert diag_profile is not None
         validate_wave3_datacenter_hardware(diag_profile, context_label=f"diag_math_forensics:{label}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -757,8 +763,11 @@ def run_forensic_eval_on_target(
             if train_manifest
             else None,
             "diagnostic_provenance": {
-                "gpu_devices": [{"name": d.name, "vram_gb": round(float(d.vram_gb), 2)} for d in (diag_profile.devices or [])],
-                "cuda_arch_list": list(diag_profile.cuda_arch_list or []),
+                "gpu_devices": [
+                    {"name": d.name, "vram_gb": round(float(d.vram_gb), 2)}
+                    for d in ((diag_profile.devices if diag_profile is not None else None) or [])
+                ],
+                "cuda_arch_list": list((diag_profile.cuda_arch_list if diag_profile is not None else None) or []),
                 "software_stack": _collect_software_stack_versions(),
             },
             "interfaces": results_by_iface,

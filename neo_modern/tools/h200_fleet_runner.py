@@ -24,15 +24,24 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-ROLE = sys.argv[1]  # "H200_8X_GPUS_2_7", "H200_1X_GPU_0", "KR_PRO6000_GPU_1", or "KR_PRO6000_GPU_0"
+ROLE = sys.argv[1]  # "H200_8X_GPUS_2_7", "H200_1X_GPU_0", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0", or "JP_PRO6000_GPU_0"
 PY = "/opt/opd-env/venv-fa/bin/python3"
-WORK = Path("/var/tmp/neo_kr") if ROLE.startswith("KR_PRO6000") else Path("/var/tmp/neo_h200")
-REPO = WORK / "LLM-Neo"
+if ROLE == "JP_PRO6000_GPU_0":
+    WORK = Path("/root/neo_stage2")
+    REPO = Path("/root/LLM-Neo")
+    MERGED_ROOT = Path("/dev/shm/neo_jp_merged")
+elif ROLE.startswith("KR_PRO6000"):
+    WORK = Path("/var/tmp/neo_kr")
+    REPO = WORK / "LLM-Neo"
+    MERGED_ROOT = Path("/dev/shm/neo_kr_merged")
+else:
+    WORK = Path("/var/tmp/neo_h200")
+    REPO = WORK / "LLM-Neo"
+    MERGED_ROOT = Path("/dev/shm/neo_h200_merged")
 RUNS_DIR = WORK / "runs_stage2"
 RES_DIR = WORK / "results_stage2"
 DATA_DIR = WORK / "data_cache"
 LOG_DIR = WORK / "logs"
-MERGED_ROOT = Path("/dev/shm/neo_kr_merged") if ROLE.startswith("KR_PRO6000") else Path("/dev/shm/neo_h200_merged")
 
 for d in (WORK, RUNS_DIR, RES_DIR, DATA_DIR, LOG_DIR, MERGED_ROOT):
     d.mkdir(parents=True, exist_ok=True)
@@ -43,8 +52,13 @@ if not w3_res_link.exists():
     w3_res_link.symlink_to(RES_DIR)
 
 shm_total_gb = shutil.disk_usage("/dev/shm").total / (1024 ** 3)
-HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
+if ROLE == "JP_PRO6000_GPU_0" and shm_total_gb >= 80.0:
+    HF_CACHE = Path("/dev/shm/neo_hf_cache")
+else:
+    HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
 HF_CACHE.mkdir(parents=True, exist_ok=True)
+SHM_TMP = Path("/dev/shm/neo_tmp")
+SHM_TMP.mkdir(parents=True, exist_ok=True)
 
 if ROLE == "H200_8X_GPUS_2_7":
     ASSIGNED_GPUS = [2, 3, 4, 5, 6, 7]
@@ -53,14 +67,17 @@ elif ROLE == "KR_PRO6000_GPU_1":
 else:
     ASSIGNED_GPUS = [0]
 
-HF_TOKEN = (WORK / ".hf_token_stage2").read_text().strip()
+_tok_p = (WORK / ".hf_token_stage2") if (WORK / ".hf_token_stage2").is_file() else Path("/root/.hf_token_stage2")
+HF_TOKEN = _tok_p.read_text().strip()
 ENC_PASSPHRASE = hashlib.sha256((HF_TOKEN + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
 
+_is_pro6000 = ROLE.startswith("KR_PRO6000") or ROLE.startswith("JP_PRO6000")
 BASE_ENV = dict(os.environ)
 BASE_ENV.update({
     "PYTHONPATH": str(REPO),
     "NEO_REPO_ROOT": str(REPO),
     "HF_HOME": str(HF_CACHE),
+    "TMPDIR": str(SHM_TMP),
     "HF_TOKEN": HF_TOKEN,
     "NEO_HF_SUBDIR": "llm_neo_stage2_2027",
     "NEO_ALLOW_80G_ALL_STAGE2": "1",
@@ -68,8 +85,8 @@ BASE_ENV.update({
     "NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT": "1",
     "NEO_CKPT_PASSPHRASE": ENC_PASSPHRASE,
     "NEO_PUBLIC_CKPT_REPO": "yang31210999/tmp-ckpt-scratch-a",
-    "NEO_ORCH_VLLM_UTIL": "0.35" if ROLE.startswith("KR_PRO6000") else "0.38",
-    "NEO_FORENSIC_VLLM_UTIL": "0.33" if ROLE.startswith("KR_PRO6000") else "0.34",
+    "NEO_ORCH_VLLM_UTIL": "0.35" if _is_pro6000 else "0.38",
+    "NEO_FORENSIC_VLLM_UTIL": "0.33" if _is_pro6000 else "0.34",
     "HF_HUB_ENABLE_HF_TRANSFER": "1",
     "NCCL_P2P_DISABLE": "1",
     "TORCH_COMPILE_DISABLE": "1",
@@ -97,6 +114,8 @@ try:
     corpora_csv = (
         "qwen3_8b_10k,self_kd_orig_1p7b_10k,olmo2_7b_10k"
         if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0")
+        else "qwen3_8b_10k,self_kd_orig_1p7b_10k"
+        if ROLE == "JP_PRO6000_GPU_0"
         else "qwen3_8b_10k"
     )
     gpus_csv = ",".join(str(g) for g in ASSIGNED_GPUS)
@@ -155,8 +174,14 @@ finally:
             pass
 
 sys.path.insert(0, str(REPO))
+from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
 from neo_modern.stage2_specs import build_stage2_manifest, build_stage2_eval_only_manifest
-from neo_modern.orchestrator import resolve_hf_sync_client
+from neo_modern.orchestrator import (
+    _expected_core6_eval_hash_for_spec,
+    _expected_eval_hash_for_spec,
+    is_run_completed,
+    resolve_hf_sync_client,
+)
 
 ALL_TRAIN = {s.run_id: s for s in build_stage2_manifest()}
 ALL_EVAL = {s.run_id: s for s in build_stage2_eval_only_manifest()}
@@ -177,15 +202,36 @@ def gpu_free_gib(phys_gpu: int) -> float:
     return float(out) / 1024.0
 
 
-def cleanup_run_scratch(rid: str) -> None:
+def cleanup_run_scratch(rid: str, stream_runs_dir: Path | None = None, completed_ok: bool = False) -> None:
     for root_d in (MERGED_ROOT, Path("/dev/shm/neo_merged")):
         if root_d.exists():
             for p in root_d.glob(f"{rid}*"):
                 shutil.rmtree(p, ignore_errors=True)
+    if completed_ok and stream_runs_dir is not None:
+        rdir = stream_runs_dir / rid
+        if (rdir / "TRAIN_DONE.json").is_file():
+            # Free multi-GB optimizer resume_state.pt (and evaluated dense weights) once safely archived
+            (rdir / "resume_state.pt").unlink(missing_ok=True)
+            (rdir / "resume_state.pt.tmp").unlink(missing_ok=True)
+            (rdir / "_restored_resume_state.pt.tmp").unlink(missing_ok=True)
+            if (rdir / "EVAL_DONE.json").is_file() and (rdir / "VERIFIED.json").is_file():
+                (rdir / "tuned_weights.safetensors").unlink(missing_ok=True)
 
 
 WORKER_ERRORS: list[str] = []
 WORKER_ERRORS_LOCK = threading.Lock()
+GLOBAL_WAVE3_ABORT = threading.Event()
+WAVE3_PHASE_DONE_EVENTS: dict[str, threading.Event] = {
+    ph: threading.Event() for ph in ("G1", "G2", "G3", "H3", "G4")
+}
+WAVE3_PREDECESSORS: dict[str, tuple[str, ...]] = {
+    "G1": (),
+    "G2": ("G1",),
+    "G3": ("G1",),
+    "H3": ("G1",),
+    "G4": ("G1", "G2"),
+}
+SCHEDULED_WAVE3_PHASES: set[str] = set()
 
 
 def record_worker_error(msg: str) -> None:
@@ -198,9 +244,11 @@ def sync_forensic_jsons() -> None:
         for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
             for jf in sorted(fdir.glob(pat)):
                 dst = RES_DIR / f"forensic_{fdir.name}_{jf.name}"
-                up_marker = RES_DIR / f".uploaded_{dst.name}.ok"
+                up_marker = RES_DIR / f".uploaded_{dst.name}.sha256"
+                jf_sha = compute_bytes_sha256(jf)
                 shutil.copy2(jf, dst)
-                if HF_CLIENT.available and not up_marker.is_file():
+                already_uploaded = up_marker.is_file() and up_marker.read_text(encoding="utf-8").strip() == jf_sha
+                if HF_CLIENT.available and not already_uploaded:
                     ok = HF_CLIENT.upload_file(
                         dst,
                         f"llm_neo_stage2_2027/results/{dst.name}",
@@ -209,7 +257,23 @@ def sync_forensic_jsons() -> None:
                     if not ok:
                         dst.unlink(missing_ok=True)
                         raise RuntimeError(f"Failed uploading forensic artifact {dst.name} to Private HF")
-                    up_marker.write_text("ok\n", encoding="utf-8")
+                    up_marker.write_text(f"{jf_sha}\n", encoding="utf-8")
+
+
+def wait_for_wave3_predecessors(phase: str, phys_gpu: int, stream_tag: str) -> None:
+    preds = [p for p in WAVE3_PREDECESSORS.get(phase, ()) if p in SCHEDULED_WAVE3_PHASES]
+    for pred in preds:
+        ev = WAVE3_PHASE_DONE_EVENTS[pred]
+        while not ev.is_set():
+            if GLOBAL_WAVE3_ABORT.is_set():
+                raise RuntimeError(
+                    f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) aborted because predecessor/fleet phase failed!"
+                )
+            ev.wait(timeout=1.0)
+    if GLOBAL_WAVE3_ABORT.is_set():
+        raise RuntimeError(
+            f"WAVE3 PHASE {phase} on GPU {phys_gpu} ({stream_tag}) aborted due to fleet-wide WAVE3 failure!"
+        )
 
 
 def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = False) -> None:
@@ -220,6 +284,7 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
 
     if rid.startswith("WAVE3_PHASE:"):
         phase = rid.split(":", 1)[1]
+        wait_for_wave3_predecessors(phase, phys_gpu, stream_tag)
         log_file = LOG_DIR / f"gpu{phys_gpu}_{stream_tag}_wave3_{phase}.log"
         cmd = [
             PY, "-m", "neo_modern.tools.wave3_decisive_verification",
@@ -229,20 +294,22 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
         print(f"[GPU{phys_gpu}-{stream_tag}] LAUNCH WAVE3 PHASE {phase}", flush=True)
         with log_file.open("w") as lf:
             rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
-        sync_forensic_jsons()
+        try:
+            sync_forensic_jsons()
+        except Exception:
+            GLOBAL_WAVE3_ABORT.set()
+            raise
         print(f"[GPU{phys_gpu}-{stream_tag}] DONE WAVE3 PHASE {phase} rc={rc}", flush=True)
         if rc != 0:
+            GLOBAL_WAVE3_ABORT.set()
             raise RuntimeError(f"WAVE3 PHASE {phase} on GPU {phys_gpu} failed with rc={rc} (see {log_file})")
-        return
-
-    if (RES_DIR / f"metrics_{rid}.json").is_file() or (RES_DIR / f"metrics_{rid}_lam1.json").is_file():
-        print(f"[GPU{phys_gpu}-{stream_tag}] ALREADY_LOCAL_DONE {rid}", flush=True)
+        if phase in WAVE3_PHASE_DONE_EVENTS:
+            WAVE3_PHASE_DONE_EVENTS[phase].set()
         return
 
     sp = ALL_TRAIN.get(rid) or ALL_EVAL.get(rid)
     if sp is None:
-        print(f"[GPU{phys_gpu}-{stream_tag}] WARN unknown run_id {rid}", flush=True)
-        return
+        raise RuntimeError(f"[GPU{phys_gpu}-{stream_tag}] Unknown run_id {rid} in fleet plan!")
 
     is_train = rid in ALL_TRAIN
     is_2d1 = (sp.batch_group == "2D.1") and is_train
@@ -253,10 +320,29 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
     stream_runs_dir = WORK / f"runs_gpu{phys_gpu}_{stream_tag}"
     stream_runs_dir.mkdir(parents=True, exist_ok=True)
 
+    req_eval = not is_2d1
+    if is_run_completed(
+        sp.run_id,
+        RES_DIR,
+        stream_runs_dir,
+        require_eval=req_eval,
+        expected_spec_hash=sp.spec_hash,
+        expected_eval_hash=(_expected_eval_hash_for_spec(sp) if req_eval else None),
+        expected_core6_eval_hash=(_expected_core6_eval_hash_for_spec(sp) if req_eval else None),
+        wise_ft_lambdas=sp.wise_ft_lambdas,
+        eval_only_source=(sp.eval_only_model_source if not is_train else None),
+        require_export_probe_gate=bool(is_train and req_eval),
+    ):
+        print(f"[GPU{phys_gpu}-{stream_tag}] ALREADY_VERIFIED_DONE {rid}", flush=True)
+        return
+
     # Guarantee clean mb=4 on >=80GB datacenter cards for all replaced 1.7B/OLMo offline LoRA runs
     if is_train and sp.parameterization == "lora" and sp.on_policy_prob == 0.0 and "4b" not in rid:
         env["NEO_FORCE_MB"] = "4"
 
+    save_steps_str = (
+        "0" if (is_train and sp.parameterization in ("full_kd", "same_module_dense")) else "100"
+    )
     log_file = LOG_DIR / f"gpu{phys_gpu}_{stream_tag}_{rid}.log"
     cmd = [
         PY, "-m", "neo_modern.orchestrator",
@@ -266,7 +352,7 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
         "--spec_json", json.dumps(asdict(sp)),
         "--output_root", str(stream_runs_dir),
         "--results_dir", str(RES_DIR),
-        "--save_every_steps", "100",
+        "--save_every_steps", save_steps_str,
     ]
     if is_train:
         cmd.extend(["--dataset_jsonl", ds_p, "--probe_jsonl", pr_p, "--require_probe"])
@@ -279,61 +365,72 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
     with log_file.open("w") as lf:
         rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
     print(f"[GPU{phys_gpu}-{stream_tag}] DONE {rid} rc={rc}", flush=True)
-    cleanup_run_scratch(rid)
+    cleanup_run_scratch(rid, stream_runs_dir=stream_runs_dir, completed_ok=(rc == 0))
     if rc != 0:
         raise RuntimeError(f"Run {rid} on GPU {phys_gpu} ({stream_tag}) failed with rc={rc} (see {log_file})")
 
 
 def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue: list[str], comp2_queue: list[str] | None = None) -> None:
-    abort_gpu_wave3 = threading.Event()
-
     def companion_worker(q: list[str], tag: str, min_free_gib: float, delay_sec: float):
-        time.sleep(delay_sec)
-        for rid in q:
-            if abort_gpu_wave3.is_set() and rid.startswith("WAVE3_PHASE:"):
-                record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after prior WAVE3 failure")
+        try:
+            time.sleep(delay_sec)
+            for rid in q:
+                if GLOBAL_WAVE3_ABORT.is_set() and rid.startswith("WAVE3_PHASE:"):
+                    record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after fleet WAVE3 failure")
+                    break
+                while gpu_free_gib(phys_gpu) < min_free_gib:
+                    time.sleep(12)
+                try:
+                    run_one_item(phys_gpu, rid, stream_tag=tag, is_companion=True)
+                except BaseException as exc:
+                    err_s = f"[GPU{phys_gpu}-{tag}] ERROR {rid}: {exc}"
+                    print(err_s, flush=True)
+                    record_worker_error(err_s)
+                    if rid.startswith("WAVE3_PHASE:"):
+                        GLOBAL_WAVE3_ABORT.set()
+                        break
+                time.sleep(3)
+        except BaseException as outer_exc:
+            err_outer = f"[GPU{phys_gpu}-{tag}] FATAL WORKER EXCEPTION: {outer_exc}"
+            print(err_outer, flush=True)
+            record_worker_error(err_outer)
+            if any(x.startswith("WAVE3_PHASE:") for x in q):
+                GLOBAL_WAVE3_ABORT.set()
+
+    threads: list[threading.Thread] = []
+    try:
+        if comp1_queue:
+            t1 = threading.Thread(target=companion_worker, args=(comp1_queue, "COMP1", 34.0, 16.0), daemon=False)
+            t1.start()
+            threads.append(t1)
+        if comp2_queue:
+            t2 = threading.Thread(target=companion_worker, args=(comp2_queue, "COMP2", 38.0, 38.0), daemon=False)
+            t2.start()
+            threads.append(t2)
+
+        for rid in pri_queue:
+            if GLOBAL_WAVE3_ABORT.is_set() and rid.startswith("WAVE3_PHASE:"):
+                err_ab = f"[GPU{phys_gpu}-PRI] ABORTING dependent {rid} after fleet WAVE3_PHASE failure!"
+                print(err_ab, flush=True)
+                record_worker_error(err_ab)
                 break
-            while gpu_free_gib(phys_gpu) < min_free_gib:
-                time.sleep(12)
             try:
-                run_one_item(phys_gpu, rid, stream_tag=tag, is_companion=True)
-            except Exception as exc:
-                err_s = f"[GPU{phys_gpu}-{tag}] ERROR {rid}: {exc}"
+                run_one_item(phys_gpu, rid, stream_tag="PRI", is_companion=False)
+            except BaseException as exc:
+                err_s = f"[GPU{phys_gpu}-PRI] ERROR {rid}: {exc}"
                 print(err_s, flush=True)
                 record_worker_error(err_s)
                 if rid.startswith("WAVE3_PHASE:"):
-                    abort_gpu_wave3.set()
+                    GLOBAL_WAVE3_ABORT.set()
                     break
-            time.sleep(3)
-
-    threads = []
-    if comp1_queue:
-        t1 = threading.Thread(target=companion_worker, args=(comp1_queue, "COMP1", 34.0, 16.0), daemon=False)
-        t1.start()
-        threads.append(t1)
-    if comp2_queue:
-        t2 = threading.Thread(target=companion_worker, args=(comp2_queue, "COMP2", 38.0, 38.0), daemon=False)
-        t2.start()
-        threads.append(t2)
-
-    for rid in pri_queue:
-        if abort_gpu_wave3.is_set() and rid.startswith("WAVE3_PHASE:"):
-            err_ab = f"[GPU{phys_gpu}-PRI] ABORTING dependent {rid} after prior WAVE3_PHASE failure!"
-            print(err_ab, flush=True)
-            record_worker_error(err_ab)
-            break
-        try:
-            run_one_item(phys_gpu, rid, stream_tag="PRI", is_companion=False)
-        except Exception as exc:
-            err_s = f"[GPU{phys_gpu}-PRI] ERROR {rid}: {exc}"
-            print(err_s, flush=True)
-            record_worker_error(err_s)
-            if rid.startswith("WAVE3_PHASE:"):
-                abort_gpu_wave3.set()
-                break
-
-    for t in threads:
-        t.join()
+    except BaseException as pri_outer_exc:
+        err_p = f"[GPU{phys_gpu}-PRI] FATAL STREAM EXCEPTION: {pri_outer_exc}"
+        print(err_p, flush=True)
+        record_worker_error(err_p)
+        GLOBAL_WAVE3_ABORT.set()
+    finally:
+        for t in threads:
+            t.join()
     print(f"[GPU{phys_gpu}] STREAM THREADS FINISHED (errors={len(WORKER_ERRORS)})", flush=True)
 
 
@@ -518,6 +615,46 @@ elif ROLE == "KR_PRO6000_GPU_0":
             [],
         )
     }
+elif ROLE == "JP_PRO6000_GPU_0":
+    # Japan RTX PRO 6000 Server 95.6GB ($0.65/h): Wave-3 G3 + H3 + clean Batch 2A/2B replacements + remaining 2D.1
+    GPU_PLAN = {
+        0: (
+            [
+                "WAVE3_PHASE:G3",
+                "WAVE3_PHASE:H3",
+                "s2b_qwen3_1p7b_densekd_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_densekd_lr5e-06_s42",
+                "s2b_qwen3_1p7b_densekd_lr1e-05_s42",
+                "s2b_qwen3_1p7b_fullkd_lr5e-06_s43",
+                "s2b_qwen3_1p7b_fullkd_lr5e-06_s44",
+                "s2b_qwen3_1p7b_u05_r512_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s43",
+                "s2b_qwen3_1p7b_u05_r64_lr7p07107e-06_s42",
+                "s2b_qwen3_1p7b_u1_r128_lr1p25e-06_s42",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s43",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s44",
+                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
+                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
+            ],
+            [
+                "s2a_qwen3_1p7b_selfkd_origtraj_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_selfkd_origtraj_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_seqkd_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s43",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s44",
+                "s2d1_qwen3_4b_skl_lowlr_r16_lr5e-06_s42",
+                "s2d1_qwen3_4b_skl_r16_lr2e-05_s43",
+                "s2d1_qwen3_4b_skl_u1_r64_lr5e-06_s42",
+                "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",
+                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s43",
+            ],
+            [],
+        )
+    }
 else:
     # 1x H200 NVL (vast-66043164): Fast Batch 2C completion (allowing UK slow PCIe A100 retirement!) + remaining 2B/2D.1 support
     GPU_PLAN = {
@@ -538,6 +675,11 @@ else:
             [],
         )
     }
+
+for _gid, (_pq, _c1q, _c2q) in GPU_PLAN.items():
+    for _item in (*_pq, *_c1q, *(_c2q or [])):
+        if _item.startswith("WAVE3_PHASE:"):
+            SCHEDULED_WAVE3_PHASES.add(_item.split(":", 1)[1])
 
 gpu_threads = []
 for g_id, (p_q, c1_q, c2_q) in GPU_PLAN.items():

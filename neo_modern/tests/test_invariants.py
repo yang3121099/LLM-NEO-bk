@@ -5764,8 +5764,8 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         )
         is False
     )
-    # Hardware policy: H800 / A800 / MI300X rejected; B300 accepted!
-    for disallowed_gpu in ("NVIDIA H800", "NVIDIA A800-SXM4-80GB", "AMD Instinct MI300X"):
+    # Hardware policy: H800 / A800 / MI300X / GB200 / GB300 rejected; B300 accepted!
+    for disallowed_gpu in ("NVIDIA H800", "NVIDIA A800-SXM4-80GB", "AMD Instinct MI300X", "NVIDIA GB200", "NVIDIA GB300"):
         p_dis = HardwareProfile(
             cuda_available=True,
             gpu_count=1,
@@ -5795,6 +5795,107 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         batch_schedule=BatchSchedule(8, 2, 1, 16, False, 0.44),
     )
     validate_wave3_datacenter_hardware(p_b300, context_label="unit_test")
+
+    # (h) Round-5 fault-injection checks:
+    # 1. compare_exported_model_dirs rejects NaN tensor values fail-closed
+    dir_nan = tmp_path / "exp_cmp_nan"
+    dir_nan.mkdir()
+    t_nan = t0.clone()
+    t_nan[0, 0] = float("nan")
+    _st_save({"model.layers.0.weight": t_nan}, str(dir_nan / "model.safetensors"))
+    with pytest.raises(RuntimeError, match="NaN|Inf"):
+        compare_exported_model_dirs(dir_a, dir_nan)
+
+    # 2. validate_export_probe_gate_evidence verifies co-located train_manifest.json + probe_trace.jsonl
+    r5_dir = tmp_path / "r5_gate_dir"
+    r5_dir.mkdir()
+    r5_tm = r5_dir / "train_manifest.json"
+    r5_pt = r5_dir / "probe_trace.jsonl"
+    r5_ev = {
+        "passed": True,
+        "probe_sha256": "e" * 64,
+        "exported_probe_ce": 0.4248,
+        "inproc_final_probe_ce": 0.4234,
+        "exported_valid_tokens": 34360.0,
+        "inproc_valid_tokens": 34360.0,
+        "inproc_final_step": 625,
+        "abs_probe_ce_diff": 0.0014,
+    }
+    # Empty probe_trace.jsonl -> rejected!
+    r5_tm.write_text(
+        json.dumps({"run_id": "r5_run", "target_steps": 625, "completed_steps": 625, "probe_sha256": "e" * 64}),
+        encoding="utf-8",
+    )
+    r5_pt.write_text("", encoding="utf-8")
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is False
+    )
+    # Mismatched probe_trace CE (0.099 vs 0.4234) -> rejected!
+    r5_pt.write_text(
+        json.dumps({"run_id": "r5_run", "step": 625, "probe/ce": 0.099, "probe/valid_tokens": 34360.0}) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is False
+    )
+    # Matching step-625 probe_trace CE -> accepted!
+    r5_pt.write_text(
+        json.dumps({"run_id": "r5_run", "step": 625, "probe/ce": 0.4234, "probe/valid_tokens": 34360.0}) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is True
+    )
+    # completed_steps == 0 in train_manifest -> rejected!
+    r5_tm.write_text(
+        json.dumps({"run_id": "r5_run", "target_steps": 0, "completed_steps": 0, "probe_sha256": "e" * 64}),
+        encoding="utf-8",
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is False
+    )
+
+    # 3. expected_training_hash_for_wave3_spec produces deterministic 16-hex training_hash
+    from neo_modern.tools.wave3_decisive_verification import (
+        CANONICAL_QWEN3_DATASET_SHA256,
+        expected_training_hash_for_wave3_spec,
+    )
+
+    th_g2 = expected_training_hash_for_wave3_spec(specs[0])
+    assert len(th_g2) == 16 and all(c in "0123456789abcdef" for c in th_g2)
+    assert len(CANONICAL_QWEN3_DATASET_SHA256) == 64
+
 
 
 

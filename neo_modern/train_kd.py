@@ -1236,6 +1236,26 @@ def run_training(
             train_software_stack[_pkg] = str(_im_meta.version(_pkg))
         except Exception:
             train_software_stack[_pkg] = "unavailable"
+    prior_host_history: List[Dict[str, Any]] = []
+    existing_man_p = out_dir / "train_manifest.json"
+    if existing_man_p.is_file():
+        try:
+            _prev_m = json.loads(existing_man_p.read_text(encoding="utf-8"))
+            if (
+                isinstance(_prev_m, dict)
+                and _prev_m.get("run_id") == cfg.run_id
+                and isinstance(_prev_m.get("host_provenance_history"), list)
+            ):
+                prior_host_history.extend(_prev_m["host_provenance_history"])
+        except Exception:
+            pass
+    current_host_segment: Dict[str, Any] = {
+        "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git_rev": git_rev,
+        "gpu_devices": train_gpu_devices,
+        "software_stack": train_software_stack,
+    }
+    host_provenance_history: List[Dict[str, Any]] = [*prior_host_history, current_host_segment]
     provenance_summary: Dict[str, Any] = {
         "run_id": cfg.run_id,
         "spec_hash": cfg.spec_hash,
@@ -1248,6 +1268,7 @@ def run_training(
         "training_hash": training_hash,
         "gpu_devices": train_gpu_devices,
         "software_stack": train_software_stack,
+        "host_provenance_history": host_provenance_history,
         "student_eos_token_id": tokenizer.eos_token_id,
         "teacher_eos_token_id": raw_teacher_eos_id,
         "remap_teacher_eos": cfg.remap_teacher_eos,
@@ -1349,19 +1370,42 @@ def run_training(
         pending_inner_rng_restore = resume_ckpt
         if resume_epoch_samples == 0 and "loader_gen_state" in resume_ckpt:
             loader_gen.set_state(resume_ckpt["loader_gen_state"])
+        if isinstance(resume_ckpt.get("host_provenance_history"), list) and resume_ckpt["host_provenance_history"]:
+            host_provenance_history = [
+                *list(resume_ckpt["host_provenance_history"]),
+                {**current_host_segment, "resumed_from_step": global_step},
+            ]
+            provenance_summary["host_provenance_history"] = host_provenance_history
+            if is_main:
+                manifest_path = out_dir / "train_manifest.json"
+                tmp_man = Path(f"{manifest_path}.tmp")
+                tmp_man.write_text(json.dumps(provenance_summary, indent=2), encoding="utf-8")
+                os.replace(str(tmp_man), str(manifest_path))
         if is_main:
-            for log_p in (metrics_log_path, probe_log_path, rollout_log_path):
-                if log_p.exists():
-                    kept_lines = []
-                    for ln in log_p.read_text(encoding="utf-8").splitlines():
-                        if ln.strip():
-                            try:
-                                row_j = json.loads(ln)
-                                st_val = int(row_j.get("step", row_j.get("rollout_step", 0)))
-                                if st_val <= global_step:
-                                    kept_lines.append(ln)
-                            except Exception:
+            ckpt_log_map = (
+                (metrics_log_path, "train_metrics_jsonl_text"),
+                (probe_log_path, "probe_trace_jsonl_text"),
+                (rollout_log_path, "rollout_trace_jsonl_text"),
+            )
+            for log_p, ckpt_key in ckpt_log_map:
+                raw_lines: List[str] = []
+                if ckpt_key in resume_ckpt and isinstance(resume_ckpt.get(ckpt_key), str):
+                    raw_lines = str(resume_ckpt[ckpt_key]).splitlines()
+                elif log_p.exists():
+                    raw_lines = log_p.read_text(encoding="utf-8").splitlines()
+                kept_lines = []
+                for ln in raw_lines:
+                    if ln.strip():
+                        try:
+                            row_j = json.loads(ln)
+                            if row_j.get("run_id") is not None and str(row_j.get("run_id")) != str(cfg.run_id):
                                 continue
+                            st_val = int(row_j.get("step", row_j.get("rollout_step", 0)))
+                            if st_val <= global_step:
+                                kept_lines.append(ln)
+                        except Exception:
+                            continue
+                if kept_lines or log_p.exists() or (ckpt_key in resume_ckpt):
                     log_p.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
     elif is_main:
         for log_p in (metrics_log_path, probe_log_path, rollout_log_path):
@@ -1848,6 +1892,10 @@ def run_training(
                     },
                     "optimizer_state_dict": optimizer.state_dict(),
                     "scheduler_state_dict": scheduler.state_dict(),
+                    "host_provenance_history": host_provenance_history,
+                    "probe_trace_jsonl_text": probe_log_path.read_text(encoding="utf-8") if probe_log_path.is_file() else "",
+                    "train_metrics_jsonl_text": metrics_log_path.read_text(encoding="utf-8") if metrics_log_path.is_file() else "",
+                    "rollout_trace_jsonl_text": rollout_log_path.read_text(encoding="utf-8") if rollout_log_path.is_file() else "",
                 }
                 ckpt_file = _atomic_torch_save(ckpt_payload, out_dir / "resume_state.pt")
                 if on_checkpoint_saved is not None:

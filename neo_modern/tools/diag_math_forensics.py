@@ -345,7 +345,11 @@ def compare_exported_model_dirs(dir_a: str | Path, dir_b: str | Path) -> Dict[st
         vb = tb[k]
         if va.shape != vb.shape or va.dtype != vb.dtype:
             raise RuntimeError(f"Exported tensor shape/dtype mismatch on {k}: {va.shape}/{va.dtype} vs {vb.shape}/{vb.dtype}")
+        if va.numel() > 0 and (not bool(torch.isfinite(va).all().item()) or not bool(torch.isfinite(vb).all().item())):
+            raise RuntimeError(f"Non-finite (NaN/Inf) exported tensor values detected on {k}!")
         diff = float((va.to(torch.float32) - vb.to(torch.float32)).abs().max().item()) if va.numel() > 0 else 0.0
+        if not math.isfinite(diff):
+            raise RuntimeError(f"Non-finite exported tensor diff on {k}: {diff}")
         if diff > max_abs_diff:
             max_abs_diff = diff
         if diff > 0.0:
@@ -357,7 +361,7 @@ def compare_exported_model_dirs(dir_a: str | Path, dir_b: str | Path) -> Dict[st
         "mismatched_tensor_count": len(mismatched_keys),
         "mismatched_keys_sample": mismatched_keys[:16],
         "max_abs_diff": max_abs_diff,
-        "exact_zero_diff": bool(max_abs_diff == 0.0 and len(mismatched_keys) == 0),
+        "exact_zero_diff": bool(math.isfinite(max_abs_diff) and max_abs_diff == 0.0 and len(mismatched_keys) == 0),
         "dir_a_weights_sha256": sha_a,
         "dir_b_weights_sha256": sha_b,
         "weights_sha256_equal": bool(sha_a == sha_b),
@@ -799,6 +803,7 @@ def run_forensic_eval_on_target(
                 "target_steps": (train_manifest or {}).get("target_steps"),
                 "gpu_devices": (train_manifest or {}).get("gpu_devices"),
                 "software_stack": (train_manifest or {}).get("software_stack"),
+                "host_provenance_history": (train_manifest or {}).get("host_provenance_history"),
             }
             if train_manifest
             else None,

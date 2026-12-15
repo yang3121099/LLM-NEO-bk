@@ -48,7 +48,13 @@ def main() -> None:
     })
 
     sys.path.insert(0, str(repo))
-    from neo_modern.orchestrator import resolve_hf_sync_client
+    from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
+    from neo_modern.orchestrator import (
+        _expected_core6_eval_hash_for_spec,
+        _expected_eval_hash_for_spec,
+        is_run_completed,
+        resolve_hf_sync_client,
+    )
     from neo_modern.stage2_specs import build_stage2_manifest
 
     all_train = {s.run_id: s for s in build_stage2_manifest()}
@@ -71,25 +77,41 @@ def main() -> None:
             for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
                 for jf in sorted(fdir.glob(pat)):
                     dst = res_dir / f"forensic_g1_{jf.name}"
+                    up_marker = res_dir / f".uploaded_{dst.name}.sha256"
+                    jf_sha = compute_bytes_sha256(jf)
                     shutil.copy2(jf, dst)
-                    ok = hf_client.upload_file(
-                        dst,
-                        f"llm_neo_stage2_2027/results/{dst.name}",
-                        commit_message=f"neo_modern: archive Wave-3 G1 {dst.name}",
-                    )
-                    if hf_client.available and not ok:
-                        raise RuntimeError(f"Failed uploading G1 forensic artifact {dst.name} to Private HF")
+                    already_up = up_marker.is_file() and up_marker.read_text(encoding="utf-8").strip() == jf_sha
+                    if hf_client.available and not already_up:
+                        ok = hf_client.upload_file(
+                            dst,
+                            f"llm_neo_stage2_2027/results/{dst.name}",
+                            commit_message=f"neo_modern: archive Wave-3 G1 {dst.name}",
+                        )
+                        if not ok:
+                            dst.unlink(missing_ok=True)
+                            raise RuntimeError(f"Failed uploading G1 forensic artifact {dst.name} to Private HF")
+                        up_marker.write_text(f"{jf_sha}\n", encoding="utf-8")
         print(f"[GPU7-G1] DONE rc={rc}", flush=True)
 
     def run_olmo(rid: str, tag: str, is_comp: bool = False) -> None:
-        if (res_dir / f"metrics_{rid}.json").is_file():
-            return
         sp = all_train[rid]
+        sdir = work / f"runs_gpu7_{tag}_clean"
+        sdir.mkdir(parents=True, exist_ok=True)
+        if is_run_completed(
+            sp.run_id,
+            res_dir,
+            sdir,
+            require_eval=True,
+            expected_spec_hash=sp.spec_hash,
+            expected_eval_hash=_expected_eval_hash_for_spec(sp),
+            expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
+            wise_ft_lambdas=sp.wise_ft_lambdas,
+            require_export_probe_gate=True,
+        ):
+            return
         env = dict(base_env)
         if is_comp:
             env["NEO_SECONDARY_STREAM"] = "1"
-        sdir = work / f"runs_gpu7_{tag}_clean"
-        sdir.mkdir(parents=True, exist_ok=True)
         cmd = [
             py, "-m", "neo_modern.orchestrator",
             "--manifest", "stage2",

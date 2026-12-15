@@ -5320,6 +5320,122 @@ def test_round9_3x3_9fields_and_hf_401_repository_not_found_not_swallowed(
     assert PrivateHFSyncClient(hf_api_factory=lambda: _ApiRepoNotFound404()).file_exists("absent.json") is False
 
 
+def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: Path) -> None:
+    """End-to-end invariant check for Wave-3 specs, encrypted public scratch transport, forensic scorer, and 5090 rejection."""
+    import json
+    from dataclasses import asdict
+
+    from neo_modern.encrypted_ckpt_transport import (
+        LocalDirPublicScratchTransport,
+        decrypt_and_verify_file_aes256_etm,
+        encrypt_file_aes256_etm,
+    )
+    from neo_modern.orchestrator import (
+        BatchSchedule,
+        DeviceInfo,
+        ExperimentSpec,
+        HardwareProfile,
+        compute_spec_hash,
+        validate_and_lock_stage2_hardware,
+    )
+    from neo_modern.tools.diag_math_forensics import score_forensic_math_item
+    from neo_modern.tools.wave3_decisive_verification import build_wave3_specs
+
+    # 1. Canonical spec_hash round-trip across all 10 Wave-3 specs (G2=4, G3=3, H3=3)
+    specs = build_wave3_specs()
+    assert len(specs) == 10
+    for sp in specs:
+        raw_d = json.loads(json.dumps(asdict(sp)))
+        reconstructed = ExperimentSpec(**raw_d)
+        assert sp.spec_hash == compute_spec_hash(reconstructed)
+
+    # 2. Consumer RTX 5090 hardware rejection vs Datacenter A100-80GB acceptance
+    prof_5090 = HardwareProfile(
+        devices=[DeviceInfo(index=0, name="NVIDIA GeForce RTX 5090", vram_gb=31.8, compute_capability=(12, 0), supports_bf16=True)],
+        batch_schedule=BatchSchedule(per_device_batch_size=1, grad_accum_steps=16, world_size=1),
+        merged_temp_root=str(tmp_path),
+    )
+    with pytest.raises(RuntimeError, match="75 GiB|5090"):
+        validate_and_lock_stage2_hardware(specs[0], prof_5090, enable_companion_stream=False)
+
+    prof_a100 = HardwareProfile(
+        devices=[DeviceInfo(index=0, name="NVIDIA A100-SXM4-80GB", vram_gb=80.0, compute_capability=(8, 0), supports_bf16=True)],
+        batch_schedule=BatchSchedule(per_device_batch_size=4, grad_accum_steps=4, world_size=1),
+        merged_temp_root=str(tmp_path),
+    )
+    locked_sched, _ = validate_and_lock_stage2_hardware(specs[0], prof_a100, enable_companion_stream=False)
+    assert locked_sched.world_size == 1
+
+    # 3. Forensic scorer edge cases (zero boxes, malformed box, GSM8K vs MATH demo sets)
+    r_nobox = score_forensic_math_item("math500", "49", "The final answer is 49.", 10, "stop", None, "q1")
+    assert r_nobox["core6_correct"] == 1.0
+    assert r_nobox["strict_first_box_correct"] == 0.0
+    assert r_nobox["strict_last_box_correct"] == 0.0
+
+    r_mal = score_forensic_math_item("math500", "49", "Solved \\boxed{49} then \\boxed{24", 12, "length", None, "q2")
+    assert r_mal["num_balanced_boxes"] == 1
+    assert r_mal["malformed_unclosed_boxes"] == 1
+    assert r_mal["strict_first_box_correct"] == 1.0
+    assert r_mal["strict_last_box_correct"] == 1.0
+
+    r_gsm = score_forensic_math_item("gsm8k", "99", "Work... #### 16", 8, "stop", None, "g1")
+    assert r_gsm["demo_literal_wrong"] is False  # 16 is a MATH demo, NOT a GSM8K demo (72,10,5,42)!
+
+    r_gsm_demo = score_forensic_math_item("gsm8k", "99", "Work... #### 72", 8, "stop", None, "g2")
+    assert r_gsm_demo["demo_literal_wrong"] is True
+
+    # 4. AES-256-CTR + HMAC-SHA256 zero-leak checkpoint round-trip + tamper rejection
+    pt = tmp_path / "secret_resume.pt"
+    secret_obj = {
+        "run_id": "w3_secret_run_r64_lr2e-5",
+        "optimizer_state_dict": {"param_groups": [{"lr": 2e-5, "weight_decay": 0.0, "group_name": "lora_B"}]},
+        "w": torch.randn(8, 8),
+    }
+    torch.save(secret_obj, str(pt))
+    ct = tmp_path / "_local_tmp.bin"
+    meta = encrypt_file_aes256_etm(pt, ct)
+
+    raw_ct_bytes = ct.read_bytes()
+    assert b"w3_secret_run" not in raw_ct_bytes
+    assert b"lora_B" not in raw_ct_bytes
+    assert b"param_groups" not in raw_ct_bytes
+
+    # Rename ciphertext to different basename (simulating HF download) -> byte-only SHA-256 + HMAC still pass!
+    dl_ct = tmp_path / "downloaded_random_uuid.bin"
+    dl_ct.write_bytes(raw_ct_bytes)
+    restored = tmp_path / "restored_resume.pt"
+    decrypt_and_verify_file_aes256_etm(
+        dl_ct,
+        restored,
+        enc_key_hex=meta["enc_key_hex"],
+        mac_key_hex=meta["mac_key_hex"],
+        expected_ciphertext_sha256=meta["ciphertext_sha256"],
+        expected_plaintext_sha256=meta["plaintext_sha256"],
+    )
+    loaded = torch.load(str(restored), map_location="cpu", weights_only=False)
+    assert torch.allclose(loaded["w"], secret_obj["w"])
+
+    # Flip 1 bit in ciphertext -> rejected BEFORE decryption or torch.load!
+    tampered = bytearray(raw_ct_bytes)
+    tampered[30] ^= 0xFF
+    bad_ct = tmp_path / "tampered.bin"
+    bad_ct.write_bytes(bytes(tampered))
+    with pytest.raises(ValueError):
+        decrypt_and_verify_file_aes256_etm(
+            bad_ct,
+            tmp_path / "never_created.pt",
+            enc_key_hex=meta["enc_key_hex"],
+            mac_key_hex=meta["mac_key_hex"],
+            expected_ciphertext_sha256=meta["ciphertext_sha256"],
+            expected_plaintext_sha256=meta["plaintext_sha256"],
+        )
+    assert not (tmp_path / "never_created.pt").exists()
+
+    transport = LocalDirPublicScratchTransport(tmp_path / "pub", tmp_path / "priv")
+    assert transport.upload_public_blob(dl_ct, "blobs/rand123.bin")
+
+
+
 
 
 

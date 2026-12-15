@@ -1,0 +1,619 @@
+"""Zero-mutation forensic & multi-interface MATH-500 / GSM8K diagnostic runner (Wave-3 G1 / G4).
+
+Leaves `eval_harness.py` and `data_pipeline.py` byte-for-byte untouched so the frozen
+Core-6 evaluation protocol hash (`bc4005e786aa9e9668b0f8db3416c361da3bece898d346091b834e1a88471a18`)
+is strictly preserved, while adding:
+  1. Exact collated exported-model probe CE verification (`collate_distill_batch` + `evaluate_heldout_probe`
+     reproducing `train_manifest.json` cutoff, `teacher_chat_prefix_align`, and `probe/valid_tokens`);
+  2. Strict separation of Core-6 fallback accuracy (`extract_boxed_answer or extract_gsm8k_answer`),
+     strict first-balanced-`\\boxed{}` accuracy, strict last-balanced-`\\boxed{}` accuracy, malformed box
+     counts, and benchmark-specific literal vs. normalized 4-shot demonstration answer matches;
+  3. Five diagnostic prompt protocols (`4shot_plain`, `0shot_template_only` [unchanged template with demos
+     removed], `4shot_counterbalanced` [different 4-shot demo answers], `0shot_cot_instruct`, `chat_template`);
+  4. Incremental per-interface full raw generation text archival (`.jsonl.zst` / `.jsonl.gz`) + protocol SHA-256.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import gzip
+import hashlib
+import json
+import math
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+from neo_modern.data_pipeline import (
+    _build_gen_prompts_and_stops,
+    load_benchmark_suites_from_hf,
+)
+from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
+from neo_modern.eval_harness import (
+    EvalConfig,
+    compute_model_dir_weights_sha256,
+    extract_boxed_answer,
+    extract_gsm8k_answer,
+    format_prompt_for_protocol,
+    normalize_math_answer,
+    normalize_numeric_str,
+)
+from neo_modern.train_kd import (
+    collate_distill_batch,
+    evaluate_heldout_probe,
+    merge_saved_bundle_to_export_dir,
+    tokenize_and_validate_sft_examples,
+)
+
+DIAG_FORENSICS_VERSION = "wave3_forensics_v2.0"
+
+# Exact 4-shot demonstration answers in `eval_harness.py:337-359`
+MATH_4SHOT_LITERAL_ANSWERS = frozenset({"[2,5)", "24", "16", "\\frac{5}{6}"})
+MATH_4SHOT_NORMALIZED_ANSWERS = frozenset(
+    x for x in (normalize_math_answer(a) for a in MATH_4SHOT_LITERAL_ANSWERS) if x is not None
+)
+MATH_4SHOT_LEGACY_E0_SET = frozenset({"[2,5)", "[2, 5)", "24", "\\text{24}", "16", "\\frac{5}{6}", "2", "12"})
+
+GSM8K_4SHOT_LITERAL_ANSWERS = frozenset({"72", "10", "5", "42"})
+GSM8K_4SHOT_NORMALIZED_ANSWERS = frozenset(
+    x for x in (normalize_numeric_str(a) for a in GSM8K_4SHOT_LITERAL_ANSWERS) if x is not None
+)
+
+# Counterbalanced 4-shot prefix with distinct demonstration answers (`[-3,7)`, `35`, `18`, `\frac{7}{12}`)
+COUNTERBALANCED_MATH_FEWSHOT_PREFIX = (
+    "Problem:\nFind the domain of the expression $\\frac{\\sqrt{x+3}}{\\sqrt{7-x}}$.\n"
+    "Solution:\nThe expressions inside each square root must be non-negative. Therefore, $x + 3 \\ge 0$ so $x \\ge -3$, "
+    "and $7 - x > 0$ so $x < 7$. Therefore, the domain is $[-3, 7)$. The final answer is $\\boxed{[-3,7)}$.\n\n"
+    "Problem:\nIf $\\det \\mathbf{A} = 5$ and $\\det \\mathbf{B} = 7$, then find $\\det (\\mathbf{A} \\mathbf{B})$.\n"
+    "Solution:\nWe have $\\det (\\mathbf{A} \\mathbf{B}) = (\\det \\mathbf{A})(\\det \\mathbf{B}) = (5)(7) = 35$. "
+    "The final answer is $\\boxed{35}$.\n\n"
+    "Problem:\nA crate holds two 27-pound blocks lifted 10 times. Using two 15-pound blocks instead, how many lifts match the total weight?\n"
+    "Solution:\nTotal weight is $2 \\cdot 10 \\cdot 27 = 540$ pounds. With $2 \\cdot 15 \\cdot n = 30n = 540$, we get $n = 18$. "
+    "The final answer is $\\boxed{18}$.\n\n"
+    "Problem:\nCompute $\\frac{1}{3} + \\frac{1}{4}$.\n"
+    "Solution:\nFinding a common denominator of 12, we get $\\frac{4}{12} + \\frac{3}{12} = \\frac{7}{12}$. "
+    "The final answer is $\\boxed{\\frac{7}{12}}$.\n\n"
+)
+COUNTERBALANCED_MATH_ANSWERS_NORM = frozenset(
+    x for x in (normalize_math_answer(a) for a in ("[-3,7)", "35", "18", "\\frac{7}{12}")) if x is not None
+)
+
+
+def load_jsonl_records(path: str | Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def extract_all_boxed_with_malformed(text: str) -> Tuple[List[str], int]:
+    """Return `(balanced_boxes_in_order, malformed_unclosed_box_count)`."""
+    boxes: List[str] = []
+    malformed = 0
+    idx = 0
+    needle = "\\boxed{"
+    n = len(text)
+    while idx < n:
+        pos = text.find(needle, idx)
+        if pos == -1:
+            break
+        depth = 0
+        start = pos + len(needle)
+        end_pos = -1
+        for p in range(start, n):
+            ch = text[p]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 0:
+                    end_pos = p
+                    break
+                depth -= 1
+        if end_pos == -1:
+            malformed += 1
+            break
+        boxes.append(text[start:end_pos].strip())
+        idx = end_pos + 1
+    return boxes, malformed
+
+
+def build_math_diagnostic_prompts_and_stops(
+    bname: str,
+    items: Sequence[Dict[str, Any]],
+    interface_mode: str,
+    tokenizer: Any,
+) -> Tuple[List[str], Optional[List[str]], str]:
+    """Build prompts & stop strings across 5 controlled diagnostic interfaces."""
+    if interface_mode == "4shot_plain":
+        cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048)
+        return _build_gen_prompts_and_stops(bname, items, cfg, tokenizer)
+    if interface_mode == "0shot_template_only":
+        # Exact same template as 4shot_plain (`Problem:\n...\nSolution:\n` or `Question: ...\nAnswer:`) with ONLY demos removed!
+        if bname == "math500":
+            prompts = [f"Problem:\n{str(it['question']).strip()}\nSolution:\n" for it in items]
+            return prompts, ["\nProblem:", "\n\nProblem:"], "plain_0shot_template_only"
+        prompts = [f"Question: {str(it['question']).strip()}\nAnswer:" for it in items]
+        return prompts, ["\nQuestion:", "\n\nQuestion:"], "plain_0shot_template_only"
+    if interface_mode == "4shot_counterbalanced":
+        if bname == "math500":
+            prompts = [f"{COUNTERBALANCED_MATH_FEWSHOT_PREFIX}Problem:\n{str(it['question']).strip()}\nSolution:\n" for it in items]
+            return prompts, ["\nProblem:", "\n\nProblem:"], "plain_4shot_counterbalanced"
+        cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048)
+        return _build_gen_prompts_and_stops(bname, items, cfg, tokenizer)
+    if interface_mode == "0shot_cot_instruct":
+        if bname == "math500":
+            prompts = [
+                f"Problem:\n{str(it['question']).strip()}\n"
+                "Please reason step by step, and put your final answer within \\boxed{}.\nSolution:\n"
+                for it in items
+            ]
+            return prompts, ["\nProblem:", "\n\nProblem:"], "plain_0shot_cot"
+        prompts = [
+            f"Question: {str(it['question']).strip()}\n"
+            "Please reason step by step, and end your final numeric answer with #### <answer>.\nAnswer:"
+            for it in items
+        ]
+        return prompts, ["\nQuestion:", "\n\nQuestion:"], "plain_0shot_cot"
+    if interface_mode == "chat_template":
+        suffix = (
+            "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
+            if bname == "math500"
+            else "\n\nPlease reason step by step, and end your final answer with `#### <answer>`."
+        )
+        prompts = [
+            format_prompt_for_protocol(
+                str(it["question"]).strip() + suffix,
+                "chat_template",
+                tokenizer=tokenizer,
+            )
+            for it in items
+        ]
+        stops: List[str] = ["<|im_end|>", "<|endoftext|>"]
+        eos_tok = getattr(tokenizer, "eos_token", None)
+        if isinstance(eos_tok, str) and eos_tok and eos_tok not in stops:
+            stops.append(eos_tok)
+        return prompts, stops, "chat_template"
+    raise ValueError(f"Unsupported interface_mode={interface_mode!r}")
+
+
+def compute_diagnostic_protocol_hash(
+    interfaces: Sequence[str],
+    benchmarks: Sequence[str],
+    max_tokens: int,
+) -> str:
+    payload = {
+        "version": DIAG_FORENSICS_VERSION,
+        "interfaces": list(interfaces),
+        "benchmarks": list(benchmarks),
+        "max_tokens": int(max_tokens),
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "counterbalanced_prefix_sha256": hashlib.sha256(COUNTERBALANCED_MATH_FEWSHOT_PREFIX.encode("utf-8")).hexdigest(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def score_forensic_math_item(
+    bname: str,
+    gold_raw: str,
+    text: str,
+    num_tokens: int,
+    finish_reason: Optional[str],
+    stop_reason: Any,
+    item_id: Any,
+) -> Dict[str, Any]:
+    """Strictly separate Core-6 fallback accuracy from strict first-balanced-box & last-balanced-box accuracy."""
+    boxes, malformed_box_cnt = extract_all_boxed_with_malformed(text)
+    if bname == "math500":
+        core6_parsed = extract_boxed_answer(text) or extract_gsm8k_answer(text)
+        strict_first_box = boxes[0] if len(boxes) >= 1 else None
+        strict_last_box = boxes[-1] if len(boxes) >= 1 else None
+
+        gold_norm = normalize_math_answer(gold_raw)
+        core6_norm = normalize_math_answer(core6_parsed)
+        first_box_norm = normalize_math_answer(strict_first_box)
+        last_box_norm = normalize_math_answer(strict_last_box)
+
+        core6_ok = float(core6_norm is not None and gold_norm is not None and core6_norm == gold_norm)
+        strict_first_ok = float(first_box_norm is not None and gold_norm is not None and first_box_norm == gold_norm)
+        strict_last_ok = float(last_box_norm is not None and gold_norm is not None and last_box_norm == gold_norm)
+
+        demo_lit_wrong = (not core6_ok) and (str(core6_parsed or "").strip() in MATH_4SHOT_LITERAL_ANSWERS)
+        demo_norm_wrong = (not core6_ok) and (core6_norm in MATH_4SHOT_NORMALIZED_ANSWERS)
+        counter_demo_norm_wrong = (not core6_ok) and (core6_norm in COUNTERBALANCED_MATH_ANSWERS_NORM)
+        legacy_e0_wrong = (not core6_ok) and (str(core6_parsed or "").strip() in MATH_4SHOT_LEGACY_E0_SET)
+    else:
+        core6_parsed = extract_gsm8k_answer(text)
+        strict_first_box = None
+        strict_last_box = None
+        gold_norm = normalize_numeric_str(gold_raw)
+        core6_norm = normalize_numeric_str(core6_parsed)
+        core6_ok = float(core6_norm is not None and gold_norm is not None and core6_norm == gold_norm)
+        strict_first_ok = core6_ok
+        strict_last_ok = core6_ok
+        demo_lit_wrong = (not core6_ok) and (str(core6_parsed or "").strip() in GSM8K_4SHOT_LITERAL_ANSWERS)
+        demo_norm_wrong = (not core6_ok) and (core6_norm in GSM8K_4SHOT_NORMALIZED_ANSWERS)
+        counter_demo_norm_wrong = False
+        legacy_e0_wrong = demo_lit_wrong
+
+    return {
+        "benchmark": bname,
+        "id": item_id,
+        "gold": gold_raw,
+        "gold_norm": gold_norm,
+        "num_tokens": int(num_tokens),
+        "finish_reason": finish_reason,
+        "stop_reason": stop_reason,
+        "num_balanced_boxes": len(boxes),
+        "malformed_unclosed_boxes": malformed_box_cnt,
+        "all_boxes": boxes[:8],
+        "core6_parsed": core6_parsed,
+        "strict_first_box": strict_first_box,
+        "strict_last_box": strict_last_box,
+        "core6_correct": core6_ok,
+        "strict_first_box_correct": strict_first_ok,
+        "strict_last_box_correct": strict_last_ok,
+        "first_right_last_wrong": bool(strict_first_ok == 1.0 and strict_last_ok == 0.0),
+        "first_wrong_last_right": bool(strict_first_ok == 0.0 and strict_last_ok == 1.0),
+        "demo_literal_wrong": bool(demo_lit_wrong),
+        "demo_normalized_wrong": bool(demo_norm_wrong),
+        "counterbalanced_demo_normalized_wrong": bool(counter_demo_norm_wrong),
+        "legacy_e0_wrong": bool(legacy_e0_wrong),
+        "text": text,
+    }
+
+
+def _write_compressed_jsonl(rows: Sequence[Dict[str, Any]], base_path: Path) -> Path:
+    payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n").encode("utf-8")
+    try:
+        import zstandard as zstd  # type: ignore
+
+        out_p = base_path.with_suffix(".jsonl.zst")
+        tmp_p = base_path.with_suffix(".jsonl.zst.tmp")
+        tmp_p.write_bytes(zstd.ZstdCompressor(level=5).compress(payload))
+        os.replace(str(tmp_p), str(out_p))
+        return out_p
+    except ImportError:
+        out_p = base_path.with_suffix(".jsonl.gz")
+        tmp_p = base_path.with_suffix(".jsonl.gz.tmp")
+        tmp_p.write_bytes(gzip.compress(payload))
+        os.replace(str(tmp_p), str(out_p))
+        return out_p
+
+
+def verify_exported_model_probe_ce(
+    exported_model_dir: str | Path,
+    probe_jsonl: str | Path,
+    *,
+    train_manifest: Optional[Dict[str, Any]] = None,
+    expected_final_probe_rec: Optional[Dict[str, Any]] = None,
+    max_allowed_ce_diff: float = 0.01,
+    enforce_gate: bool = False,
+) -> Dict[str, Any]:
+    """Reload merged BF16 export and compute exact teacher-forced `probe/ce` against `probe_trace.jsonl`."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    cfg_dict = (train_manifest or {}).get("config") or {}
+    cutoff_len = int(cfg_dict.get("cutoff_len") or 4096)
+    mb = max(1, int(cfg_dict.get("per_device_batch_size") or 4))
+    ignore_idx = int(cfg_dict.get("ignore_index") or -100)
+    prefix_align = bool(cfg_dict.get("teacher_chat_prefix_align") or False)
+    teacher_tok_name = cfg_dict.get("teacher_tokenizer_name_or_path") or cfg_dict.get("teacher_model")
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    tok = AutoTokenizer.from_pretrained(str(exported_model_dir))
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+
+    teacher_tok = None
+    teacher_pad_id = tok.pad_token_id
+    if prefix_align and teacher_tok_name:
+        teacher_tok = AutoTokenizer.from_pretrained(str(teacher_tok_name))
+        if teacher_tok.pad_token_id is None:
+            teacher_tok.pad_token = teacher_tok.eos_token
+        teacher_pad_id = teacher_tok.pad_token_id
+
+    raw_probe = load_jsonl_records(probe_jsonl)
+    probe_items, _ = tokenize_and_validate_sft_examples(
+        raw_probe,
+        tok,
+        cutoff_len=cutoff_len,
+        truncation_policy="drop",
+        ignore_index=ignore_idx,
+        teacher_tokenizer=teacher_tok,
+        teacher_chat_prefix_align=prefix_align,
+    )
+    if not probe_items:
+        raise RuntimeError(f"Probe tokenization produced 0 items from {probe_jsonl}")
+
+    batches = [
+        collate_distill_batch(
+            probe_items[i : i + mb],
+            tok.pad_token_id,
+            ignore_index=ignore_idx,
+            teacher_pad_token_id=teacher_pad_id,
+        )
+        for i in range(0, len(probe_items), mb)
+    ]
+
+    model = AutoModelForCausalLM.from_pretrained(str(exported_model_dir), torch_dtype=dtype).to(device)
+    model.eval()
+    try:
+        res = evaluate_heldout_probe(
+            model,
+            None,
+            batches,
+            objective="ce",
+            ignore_index=ignore_idx,
+            use_bf16=(device.type == "cuda"),
+        )
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    exported_ce = float(res["probe/ce"])
+    exported_valid_toks = float(res["probe/valid_tokens"])
+    if not math.isfinite(exported_ce) or exported_valid_toks <= 0:
+        raise RuntimeError(f"Invalid exported probe metrics: ce={exported_ce}, valid_tokens={exported_valid_toks}")
+
+    gate_info: Dict[str, Any] = {
+        "probe_sha256": compute_bytes_sha256(probe_jsonl),
+        "exported_probe_ce": exported_ce,
+        "exported_valid_tokens": exported_valid_toks,
+        "cutoff_len": cutoff_len,
+        "micro_batch": mb,
+    }
+    if expected_final_probe_rec is not None:
+        if "probe/ce" not in expected_final_probe_rec:
+            raise KeyError(f"Final probe record missing 'probe/ce': {list(expected_final_probe_rec.keys())}")
+        inproc_ce = float(expected_final_probe_rec["probe/ce"])
+        inproc_toks = float(expected_final_probe_rec["probe/valid_tokens"])
+        if not math.isfinite(inproc_ce) or abs(inproc_toks - exported_valid_toks) > 1e-3:
+            raise RuntimeError(
+                f"Probe token-count mismatch between in-process ({inproc_toks}) and exported ({exported_valid_toks})!"
+            )
+        abs_diff = abs(exported_ce - inproc_ce)
+        gate_info["inproc_final_probe_ce"] = inproc_ce
+        gate_info["inproc_valid_tokens"] = inproc_toks
+        gate_info["inproc_final_step"] = expected_final_probe_rec.get("step")
+        gate_info["abs_probe_ce_diff"] = abs_diff
+        gate_info["passed"] = bool(math.isfinite(abs_diff) and abs_diff <= max_allowed_ce_diff)
+        if enforce_gate and not gate_info["passed"]:
+            raise RuntimeError(
+                f"Export failed probe consistency gate: |exported_ce ({exported_ce:.6f}) - inproc_ce ({inproc_ce:.6f})| "
+                f"= {abs_diff:.6f} > {max_allowed_ce_diff}"
+            )
+    return gate_info
+
+
+def run_forensic_eval_on_target(
+    label: str,
+    model_or_bundle: str,
+    out_dir: Path,
+    *,
+    is_bundle: bool,
+    interfaces: Sequence[str],
+    benchmarks: Sequence[str],
+    probe_jsonl: Optional[str] = None,
+    expected_source_weights_sha256: Optional[str] = None,
+    gpu_memory_utilization: float = 0.78,
+    max_tokens: int = 2048,
+    enforce_probe_gate: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate an HF model, merged export dir, or saved LoRA/Full bundle across interfaces with full text archival."""
+    from transformers import AutoTokenizer
+    from vllm import LLM, SamplingParams  # type: ignore
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_export_root: Optional[Path] = None
+    eval_path = model_or_bundle
+    bundle_sha: Optional[str] = None
+    train_manifest: Optional[Dict[str, Any]] = None
+    final_probe_rec: Optional[Dict[str, Any]] = None
+
+    if is_bundle:
+        bdir = Path(model_or_bundle)
+        meta = json.loads((bdir / "adapter_meta.json").read_text(encoding="utf-8"))
+        w_file = bdir / str(meta["weights_file"])
+        actual_w_sha = compute_model_dir_weights_sha256(w_file)
+        bundle_sha = str(meta.get("weights_sha256") or actual_w_sha)
+        if bundle_sha != actual_w_sha:
+            raise RuntimeError(f"Bundle {bdir} weights_sha256 mismatch: meta={bundle_sha} vs actual={actual_w_sha}")
+        if expected_source_weights_sha256 and bundle_sha != expected_source_weights_sha256:
+            raise RuntimeError(
+                f"Historical identity mismatch for {label}: got {bundle_sha} != expected {expected_source_weights_sha256}"
+            )
+        man_p = bdir / "train_manifest.json"
+        if man_p.is_file():
+            train_manifest = json.loads(man_p.read_text(encoding="utf-8"))
+        ptrace = bdir / "probe_trace.jsonl"
+        if ptrace.is_file():
+            lines = [json.loads(ln) for ln in ptrace.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                final_probe_rec = lines[-1]
+                if train_manifest and final_probe_rec.get("run_id") != train_manifest.get("run_id"):
+                    raise RuntimeError("probe_trace.jsonl run_id does not match train_manifest.json!")
+        tmp_dir_parent = "/var/tmp" if Path("/var/tmp").is_dir() else None
+        tmp_export_root = Path(tempfile.mkdtemp(prefix=f"diag_remerge_{label}_", dir=tmp_dir_parent))
+        exported = merge_saved_bundle_to_export_dir(
+            bdir,
+            tmp_export_root / "merged",
+            wise_ft_lambdas="1.0",
+            bf16=torch.cuda.is_available(),
+        )
+        eval_path = str(exported[0][1])
+
+    try:
+        merged_sha = compute_model_dir_weights_sha256(eval_path) if Path(eval_path).is_dir() else "hf_hub_repo"
+        probe_gate: Dict[str, Any] = {}
+        if probe_jsonl and Path(probe_jsonl).is_file():
+            probe_gate = verify_exported_model_probe_ce(
+                eval_path,
+                probe_jsonl,
+                train_manifest=train_manifest,
+                expected_final_probe_rec=final_probe_rec,
+                enforce_gate=(enforce_probe_gate and final_probe_rec is not None),
+            )
+
+        suites = load_benchmark_suites_from_hf(names=list(benchmarks))
+        tokenizer = AutoTokenizer.from_pretrained(eval_path)
+        proto_hash = compute_diagnostic_protocol_hash(interfaces, benchmarks, max_tokens)
+
+        llm = LLM(
+            model=eval_path,
+            dtype="bfloat16",
+            tensor_parallel_size=1,
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_model_len=max(max_tokens + 1536, 4096),
+        )
+        results_by_iface: Dict[str, Any] = {}
+        iface_archives: Dict[str, str] = {}
+        try:
+            for iface in interfaces:
+                iface_res: Dict[str, Any] = {}
+                iface_rows: List[Dict[str, Any]] = []
+                for bname in benchmarks:
+                    items = suites[bname]
+                    prompts, stops, eff_proto = build_math_diagnostic_prompts_and_stops(bname, items, iface, tokenizer)
+                    sampling = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=max_tokens, stop=stops)
+                    if eff_proto == "chat_template":
+                        p_in: Any = [{"prompt_token_ids": tokenizer.encode(p, add_special_tokens=False)} for p in prompts]
+                    else:
+                        p_in = prompts
+                    outputs = llm.generate(p_in, sampling)
+                    if len(outputs) != len(items):
+                        raise RuntimeError(f"Generation count mismatch on {bname}/{iface}: {len(outputs)} != {len(items)}")
+
+                    scored_rows: List[Dict[str, Any]] = []
+                    seen_ids = set()
+                    for it, out in zip(items, outputs):
+                        iid = str(it.get("id") or "")
+                        if not iid or iid in seen_ids:
+                            raise RuntimeError(f"Duplicate or empty item ID {iid!r} in {bname}/{iface}")
+                        seen_ids.add(iid)
+                        comp = out.outputs[0]
+                        rec = score_forensic_math_item(
+                            bname=bname,
+                            gold_raw=str(it["answer"]).strip(),
+                            text=comp.text,
+                            num_tokens=len(comp.token_ids),
+                            finish_reason=comp.finish_reason,
+                            stop_reason=getattr(comp, "stop_reason", None),
+                            item_id=iid,
+                        )
+                        rec["interface"] = iface
+                        rec["label"] = label
+                        scored_rows.append(rec)
+                        iface_rows.append(rec)
+
+                    n = len(scored_rows)
+                    iface_res[bname] = {
+                        "n_items": n,
+                        "core6_fallback_acc": sum(r["core6_correct"] for r in scored_rows) / n,
+                        "strict_first_box_acc": sum(r["strict_first_box_correct"] for r in scored_rows) / n,
+                        "strict_last_box_acc": sum(r["strict_last_box_correct"] for r in scored_rows) / n,
+                        "strict_first_minus_last_pp": (
+                            sum(r["strict_first_box_correct"] - r["strict_last_box_correct"] for r in scored_rows)
+                            / n
+                            * 100.0
+                        ),
+                        "first_right_last_wrong_rate": sum(1.0 for r in scored_rows if r["first_right_last_wrong"]) / n,
+                        "first_wrong_last_right_rate": sum(1.0 for r in scored_rows if r["first_wrong_last_right"]) / n,
+                        "zero_box_rate": sum(1.0 for r in scored_rows if r["num_balanced_boxes"] == 0) / n,
+                        "multi_box_rate": sum(1.0 for r in scored_rows if r["num_balanced_boxes"] >= 2) / n,
+                        "malformed_box_rate": sum(1.0 for r in scored_rows if r["malformed_unclosed_boxes"] > 0) / n,
+                        "demo_literal_wrong_rate": sum(1.0 for r in scored_rows if r["demo_literal_wrong"]) / n,
+                        "demo_normalized_wrong_rate": sum(1.0 for r in scored_rows if r["demo_normalized_wrong"]) / n,
+                        "counterbalanced_demo_wrong_rate": sum(
+                            1.0 for r in scored_rows if r["counterbalanced_demo_normalized_wrong"]
+                        )
+                        / n,
+                        "legacy_e0_wrong_rate": sum(1.0 for r in scored_rows if r["legacy_e0_wrong"]) / n,
+                        "natural_eos_rate": sum(
+                            1.0 for r in scored_rows if r["finish_reason"] == "stop" and r["stop_reason"] is None
+                        )
+                        / n,
+                        "mean_tokens": sum(r["num_tokens"] for r in scored_rows) / n,
+                    }
+                # Incremental persistence per completed interface!
+                arc_p = _write_compressed_jsonl(iface_rows, out_dir / f"forensic_texts_{label}_{iface}")
+                iface_archives[iface] = str(arc_p)
+                results_by_iface[iface] = iface_res
+        finally:
+            del llm
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        summary = {
+            "label": label,
+            "forensics_version": DIAG_FORENSICS_VERSION,
+            "diagnostic_protocol_hash": proto_hash,
+            "source": model_or_bundle,
+            "is_bundle": is_bundle,
+            "bundle_weights_sha256": bundle_sha,
+            "evaluated_export_weights_sha256": merged_sha,
+            "probe_consistency_gate": probe_gate,
+            "interfaces": results_by_iface,
+            "raw_text_archives_by_interface": iface_archives,
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        sum_p = out_dir / f"forensic_summary_{label}.json"
+        tmp_s = out_dir / f"forensic_summary_{label}.json.tmp"
+        tmp_s.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_s), str(sum_p))
+        return summary
+    finally:
+        if tmp_export_root is not None and tmp_export_root.exists():
+            shutil.rmtree(tmp_export_root, ignore_errors=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Wave-3 G1/G4 MATH-500 & GSM8K Forensic Re-Merge & Multi-Interface Runner")
+    p.add_argument("--label", required=True)
+    p.add_argument("--model_or_bundle", required=True)
+    p.add_argument("--is_bundle", action="store_true")
+    p.add_argument("--out_dir", required=True)
+    p.add_argument("--interfaces", default="4shot_plain,0shot_template_only,chat_template")
+    p.add_argument("--benchmarks", default="math500,gsm8k")
+    p.add_argument("--probe_jsonl", default="")
+    p.add_argument("--expected_source_weights_sha256", default="")
+    p.add_argument("--gpu_memory_utilization", type=float, default=0.78)
+    p.add_argument("--max_tokens", type=int, default=2048)
+    p.add_argument("--no_enforce_probe_gate", action="store_true")
+    return p
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    ifaces = [x.strip() for x in args.interfaces.split(",") if x.strip()]
+    benches = [x.strip() for x in args.benchmarks.split(",") if x.strip()]
+    res = run_forensic_eval_on_target(
+        label=args.label,
+        model_or_bundle=args.model_or_bundle,
+        out_dir=Path(args.out_dir),
+        is_bundle=args.is_bundle,
+        interfaces=ifaces,
+        benchmarks=benches,
+        probe_jsonl=(args.probe_jsonl or None),
+        expected_source_weights_sha256=(args.expected_source_weights_sha256 or None),
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        max_tokens=args.max_tokens,
+        enforce_probe_gate=(not args.no_enforce_probe_gate),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

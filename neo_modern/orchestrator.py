@@ -40,6 +40,10 @@ from .eval_harness import (
     compute_model_dir_weights_sha256,
     compute_zebralogic_eval_hash,
 )
+from .encrypted_ckpt_transport import (
+    decrypt_and_verify_file_aes256_etm,
+    encrypt_file_aes256_etm,
+)
 from .losses import DistillationObjective, EosKdMode, WeightScope
 from .scaling import ParameterizationMode, ScalingRule, compute_amplitude_matched_lr
 from .train_kd import TrainKDConfig, merge_saved_bundle_to_export_dir, run_training
@@ -1829,6 +1833,24 @@ def validate_spec_hardware_and_schedule(
             f"Hardware pre-flight rejected {spec.run_id}: requires >= {spec.require_min_vram_gib} GiB VRAM, "
             f"detected min device VRAM {min_vram:.1f} GiB (devices={len(profile.devices)})."
         )
+    is_wave3 = spec.stage.startswith("stage2_wave3") or spec.batch_group.startswith("W3_")
+    if is_wave3:
+        if len(profile.devices) != 1 or min_vram < 75.0:
+            raise RuntimeError(
+                f"Wave-3 spec {spec.run_id} requires strictly 1 datacenter GPU with >=75 GiB VRAM "
+                f"(A100-80G / PRO 6000 96G / H200 / B200), got {len(profile.devices)} devices with min VRAM {min_vram:.1f} GiB."
+            )
+        bad_consumer = [
+            d.name for d in profile.devices if any(tok in d.name.lower() for tok in ("5090", "4090", "3090", "geforce"))
+        ]
+        if bad_consumer:
+            raise RuntimeError(f"Wave-3 spec {spec.run_id} strictly rejects consumer GeForce/5090 hardware: {bad_consumer}")
+        env_ws_w3 = int(os.environ.get("WORLD_SIZE", "1") or "1")
+        raw_vis_w3 = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if raw_vis_w3 is not None and len([t.strip() for t in raw_vis_w3.split(",") if t.strip()]) != 1:
+            raise RuntimeError(f"Wave-3 spec {spec.run_id} requires CUDA_VISIBLE_DEVICES to bind 1 GPU, got {raw_vis_w3!r}")
+        if sched.world_size != 1 or env_ws_w3 != 1:
+            raise RuntimeError(f"Wave-3 spec {spec.run_id} requires world_size=1 & WORLD_SIZE=1, got ({sched.world_size}, {env_ws_w3})")
     sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
@@ -1906,12 +1928,14 @@ def validate_spec_hardware_and_schedule(
         eff_companion = False
     if os.environ.get("NEO_FORCE_MB") and "PYTEST_CURRENT_TEST" not in os.environ:
         per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
-        forced_mb = max(1, min(per_rank, int(os.environ["NEO_FORCE_MB"])))
-        while forced_mb > 1 and per_rank % forced_mb != 0:
-            forced_mb -= 1
+        req_mb = int(os.environ["NEO_FORCE_MB"])
+        if req_mb <= 0 or per_rank % req_mb != 0:
+            raise ValueError(
+                f"NEO_FORCE_MB={req_mb} does not evenly divide target_micro_sequences_per_step={per_rank} for {spec.run_id}!"
+            )
         sched = BatchSchedule(
-            per_device_batch_size=forced_mb,
-            grad_accum_steps=per_rank // forced_mb,
+            per_device_batch_size=req_mb,
+            grad_accum_steps=per_rank // req_mb,
             world_size=sched.world_size,
             target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
             gradient_checkpointing=True,
@@ -1929,6 +1953,23 @@ def validate_spec_hardware_and_schedule(
             companion_vllm_gpu_mem_util=0.0,
         )
     return sched, eff_companion
+
+
+def _collect_software_stack_versions() -> Dict[str, Optional[str]]:
+    versions: Dict[str, Optional[str]] = {
+        "torch": getattr(torch, "__version__", None),
+        "cuda": getattr(torch.version, "cuda", None),
+        "transformers": None,
+        "peft": None,
+        "vllm": None,
+    }
+    for pkg in ("transformers", "peft", "vllm"):
+        try:
+            mod = __import__(pkg)
+            versions[pkg] = getattr(mod, "__version__", None)
+        except Exception:
+            versions[pkg] = None
+    return versions
 
 
 def _expected_benchmarks_for_spec(
@@ -2373,6 +2414,7 @@ def run_single_experiment(
     hf_sync: bool = True,
     hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
     hf_api_factory: Optional[Callable[[], Any]] = None,
+    public_scratch_transport: Optional[Any] = None,
     benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]] = None,
     vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]] = None,
@@ -2417,6 +2459,7 @@ def run_single_experiment(
             hf_sync=hf_sync,
             hf_repo_id=hf_repo_id,
             hf_api_factory=hf_api_factory,
+            public_scratch_transport=public_scratch_transport,
             benchmark_suites=benchmark_suites,
             mcq_evaluator=mcq_evaluator,
             vllm_evaluator=vllm_evaluator,
@@ -2454,6 +2497,7 @@ def _run_single_experiment_locked(
     hf_sync: bool = True,
     hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
     hf_api_factory: Optional[Callable[[], Any]] = None,
+    public_scratch_transport: Optional[Any] = None,
     benchmark_suites: Optional[Dict[str, Sequence[Dict[str, Any]]]],
     mcq_evaluator: Optional[Callable[[str, Dict[str, Sequence[Dict[str, Any]]]], Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]]],
     vllm_evaluator: Optional[Callable[..., Tuple[Dict[str, Any], List[Dict[str, Any]]]]],
@@ -2691,101 +2735,137 @@ def _run_single_experiment_locked(
         for stale_res_p in list(res_dir.glob(f"*{spec.run_id}*partial_metrics*.json")) + list(res_dir.glob(f"_summary_*{spec.run_id}*")):
             stale_res_p.unlink(missing_ok=True)
         public_scratch_repo = os.environ.get("NEO_PUBLIC_SCRATCH_REPO", "yang31210999/tmp-ckpt-scratch-a")
-        public_scratch_salt = os.environ.get("NEO_PUBLIC_SCRATCH_SALT", "icml27-zero-leak-v1")
-        opaque_hash12 = hashlib.sha256(
-            f"{public_scratch_salt}|{spec.run_id}|latest".encode("utf-8")
-        ).hexdigest()[:12]
-        public_blob_path = f"blobs/{opaque_hash12}.pt"
         private_ckpt_idx_path = f"{hf_client.subdir}/manifests/public_ckpt_index/{spec.run_id}.json"
+        enable_encrypted_scratch = (public_scratch_transport is not None) or (
+            os.environ.get("NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT") == "1" and hf_client.available
+        )
 
         local_resume = out_dir / "resume_state.pt"
-        if not local_resume.exists() and is_lora and hf_client.available and "PYTEST_CURRENT_TEST" not in os.environ:
+        active_public_blob_rel: Optional[str] = None
+        if not local_resume.exists() and is_lora and enable_encrypted_scratch:
+            idx_tmp = out_dir / "_pub_ckpt_idx.json"
+            ct_dl_tmp = out_dir / "_pub_ckpt_cipher.bin.tmp"
             try:
-                from huggingface_hub import hf_hub_download  # type: ignore
-
-                idx_tmp = out_dir / "_pub_ckpt_idx.json"
-                if hf_client.file_exists(private_ckpt_idx_path) and hf_client.download_file(private_ckpt_idx_path, idx_tmp):
+                idx_obj: Optional[Dict[str, Any]] = None
+                if public_scratch_transport is not None:
+                    idx_obj = public_scratch_transport.read_private_index(private_ckpt_idx_path)
+                elif hf_client.file_exists(private_ckpt_idx_path) and hf_client.download_file(private_ckpt_idx_path, idx_tmp):
                     idx_obj = json.loads(idx_tmp.read_text(encoding="utf-8"))
-                    idx_tmp.unlink(missing_ok=True)
-                    blob_rel = str(idx_obj.get("blob_path") or public_blob_path)
-                    dl_p = hf_hub_download(
-                        repo_id=str(idx_obj.get("public_repo") or public_scratch_repo),
-                        filename=blob_rel,
-                        repo_type="model",
-                    )
-                    raw_tensors = torch.load(dl_p, map_location="cpu", weights_only=False)
-                    exp_sha = str(idx_obj.get("sha256") or "")
-                    if not exp_sha or compute_model_dir_weights_sha256(dl_p) == exp_sha:
-                        restored_payload = {**dict(idx_obj.get("resume_meta") or {}), **dict(raw_tensors)}
-                        torch.save(restored_payload, str(local_resume))
-            except Exception:
-                pass
+                if isinstance(idx_obj, dict) and idx_obj.get("scheme") == "AES-256-CTR+HMAC-SHA256":
+                    blob_rel = str(idx_obj["blob_path"])
+                    active_public_blob_rel = blob_rel
+                    dl_ok = False
+                    if public_scratch_transport is not None:
+                        dl_ok = public_scratch_transport.download_public_blob(blob_rel, ct_dl_tmp)
+                    else:
+                        from huggingface_hub import hf_hub_download  # type: ignore
+
+                        dl_cached = hf_hub_download(
+                            repo_id=str(idx_obj.get("public_repo") or public_scratch_repo),
+                            filename=blob_rel,
+                            repo_type="model",
+                        )
+                        shutil.copy2(dl_cached, str(ct_dl_tmp))
+                        dl_ok = True
+                    if dl_ok:
+                        # Authenticates ciphertext SHA-256 + constant-time HMAC-SHA256 BEFORE decrypting; torch.load NEVER called on untrusted data!
+                        decrypt_and_verify_file_aes256_etm(
+                            ct_dl_tmp,
+                            local_resume,
+                            enc_key_hex=str(idx_obj["enc_key_hex"]),
+                            mac_key_hex=str(idx_obj["mac_key_hex"]),
+                            expected_ciphertext_sha256=str(idx_obj["ciphertext_sha256"]),
+                            expected_plaintext_sha256=str(idx_obj["plaintext_sha256"]),
+                        )
+            except Exception as exc:
+                local_resume.unlink(missing_ok=True)
+                warnings.warn(f"[encrypted-ckpt] Refused or failed public scratch checkpoint restore for {spec.run_id}: {exc}")
+                if public_scratch_transport is not None:
+                    raise
+            finally:
+                idx_tmp.unlink(missing_ok=True)
+                ct_dl_tmp.unlink(missing_ok=True)
+
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
             hf_client.download_file(remote_mid_ckpt, local_resume)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
-            # Zero-leak 100-step high-frequency checkpointing to opaque public scratch repo (`blobs/<sha12>.pt`)
-            # with zero strings/hyperparameters in the public blob and tiny KB decode index in Private HF!
-            if not (is_lora and hf_client.available and ckpt_file.exists()) or "PYTEST_CURRENT_TEST" in os.environ:
+            # Cryptographically zero-leak 100-step checkpointing:
+            # Entire `resume_state.pt` is encrypted via AES-256-CTR + HMAC-SHA256 under random 256-bit keys
+            # to a random unlinkable `blobs/<rand128>.bin`; keys live ONLY in Private HF (`private=True`).
+            if not (is_lora and enable_encrypted_scratch and ckpt_file.exists()):
                 return None
             if _step < 100 or (_step % 100 != 0):
                 return None
+            nonlocal active_public_blob_rel
+            prev_blob = active_public_blob_rel
+            new_blob_id = os.urandom(16).hex()
+            new_blob_rel = f"blobs/{new_blob_id}.bin"
+            ct_tmp = out_dir / f"_{new_blob_id}.bin.tmp"
+            idx_file = out_dir / "_pub_ckpt_idx_out.json.tmp"
             try:
-                from huggingface_hub import HfApi  # type: ignore
-
-                full_ckpt = torch.load(str(ckpt_file), map_location="cpu", weights_only=False)
-                tensor_keys = {
-                    "trainable_state_dict",
-                    "optimizer_state_dict",
-                    "scheduler_state_dict",
-                    "epoch_loader_gen_state",
-                    "loader_gen_state",
-                    "data_gen_state",
-                    "rollout_rng_state",
-                    "python_rng_state",
-                    "torch_cpu_rng_state",
-                    "torch_cuda_rng_state",
-                }
-                pure_tensors = {k: v for k, v in full_ckpt.items() if k in tensor_keys}
-                resume_meta = {k: v for k, v in full_ckpt.items() if k not in tensor_keys}
-                stripped_tmp = out_dir / f"_{opaque_hash12}.pt"
-                torch.save(pure_tensors, str(stripped_tmp))
-                sz = stripped_tmp.stat().st_size
+                enc_meta = encrypt_file_aes256_etm(ckpt_file, ct_tmp)
+                sz = int(enc_meta["ciphertext_bytes"])
                 if 0 < sz <= 3200 * 1024 * 1024:
-                    pub_api = HfApi(token=os.environ.get("HF_TOKEN") or None)
-                    pub_api.upload_file(
-                        path_or_fileobj=str(stripped_tmp),
-                        path_in_repo=public_blob_path,
-                        repo_id=public_scratch_repo,
-                        repo_type="model",
-                        commit_message=f"blob {opaque_hash12}",
-                    )
-                    b_sha = compute_model_dir_weights_sha256(stripped_tmp)
-                    idx_file = out_dir / "_pub_ckpt_idx_out.json"
-                    idx_file.write_text(
-                        json.dumps(
-                            {
-                                "opaque_id": opaque_hash12,
-                                "public_repo": public_scratch_repo,
-                                "blob_path": public_blob_path,
-                                "sha256": b_sha,
-                                "size_bytes": sz,
-                                "step": _step,
-                                "resume_meta": resume_meta,
-                            },
-                            indent=2,
-                        ),
-                        encoding="utf-8",
-                    )
-                    hf_client.upload_file(
-                        idx_file,
-                        private_ckpt_idx_path,
-                        commit_message=f"neo_modern: ckpt index {spec.run_id} step {_step}",
-                    )
-                    idx_file.unlink(missing_ok=True)
-                stripped_tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
+                    pub_ok = False
+                    if public_scratch_transport is not None:
+                        pub_ok = public_scratch_transport.upload_public_blob(ct_tmp, new_blob_rel)
+                    else:
+                        from huggingface_hub import HfApi  # type: ignore
+
+                        pub_api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+                        pub_api.upload_file(
+                            path_or_fileobj=str(ct_tmp),
+                            path_in_repo=new_blob_rel,
+                            repo_id=public_scratch_repo,
+                            repo_type="model",
+                            commit_message=f"blob {new_blob_id[:8]}",
+                        )
+                        pub_ok = True
+                    if pub_ok:
+                        idx_payload = {
+                            "scheme": "AES-256-CTR+HMAC-SHA256",
+                            "public_repo": public_scratch_repo,
+                            "blob_path": new_blob_rel,
+                            "step": _step,
+                            **enc_meta,
+                        }
+                        priv_ok = False
+                        if public_scratch_transport is not None:
+                            priv_ok = public_scratch_transport.write_private_index(private_ckpt_idx_path, idx_payload)
+                        else:
+                            idx_file.write_text(json.dumps(idx_payload, indent=2), encoding="utf-8")
+                            priv_ok = hf_client.upload_file(
+                                idx_file,
+                                private_ckpt_idx_path,
+                                commit_message=f"neo_modern: encrypted ckpt index {spec.run_id} step {_step}",
+                            )
+                        if priv_ok:
+                            active_public_blob_rel = new_blob_rel
+                            if prev_blob and prev_blob != new_blob_rel:
+                                if public_scratch_transport is not None:
+                                    public_scratch_transport.delete_public_blob(prev_blob)
+                                else:
+                                    try:
+                                        from huggingface_hub import HfApi  # type: ignore
+
+                                        HfApi(token=os.environ.get("HF_TOKEN") or None).delete_file(
+                                            path_in_repo=prev_blob,
+                                            repo_id=public_scratch_repo,
+                                            repo_type="model",
+                                            commit_message=f"prune {prev_blob[-12:]}",
+                                        )
+                                    except Exception:
+                                        pass
+                        else:
+                            warnings.warn(f"[encrypted-ckpt] Private index upload failed for {spec.run_id} step {_step}")
+            except Exception as exc:
+                warnings.warn(f"[encrypted-ckpt] Non-fatal 100-step encrypted upload warning for {spec.run_id}: {exc}")
+                if public_scratch_transport is not None:
+                    raise
+            finally:
+                ct_tmp.unlink(missing_ok=True)
+                idx_file.unlink(missing_ok=True)
             return None
 
         for _ in range(4):
@@ -2870,27 +2950,47 @@ def _run_single_experiment_locked(
         ]
         archive_local = out_dir / Path(remote_train_bundle).name
         max_hf_bytes = MAX_RETAINED_HF_ADAPTER_BUNDLE_BYTES if spec.retain_adapter else MAX_HF_ADAPTER_BUNDLE_BYTES
+        bundle_uploaded_ok = not (is_lora and hf_client.available)
         if is_lora and (out_dir / "adapter_meta.json").exists():
             _pack_bundle_tar_zst(bundle_files, archive_local)
             bundle_size = archive_local.stat().st_size if archive_local.exists() else 0
             if 0 < bundle_size <= max_hf_bytes:
-                hf_client.upload_file(
+                bundle_uploaded_ok = hf_client.upload_file(
                     archive_local,
                     remote_train_bundle,
                     commit_message=f"neo_modern: archive post-train bundle {spec.run_id}",
-                )
+                ) or (not hf_client.available)
             else:
+                bundle_uploaded_ok = False
                 warnings.warn(
                     f"[hf-sync] Skipping upload of {archive_local.name} "
                     f"({bundle_size / (1024 * 1024):.1f} MiB > {max_hf_bytes // (1024 * 1024)} MiB limit); keeping locally."
                 )
             archive_local.unlink(missing_ok=True)
-        if local_resume.exists():
-            local_resume.unlink(missing_ok=True)
-        if is_lora and hf_client.available:
-            hf_client.delete_file(remote_mid_ckpt, commit_message=f"neo_modern: cleanup mid ckpt {spec.run_id}")
-            if "PYTEST_CURRENT_TEST" not in os.environ:
-                hf_client.delete_file(private_ckpt_idx_path, commit_message=f"neo_modern: cleanup ckpt index {spec.run_id}")
+        if bundle_uploaded_ok:
+            if local_resume.exists():
+                local_resume.unlink(missing_ok=True)
+            if is_lora and hf_client.available:
+                hf_client.delete_file(remote_mid_ckpt, commit_message=f"neo_modern: cleanup mid ckpt {spec.run_id}")
+            if is_lora and enable_encrypted_scratch:
+                if public_scratch_transport is not None:
+                    if active_public_blob_rel:
+                        public_scratch_transport.delete_public_blob(active_public_blob_rel)
+                    public_scratch_transport.delete_private_index(private_ckpt_idx_path)
+                else:
+                    if active_public_blob_rel:
+                        try:
+                            from huggingface_hub import HfApi  # type: ignore
+
+                            HfApi(token=os.environ.get("HF_TOKEN") or None).delete_file(
+                                path_in_repo=active_public_blob_rel,
+                                repo_id=public_scratch_repo,
+                                repo_type="model",
+                                commit_message=f"cleanup {active_public_blob_rel[-12:]}",
+                            )
+                        except Exception:
+                            pass
+                    hf_client.delete_file(private_ckpt_idx_path, commit_message=f"neo_modern: cleanup ckpt index {spec.run_id}")
 
     if not require_eval:
         if spec.cleanup_model_cache:
@@ -3013,6 +3113,7 @@ def _run_single_experiment_locked(
                     pass
 
             # Sequential WiSE-FT export: merge ONLY this lambda immediately before its eval
+            actual_export_mode = "in_process_export"
             if not tpath.exists():
                 if not (out_dir / "adapter_meta.json").exists():
                     raise FileNotFoundError(f"Missing {out_dir / 'adapter_meta.json'} needed to export lam={lam} for {spec.run_id}")
@@ -3022,6 +3123,38 @@ def _run_single_experiment_locked(
                     wise_ft_lambdas=str(lam),
                     bf16=use_bf16,
                 )
+                actual_export_mode = "saved_bundle_remerge"
+
+            export_probe_gate_meta: Optional[Dict[str, Any]] = None
+            if (
+                abs(float(lam) - 1.0) < 1e-9
+                and probe_jsonl
+                and Path(probe_jsonl).is_file()
+                and (out_dir / "probe_trace.jsonl").is_file()
+                and mcq_evaluator is None
+                and vllm_evaluator is None
+            ):
+                from .tools.diag_math_forensics import verify_exported_model_probe_ce
+
+                p_lines = [
+                    json.loads(ln)
+                    for ln in (out_dir / "probe_trace.jsonl").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                t_man = (
+                    json.loads((out_dir / "train_manifest.json").read_text(encoding="utf-8"))
+                    if (out_dir / "train_manifest.json").is_file()
+                    else None
+                )
+                if p_lines and "probe/ce" in p_lines[-1]:
+                    export_probe_gate_meta = verify_exported_model_probe_ce(
+                        tpath,
+                        probe_jsonl,
+                        train_manifest=t_man,
+                        expected_final_probe_rec=p_lines[-1],
+                        max_allowed_ce_diff=0.01,
+                        enforce_gate=True,
+                    )
 
             partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
             local_partial_p = res_dir / f"{sub_id}_{partial_name}"
@@ -3078,9 +3211,10 @@ def _run_single_experiment_locked(
                         "core6_eval_hash": expected_core6_hash,
                         "zebralogic_eval_hash": expected_zl_hash,
                         "eval_hash": expected_eval_hash,
-                        "export_path_mode": "saved_bundle_remerge" if use_sequential_wise_export else "in_process_export",
-                        "gpu_device_names": [d.name for d in profile.devices],
-                        "torch_version": torch.__version__,
+                        "export_path_mode": actual_export_mode,
+                        "export_probe_consistency_gate": export_probe_gate_meta,
+                        "eval_gpu_device_names": [d.name for d in profile.devices],
+                        "software_stack": _collect_software_stack_versions(),
                         **(
                             {"blind_freeze_barrier_skipped": True}
                             if (spec.batch_group in ("2D.1", "2D.2") and skip_blind_freeze_barrier)
@@ -3659,6 +3793,32 @@ if __name__ == "__main__":
         spec_obj.spec_hash = recomputed_sh
         if args.single_run_id and spec_obj.run_id != args.single_run_id:
             raise SystemExit(f"--spec_json run_id={spec_obj.run_id!r} != --single_run_id={args.single_run_id!r}")
+        if spec_obj.stage.startswith("stage2") and spec_obj.stage != "stage2_eval_only" and not args.eval_pending_only:
+            exp_gen = (
+                "Qwen/Qwen3-1.7B-Base"
+                if spec_obj.dataset_tag == "self_kd_orig_1p7b_10k"
+                else (
+                    "Qwen/Qwen3-8B"
+                    if spec_obj.dataset_tag == "qwen3_8b_10k"
+                    else (spec_obj.student_model if spec_obj.dataset_tag.startswith("self_kd") else spec_obj.teacher_model)
+                )
+            )
+            src_for_self = None
+            if spec_obj.dataset_tag == "self_kd_orig_1p7b_10k":
+                cand_src = Path(args.dataset_jsonl).parent / "qwen3_8b_10k.jsonl"
+                if cand_src.is_file():
+                    src_for_self = str(cand_src)
+            validate_dataset_identity(
+                args.dataset_jsonl,
+                args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
+                expected_dataset_tag=spec_obj.dataset_tag,
+                expected_probe_tag=spec_obj.probe_tag,
+                expected_generator_model=exp_gen,
+                expected_tokenizer_family=infer_tokenizer_family(spec_obj.student_model),
+                source_prompt_jsonl=src_for_self,
+                require_probe=args.require_probe,
+                allow_missing_meta_for_default=False,
+            )
         prof = detect_hardware_profile(strict_arch_check=not args.no_strict_arch_check)
         res = run_single_experiment(
             spec_obj,

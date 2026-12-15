@@ -25,6 +25,16 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+for _cand_repo in (
+    Path(__file__).resolve().parents[2],
+    Path("/var/tmp/neo_h200/LLM-Neo"),
+    Path("/var/tmp/neo_kr/LLM-Neo"),
+    Path("/root/LLM-Neo"),
+):
+    if (_cand_repo / "neo_modern").is_dir() and str(_cand_repo) not in sys.path:
+        sys.path.insert(0, str(_cand_repo))
+        break
+
 from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
 from neo_modern.orchestrator import (
     _expected_benchmarks_for_spec,

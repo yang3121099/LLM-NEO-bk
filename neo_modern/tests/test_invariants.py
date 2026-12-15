@@ -6111,7 +6111,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         def upload_file(self, path_or_fileobj, path_in_repo, repo_id, repo_type):
             return True
 
-    cas_cli_legacy = _PrivHF_R7(repo_id="org/priv", token="tok_test", hf_api_factory=lambda: _LegacyNoCasApi())
+    cas_cli_legacy = _PrivHF_R7(repo_id="org/priv", hf_api_factory=lambda: _LegacyNoCasApi())
     cas_tmp_f = tmp_path / "cas_idx_r7.json"
     cas_tmp_f.write_text('{"step": 200}', encoding="utf-8")
     with pytest.raises(RuntimeError, match="parent_commit"):

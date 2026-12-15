@@ -539,6 +539,9 @@ def test_fp32_wise_ft_merge_spectral_and_eos_integrity(tmp_path: Path) -> None:
             o.hidden_states = (h0, h1) if output_hidden_states else None
             return o
 
+        def prepare_inputs_for_generation(self, input_ids: torch.Tensor, **kwargs):
+            return {"input_ids": input_ids, **kwargs}
+
         @torch.no_grad()
         def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 3, eos_token_id: int = 2, **kwargs):
             extra = torch.full((input_ids.size(0), max_new_tokens), eos_token_id, dtype=input_ids.dtype, device=input_ids.device)
@@ -823,6 +826,9 @@ def test_train_kd_tail_batch_and_method_a_integration(tmp_path: Path, monkeypatc
             h1 = torch.tanh(self.q_proj(h0))
             logits = self.lm_head(h1)
             return type("Out", (), {"logits": logits, "hidden_states": (h0, h1) if output_hidden_states else None})()
+
+        def prepare_inputs_for_generation(self, input_ids: torch.Tensor, **kwargs):
+            return {"input_ids": input_ids, **kwargs}
 
     class ToyTok:
         eos_token = "<eos>"
@@ -1237,6 +1243,9 @@ def _install_toy_transformers_for_resume(monkeypatch: pytest.MonkeyPatch, tmp_pa
             h1 = torch.tanh(self.q_proj(h0))
             logits = self.lm_head(h1)
             return type("Out", (), {"logits": logits, "hidden_states": (h0, h1) if output_hidden_states else None})()
+
+        def prepare_inputs_for_generation(self, input_ids: torch.Tensor, **kwargs):
+            return {"input_ids": input_ids, **kwargs}
 
         def save_pretrained(self, out_dir: str, state_dict=None, safe_serialization: bool = True) -> None:
             from safetensors.torch import save_file
@@ -2666,6 +2675,8 @@ def test_b1_multiprocess_spec_json_failure_exit_and_hardware_preflight(monkeypat
     """B1: `--spec_json` round-trip, Full-KD lora_rank=0, 4B Full-KD >=130G reject, GKD no backoff, non-silent worker errors."""
     import json
     from dataclasses import asdict
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     from neo_modern.orchestrator import (
         BatchSchedule,
         ExperimentSpec,
@@ -3352,6 +3363,9 @@ def test_gate_qwen35_gated_deltanet_grad_coverage(monkeypatch: pytest.MonkeyPatc
             h = h + self.q_proj(h) + self.in_proj_qkv(h) + self.out_proj(h)
             logits = self.lm_head(h)
             return type("Out", (), {"logits": logits, "hidden_states": (h, h) if output_hidden_states else None})()
+
+        def prepare_inputs_for_generation(self, input_ids, **kwargs):
+            return {"input_ids": input_ids, **kwargs}
 
     monkeypatch.setattr(tr_mod.AutoModelForCausalLM, "from_pretrained", staticmethod(lambda *a, **kw: ToyHybridCausalLM()))
     ds_p = tmp_path / "q35.jsonl"

@@ -1154,6 +1154,25 @@ def run_training(
         and cfg.on_policy_prob == 0.0
         and (not cfg.offline_mixed_loss_control)
     )
+    if small_vram_card and (not teacher_probe_only) and teacher is not None:
+        t_bytes = sum(p.numel() * p.element_size() for p in teacher.parameters())
+        if t_bytes > int(10 * (1024**3)):
+            offload_mods: List[torch.nn.Module] = []
+            if hasattr(teacher, "lm_head") and isinstance(teacher.lm_head, torch.nn.Module):
+                # Only offload lm_head if not tied to input embeddings
+                in_emb = teacher.get_input_embeddings() if hasattr(teacher, "get_input_embeddings") else None
+                if in_emb is None or getattr(in_emb, "weight", None) is not getattr(teacher.lm_head, "weight", None):
+                    offload_mods.append(teacher.lm_head)
+            t_inner = getattr(teacher, "model", None)
+            t_layers = getattr(t_inner, "layers", None) if t_inner is not None else None
+            if t_layers is not None and len(t_layers) >= 8:
+                for lyr in list(t_layers)[-4:]:
+                    offload_mods.append(lyr)
+            for mod in offload_mods:
+                mod.to("cpu")
+                mod.register_forward_pre_hook(lambda m, inp: m.to(device) and None)
+                mod.register_forward_hook(lambda m, inp, out: (m.to("cpu"), None)[1])
+            torch.cuda.empty_cache()
 
     dataset = JsonlDistillDataset(train_items)
     sampler = DistributedSampler(dataset, shuffle=True, seed=cfg.seed) if is_dist else None

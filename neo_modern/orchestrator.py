@@ -2623,6 +2623,21 @@ def _run_single_experiment_locked(
             hf_client.download_file(remote_mid_ckpt, local_resume)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
+            if not (is_lora and hf_client.available and ckpt_file.exists()):
+                return None
+            # Throttle real 625-step cloud runs to every 200 steps (~11 min) while allowing small unit-test steps (<50)
+            if _step >= 50 and (_step % 200 != 0):
+                return None
+            try:
+                sz = ckpt_file.stat().st_size
+                if 0 < sz <= 850 * 1024 * 1024:
+                    hf_client.upload_file(
+                        ckpt_file,
+                        remote_mid_ckpt,
+                        commit_message=f"neo_modern: rolling mid ckpt {spec.run_id} step {_step}",
+                    )
+            except Exception:
+                pass
             return None
 
         for _ in range(4):
@@ -2724,6 +2739,8 @@ def _run_single_experiment_locked(
             archive_local.unlink(missing_ok=True)
         if local_resume.exists():
             local_resume.unlink(missing_ok=True)
+        if is_lora and hf_client.available:
+            hf_client.delete_file(remote_mid_ckpt, commit_message=f"neo_modern: cleanup mid ckpt {spec.run_id}")
 
     if not require_eval:
         if spec.cleanup_model_cache:

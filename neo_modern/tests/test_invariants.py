@@ -6534,8 +6534,10 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     )
 
     # 4. P0-7.A & D: freeze_blind_rankings rejects tampered amplitude_metrics AND pre-existing *_partial_metrics.json!
+    import shutil as _sh_r9
+
     r9_bf_part_root = tmp_path / "r9_bf_partial"
-    shutil.copytree(bf_root / "node_newer", r9_bf_part_root)
+    _sh_r9.copytree(bf_root / "node_newer", r9_bf_part_root)
     (r9_bf_part_root / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42_partial_metrics.json").write_text(
         json.dumps({"run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42", "benchmarks": {"math500": {"n_items": 500, "accuracy": 0.5}}}),
         encoding="utf-8",

@@ -1298,7 +1298,7 @@ def freeze_blind_rankings(
       - Canonical JSON (`allow_nan=False`) with `candidate_run_ids` + `sha256`.
     """
     active_prefixes = _parse_blind_prefixes(run_prefix, run_prefixes)
-    manifest_by_rid: Dict[str, Tuple[int, Path, Dict[str, Any]]] = {}
+    manifest_candidates_by_rid: Dict[str, List[Tuple[Tuple[int, str, str, str, str], Path, Dict[str, Any], Optional[str]]]] = {}
     all_manifest_dirs_by_rid: Dict[str, List[Path]] = {}
     for mf_path in sorted(results_root.rglob("train_manifest.json")):
         try:
@@ -1308,10 +1308,34 @@ def freeze_blind_rankings(
         rid = str(mf.get("run_id") or mf_path.parent.name)
         if not rid.startswith(active_prefixes):
             continue
-        all_manifest_dirs_by_rid.setdefault(rid, []).append(mf_path.parent)
-        mt = int(mf_path.stat().st_mtime_ns)
-        if rid not in manifest_by_rid or mt > manifest_by_rid[rid][0]:
-            manifest_by_rid[rid] = (mt, mf_path, mf)
+        rdir = mf_path.parent
+        all_manifest_dirs_by_rid.setdefault(rid, []).append(rdir)
+        pt_file = rdir / "probe_trace.jsonl"
+        pt_sha = hashlib.sha256(pt_file.read_bytes()).hexdigest() if pt_file.is_file() else ""
+        has_full_triple = int(
+            (rdir / "TRAIN_DONE.json").is_file()
+            and (rdir / "adapter_meta.json").is_file()
+            and pt_file.is_file()
+            and bool(mf.get("weights_sha256"))
+            and bool(mf.get("training_hash"))
+        )
+        # Outcome-independent, filesystem-mtime-independent deterministic tie-breaker:
+        # Prefer complete 3-file + local probe_trace bundles (`has_full_triple == 1`, so sort key `0`),
+        # then lexicographically smallest `(training_hash, weights_sha256, probe_trace_sha256, canonical_rel_path)`.
+        sort_key = (
+            0 if has_full_triple else 1,
+            str(mf.get("training_hash") or "~"),
+            str(mf.get("weights_sha256") or "~"),
+            pt_sha or "~",
+            str(mf_path.relative_to(results_root)),
+        )
+        manifest_candidates_by_rid.setdefault(rid, []).append((sort_key, mf_path, mf, pt_sha or None))
+
+    manifest_by_rid: Dict[str, Tuple[Optional[str], Path, Dict[str, Any]]] = {}
+    for rid, cand_list in manifest_candidates_by_rid.items():
+        cand_list.sort(key=lambda item: item[0])
+        _, best_mf_path, best_mf, best_pt_sha = cand_list[0]
+        manifest_by_rid[rid] = (best_pt_sha, best_mf_path, best_mf)
 
     probe_by_rid: Dict[str, Dict[int, Dict[str, Any]]] = {}
     for pp in sorted(results_root.rglob("*probe*.jsonl")):
@@ -1334,6 +1358,7 @@ def freeze_blind_rankings(
     candidate_spec_hashes: Dict[str, str] = {}
     candidate_weights_sha256: Dict[str, str] = {}
     candidate_training_hashes: Dict[str, str] = {}
+    candidate_probe_trace_sha256: Dict[str, str] = {}
     missing_amp: List[str] = []
     missing_probes: List[str] = []
     incomplete_training: List[str] = []
@@ -1391,7 +1416,7 @@ def freeze_blind_rankings(
             f"Refusing to freeze blind rankings after evaluation outputs already exist for candidate(s): {existing_eval_outputs}"
         )
 
-    for rid, (_, mf_path, mf) in sorted(manifest_by_rid.items()):
+    for rid, (sel_pt_sha, mf_path, mf) in sorted(manifest_by_rid.items()):
         amp_parsed = _extract_amplitude_from_manifest(mf)
         if amp_parsed is None:
             missing_amp.append(rid)
@@ -1440,12 +1465,15 @@ def freeze_blind_rankings(
                     continue
                 try:
                     rec = json.loads(ln)
+                    if rec.get("run_id") and str(rec["run_id"]) != rid:
+                        continue
                     if int(rec.get("step", -1)) == probe_step:
                         step_rec = rec
                         break
                 except Exception:
                     continue
-        if step_rec is None:
+        if step_rec is None and not (freeze_at_step is None and require_train_done):
+            # Cross-directory probe fallback is strictly forbidden for authoritative completed-bundle freezes!
             step_rec = probe_by_rid.get(rid, {}).get(probe_step)
 
         if step_rec is None:
@@ -1528,6 +1556,10 @@ def freeze_blind_rankings(
             if not _is_hex64(am_ds) or am_ds != mf_ds:
                 missing_identity_hashes.append(f"{rid}(adapter_meta.dataset_sha256 missing/mismatch)")
                 continue
+            if not local_probe.is_file() or not sel_pt_sha or not _is_hex64(sel_pt_sha):
+                missing_identity_hashes.append(f"{rid}(missing co-located probe_trace.jsonl sha256)")
+                continue
+            eff_pt_sha = sel_pt_sha
         else:
             # Step-level freeze before TRAIN_DONE: accept weights_sha256 from manifest or TRAIN_DONE if present, else require valid hex64
             td_w_sha = str(td_obj.get("weights_sha256") or "").strip()
@@ -1535,11 +1567,13 @@ def freeze_blind_rankings(
                 missing_identity_hashes.append(f"{rid}(missing hex64 weights_sha256 for blind freeze)")
                 continue
             td_w_sha = td_w_sha or mf_w_sha
+            eff_pt_sha = sel_pt_sha or hashlib.sha256(json.dumps(step_rec, sort_keys=True).encode("utf-8")).hexdigest()
 
         candidates[rid] = {"run_id": rid, **feat_map}
         candidate_spec_hashes[rid] = sp_h
         candidate_weights_sha256[rid] = td_w_sha
         candidate_training_hashes[rid] = mf_tr_h
+        candidate_probe_trace_sha256[rid] = eff_pt_sha
 
     if missing_amp:
         raise ValueError(f"Candidates missing amplitude_metrics in train_manifest.json: {missing_amp}")
@@ -1579,6 +1613,7 @@ def freeze_blind_rankings(
         "candidate_spec_hashes": candidate_spec_hashes,
         "candidate_weights_sha256": candidate_weights_sha256,
         "candidate_training_hashes": candidate_training_hashes,
+        "candidate_probe_trace_sha256": candidate_probe_trace_sha256,
         "candidates": candidates,
         "rankings": rankings,
     }

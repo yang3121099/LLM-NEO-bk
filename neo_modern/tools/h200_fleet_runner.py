@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""
+Clean H200 NVL (143.8 GiB, ECC=0) Multi-Stream Saturation Runner
+================================================================
+- Strictly binds ONLY to assigned physical GPU IDs:
+  * vast-66043186: GPUs 2, 3, 4, 5, 6, 7 (leaving GPUs 0 & 1 100% untouched for Shadow-FT & PTQTP!)
+  * vast-66043164: GPU 0 (100% exclusive)
+- Uses /dev/shm/neo_hf_cache when /dev/shm >= 250 GiB (752 GiB on vast-66043186 -> 0 GB on shared 140G '/' disk!).
+- Runs Primary + Companion dual/triple streams per H200 (target 100-128 GiB / 143.8 GiB, 95-100% SM).
+- Executes Wave-3 (G1, G2, G3, G4, H3 via wave3_decisive_verification.py) AND clean H200 replacements
+  for ALL quarantined vast_65875732 runs without skipping due to old tainted HF JSONs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+ROLE = sys.argv[1]  # "H200_8X_GPUS_2_7", "H200_1X_GPU_0", "KR_PRO6000_GPU_1", or "KR_PRO6000_GPU_0"
+PY = "/opt/opd-env/venv-fa/bin/python3"
+WORK = Path("/var/tmp/neo_kr") if ROLE.startswith("KR_PRO6000") else Path("/var/tmp/neo_h200")
+REPO = WORK / "LLM-Neo"
+RUNS_DIR = WORK / "runs_stage2"
+RES_DIR = WORK / "results_stage2"
+DATA_DIR = WORK / "data_cache"
+LOG_DIR = WORK / "logs"
+MERGED_ROOT = Path("/dev/shm/neo_kr_merged") if ROLE.startswith("KR_PRO6000") else Path("/dev/shm/neo_h200_merged")
+
+for d in (WORK, RUNS_DIR, RES_DIR, DATA_DIR, LOG_DIR, MERGED_ROOT):
+    d.mkdir(parents=True, exist_ok=True)
+
+# Point results_wave3 directly to results_stage2 so tiny_json_collector streams all Wave-3 metrics!
+w3_res_link = WORK / "results_wave3"
+if not w3_res_link.exists():
+    w3_res_link.symlink_to(RES_DIR)
+
+shm_total_gb = shutil.disk_usage("/dev/shm").total / (1024 ** 3)
+HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
+HF_CACHE.mkdir(parents=True, exist_ok=True)
+
+if ROLE == "H200_8X_GPUS_2_7":
+    ASSIGNED_GPUS = [2, 3, 4, 5, 6, 7]
+elif ROLE == "KR_PRO6000_GPU_1":
+    ASSIGNED_GPUS = [1]
+else:
+    ASSIGNED_GPUS = [0]
+
+HF_TOKEN = (WORK / ".hf_token_stage2").read_text().strip()
+ENC_PASSPHRASE = hashlib.sha256((HF_TOKEN + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
+
+BASE_ENV = dict(os.environ)
+BASE_ENV.update({
+    "PYTHONPATH": str(REPO),
+    "NEO_REPO_ROOT": str(REPO),
+    "HF_HOME": str(HF_CACHE),
+    "HF_TOKEN": HF_TOKEN,
+    "NEO_HF_SUBDIR": "llm_neo_stage2_2027",
+    "NEO_ALLOW_80G_ALL_STAGE2": "1",
+    "NEO_FORCE_SAVED_BUNDLE_MERGE": "1",
+    "NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT": "1",
+    "NEO_CKPT_PASSPHRASE": ENC_PASSPHRASE,
+    "NEO_PUBLIC_CKPT_REPO": "yang31210999/tmp-ckpt-scratch-a",
+    "NEO_ORCH_VLLM_UTIL": "0.35" if ROLE.startswith("KR_PRO6000") else "0.38",
+    "NEO_FORENSIC_VLLM_UTIL": "0.33" if ROLE.startswith("KR_PRO6000") else "0.34",
+    "HF_HUB_ENABLE_HF_TRANSFER": "1",
+    "NCCL_P2P_DISABLE": "1",
+    "TORCH_COMPILE_DISABLE": "1",
+    "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+})
+
+# 1. Start lightweight keepalive ONLY on ASSIGNED_GPUS during 60-90s shared prewarm
+KeepaliveProcs: list[subprocess.Popen] = []
+keep_code = (
+    "import time, torch; "
+    "x = torch.randn(4096, 4096, device='cuda:0', dtype=torch.bfloat16); "
+    "t0 = time.time()\n"
+    "while time.time() - t0 < 600:\n"
+    "    torch.mm(x, x); torch.cuda.synchronize(); time.sleep(0.03)\n"
+)
+for gid in ASSIGNED_GPUS:
+    ek = dict(BASE_ENV)
+    ek["CUDA_VISIBLE_DEVICES"] = str(gid)
+    KeepaliveProcs.append(subprocess.Popen([PY, "-c", keep_code], env=ek))
+
+print(f"[{ROLE}] Keepalive active on GPUs {ASSIGNED_GPUS} (HF_HOME={HF_CACHE}). Pre-staging corpora + models...", flush=True)
+
+try:
+    corpora_csv = (
+        "qwen3_8b_10k,self_kd_orig_1p7b_10k,olmo2_7b_10k"
+        if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0")
+        else "qwen3_8b_10k"
+    )
+    gpus_csv = ",".join(str(g) for g in ASSIGNED_GPUS)
+    subprocess.run(
+        [PY, "-m", "neo_modern.tools.prepare_and_sync_stage2_corpora", "--data_dir", str(DATA_DIR), "--corpora", corpora_csv, "--gpus", gpus_csv],
+        cwd=str(REPO),
+        env=BASE_ENV,
+        check=True,
+    )
+    subprocess.run(
+        [
+            PY, "-c",
+            "from neo_modern.data_pipeline import load_benchmark_suites_from_hf; "
+            "s = load_benchmark_suites_from_hf(names=['mmlu','arc_challenge','gsm8k','math500','humaneval_plus','mbpp_plus']); "
+            "print('BENCH_OK', len(s))"
+        ],
+        cwd=str(REPO),
+        env=BASE_ENV,
+        check=True,
+    )
+    env_pub = dict(BASE_ENV)
+    env_pub["HF_TOKEN"] = ""
+    env_pub.pop("HUGGING_FACE_HUB_TOKEN", None)
+    models_to_warm = (
+        [
+            "Qwen/Qwen3-1.7B-Base",
+            "Qwen/Qwen3-8B",
+            "Qwen/Qwen3-4B-Base",
+            "allenai/OLMo-2-0425-1B",
+            "allenai/OLMo-2-1124-7B-Instruct",
+        ]
+        if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_0")
+        else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B"]
+        if ROLE == "KR_PRO6000_GPU_1"
+        else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-4B-Base"]
+    )
+    subprocess.run(
+        [
+            PY, "-c",
+            "import concurrent.futures; from huggingface_hub import snapshot_download; "
+            f"models = {models_to_warm!r}; "
+            "ex = concurrent.futures.ThreadPoolExecutor(max_workers=3); "
+            "list(ex.map(lambda m: snapshot_download(m, ignore_patterns=['*.gguf','*.msgpack','*.h5'], max_workers=8), models)); "
+            "print('MODELS_WARMED', len(models))"
+        ],
+        cwd=str(REPO),
+        env=env_pub,
+        check=True,
+    )
+finally:
+    for kp in KeepaliveProcs:
+        try:
+            kp.terminate()
+            kp.wait(timeout=5)
+        except Exception:
+            pass
+
+sys.path.insert(0, str(REPO))
+from neo_modern.stage2_specs import build_stage2_manifest, build_stage2_eval_only_manifest
+from neo_modern.orchestrator import resolve_hf_sync_client
+
+ALL_TRAIN = {s.run_id: s for s in build_stage2_manifest()}
+ALL_EVAL = {s.run_id: s for s in build_stage2_eval_only_manifest()}
+HF_CLIENT = resolve_hf_sync_client(hf_sync=True, hf_repo_id="yang31210999/gemini-icml2027-ops", subdir="llm_neo_stage2_2027")
+
+CORPUS_MAP = {
+    "qwen3_8b_10k": (str(DATA_DIR / "qwen3_8b_10k.jsonl"), str(DATA_DIR / "qwen3_probe.jsonl")),
+    "self_kd_orig_1p7b_10k": (str(DATA_DIR / "self_kd_orig_1p7b_10k.jsonl"), str(DATA_DIR / "qwen3_probe.jsonl")),
+    "olmo2_7b_10k": (str(DATA_DIR / "olmo2_7b_10k.jsonl"), str(DATA_DIR / "olmo2_probe.jsonl")),
+}
+
+
+def gpu_free_gib(phys_gpu: int) -> float:
+    out = subprocess.check_output(
+        ["nvidia-smi", "-i", str(phys_gpu), "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+        text=True,
+    ).strip()
+    return float(out) / 1024.0
+
+
+def cleanup_run_scratch(rid: str) -> None:
+    for root_d in (MERGED_ROOT, Path("/dev/shm/neo_merged")):
+        if root_d.exists():
+            for p in root_d.glob(f"{rid}*"):
+                shutil.rmtree(p, ignore_errors=True)
+
+
+def sync_forensic_jsons() -> None:
+    for fdir in WORK.glob("forensics_wave3*"):
+        for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
+            for jf in sorted(fdir.glob(pat)):
+                dst = RES_DIR / f"forensic_{fdir.name}_{jf.name}"
+                if not dst.is_file():
+                    shutil.copy2(jf, dst)
+                    ok = HF_CLIENT.upload_file(
+                        dst,
+                        f"llm_neo_stage2_2027/results/{dst.name}",
+                        commit_message=f"neo_modern: archive {dst.name}",
+                    )
+                    if HF_CLIENT.available and not ok:
+                        raise RuntimeError(f"Failed uploading forensic artifact {dst.name} to Private HF")
+
+
+def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = False) -> None:
+    env = dict(BASE_ENV)
+    env["CUDA_VISIBLE_DEVICES"] = str(phys_gpu)
+    if is_companion:
+        env["NEO_SECONDARY_STREAM"] = "1"
+
+    if rid.startswith("WAVE3_PHASE:"):
+        phase = rid.split(":", 1)[1]
+        log_file = LOG_DIR / f"gpu{phys_gpu}_{stream_tag}_wave3_{phase}.log"
+        cmd = [
+            PY, "-m", "neo_modern.tools.wave3_decisive_verification",
+            "--phase", phase,
+            "--work_root", str(WORK),
+        ]
+        print(f"[GPU{phys_gpu}-{stream_tag}] LAUNCH WAVE3 PHASE {phase}", flush=True)
+        with log_file.open("w") as lf:
+            rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
+        sync_forensic_jsons()
+        print(f"[GPU{phys_gpu}-{stream_tag}] DONE WAVE3 PHASE {phase} rc={rc}", flush=True)
+        if rc != 0:
+            raise RuntimeError(f"WAVE3 PHASE {phase} on GPU {phys_gpu} failed with rc={rc} (see {log_file})")
+        return
+
+    if (RES_DIR / f"metrics_{rid}.json").is_file() or (RES_DIR / f"metrics_{rid}_lam1.json").is_file():
+        print(f"[GPU{phys_gpu}-{stream_tag}] ALREADY_LOCAL_DONE {rid}", flush=True)
+        return
+
+    sp = ALL_TRAIN.get(rid) or ALL_EVAL.get(rid)
+    if sp is None:
+        print(f"[GPU{phys_gpu}-{stream_tag}] WARN unknown run_id {rid}", flush=True)
+        return
+
+    is_train = rid in ALL_TRAIN
+    is_2d1 = (sp.batch_group == "2D.1") and is_train
+    is_2d2 = (sp.batch_group == "2D.2") and is_train
+    ds_tag = getattr(sp, "dataset_tag", "qwen3_8b_10k") or "qwen3_8b_10k"
+    ds_p, pr_p = CORPUS_MAP.get(ds_tag, CORPUS_MAP["qwen3_8b_10k"])
+
+    stream_runs_dir = WORK / f"runs_gpu{phys_gpu}_{stream_tag}"
+    stream_runs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Guarantee clean mb=4 on >=80GB datacenter cards for all replaced 1.7B/OLMo offline LoRA runs
+    if is_train and sp.parameterization == "lora" and sp.on_policy_prob == 0.0 and "4b" not in rid:
+        env["NEO_FORCE_MB"] = "4"
+
+    log_file = LOG_DIR / f"gpu{phys_gpu}_{stream_tag}_{rid}.log"
+    cmd = [
+        PY, "-m", "neo_modern.orchestrator",
+        "--manifest", "stage2" if is_train else "stage2_eval_only",
+        "--single_run_id", sp.run_id,
+        "--tier", sp.tier,
+        "--spec_json", json.dumps(asdict(sp)),
+        "--output_root", str(stream_runs_dir),
+        "--results_dir", str(RES_DIR),
+        "--save_every_steps", "100",
+        "--vllm_gpu_mem_util", BASE_ENV["NEO_ORCH_VLLM_UTIL"],
+    ]
+    if is_train:
+        cmd.extend(["--dataset_jsonl", ds_p, "--probe_jsonl", pr_p, "--require_probe"])
+    if is_2d1:
+        cmd.append("--train_only_no_eval")
+    if is_2d2:
+        cmd.append("--skip_blind_freeze_barrier")
+
+    print(f"[GPU{phys_gpu}-{stream_tag}] LAUNCH {rid} (ds={ds_tag})", flush=True)
+    with log_file.open("w") as lf:
+        rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
+    print(f"[GPU{phys_gpu}-{stream_tag}] DONE {rid} rc={rc}", flush=True)
+    cleanup_run_scratch(rid)
+
+
+def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue: list[str], comp2_queue: list[str] | None = None) -> None:
+    def companion_worker(q: list[str], tag: str, min_free_gib: float, delay_sec: float):
+        time.sleep(delay_sec)
+        for rid in q:
+            while gpu_free_gib(phys_gpu) < min_free_gib:
+                time.sleep(12)
+            try:
+                run_one_item(phys_gpu, rid, stream_tag=tag, is_companion=True)
+            except Exception as exc:
+                print(f"[GPU{phys_gpu}-{tag}] ERROR {rid}: {exc}", flush=True)
+            time.sleep(3)
+
+    threads = []
+    if comp1_queue:
+        t1 = threading.Thread(target=companion_worker, args=(comp1_queue, "COMP1", 34.0, 16.0), daemon=True)
+        t1.start()
+        threads.append(t1)
+    if comp2_queue:
+        t2 = threading.Thread(target=companion_worker, args=(comp2_queue, "COMP2", 38.0, 38.0), daemon=True)
+        t2.start()
+        threads.append(t2)
+
+    for rid in pri_queue:
+        try:
+            run_one_item(phys_gpu, rid, stream_tag="PRI", is_companion=False)
+        except Exception as exc:
+            print(f"[GPU{phys_gpu}-PRI] ERROR {rid}: {exc}", flush=True)
+
+    for t in threads:
+        t.join()
+    print(f"[GPU{phys_gpu}] ALL STREAMS COMPLETED!", flush=True)
+
+
+if ROLE == "H200_8X_GPUS_2_7":
+    GPU_PLAN = {
+        2: (
+            # Wave-3 G1 (historical remerge audit) + G2 (2x2 execution-chain factorial, 8 dual-export obs)
+            ["WAVE3_PHASE:G1", "WAVE3_PHASE:G2"],
+            # Clean H200 replacements: Batch 2B lowlr r=4 + u05_r64
+            [
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr1e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_u05_r64_lr7p07107e-06_s42",
+            ],
+            [
+                "s2eval_base_qwen3_1p7b_base_7bench_s42",
+                "s2eval_code_qwen3_1p7b_orig_P0_default_s42",
+                "s2eval_code_qwen3_1p7b_orig_P1_no_fence_stop_s42",
+                "s2eval_code_qwen3_1p7b_orig_P2_plain_unopened_s42",
+                "s2eval_code_qwen3_1p7b_orig_P3_chat_template_s42",
+            ],
+        ),
+        3: (
+            # Wave-3 G3 (muA confrontation) + H3 (2x2 self-teacher trajectory vs probability) + G4 (5-interface forensics)
+            ["WAVE3_PHASE:G3", "WAVE3_PHASE:H3", "WAVE3_PHASE:G4"],
+            # Clean H200 replacements: Batch 2B full623_r8 + lowlr r=8
+            [
+                "s2b_qwen3_1p7b_skl_full623_r8_lr0p0002_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr1e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr2p5e-06_s42",
+            ],
+            [
+                "s2b_qwen3_1p7b_skl_lowlr_r16_lr1e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r16_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r16_lr2p5e-06_s42",
+            ],
+        ),
+        4: (
+            # Clean H200 replacements: Batch 2A PA-KD r=64 + SeqKD r=64
+            [
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_seqkd_r64_lr0p0002_s42",
+            ],
+            # Clean H200 replacements: SeqKD r=8 s43/s44 + Self-KD r=8/r=64
+            [
+                "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s43",
+                "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s44",
+                "s2a_qwen3_1p7b_selfkd_origtraj_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_selfkd_origtraj_r64_lr0p0002_s42",
+            ],
+            [
+                "s2eval_code_qwen3_1p7b_pakd_r64_lr2e-04_P0_default_s42",
+                "s2eval_code_qwen3_1p7b_pakd_r64_lr2e-04_P1_no_fence_stop_s42",
+                "s2eval_code_qwen3_1p7b_pakd_r64_lr2e-04_P2_plain_unopened_s42",
+                "s2eval_code_qwen3_1p7b_pakd_r64_lr2e-04_P3_chat_template_s42",
+            ],
+        ),
+        5: (
+            # Clean H200 verification: SKL r=64 multi-lambda + PA-KD r=8
+            [
+                "s2a_qwen3_1p7b_skl_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
+            ],
+            [
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s43",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s44",
+            ],
+            [
+                "s2eval_code_qwen3_1p7b_skl_r64_lr2e-04_P0_default_s42",
+                "s2eval_code_qwen3_1p7b_skl_r64_lr2e-04_P1_no_fence_stop_s42",
+                "s2eval_code_qwen3_1p7b_skl_r64_lr2e-04_P2_plain_unopened_s42",
+                "s2eval_code_qwen3_1p7b_skl_r64_lr2e-04_P3_chat_template_s42",
+            ],
+        ),
+        6: (
+            # Rescue JP's 4B Full-KD 5e-6 + high-rank r=512 Batch 2B arms
+            [
+                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
+                "s2b_qwen3_1p7b_u05_r512_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s43",
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s44",
+            ],
+            # Clean H200 replacements: Batch 2B u1 r=32, 64 (3 seeds), 128
+            [
+                "s2b_qwen3_1p7b_u1_r32_lr5e-06_s42",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s43",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s44",
+                "s2b_qwen3_1p7b_u1_r128_lr1p25e-06_s42",
+            ],
+            [],
+        ),
+        7: (
+            # Clean H200 replacements: ALL 15 Batch 2D.2 OLMo-2-1B <- 7B runs + teacher/pruned base evals!
+            [
+                "s2d2_olmo2_fkl_r64_lr2e-05_s42",
+                "s2d2_olmo2_fkl_r64_lr2e-05_s43",
+                "s2d2_olmo2_fkl_r64_lr2e-05_s44",
+                "s2d2_olmo2_fkl_r64_lr7e-05_s42",
+                "s2d2_olmo2_rkl_r64_lr2e-05_s42",
+                "s2d2_olmo2_rkl_r64_lr2e-05_s43",
+                "s2d2_olmo2_rkl_r64_lr2e-05_s44",
+                "s2d2_olmo2_rkl_r64_lr7e-05_s42",
+            ],
+            [
+                "s2d2_olmo2_rkl_r8_lr2e-05_s42",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s43",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s44",
+                "s2d2_olmo2_rkl_r256_lr2e-05_s42",
+                "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
+                "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
+                "s2d2_olmo2_skl_r64_lr2e-05_s42",
+            ],
+            [
+                "s2eval_base_olmo2_7b_teacher_7bench_s42",
+                "s2eval_base_llama3_pruned_1b_base_7bench_s42",
+            ],
+        ),
+    }
+elif ROLE == "KR_PRO6000_GPU_1":
+    # On-Demand Zero-Preemption Korea RTX PRO 6000 Blackwell Max-Q 95.6GB (GPU 1 ONLY; GPU 0 untouched!)
+    GPU_PLAN = {
+        1: (
+            # Primary Stream: Wave-3 G2 (2x2 mb=1 vs mb=4 x dual-export + tensor comparison) -> G3 -> H3 -> G4
+            ["WAVE3_PHASE:G2", "WAVE3_PHASE:G3", "WAVE3_PHASE:H3", "WAVE3_PHASE:G4"],
+            # Companion Stream: Resume banked 100-step encrypted checkpoints + clean 2A/2B anchors
+            [
+                "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s43",
+                "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s44",
+                "s2b_qwen3_1p7b_skl_full623_r8_lr0p0002_s42",
+                "s2a_qwen3_1p7b_skl_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r64_lr0p0002_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr1e-05_s42",
+                "s2b_qwen3_1p7b_u1_r32_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr1e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s42",
+            ],
+            [],
+        )
+    }
+elif ROLE == "KR_PRO6000_GPU_0":
+    # Ready for GPU 0 handover once Shadow-FT finishes its ~45m slot on vast-66051943
+    GPU_PLAN = {
+        0: (
+            [
+                "s2a_qwen3_1p7b_selfkd_origtraj_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_selfkd_origtraj_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_seqkd_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s43",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s44",
+            ],
+            [
+                "s2d2_olmo2_fkl_r64_lr2e-05_s42",
+                "s2d2_olmo2_fkl_r64_lr2e-05_s43",
+                "s2d2_olmo2_fkl_r64_lr2e-05_s44",
+                "s2d2_olmo2_fkl_r64_lr7e-05_s42",
+                "s2d2_olmo2_rkl_r64_lr2e-05_s42",
+                "s2d2_olmo2_rkl_r64_lr2e-05_s43",
+                "s2d2_olmo2_rkl_r64_lr2e-05_s44",
+                "s2d2_olmo2_rkl_r64_lr7e-05_s42",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s42",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s43",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s44",
+                "s2d2_olmo2_rkl_r256_lr2e-05_s42",
+                "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
+                "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
+                "s2d2_olmo2_skl_r64_lr2e-05_s42",
+            ],
+            [],
+        )
+    }
+else:
+    # 1x H200 NVL (vast-66043164): Fast Batch 2C completion (allowing UK slow PCIe A100 retirement!) + remaining 2B/2D.1 support
+    GPU_PLAN = {
+        0: (
+            [
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr0p0002_s42",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr0p0002_s42",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s43",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s44",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr2e-05_s42",
+            ],
+            [
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s42",
+                "s2d1_qwen3_4b_skl_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_fkl_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_seqkd_r64_lr2e-05_s42",
+            ],
+            [],
+        )
+    }
+
+gpu_threads = []
+for g_id, (p_q, c1_q, c2_q) in GPU_PLAN.items():
+    th = threading.Thread(target=run_gpu_dual_triple_streams, args=(g_id, p_q, c1_q, c2_q), daemon=False)
+    th.start()
+    gpu_threads.append(th)
+
+for th in gpu_threads:
+    th.join()
+
+(WORK / "ALL_H200_DONE.json").write_text(json.dumps({"role": ROLE, "status": "done", "ts": time.time()}), encoding="utf-8")
+print(f"[{ROLE}] ALL_H200_DONE!", flush=True)

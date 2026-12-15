@@ -64,12 +64,21 @@ def main() -> None:
                 stdout=lf,
                 stderr=subprocess.STDOUT,
             )
+        if rc != 0:
+            raise RuntimeError(f"Wave-3 G1 forensic phase failed with non-zero exit code rc={rc}")
         fdir = work / "forensics_wave3_g1"
         if fdir.exists():
-            for jf in fdir.glob("*.json"):
-                dst = res_dir / f"forensic_g1_{jf.name}"
-                shutil.copy2(jf, dst)
-                hf_client.upload_file(dst, f"llm_neo_stage2_2027/results/{dst.name}")
+            for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
+                for jf in sorted(fdir.glob(pat)):
+                    dst = res_dir / f"forensic_g1_{jf.name}"
+                    shutil.copy2(jf, dst)
+                    ok = hf_client.upload_file(
+                        dst,
+                        f"llm_neo_stage2_2027/results/{dst.name}",
+                        commit_message=f"neo_modern: archive Wave-3 G1 {dst.name}",
+                    )
+                    if hf_client.available and not ok:
+                        raise RuntimeError(f"Failed uploading G1 forensic artifact {dst.name} to Private HF")
         print(f"[GPU7-G1] DONE rc={rc}", flush=True)
 
     def run_olmo(rid: str, tag: str, is_comp: bool = False) -> None:

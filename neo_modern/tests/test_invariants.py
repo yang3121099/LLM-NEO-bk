@@ -5450,6 +5450,189 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
     transport = LocalDirPublicScratchTransport(tmp_path / "pub", tmp_path / "priv")
     assert transport.upload_public_blob(dl_ct, "blobs/rand123.bin")
 
+    # 5. Round-3 Astra @ ultra P0-2..P0-7 hardening checks:
+    # (a) Positive datacenter GPU allowlist rejects synthetic unlisted accelerator even with >=75 GiB VRAM
+    from neo_modern.orchestrator import validate_wave3_datacenter_hardware
+    from neo_modern.tools.compile_master_results import freeze_blind_rankings
+    from neo_modern.tools.diag_math_forensics import (
+        COUNTERBALANCED_GSM8K_FEWSHOT_PREFIX,
+        compare_exported_model_dirs,
+        extract_all_boxed_with_malformed,
+        verify_exported_model_probe_ce,
+    )
+
+    prof_unlisted = HardwareProfile(
+        cuda_available=True,
+        gpu_count=1,
+        devices=[GPUDeviceSpec(0, "Unlisted Custom Accelerator 96GB", 96.0, 9, 0)],
+        cuda_arch_list=["sm_90"],
+        arch_supported=True,
+        upgrade_hint=None,
+        shm_free_gb=64.0,
+        var_tmp_free_gb=200.0,
+        merged_temp_root=str(tmp_path / "merged_u"),
+        shm_fallback_used=False,
+        batch_schedule=BatchSchedule(4, 4, 1, 16, False, 0.25),
+    )
+    with pytest.raises(RuntimeError, match="allowlist"):
+        validate_wave3_datacenter_hardware(prof_unlisted, context="unit_test")
+    with pytest.raises(RuntimeError, match="allowlist"):
+        validate_spec_hardware_and_schedule(specs[0], prof_unlisted, enable_companion_stream=False)
+
+    # (b) extract_all_boxed_with_malformed never drops later balanced boxes after an unclosed \boxed{
+    assert extract_all_boxed_with_malformed("draft \\boxed{x+1 then final \\boxed{42}") == (["42"], 1)
+    assert "#### 19" in COUNTERBALANCED_GSM8K_FEWSHOT_PREFIX and "#### 135" in COUNTERBALANCED_GSM8K_FEWSHOT_PREFIX
+
+    # (c) Fail-closed verify_exported_model_probe_ce rejects missing probe_trace, stale step-100 trace, and NaN tokens
+    prov_dir = tmp_path / "prov_r3"
+    prov_dir.mkdir(parents=True)
+    pr_file = tmp_path / "probe_r3.jsonl"
+    pr_file.write_text('{"id":"p0","prompt":"2+2?","response":"4"}\n', encoding="utf-8")
+    from neo_modern.data_pipeline import sha256_file as _sha256_f
+
+    pr_sha = _sha256_f(pr_file)
+    (prov_dir / "train_manifest.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r3_run",
+                "completed_steps": 625,
+                "target_steps": 625,
+                "probe_sha256": pr_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    exp_model_dir = tmp_path / "exp_m_r3"
+    exp_model_dir.mkdir()
+    # Missing probe_trace.jsonl -> fail-closed RuntimeError
+    with pytest.raises(RuntimeError, match="probe_trace.jsonl"):
+        verify_exported_model_probe_ce(
+            exp_model_dir,
+            probe_jsonl=pr_file,
+            provenance_dir=prov_dir,
+            expected_run_id="r3_run",
+        )
+    # Stale step-100 trace when completed_steps == 625 -> fail-closed RuntimeError
+    (prov_dir / "probe_trace.jsonl").write_text(
+        json.dumps({"step": 100, "probe/ce": 0.45, "probe/valid_tokens": 128.0}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="step"):
+        verify_exported_model_probe_ce(
+            exp_model_dir,
+            probe_jsonl=pr_file,
+            provenance_dir=prov_dir,
+            expected_run_id="r3_run",
+        )
+    # NaN valid_tokens in final step-625 trace -> fail-closed RuntimeError
+    (prov_dir / "probe_trace.jsonl").write_text(
+        json.dumps({"step": 625, "probe/ce": 0.45, "probe/valid_tokens": float("nan")}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="valid_tokens"):
+        verify_exported_model_probe_ce(
+            exp_model_dir,
+            probe_jsonl=pr_file,
+            provenance_dir=prov_dir,
+            expected_run_id="r3_run",
+        )
+
+    # (d) compare_exported_model_dirs detects exact 0.0 tensor diff vs nonzero perturbation
+    from safetensors.torch import save_file as _st_save
+
+    dir_a = tmp_path / "exp_cmp_a"
+    dir_b = tmp_path / "exp_cmp_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    t0 = torch.ones((4, 4), dtype=torch.bfloat16)
+    _st_save({"model.layers.0.weight": t0}, str(dir_a / "model.safetensors"))
+    _st_save({"model.layers.0.weight": t0.clone()}, str(dir_b / "model.safetensors"))
+    cmp_eq = compare_exported_model_dirs(dir_a, dir_b)
+    assert cmp_eq["exact_byte_match"] is True and cmp_eq["max_abs_diff"] == 0.0
+    _st_save({"model.layers.0.weight": t0 + 0.5}, str(dir_b / "model.safetensors"))
+    cmp_ne = compare_exported_model_dirs(dir_a, dir_b)
+    assert cmp_ne["exact_byte_match"] is False and cmp_ne["max_abs_diff"] == pytest.approx(0.5)
+
+    # (e) Encrypted checkpoint recovery preserves remote step-600 blob and raises on download failure (no step-0 overwrite!)
+    import neo_modern.orchestrator as _orch_r3
+
+    class _FailingDownloadTransport(LocalDirPublicScratchTransport):
+        def download_public_blob(self, remote_rel_path: str, local_dest: Path) -> bool:
+            return False
+
+    fail_tr = _FailingDownloadTransport(tmp_path / "pub_fail", tmp_path / "priv_fail")
+    idx_rel = "runs/w3_r3_test/encrypted_ckpt_index.json"
+    blob_rel = "blobs/step600_secret.bin"
+    assert fail_tr.upload_public_blob(dl_ct, blob_rel)
+    fail_tr.write_private_json(
+        idx_rel,
+        {
+            "run_id": specs[0].run_id,
+            "spec_hash": specs[0].spec_hash,
+            "latest_step": 600,
+            "blob_rel_path": blob_rel,
+            "enc_key_hex": meta["enc_key_hex"],
+            "mac_key_hex": meta["mac_key_hex"],
+            "ciphertext_sha256": meta["ciphertext_sha256"],
+            "plaintext_sha256": meta["plaintext_sha256"],
+        },
+    )
+    with pytest.raises(RuntimeError, match="Failed to download|encrypted checkpoint"):
+        _orch_r3._maybe_restore_encrypted_public_checkpoint(
+            specs[0],
+            run_out_dir=tmp_path / "r3_restore_out",
+            transport=fail_tr,
+        )
+    # Step-600 blob MUST still be intact in public scratch after failed download!
+    assert (tmp_path / "pub_fail" / blob_rel).is_file()
+
+    # (f) mtime-independent freeze_blind_rankings emits candidate_probe_trace_sha256 deterministically
+    import os as _os_r3
+
+    bf_root = tmp_path / "bf_runs"
+    for sub_name, th_hex, w_hex, mtime_sec in (
+        ("node_newer", "bbbbbbbbbbbbbbbb", "2" * 64, 2_000_000_000),
+        ("node_older", "aaaaaaaaaaaaaaaa", "1" * 64, 1_700_000_000),
+    ):
+        rd = bf_root / sub_name / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42"
+        rd.mkdir(parents=True)
+        pt_p = rd / "probe_trace.jsonl"
+        pt_p.write_text(
+            json.dumps({"step": 625, "probe/ce": 0.41, "probe/kl_to_orig": 0.12, "probe/cka_mean": 0.88}) + "\n",
+            encoding="utf-8",
+        )
+        tm_p = rd / "train_manifest.json"
+        tm_p.write_text(
+            json.dumps(
+                {
+                    "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
+                    "batch_group": "2D.1",
+                    "training_hash": th_hex,
+                    "weights_sha256": w_hex,
+                    "dataset_sha256": "6" * 64,
+                    "final_metrics": {"probe/ce": 0.41, "probe/kl_to_orig": 0.12, "probe/cka_mean": 0.88},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (rd / "adapter_meta.json").write_text(
+            json.dumps({"training_hash": th_hex, "weights_sha256": w_hex, "dataset_sha256": "6" * 64}),
+            encoding="utf-8",
+        )
+        (rd / "TRAIN_DONE.json").write_text(
+            json.dumps({"training_hash": th_hex, "weights_sha256": w_hex, "dataset_sha256": "6" * 64}),
+            encoding="utf-8",
+        )
+        _os_r3.utime(tm_p, (mtime_sec, mtime_sec))
+
+    fb_out = tmp_path / "frozen_blind_2d1.json"
+    fb_doc = freeze_blind_rankings(bf_root, batch_group="2D.1", output_path=fb_out)
+    # Even though node_newer has a much newer mtime, lexicographically smaller training_hash ('aaaa...') MUST win!
+    assert fb_doc["candidate_training_hashes"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"] == "aaaaaaaaaaaaaaaa"
+    assert fb_doc["candidate_weights_sha256"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"] == "1" * 64
+    assert len(fb_doc["candidate_probe_trace_sha256"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"]) == 64
+
+
 
 
 

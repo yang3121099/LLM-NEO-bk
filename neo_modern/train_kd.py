@@ -1041,7 +1041,9 @@ def run_training(
             json.dump(asdict(integrity), f, indent=2)
 
     probe_batches: List[Dict[str, torch.Tensor]] = []
+    probe_sha256: Optional[str] = None
     if cfg.probe_jsonl:
+        probe_sha256 = _file_sha256(cfg.probe_jsonl)
         raw_probe = _load_jsonl(cfg.probe_jsonl)
         probe_items, _ = tokenize_and_validate_sft_examples(
             raw_probe,
@@ -1216,6 +1218,7 @@ def run_training(
         "dataset_tag": cfg.dataset_tag,
         "probe_tag": cfg.probe_tag,
         "dataset_sha256": dataset_sha256,
+        "probe_sha256": probe_sha256,
         "training_hash": training_hash,
         "student_eos_token_id": tokenizer.eos_token_id,
         "teacher_eos_token_id": raw_teacher_eos_id,
@@ -1518,7 +1521,13 @@ def run_training(
                         mb_obj = cfg.objective
                         mb_kd_ratio = cfg.kd_ratio
 
-                    use_offline_topk = ("teacher_topk_indices" in mb_dev) and (not is_on_policy)
+                    cross_teacher_override = (
+                        os.environ.get("NEO_DISABLE_OFFLINE_TOPK") == "1"
+                        or (cfg.dataset_tag == "qwen3_8b_10k" and bool(cfg.teacher_model) and cfg.teacher_model != "Qwen/Qwen3-8B")
+                        or (cfg.dataset_tag == "self_kd_orig_1p7b_10k" and bool(cfg.teacher_model) and cfg.teacher_model != "Qwen/Qwen3-1.7B-Base")
+                        or (cfg.dataset_tag == "olmo2_7b_10k" and bool(cfg.teacher_model) and cfg.teacher_model != "allenai/OLMo-2-1124-7B-Instruct")
+                    )
+                    use_offline_topk = ("teacher_topk_indices" in mb_dev) and (not is_on_policy) and (not cross_teacher_override)
                     t_logits = None
                     t_labels = None
                     if (not use_offline_topk) and teacher is not None and mb_obj != "ce" and mb_kd_ratio > 0.0:

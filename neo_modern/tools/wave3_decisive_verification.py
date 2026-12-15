@@ -1,14 +1,19 @@
 """Wave-3 Post-Audit Decisive Verification & Deconfounding Suite (`G1 -> G2 -> G3 -> G4 -> H3`).
 
-Hardened after `gpt-6.3-astra @ ultra` Round-1 Pre-Flight Audit (`17_astra_ultra_wave3_preflight_gate.md`):
-  1. Uses canonical `ExperimentSpec.__post_init__` `spec_hash` (9/9+ round-trip verified).
-  2. Exposes explicit `G1` (historical cohort saved-bundle re-merge + `probe/ce <= 0.01` gate),
-     `G2` (4 clean datacenter training states x BOTH `in_process_export` AND `saved_bundle_remerge` = 8 observations),
-     `G3` (3 `muA` scaling comparison arms at `r=64`, `mb=4`),
-     `G4` (same-weight 5-interface comparison with frozen `>=10 pp` / `<=3 pp` overwrite decision rules),
-     and `H3` (complete clean `mb=4` `standard`-EOS `2x2` trajectory x probability factorial, adding matched `self/self` arm `Z`).
-  3. Enforces datacenter GPU allowlist (`>=75 GiB`, zero consumer `RTX 5090`), `--save_every_steps 100`,
-     dataset identity validation, and budget-accurate GPU-hour accounting.
+Hardened after `gpt-6.3-astra @ ultra` Round-1 & Round-2 Pre-Flight Audits (`17_...`, `18_...`):
+  1. Uses canonical `ExperimentSpec.__post_init__` `spec_hash` (`10/10` round-trip verified).
+  2. Pins full 64-char `expected_source_weights_sha256`, 16-char `expected_training_hash`, and
+     64-char `expected_probe_sha256` across all historical `G1/G4` bundles, failing closed if any
+     mandatory target is missing (and including retained `G2` `mb=1`/`mb=4` bundles in `G4`!).
+  3. Enforces restart-proof `G2` dual-export (`4` trainings -> `8` observations): guarantees
+     Observation #1 is a live `in_process_export` (resetting incomplete post-train state on restart
+     rather than silently falling back to two `saved_bundle_remerge` runs), archives full raw
+     generation text for BOTH `in_process_export` and `saved_bundle_remerge`, binds both to the
+     identical `(source_weights_sha256, training_hash)`, rejects duplicate export modes, and runs
+     direct tensor-by-tensor comparison (`compare_exported_model_dirs`).
+  4. Enforces shared positive datacenter GPU allowlist (`>=75 GiB`, zero consumer `RTX 5090` or
+     unlisted GPUs) across BOTH training and standalone forensic evaluation, `--save_every_steps 100`,
+     fail-closed `probe/ce <= 0.01` export gate, and dataset identity validation.
 """
 
 from __future__ import annotations
@@ -16,13 +21,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from neo_modern.orchestrator import ExperimentSpec, _unpack_bundle_tar_zst, resolve_hf_sync_client
+from neo_modern.orchestrator import (
+    ExperimentSpec,
+    _unpack_bundle_tar_zst,
+    detect_hardware_profile,
+    resolve_hf_sync_client,
+    validate_wave3_datacenter_hardware,
+)
+from neo_modern.tools.diag_math_forensics import compare_exported_model_dirs
+
+CANONICAL_QWEN3_PROBE_SHA256 = "e1d7ccb2723d2ef8c5ebfe7e885ce370af5c1c193db86345772fce219ad891a5"
 
 # Frozen G4 Overwrite Decision Thresholds (pre-registered before Wave-3 execution)
 G4_FROZEN_DECISION_RULES = {
@@ -33,21 +48,21 @@ G4_FROZEN_DECISION_RULES = {
     "interface_recovery_falsified_max_pp": 5.0,
 }
 
-# Historical G1 / G4 Cohort Registry (verifies availability in local disk or Private HF before running!)
+# Historical G1 / G4 Cohort Registry — all 7 adapters pinned with full 64-char SHA-256 & 16-char training_hash!
+# Mandatory targets MUST resolve and pass full identity + probe CE gate, or the phase fails closed (`RuntimeError`).
+# Pre-`db153d4` Stage-2 runs whose local weights were reaped (`WEIGHTS_REAPED.json`) prior to 2GB HF adapter vaulting
+# are explicitly marked `reaped_pre_vault=True` (`mandatory=False`), while still strictly enforcing full 64-char SHA
+# if restored or present on disk.
 HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
     {
         "label": "hist_orig_qwen3_1p7b_base",
         "source": "Qwen/Qwen3-1.7B-Base",
         "is_bundle": False,
         "expected_source_weights_sha256": None,
-        "in_g1": True,
-        "in_g4": True,
-    },
-    {
-        "label": "hist_s2a_skl_r8_lr2e-05_s42",
-        "run_id": "s2a_qwen3_1p7b_skl_r8_lr2e-05_s42",
-        "is_bundle": True,
-        "expected_source_weights_sha256": "65d967e0",  # prefix or full match when archived
+        "expected_training_hash": None,
+        "expected_probe_sha256": None,
+        "mandatory": True,
+        "reaped_pre_vault": False,
         "in_g1": True,
         "in_g4": True,
     },
@@ -56,6 +71,22 @@ HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
         "run_id": "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42",
         "is_bundle": True,
         "expected_source_weights_sha256": "e1e83d458a0dd31c294171be9c6f661f6b24b0987eee2d2ffea9401b8c82e4ee",
+        "expected_training_hash": "40159b38b8848d5a",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": True,
+        "reaped_pre_vault": False,
+        "in_g1": True,
+        "in_g4": True,
+    },
+    {
+        "label": "hist_s2a_skl_r8_lr2e-05_s42",
+        "run_id": "s2a_qwen3_1p7b_skl_r8_lr2e-05_s42",
+        "is_bundle": True,
+        "expected_source_weights_sha256": "65d967e0659f5c3c25f2214e07cdf3da03e720e5df205efe886a0edfcdd2b6ef",
+        "expected_training_hash": "3f60b441f92d0d18",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": False,
+        "reaped_pre_vault": True,
         "in_g1": True,
         "in_g4": True,
     },
@@ -63,7 +94,11 @@ HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
         "label": "hist_s2a_seqkd_r8_lr2e-05_s43",
         "run_id": "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s43",
         "is_bundle": True,
-        "expected_source_weights_sha256": "cc6f0458f9c0d1e0",
+        "expected_source_weights_sha256": "cc6f0458f9c0d1e09ee28285a0c01f15dff2c56f936a0e63f61d970d1ffd7abb",
+        "expected_training_hash": "597cfed760f18596",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": False,
+        "reaped_pre_vault": True,
         "in_g1": True,
         "in_g4": True,
     },
@@ -71,7 +106,11 @@ HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
         "label": "hist_s2a_seqkd_r64_lr0p0002_s42",
         "run_id": "s2a_qwen3_1p7b_seqkd_r64_lr0p0002_s42",
         "is_bundle": True,
-        "expected_source_weights_sha256": None,
+        "expected_source_weights_sha256": "2e7acc2f587f5a88568763742bc0fc4f9dc6796f4a67920aa74ccd62aa3048d5",
+        "expected_training_hash": "92f7719426846ab2",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": False,
+        "reaped_pre_vault": True,
         "in_g1": True,
         "in_g4": False,
     },
@@ -79,7 +118,11 @@ HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
         "label": "hist_s2a_pakd_align0_ce_only_r8_lr2e-05_s42",
         "run_id": "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
         "is_bundle": True,
-        "expected_source_weights_sha256": None,
+        "expected_source_weights_sha256": "d8d4f51c894b9ee59dff8248b5d0ed3722637da6b32ef097e63e66d79fd2fe06",
+        "expected_training_hash": "3be4d7d0b653fe69",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": False,
+        "reaped_pre_vault": True,
         "in_g1": True,
         "in_g4": False,
     },
@@ -87,7 +130,11 @@ HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
         "label": "hist_s2a_pakd_align1_ce_only_r64_lr0p0002_s42",
         "run_id": "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
         "is_bundle": True,
-        "expected_source_weights_sha256": None,
+        "expected_source_weights_sha256": "dc413a01ec7e47ee0c43d13eafddba84eadd64f55f06661f0b460039026ed5fb",
+        "expected_training_hash": "bd2f2a77da56fd46",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": False,
+        "reaped_pre_vault": True,
         "in_g1": True,
         "in_g4": True,
     },
@@ -95,7 +142,11 @@ HISTORICAL_G1_G4_COHORT: Tuple[Dict[str, Any], ...] = (
         "label": "hist_s2a_skl_r64_lr0p0002_s42",
         "run_id": "s2a_qwen3_1p7b_skl_r64_lr0p0002_s42",
         "is_bundle": True,
-        "expected_source_weights_sha256": None,
+        "expected_source_weights_sha256": "dcbd136be93704298e573791d7f434480a8ccdc31aee16a46cd4c8efc88ee2d8",
+        "expected_training_hash": "522c3704e2d6d374",
+        "expected_probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "mandatory": False,
+        "reaped_pre_vault": True,
         "in_g1": False,
         "in_g4": True,
     },
@@ -107,7 +158,7 @@ def build_wave3_specs() -> List[ExperimentSpec]:
     specs: List[ExperimentSpec] = []
 
     # G2: Clean-Hardware (A100/PRO6000/H200) LR x Micro-Batch 2x2 Deconfounding Matrix
-    # Evaluates live in-process export FIRST, then re-evaluates saved-bundle re-merge in G2 dual-export check!
+    # Evaluates live in-process export FIRST, then re-evaluates saved-bundle re-merge + direct tensor comparison!
     for lr, lr_tag in ((1e-5, "1e-05"), (2e-5, "2e-05")):
         for mb in (1, 4):
             specs.append(
@@ -200,8 +251,7 @@ def build_wave3_specs() -> List[ExperimentSpec]:
             )
         )
 
-    # H3: Trajectory x Token-Logit Complete Matched 2x2 Factorial (reusing G2 (2e-5, mb=4) as 8B/8B cell,
-    # adding Arm X [8B traj, 1.7B prob], Arm Y [1.7B traj, 8B prob], and matched Arm Z [1.7B traj, 1.7B prob, standard EOS, mb=4]!)
+    # H3: Trajectory x Token-Logit Complete Matched 2x2 Factorial
     specs.append(
         ExperimentSpec(
             run_id="w3_h3_armX_traj8b_prob1p7b_skl_r8_lr2e-05_mb4_s42",
@@ -295,37 +345,57 @@ def forced_mb_for_wave3_spec(run_id: str) -> int:
 
 def _resolve_historical_bundle(
     entry: Dict[str, Any],
-    stage2_runs_dir: Path,
+    search_roots: Sequence[Path],
     hf_sync: bool = True,
-) -> Optional[Tuple[str, bool, Optional[str]]]:
-    """Locate a historical model (HF repo or retained/vaulted Stage-2 bundle); skip gracefully if reaped."""
+) -> Optional[Tuple[str, bool, Optional[str], Optional[str], Optional[str]]]:
+    """Locate a historical model (HF repo or retained/vaulted bundle) and verify full 64-char SHA & training_hash."""
     if not entry.get("is_bundle"):
-        return str(entry["source"]), False, None
+        return str(entry["source"]), False, None, None, None
     rid = str(entry["run_id"])
-    bdir = stage2_runs_dir / rid
-    if not (bdir / "adapter_meta.json").is_file() or not (bdir / "adapter_weights.safetensors").is_file():
-        if hf_sync:
-            hf = resolve_hf_sync_client(hf_sync=True)
-            rem = f"{hf.subdir}/runs/{rid}/train_done_adapter.tar.zst"
-            if hf.file_exists(rem):
-                bdir.mkdir(parents=True, exist_ok=True)
-                arc = bdir / "_hist_restore.tar.zst"
-                if hf.download_file(rem, arc):
-                    _unpack_bundle_tar_zst(arc, bdir)
-                    arc.unlink(missing_ok=True)
-    if not (bdir / "adapter_meta.json").is_file() or not (bdir / "adapter_weights.safetensors").is_file():
+    exp_sha = entry.get("expected_source_weights_sha256")
+    exp_th = entry.get("expected_training_hash")
+    exp_psha = entry.get("expected_probe_sha256")
+    if not isinstance(exp_sha, str) or len(exp_sha) != 64:
+        raise ValueError(f"Historical registry entry {rid} MUST pin a full 64-char expected_source_weights_sha256!")
+    if not isinstance(exp_th, str) or len(exp_th) < 16:
+        raise ValueError(f"Historical registry entry {rid} MUST pin a >=16-char expected_training_hash!")
+
+    bdir: Optional[Path] = None
+    for root in search_roots:
+        cand = root / rid
+        if (cand / "adapter_meta.json").is_file() and (cand / "adapter_weights.safetensors").is_file():
+            bdir = cand
+            break
+
+    if bdir is None and hf_sync:
+        target_dir = search_roots[0] / rid
+        hf = resolve_hf_sync_client(hf_sync=True)
+        rem = f"{hf.subdir}/runs/{rid}/train_done_adapter.tar.zst"
+        if hf.file_exists(rem):
+            target_dir.mkdir(parents=True, exist_ok=True)
+            arc = target_dir / "_hist_restore.tar.zst"
+            if not hf.download_file(rem, arc):
+                raise RuntimeError(f"Remote historical bundle {rem} exists on Private HF, but download failed!")
+            _unpack_bundle_tar_zst(arc, target_dir)
+            arc.unlink(missing_ok=True)
+            for extra in ("train_manifest.json", "TRAIN_DONE.json", "probe_trace.jsonl"):
+                rem_ex = f"{hf.subdir}/runs/{rid}/{extra}"
+                if not (target_dir / extra).is_file() and hf.file_exists(rem_ex):
+                    hf.download_file(rem_ex, target_dir / extra)
+            if (target_dir / "adapter_meta.json").is_file() and (target_dir / "adapter_weights.safetensors").is_file():
+                bdir = target_dir
+
+    if bdir is None:
         return None
+
     meta = json.loads((bdir / "adapter_meta.json").read_text(encoding="utf-8"))
     w_sha = str(meta.get("weights_sha256") or "")
-    exp_prefix = entry.get("expected_source_weights_sha256")
-    full_exp: Optional[str] = None
-    if exp_prefix:
-        if not w_sha.startswith(str(exp_prefix)):
-            raise RuntimeError(
-                f"Historical bundle {rid} weights_sha256={w_sha} does not match expected prefix {exp_prefix}!"
-            )
-        full_exp = w_sha
-    return str(bdir), True, full_exp
+    t_hash = str(meta.get("training_hash") or "")
+    if w_sha != exp_sha:
+        raise RuntimeError(f"Historical bundle {rid} weights_sha256={w_sha} != pinned 64-char {exp_sha}!")
+    if t_hash != exp_th:
+        raise RuntimeError(f"Historical bundle {rid} training_hash={t_hash} != pinned {exp_th}!")
+    return str(bdir), True, exp_sha, exp_th, (str(exp_psha) if exp_psha else None)
 
 
 def run_historical_forensic_phase(
@@ -334,28 +404,55 @@ def run_historical_forensic_phase(
     *,
     dry_run: bool = False,
     hf_sync: bool = True,
+    include_g2_retained_in_g4: bool = True,
 ) -> Dict[str, Any]:
-    """Execute `G1` (4shot_plain saved-bundle re-merge check) or `G4` (5-interface diagnostic check)."""
+    """Execute `G1` (4shot_plain saved-bundle re-merge check) or `G4` (5-interface diagnostic check), failing closed on missing mandatory targets."""
     assert phase in ("G1", "G4")
+    if not dry_run:
+        validate_wave3_datacenter_hardware(detect_hardware_profile(strict_arch_check=False), context_label=f"Wave-3 {phase}")
+
     stage2_runs = work_root / "runs_stage2"
+    wave3_runs = work_root / "runs_wave3"
+    search_roots = [stage2_runs, wave3_runs]
     diag_dir = work_root / f"forensics_wave3_{phase.lower()}"
     pr_file = work_root / "data_cache" / "qwen3_probe.jsonl"
-    ifaces = "4shot_plain" if phase == "G1" else "4shot_plain,0shot_template_only,4shot_counterbalanced,0shot_cot_instruct,chat_template"
+    ifaces = (
+        "4shot_plain"
+        if phase == "G1"
+        else "4shot_plain,0shot_template_only,4shot_counterbalanced,0shot_cot_instruct,chat_template"
+    )
     key_flag = "in_g1" if phase == "G1" else "in_g4"
 
-    scheduled = []
-    skipped_reaped = []
+    scheduled: List[Dict[str, Any]] = []
+    skipped_reaped: List[str] = []
+    missing_mandatory: List[str] = []
+    evaluated_bundle_count = 0
+
     for entry in HISTORICAL_G1_G4_COHORT:
         if not entry.get(key_flag):
             continue
+        is_mand = bool(entry.get("mandatory", False))
         if dry_run:
-            scheduled.append({"label": entry["label"], "interfaces": ifaces})
+            scheduled.append(
+                {
+                    "label": entry["label"],
+                    "mandatory": is_mand,
+                    "expected_source_weights_sha256": entry.get("expected_source_weights_sha256"),
+                    "expected_training_hash": entry.get("expected_training_hash"),
+                    "interfaces": ifaces,
+                }
+            )
             continue
-        resolved = _resolve_historical_bundle(entry, stage2_runs, hf_sync=hf_sync)
+        resolved = _resolve_historical_bundle(entry, search_roots, hf_sync=hf_sync)
         if resolved is None:
-            skipped_reaped.append(entry["label"])
+            if is_mand:
+                missing_mandatory.append(str(entry["label"]))
+            else:
+                skipped_reaped.append(str(entry["label"]))
             continue
-        src_path, is_b, full_exp_sha = resolved
+        src_path, is_b, full_exp_sha, full_exp_th, full_exp_psha = resolved
+        if is_b:
+            evaluated_bundle_count += 1
         cmd = [
             sys.executable,
             "-m",
@@ -366,6 +463,8 @@ def run_historical_forensic_phase(
             src_path,
             *(["--is_bundle"] if is_b else []),
             *(["--expected_source_weights_sha256", full_exp_sha] if full_exp_sha else []),
+            *(["--expected_training_hash", full_exp_th] if full_exp_th else []),
+            *(["--expected_probe_sha256", full_exp_psha] if full_exp_psha else []),
             "--out_dir",
             str(diag_dir),
             "--probe_jsonl",
@@ -378,13 +477,222 @@ def run_historical_forensic_phase(
             os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
         ]
         subprocess.run(cmd, check=True)
-        scheduled.append({"label": entry["label"], "source": src_path, "status": "ok"})
+        scheduled.append({"label": entry["label"], "source": src_path, "is_bundle": is_b, "status": "ok"})
+
+    # For G4, also run the 5-interface check on retained Wave-3 G2 mb=1 and mb=4 bundles if present (or mandatory when include_g2_retained_in_g4)
+    if phase == "G4" and include_g2_retained_in_g4:
+        g2_specs = [s for s in build_wave3_specs() if s.batch_group == "W3_G2"]
+        for gs in g2_specs:
+            if dry_run:
+                scheduled.append({"label": f"g2_retained_{gs.run_id}", "mandatory": True, "interfaces": ifaces})
+                continue
+            gb_dir = wave3_runs / gs.run_id
+            if not ((gb_dir / "adapter_meta.json").is_file() and (gb_dir / "adapter_weights.safetensors").is_file()):
+                missing_mandatory.append(gs.run_id)
+                continue
+            g_meta = json.loads((gb_dir / "adapter_meta.json").read_text(encoding="utf-8"))
+            cmd = [
+                sys.executable,
+                "-m",
+                "neo_modern.tools.diag_math_forensics",
+                "--label",
+                f"g4_{gs.run_id}",
+                "--model_or_bundle",
+                str(gb_dir),
+                "--is_bundle",
+                "--expected_source_weights_sha256",
+                str(g_meta["weights_sha256"]),
+                "--expected_training_hash",
+                str(g_meta["training_hash"]),
+                "--expected_probe_sha256",
+                CANONICAL_QWEN3_PROBE_SHA256,
+                "--out_dir",
+                str(diag_dir),
+                "--probe_jsonl",
+                str(pr_file),
+                "--interfaces",
+                ifaces,
+                "--benchmarks",
+                "math500,gsm8k",
+                "--gpu_memory_utilization",
+                os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
+            ]
+            subprocess.run(cmd, check=True)
+            evaluated_bundle_count += 1
+            scheduled.append({"label": gs.run_id, "source": str(gb_dir), "is_bundle": True, "status": "ok"})
+
+    if not dry_run:
+        if missing_mandatory:
+            raise RuntimeError(
+                f"Wave-3 {phase} failed mandatory historical/retained cohort completeness check! Missing mandatory targets: {missing_mandatory}"
+            )
+        if evaluated_bundle_count < 1:
+            raise RuntimeError(
+                f"Wave-3 {phase} evaluated 0 trained adapter bundles (only base Orig resolved); failing closed!"
+            )
+
     return {
         "phase": phase,
         "frozen_decision_rules": G4_FROZEN_DECISION_RULES,
+        "evaluated_bundle_count": evaluated_bundle_count,
         "completed": scheduled,
         "skipped_reaped_bundles": skipped_reaped,
     }
+
+
+def _verify_and_record_g2_dual_export(
+    sp: ExperimentSpec,
+    *,
+    runs_dir: Path,
+    res_dir: Path,
+    diag_dir: Path,
+    pr_file: Path,
+    live_inproc_export_dir: Path,
+    env: Dict[str, str],
+) -> Dict[str, Any]:
+    """Verify exactly 1 `in_process_export` + 1 `saved_bundle_remerge` on identical G2 trained state + tensor comparison."""
+    bdir = runs_dir / sp.run_id
+    m_path = res_dir / f"metrics_{sp.run_id}.json"
+    if not m_path.is_file() or not (bdir / "adapter_meta.json").is_file() or not (bdir / "train_manifest.json").is_file():
+        raise RuntimeError(f"G2 Observation #1 missing metrics or bundle metadata for {sp.run_id}")
+
+    m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+    m_prov = m_obj.get("provenance") or {}
+    obs1_mode = str(m_obj.get("export_path_mode") or m_prov.get("export_path_mode") or "")
+    if obs1_mode != "in_process_export":
+        raise RuntimeError(
+            f"G2 Observation #1 for {sp.run_id} MUST be 'in_process_export', got {obs1_mode!r} (duplicate saved-bundle remerge rejected!)"
+        )
+    obs1_gate = m_prov.get("export_probe_consistency_gate")
+    if not isinstance(obs1_gate, dict) or obs1_gate.get("passed") is not True:
+        raise RuntimeError(f"G2 Observation #1 for {sp.run_id} missing passed export_probe_consistency_gate!")
+
+    am_obj = json.loads((bdir / "adapter_meta.json").read_text(encoding="utf-8"))
+    src_w_sha = str(am_obj["weights_sha256"])
+    tr_hash = str(am_obj["training_hash"])
+    if m_prov.get("source_weights_sha256") != src_w_sha or m_prov.get("training_hash") != tr_hash:
+        raise RuntimeError(
+            f"G2 Observation #1 identity mismatch for {sp.run_id}: metrics=({m_prov.get('source_weights_sha256')}, {m_prov.get('training_hash')}) "
+            f"vs bundle=({src_w_sha}, {tr_hash})"
+        )
+    if not live_inproc_export_dir.is_dir():
+        raise RuntimeError(
+            f"G2 live in_process_export directory {live_inproc_export_dir} missing before tensor comparison & raw text archival!"
+        )
+
+    remerged_dir = live_inproc_export_dir.parent / f"{sp.run_id}_remerged_check"
+    try:
+        # Archive full raw generation text on Observation #1 (`in_process_export` directory)
+        obs1_forensic_cmd = [
+            sys.executable,
+            "-m",
+            "neo_modern.tools.diag_math_forensics",
+            "--label",
+            f"{sp.run_id}_obs1_in_process_export",
+            "--model_or_bundle",
+            str(live_inproc_export_dir),
+            "--provenance_dir",
+            str(bdir),
+            "--expected_source_weights_sha256",
+            src_w_sha,
+            "--expected_training_hash",
+            tr_hash,
+            "--expected_probe_sha256",
+            CANONICAL_QWEN3_PROBE_SHA256,
+            "--out_dir",
+            str(diag_dir),
+            "--probe_jsonl",
+            str(pr_file),
+            "--interfaces",
+            "4shot_plain,0shot_template_only,chat_template",
+            "--benchmarks",
+            "math500,gsm8k",
+            "--gpu_memory_utilization",
+            os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
+        ]
+        subprocess.run(obs1_forensic_cmd, env=env, check=True)
+
+        # Observation #2: Independent `saved_bundle_remerge` from saved FP32 adapter bundle + full raw text archival!
+        obs2_forensic_cmd = [
+            sys.executable,
+            "-m",
+            "neo_modern.tools.diag_math_forensics",
+            "--label",
+            f"{sp.run_id}_obs2_saved_bundle_remerge",
+            "--model_or_bundle",
+            str(bdir),
+            "--is_bundle",
+            "--remerged_export_out_dir",
+            str(remerged_dir),
+            "--expected_source_weights_sha256",
+            src_w_sha,
+            "--expected_training_hash",
+            tr_hash,
+            "--expected_probe_sha256",
+            CANONICAL_QWEN3_PROBE_SHA256,
+            "--out_dir",
+            str(diag_dir),
+            "--probe_jsonl",
+            str(pr_file),
+            "--interfaces",
+            "4shot_plain,0shot_template_only,chat_template",
+            "--benchmarks",
+            "math500,gsm8k",
+            "--gpu_memory_utilization",
+            os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
+        ]
+        subprocess.run(obs2_forensic_cmd, env=env, check=True)
+
+        s1 = json.loads((diag_dir / f"forensic_summary_{sp.run_id}_obs1_in_process_export.json").read_text(encoding="utf-8"))
+        s2 = json.loads((diag_dir / f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json").read_text(encoding="utf-8"))
+        modes = {s1.get("export_path_mode"), s2.get("export_path_mode")}
+        if modes != {"in_process_export", "saved_bundle_remerge"}:
+            raise RuntimeError(f"G2 dual-export failed mode distinctness check for {sp.run_id}: got modes={modes}")
+        if s1.get("bundle_weights_sha256") != src_w_sha or s2.get("bundle_weights_sha256") != src_w_sha:
+            raise RuntimeError(f"G2 dual-export source_weights_sha256 mismatch across observations for {sp.run_id}!")
+        if s1.get("training_hash") != tr_hash or s2.get("training_hash") != tr_hash:
+            raise RuntimeError(f"G2 dual-export training_hash mismatch across observations for {sp.run_id}!")
+
+        tensor_cmp = compare_exported_model_dirs(live_inproc_export_dir, remerged_dir)
+        pair_record = {
+            "run_id": sp.run_id,
+            "forced_mb": forced_mb_for_wave3_spec(sp.run_id),
+            "source_weights_sha256": src_w_sha,
+            "training_hash": tr_hash,
+            "obs1_export_mode": "in_process_export",
+            "obs2_export_mode": "saved_bundle_remerge",
+            "tensor_comparison": tensor_cmp,
+            "obs1_probe_gate": s1.get("probe_consistency_gate"),
+            "obs2_probe_gate": s2.get("probe_consistency_gate"),
+            "obs1_4shot_math500_acc": ((s1.get("interfaces") or {}).get("4shot_plain") or {}).get("math500", {}).get("core6_fallback_acc"),
+            "obs2_4shot_math500_acc": ((s2.get("interfaces") or {}).get("4shot_plain") or {}).get("math500", {}).get("core6_fallback_acc"),
+            "obs1_summary_file": f"forensic_summary_{sp.run_id}_obs1_in_process_export.json",
+            "obs2_summary_file": f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json",
+        }
+        cmp_out = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json"
+        tmp_c = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json.tmp"
+        tmp_c.write_text(json.dumps(pair_record, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp_c), str(cmp_out))
+        hf_c_up = resolve_hf_sync_client(hf_sync=True)
+        if hf_c_up.available:
+            for up_p in [
+                cmp_out,
+                diag_dir / f"forensic_summary_{sp.run_id}_obs1_in_process_export.json",
+                diag_dir / f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json",
+                *sorted(diag_dir.glob(f"forensic_texts_{sp.run_id}_obs*.jsonl.*")),
+            ]:
+                if up_p.is_file():
+                    ok = hf_c_up.upload_file(
+                        up_p,
+                        f"{hf_c_up.subdir}/forensics_wave3/{up_p.name}",
+                        commit_message=f"neo_modern: archive G2 dual-export forensic {up_p.name}",
+                    )
+                    if not ok:
+                        raise RuntimeError(f"Failed to archive G2 forensic artifact {up_p.name} to Private HF!")
+        return pair_record
+    finally:
+        shutil.rmtree(live_inproc_export_dir, ignore_errors=True)
+        shutil.rmtree(remerged_dir, ignore_errors=True)
 
 
 def run_wave3_phase(
@@ -429,6 +737,10 @@ def run_wave3_phase(
     if phase not in group_map:
         raise ValueError(f"Unknown phase={phase!r}")
 
+    prof = detect_hardware_profile(strict_arch_check=False) if not dry_run else None
+    if prof is not None:
+        validate_wave3_datacenter_hardware(prof, context_label=f"Wave-3 {phase}")
+
     selected = group_map[phase]
     runs_dir = work_root / "runs_wave3"
     res_dir = work_root / "results_wave3"
@@ -444,11 +756,8 @@ def run_wave3_phase(
         ds_file = data_dir / f"{sp.dataset_tag}.jsonl"
         pr_file = data_dir / "qwen3_probe.jsonl"
         is_g2 = sp.batch_group == "W3_G2"
-        # CRITICAL G2 CAUSAL CONTROL:
-        # For G2, Observation #1 runs via LIVE `in_process_export` (`NEO_FORCE_SAVED_BUNDLE_MERGE=0`) inside orchestrator,
-        # and Observation #2 immediately reconstructs the independent `saved_bundle_remerge` via `diag_math_forensics`
-        # on the exact same trained state (`4` trainings -> `8` dual-export observations + probe CE consistency gate on both!).
         use_saved_merge_in_orch = "0" if is_g2 else "1"
+
         cmd = [
             sys.executable,
             "-m",
@@ -472,6 +781,11 @@ def run_wave3_phase(
             str(res_dir),
             "--save_every_steps",
             "100",
+            *(
+                ["--vllm_gpu_mem_util", os.environ["NEO_ORCH_VLLM_UTIL"]]
+                if os.environ.get("NEO_ORCH_VLLM_UTIL")
+                else []
+            ),
         ]
         if dry_run:
             executed.append(
@@ -485,38 +799,63 @@ def run_wave3_phase(
             )
             continue
 
+        if is_g2:
+            cmp_done_p = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json"
+            m_done_p = res_dir / f"metrics_{sp.run_id}.json"
+            if cmp_done_p.is_file() and m_done_p.is_file():
+                cmp_j = json.loads(cmp_done_p.read_text(encoding="utf-8"))
+                if (
+                    cmp_j.get("obs1_export_mode") == "in_process_export"
+                    and cmp_j.get("obs2_export_mode") == "saved_bundle_remerge"
+                    and isinstance(cmp_j.get("tensor_comparison"), dict)
+                ):
+                    executed.append({"run_id": sp.run_id, "forced_mb": f_mb, "status": "already_verified_dual_export"})
+                    continue
+            # CRITICAL P0-5 RESTART INTEGRITY:
+            # If a previous interrupted run left `TRAIN_DONE.json` or `adapter_meta.json` WITHOUT completing both
+            # the live `in_process_export` observation AND the dual-export comparison, reset the local/remote final
+            # bundle (preserving 100-step encrypted mid-checkpoints if any!) so Observation #1 is GUARANTEED to come
+            # from a live `in_process_export` rather than silently substituting a second `saved_bundle_remerge`!
+            b_local = runs_dir / sp.run_id
+            if b_local.exists():
+                for fn in ("TRAIN_DONE.json", "EVAL_DONE.json", "VERIFIED.json", "adapter_meta.json", "adapter_weights.safetensors"):
+                    (b_local / fn).unlink(missing_ok=True)
+            m_done_p.unlink(missing_ok=True)
+            hf_c = resolve_hf_sync_client(hf_sync=True)
+            if hf_c.available:
+                for r_stale in (
+                    f"{hf_c.subdir}/runs/{sp.run_id}/train_done_adapter.tar.zst",
+                    f"{hf_c.subdir}/runs/{sp.run_id}/metrics_{sp.run_id}.json",
+                    f"{hf_c.subdir}/runs/{sp.run_id}/EVAL_DONE.json",
+                    f"{hf_c.subdir}/runs/{sp.run_id}/VERIFIED.json",
+                ):
+                    if hf_c.file_exists(r_stale):
+                        hf_c.delete_file(r_stale, commit_message=f"neo_modern: reset incomplete G2 dual-export {sp.run_id}")
+
         env = dict(os.environ)
         env["NEO_FORCE_MB"] = str(f_mb)
         env["NEO_FORCE_SAVED_BUNDLE_MERGE"] = use_saved_merge_in_orch
+        env["NEO_KEEP_MERGED_EXPORT"] = "1" if is_g2 else "0"
         env["NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT"] = "1"
         rc = subprocess.call(cmd, env=env)
         if rc != 0:
             raise RuntimeError(f"Wave-3 spec {sp.run_id} failed with rc={rc}")
 
         if is_g2:
-            # Observation #2 on the identical G2 trained state: independent saved-bundle FP32->BF16 re-merge + full raw text!
-            f_cmd = [
-                sys.executable,
-                "-m",
-                "neo_modern.tools.diag_math_forensics",
-                "--label",
-                f"{sp.run_id}_saved_remerge",
-                "--model_or_bundle",
-                str(runs_dir / sp.run_id),
-                "--is_bundle",
-                "--out_dir",
-                str(diag_dir),
-                "--probe_jsonl",
-                str(pr_file),
-                "--interfaces",
-                "4shot_plain,0shot_template_only,chat_template",
-                "--benchmarks",
-                "math500,gsm8k",
-                "--gpu_memory_utilization",
-                os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
-            ]
-            subprocess.run(f_cmd, env=env, check=True)
-        executed.append({"run_id": sp.run_id, "forced_mb": f_mb, "status": "ok"})
+            assert prof is not None
+            live_inproc_dir = Path(prof.merged_temp_root) / f"{sp.run_id}_merged"
+            pair_rec = _verify_and_record_g2_dual_export(
+                sp,
+                runs_dir=runs_dir,
+                res_dir=res_dir,
+                diag_dir=diag_dir,
+                pr_file=pr_file,
+                live_inproc_export_dir=live_inproc_dir,
+                env=env,
+            )
+            executed.append({"run_id": sp.run_id, "forced_mb": f_mb, "status": "ok", "dual_export": pair_rec})
+        else:
+            executed.append({"run_id": sp.run_id, "forced_mb": f_mb, "status": "ok"})
 
     return {"phase": phase, "count": len(executed), "executed": executed}
 

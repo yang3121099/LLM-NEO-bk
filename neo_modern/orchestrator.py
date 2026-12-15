@@ -28,6 +28,7 @@ import torch
 
 from .data_pipeline import (
     CodeEvalProtocol,
+    _read_paired_records_compressed,
     infer_tokenizer_family,
     run_full_benchmark_suite,
     validate_dataset_identity,
@@ -1027,12 +1028,33 @@ def is_train_completed(
         actual_w_sha = compute_model_dir_weights_sha256(w_fp)
         if actual_w_sha != td_w_sha:
             return False
-        if expected_probe_sha256 is not None or require_probe_trace:
-            tm_psha = str(tm.get("probe_sha256") or "").strip()
-            td_psha = str(data.get("probe_sha256") or "").strip()
-            if len(tm_psha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in tm_psha):
+        tm_psha = str(tm.get("probe_sha256") or "").strip()
+        td_psha = str(data.get("probe_sha256") or "").strip()
+        prov_psha = str(prov.get("probe_sha256") or "").strip()
+        am_psha = str(meta.get("probe_sha256") or "").strip()
+        tm_pt_sha = str(tm.get("probe_trace_sha256") or "").strip()
+        td_pt_sha = str(data.get("probe_trace_sha256") or "").strip()
+        prov_pt_sha = str(prov.get("probe_trace_sha256") or "").strip()
+        am_pt_sha = str(meta.get("probe_trace_sha256") or "").strip()
+        present_pshas = {x for x in (tm_psha, td_psha, prov_psha, am_psha) if x}
+        present_pt_shas = {x for x in (tm_pt_sha, td_pt_sha, prov_pt_sha, am_pt_sha) if x}
+        if len(present_pshas) > 1 or len(present_pt_shas) > 1:
+            return False
+        is_blind_cohort = run_id.startswith(("s2d1_", "s2d2_")) or str(tm.get("batch_group") or "") in ("2D.1", "2D.2")
+        must_check_probe = bool(
+            expected_probe_sha256 is not None
+            or require_probe_trace
+            or is_blind_cohort
+            or bool(present_pt_shas)
+        )
+        if must_check_probe:
+            # Require finalized 3-file probe_sha256 & probe_trace_sha256 copies (and reject conflicting provenance copies)
+            for req_psha in (tm_psha, td_psha, am_psha):
+                if len(req_psha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in req_psha):
+                    return False
+            if len({tm_psha, td_psha, am_psha}) != 1:
                 return False
-            if td_psha and td_psha != tm_psha:
+            if prov and ("probe_sha256" in prov) and prov_psha != tm_psha:
                 return False
             if expected_probe_sha256 and tm_psha != str(expected_probe_sha256).strip():
                 return False
@@ -1041,14 +1063,14 @@ def is_train_completed(
                 return False
             pt_bytes = pt_p.read_bytes()
             actual_pt_sha = hashlib.sha256(pt_bytes).hexdigest()
-            td_pt_sha = str(data.get("probe_trace_sha256") or "").strip()
-            tm_pt_sha = str(tm.get("probe_trace_sha256") or "").strip()
-            rec_pt_sha = td_pt_sha or tm_pt_sha
-            if len(rec_pt_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in rec_pt_sha):
+            for req_pt_sha in (tm_pt_sha, td_pt_sha, am_pt_sha):
+                if len(req_pt_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in req_pt_sha):
+                    return False
+            if len({tm_pt_sha, td_pt_sha, am_pt_sha}) != 1:
                 return False
-            if td_pt_sha and tm_pt_sha and td_pt_sha != tm_pt_sha:
+            if prov and ("probe_trace_sha256" in prov) and prov_pt_sha != tm_pt_sha:
                 return False
-            if actual_pt_sha != rec_pt_sha:
+            if actual_pt_sha != tm_pt_sha:
                 return False
             pt_rows = [json.loads(ln) for ln in pt_bytes.decode("utf-8", errors="strict").splitlines() if ln.strip()]
             if not pt_rows:
@@ -1060,8 +1082,16 @@ def is_train_completed(
                 st_pt = r_pt.get("step")
                 if type(st_pt) is not int or st_pt < 0 or st_pt > c_steps or st_pt in seen_st:
                     return False
+                if "probe/ce" not in r_pt or not math.isfinite(float(r_pt["probe/ce"])):
+                    return False
                 seen_st.add(st_pt)
-            if c_steps not in seen_st:
+            probe_every = int(((tm.get("config") or {}) if isinstance(tm.get("config"), dict) else {}).get("eval_probe_every") or 100)
+            req_milestones = {0, c_steps} | set(range(max(1, probe_every), c_steps + 1, max(1, probe_every)))
+            if not req_milestones.issubset(seen_st):
+                return False
+        elif present_pshas:
+            only_psha = next(iter(present_pshas))
+            if len(only_psha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in only_psha):
                 return False
         return True
     except Exception:
@@ -1142,12 +1172,59 @@ def validate_export_probe_gate_evidence(
                 return False
             if expected_probe_sha256 and tm_psha != str(expected_probe_sha256).strip():
                 return False
+            pt_bytes = probe_trace_path.read_bytes()
+            actual_pt_sha = hashlib.sha256(pt_bytes).hexdigest()
+            tm_pt_sha = str(tm_obj.get("probe_trace_sha256") or "").strip()
+            sib_td_p = train_manifest_path.parent / "TRAIN_DONE.json"
+            sib_am_p = train_manifest_path.parent / "adapter_meta.json"
+            expected_pt_shas: set[str] = set()
+            if tm_pt_sha:
+                expected_pt_shas.add(tm_pt_sha)
+            if sib_td_p.is_file():
+                sib_td = json.loads(sib_td_p.read_text(encoding="utf-8"))
+                if not isinstance(sib_td, dict):
+                    return False
+                for _k_td in (
+                    str(sib_td.get("probe_trace_sha256") or "").strip(),
+                    str(((sib_td.get("provenance") or {}) if isinstance(sib_td.get("provenance"), dict) else {}).get("probe_trace_sha256") or "").strip(),
+                ):
+                    if _k_td:
+                        expected_pt_shas.add(_k_td)
+            if sib_am_p.is_file():
+                sib_am = json.loads(sib_am_p.read_text(encoding="utf-8"))
+                if isinstance(sib_am, dict):
+                    _am_pts = str(sib_am.get("probe_trace_sha256") or "").strip()
+                    if _am_pts:
+                        expected_pt_shas.add(_am_pts)
+            if len(expected_pt_shas) > 1:
+                return False
+            if expected_pt_shas:
+                only_exp_pt = next(iter(expected_pt_shas))
+                if len(only_exp_pt) != 64 or actual_pt_sha != only_exp_pt:
+                    return False
             pt_lines = [
                 json.loads(ln)
-                for ln in probe_trace_path.read_text(encoding="utf-8").splitlines()
+                for ln in pt_bytes.decode("utf-8", errors="strict").splitlines()
                 if ln.strip()
             ]
             if not pt_lines:
+                return False
+            seen_gate_steps: set[int] = set()
+            for row_pt in pt_lines:
+                if not isinstance(row_pt, dict):
+                    return False
+                r_rid = row_pt.get("run_id")
+                if not isinstance(r_rid, str) or not r_rid.strip() or r_rid.strip() != tm_rid:
+                    return False
+                r_st = row_pt.get("step")
+                if type(r_st) is not int or r_st < 0 or r_st > comp_s or r_st in seen_gate_steps:
+                    return False
+                if "probe/ce" not in row_pt or not math.isfinite(float(row_pt["probe/ce"])):
+                    return False
+                seen_gate_steps.add(r_st)
+            probe_ev = int(((tm_obj.get("config") or {}) if isinstance(tm_obj.get("config"), dict) else {}).get("eval_probe_every") or 100)
+            req_gate_milestones = {0, comp_s} | set(range(max(1, probe_ev), comp_s + 1, max(1, probe_ev)))
+            if not req_gate_milestones.issubset(seen_gate_steps):
                 return False
             last_pt = pt_lines[-1]
             if not isinstance(last_pt, dict):
@@ -1171,6 +1248,81 @@ def validate_export_probe_gate_evidence(
         except Exception:
             return False
     return True
+
+
+def _reject_nonfinite_json_constant(const_str: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {const_str!r} is forbidden in evaluation metrics!")
+
+
+def _strict_verify_metrics_and_paired(
+    metrics_path: str | Path,
+    *,
+    expected_benchmarks: Optional[Sequence[str]] = None,
+    expected_run_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Hardened orchestration wrapper around frozen `verify_eval_outputs`:
+      - Rejects JSON `NaN`/`Infinity`, string `"NaN"`, `bool`, and non-integer `n_items` (e.g. `500.9`),
+      - Rejects non-finite or non-numeric `correct` fields inside compressed paired archives,
+      - Returns authenticated `metrics_sha256` alongside `paired_sha256` without modifying frozen `data_pipeline.py`.
+    """
+    mp = Path(metrics_path)
+    raw_bytes = mp.read_bytes()
+    mdata = json.loads(raw_bytes.decode("utf-8", errors="strict"), parse_constant=_reject_nonfinite_json_constant)
+    if not isinstance(mdata, dict):
+        raise ValueError(f"Metrics file {mp} is not a JSON object.")
+    if "macro_avg" in mdata:
+        ma = mdata["macro_avg"]
+        if isinstance(ma, bool) or not isinstance(ma, (int, float)) or not math.isfinite(float(ma)) or not (0.0 <= float(ma) <= 1.0):
+            raise ValueError(f"Metrics file {mp} has invalid non-finite or out-of-range macro_avg={ma!r}")
+    benches = mdata.get("benchmarks")
+    if not isinstance(benches, dict) or not benches:
+        raise ValueError(f"Metrics file {mp} missing non-empty benchmarks object.")
+    for bname, binfo in benches.items():
+        if not isinstance(binfo, dict):
+            raise ValueError(f"Benchmark {bname!r} in {mp} is not a dict.")
+        n_it = binfo.get("n_items")
+        if type(n_it) is not int or n_it <= 0:
+            raise ValueError(f"Benchmark {bname!r} in {mp} must have exact integer n_items > 0, got {n_it!r}")
+        acc = binfo.get("accuracy")
+        if isinstance(acc, bool) or not isinstance(acc, (int, float)) or not math.isfinite(float(acc)) or not (0.0 <= float(acc) <= 1.0):
+            raise ValueError(f"Benchmark {bname!r} in {mp} must have finite numeric accuracy in [0, 1], got {acc!r}")
+    v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks, expected_run_id=expected_run_id)
+    pf = Path(str(mdata["paired_file"]))
+    p_rows = _read_paired_records_compressed(pf)
+    for prow in p_rows:
+        if not isinstance(prow, dict):
+            raise ValueError(f"Non-object paired record in {pf}")
+        cv = prow.get("correct")
+        if isinstance(cv, bool) or not isinstance(cv, (int, float)) or not math.isfinite(float(cv)) or not (0.0 <= float(cv) <= 1.0):
+            raise ValueError(f"Invalid non-finite or non-numeric paired `correct`={cv!r} in {pf}")
+    out_res = dict(v_res)
+    out_res["metrics_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+    return out_res
+
+
+def _stamp_metrics_sha256_into_verified_marker(
+    verified_f: Path,
+    variant_metrics_paths: Sequence[Path],
+    *,
+    expected_benchmarks: Optional[Sequence[str]] = None,
+) -> None:
+    """Validate all variant metrics via `_strict_verify_metrics_and_paired` and record `metrics_sha256` inside `VERIFIED.json`."""
+    vf_obj = json.loads(verified_f.read_text(encoding="utf-8"))
+    if not isinstance(vf_obj, dict) or not isinstance(vf_obj.get("variants"), list):
+        raise ValueError(f"Malformed VERIFIED.json at {verified_f}")
+    msha_by_mp: Dict[str, str] = {}
+    for mp in variant_metrics_paths:
+        strict_res = _strict_verify_metrics_and_paired(mp, expected_benchmarks=expected_benchmarks)
+        msha_by_mp[str(mp)] = str(strict_res["metrics_sha256"])
+    for ve in vf_obj["variants"]:
+        if isinstance(ve, dict):
+            m_key = str(ve.get("metrics_file") or "")
+            if m_key in msha_by_mp:
+                ve["metrics_sha256"] = msha_by_mp[m_key]
+    tmp_vf = Path(f"{verified_f}.tmp")
+    tmp_vf.write_text(json.dumps(vf_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(str(tmp_vf), str(verified_f))
 
 
 def is_eval_completed(
@@ -1273,13 +1425,17 @@ def is_eval_completed(
                 mp = Path(results_dir) / f"metrics_{vid}.json"
                 if not mp.is_file():
                     return False
-                v_res = verify_eval_outputs(mp, expected_benchmarks=expected_benchmarks, expected_run_id=vid)
+                v_res = _strict_verify_metrics_and_paired(mp, expected_benchmarks=expected_benchmarks, expected_run_id=vid)
                 v_entry = vf_by_metrics.get(str(mp))
                 if not isinstance(v_entry, dict) or v_entry.get("run_id") != vid:
                     return False
                 rec_sha = str(v_entry.get("paired_sha256") or "")
                 if not rec_sha or rec_sha != v_res["paired_sha256"]:
                     return False
+                if "metrics_sha256" in v_entry:
+                    rec_m_sha = str(v_entry.get("metrics_sha256") or "").strip()
+                    if len(rec_m_sha) != 64 or rec_m_sha != v_res["metrics_sha256"]:
+                        return False
                 v_w = str(v_entry.get("weights_sha256") or "")
                 v_sw = str(v_entry.get("source_weights_sha256") or "")
                 v_th = str(v_entry.get("training_hash") or "")
@@ -1435,6 +1591,8 @@ def is_eval_completed(
                         output_root,
                         expected_spec_hash=expected_spec_hash,
                         require_steps_and_weights=True,
+                        expected_probe_sha256=expected_probe_sha256,
+                        require_probe_trace=bool(require_export_probe_gate or expected_probe_sha256 is not None),
                     ):
                         return False
                 else:
@@ -1453,6 +1611,18 @@ def is_eval_completed(
                         return False
                     if expected_spec_hash and str(reap_j.get("spec_hash") or "") != expected_spec_hash:
                         return False
+                    if require_export_probe_gate or expected_probe_sha256 is not None:
+                        pt_reap_p = rdir / "probe_trace.jsonl"
+                        if not pt_reap_p.is_file():
+                            return False
+                        reap_pt_sha = hashlib.sha256(pt_reap_p.read_bytes()).hexdigest()
+                        for _doc_p in (tm_j, td_j, am_j):
+                            _ps = str(_doc_p.get("probe_sha256") or "").strip()
+                            _pts = str(_doc_p.get("probe_trace_sha256") or "").strip()
+                            if len(_ps) != 64 or len(_pts) != 64 or _pts != reap_pt_sha:
+                                return False
+                            if expected_probe_sha256 and _ps != str(expected_probe_sha256).strip():
+                                return False
             return True
         except Exception:
             return False
@@ -1647,17 +1817,52 @@ class PrivateHFSyncClient:
             warnings.warn(f"[hf-sync] Non-fatal list_remote_files failure: {exc}")
             return set()
 
-    def file_exists(self, remote_path: str) -> bool:
+    def file_exists(
+        self,
+        remote_path: str,
+        *,
+        revision: Optional[str] = None,
+        require_revision: bool = False,
+    ) -> bool:
         try:
             api = self.ensure_private()
             if api is None:
                 return False
+            import inspect as _insp
+
+            def _accepts_kw(fn: Any, kw_name: str) -> bool:
+                try:
+                    sig = _insp.signature(fn)
+                    return kw_name in sig.parameters or any(
+                        p.kind == _insp.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except Exception:
+                    return False
+
             if hasattr(api, "get_paths_info"):
-                infos = api.get_paths_info(repo_id=self.repo_id, paths=[remote_path], repo_type="model")
+                kw_p: Dict[str, Any] = {"repo_id": self.repo_id, "paths": [remote_path], "repo_type": "model"}
+                if revision is not None:
+                    if _accepts_kw(api.get_paths_info, "revision"):
+                        kw_p["revision"] = revision
+                    elif require_revision:
+                        raise RuntimeError(f"api.get_paths_info does not support pinned revision={revision!r}")
+                infos = api.get_paths_info(**kw_p)
                 return bool(infos)
             if hasattr(api, "file_exists"):
-                return bool(api.file_exists(repo_id=self.repo_id, filename=remote_path, repo_type="model"))
-            info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True)
+                kw_f: Dict[str, Any] = {"repo_id": self.repo_id, "filename": remote_path, "repo_type": "model"}
+                if revision is not None:
+                    if _accepts_kw(api.file_exists, "revision"):
+                        kw_f["revision"] = revision
+                    elif require_revision:
+                        raise RuntimeError(f"api.file_exists does not support pinned revision={revision!r}")
+                return bool(api.file_exists(**kw_f))
+            kw_r: Dict[str, Any] = {"repo_id": self.repo_id, "repo_type": "model", "files_metadata": True}
+            if revision is not None:
+                if _accepts_kw(api.repo_info, "revision"):
+                    kw_r["revision"] = revision
+                elif require_revision:
+                    raise RuntimeError(f"api.repo_info does not support pinned revision={revision!r}")
+            info = api.repo_info(**kw_r)
             siblings = getattr(info, "siblings", []) or []
             return any(getattr(s, "rfilename", None) == remote_path for s in siblings)
         except PermissionError:
@@ -1672,6 +1877,8 @@ class PrivateHFSyncClient:
                     f"[hf-sync] file_exists HTTP {status_code} failure ({cls_name}) for {remote_path}: {exc}"
                 ) from exc
             if isinstance(exc, FileNotFoundError) or cls_name in ("EntryNotFoundError", "RevisionNotFoundError"):
+                if cls_name == "RevisionNotFoundError" and revision is not None:
+                    raise RuntimeError(f"[hf-sync] Pinned revision {revision!r} not found for {remote_path}: {exc}") from exc
                 return False
             raise RuntimeError(f"[hf-sync] file_exists check failed for {remote_path}: {exc}") from exc
 
@@ -1740,26 +1947,52 @@ class PrivateHFSyncClient:
             warnings.warn(f"[hf-sync] Non-fatal upload_file failure for {remote_path}: {exc}")
             return False
 
-    def download_file(self, remote_path: str, local_path: str | Path) -> bool:
+    def download_file(
+        self,
+        remote_path: str,
+        local_path: str | Path,
+        *,
+        revision: Optional[str] = None,
+        require_revision: bool = False,
+    ) -> bool:
         try:
             api = self.ensure_private()
-            if api is None or not self.file_exists(remote_path):
+            if api is None or not self.file_exists(remote_path, revision=revision, require_revision=require_revision):
                 return False
             dst = Path(local_path)
             dst.parent.mkdir(parents=True, exist_ok=True)
+            import inspect as _insp
+
             if hasattr(api, "hf_hub_download"):
-                downloaded = api.hf_hub_download(repo_id=self.repo_id, filename=remote_path, repo_type="model")
+                kw_dl: Dict[str, Any] = {"repo_id": self.repo_id, "filename": remote_path, "repo_type": "model"}
+                if revision is not None:
+                    try:
+                        sig_dl = _insp.signature(api.hf_hub_download)
+                        sup_rev = "revision" in sig_dl.parameters or any(
+                            p.kind == _insp.Parameter.VAR_KEYWORD for p in sig_dl.parameters.values()
+                        )
+                    except Exception:
+                        sup_rev = False
+                    if sup_rev:
+                        kw_dl["revision"] = revision
+                    elif require_revision:
+                        warnings.warn(f"[hf-sync] Refusing unpinned download_file for {remote_path}: api.hf_hub_download lacks revision")
+                        return False
+                downloaded = api.hf_hub_download(**kw_dl)
                 if Path(downloaded).resolve() != dst.resolve():
                     shutil.copy2(downloaded, dst)
                 return True
             from huggingface_hub import hf_hub_download  # type: ignore
 
-            downloaded = hf_hub_download(
-                repo_id=self.repo_id,
-                filename=remote_path,
-                repo_type="model",
-                token=getattr(api, "token", None),
-            )
+            kw_hdl: Dict[str, Any] = {
+                "repo_id": self.repo_id,
+                "filename": remote_path,
+                "repo_type": "model",
+                "token": getattr(api, "token", None),
+            }
+            if revision is not None:
+                kw_hdl["revision"] = revision
+            downloaded = hf_hub_download(**kw_hdl)
             shutil.copy2(downloaded, dst)
             return True
         except PermissionError:
@@ -1980,6 +2213,7 @@ def _run_eval_subprocess(
     provenance_dir: Optional[Path] = None,
     hf_sync: bool = True,
     hf_repo_id: Optional[str] = DEFAULT_HF_PRIVATE_REPO,
+    no_remote_partial_recovery: bool = False,
 ) -> Dict[str, Any]:
     """Run benchmark evaluation in a clean subprocess (isolating VRAM and CUDA_VISIBLE_DEVICES)."""
     cmd = [
@@ -1999,6 +2233,8 @@ def _run_eval_subprocess(
         "--code_eval_protocol",
         code_eval_protocol,
     ]
+    if no_remote_partial_recovery:
+        cmd.append("--no_remote_partial_recovery")
     if not hf_sync:
         cmd.append("--no_hf_sync")
     if hf_repo_id is not None and hf_repo_id != DEFAULT_HF_PRIVATE_REPO:
@@ -2313,6 +2549,54 @@ BLIND_FREEZE_SELECTORS: Tuple[str, ...] = (
     "min_cka_d100",
 )
 
+BLIND_FREEZE_SELECTOR_DIRECTIONS: Tuple[Tuple[str, bool], ...] = (
+    ("min_u1", True),
+    ("min_effective_lr", True),
+    ("min_func_drift_kl", True),
+    ("min_val_fkl", True),
+    ("max_cka_d25", False),
+    ("min_cka_d100", True),
+)
+
+
+def compute_canonical_spec_amplitude_metrics(spec: ExperimentSpec) -> Dict[str, float]:
+    """Compute canonical update-amplitude invariants directly from `ExperimentSpec` (never trusting mutable manifest fields)."""
+    from .scaling import compute_update_amplitude_metrics, resolve_scaling_spec
+
+    sc_spec = resolve_scaling_spec(
+        spec.parameterization,
+        spec.scaling_rule,
+        lora_rank=spec.lora_rank,
+        ref_rank=spec.ref_rank,
+        ref_scaling=spec.ref_scaling,
+        init_lora_weights=spec.init_lora_weights,
+        target_modules=spec.target_modules,
+    )
+    eff_lr = float(spec.learning_rate)
+    if spec.amplitude_match_power is not None and sc_spec is not None:
+        anchor_lr = float(spec.ref_lr if spec.ref_lr is not None else spec.learning_rate)
+        eff_lr = compute_amplitude_matched_lr(
+            spec.lora_rank,
+            sc_spec.expected_scaling,
+            amplitude_match_power=float(spec.amplitude_match_power),
+            ref_rank=spec.ref_rank,
+            ref_lr=anchor_lr,
+            ref_scaling=spec.ref_scaling,
+        )
+    if sc_spec is not None:
+        amp = compute_update_amplitude_metrics(spec.lora_rank, sc_spec.expected_scaling, eff_lr)
+        amp["scaling_s"] = float(sc_spec.expected_scaling)
+        amp["rank"] = float(spec.lora_rank)
+        return amp
+    return {
+        "rank": 0.0,
+        "effective_lr": eff_lr,
+        "u0_s_eta": eff_lr,
+        "u05_sqrtr_s_eta": eff_lr,
+        "u1_r_s_eta": eff_lr,
+        "scaling_s": 1.0,
+    }
+
 
 def validate_blind_freeze_json(
     freeze_path: str | Path,
@@ -2369,7 +2653,8 @@ def validate_blind_freeze_json(
         raise ValueError(
             f"Blind freeze JSON {fp} selectors {got_keys} != exact required 6 selectors {list(BLIND_FREEZE_SELECTORS)}."
         )
-    for sel_key, ranked_ids in rankings.items():
+    for sel_key, lower_better in BLIND_FREEZE_SELECTOR_DIRECTIONS:
+        ranked_ids = rankings.get(sel_key)
         if (
             not isinstance(ranked_ids, list)
             or len(ranked_ids) != len(cand_ids)
@@ -2378,6 +2663,17 @@ def validate_blind_freeze_json(
         ):
             raise ValueError(
                 f"Blind freeze JSON {fp} ranking {sel_key!r} must be a duplicate-free permutation of all {len(cand_ids)} candidates."
+            )
+        exp_ranked = [
+            r_id
+            for r_id, _ in sorted(
+                ((r_id, float(cands_dict[r_id][sel_key])) for r_id in sorted(cand_ids)),
+                key=lambda kv: (kv[1], kv[0]) if lower_better else (-kv[1], kv[0]),
+            )
+        ]
+        if ranked_ids != exp_ranked:
+            raise ValueError(
+                f"Blind freeze JSON {fp} ranking {sel_key!r} does not match canonical ordering of candidate features!"
             )
 
     blind_specs = [s for s in specs if s.batch_group in ("2D.1", "2D.2") and s.stage != "stage2_eval_only"]
@@ -2410,11 +2706,31 @@ def validate_blind_freeze_json(
                 f"Blind freeze JSON {fp} spec_hash mismatch for {gs.run_id!r}: "
                 f"{cand_spec_hashes.get(gs.run_id)!r} != {gs.spec_hash!r}"
             )
+        canon_amp = compute_canonical_spec_amplitude_metrics(gs)
+        got_u1 = float(cands_dict[gs.run_id]["min_u1"])
+        got_elr = float(cands_dict[gs.run_id]["min_effective_lr"])
+        exp_u1 = float(canon_amp["u1_r_s_eta"])
+        exp_elr = float(canon_amp["effective_lr"])
+        if abs(got_u1 - exp_u1) > max(1e-12, 1e-8 * abs(exp_u1)) or abs(got_elr - exp_elr) > max(1e-12, 1e-8 * abs(exp_elr)):
+            raise ValueError(
+                f"Blind freeze JSON {fp} unauthenticated amplitude mismatch for {gs.run_id!r}: "
+                f"got (u1={got_u1}, lr={got_elr}) != canonical ({exp_u1}, {exp_elr})"
+            )
     for bs in blind_specs:
         if cand_spec_hashes.get(bs.run_id) != bs.spec_hash:
             raise ValueError(
                 f"Blind freeze JSON {fp} spec_hash mismatch for {bs.run_id!r}: "
                 f"{cand_spec_hashes.get(bs.run_id)!r} != {bs.spec_hash!r}"
+            )
+        canon_bs_amp = compute_canonical_spec_amplitude_metrics(bs)
+        got_bs_u1 = float(cands_dict[bs.run_id]["min_u1"])
+        got_bs_elr = float(cands_dict[bs.run_id]["min_effective_lr"])
+        exp_bs_u1 = float(canon_bs_amp["u1_r_s_eta"])
+        exp_bs_elr = float(canon_bs_amp["effective_lr"])
+        if abs(got_bs_u1 - exp_bs_u1) > max(1e-12, 1e-8 * abs(exp_bs_u1)) or abs(got_bs_elr - exp_bs_elr) > max(1e-12, 1e-8 * abs(exp_bs_elr)):
+            raise ValueError(
+                f"Blind freeze JSON {fp} unauthenticated amplitude mismatch for {bs.run_id!r}: "
+                f"got (u1={got_bs_u1}, lr={got_bs_elr}) != canonical ({exp_bs_u1}, {exp_bs_elr})"
             )
 
     cand_w_hashes = frozen.get("candidate_weights_sha256")
@@ -2736,6 +3052,11 @@ def _run_eval_only_spec(
         expected_benchmarks=exp_benches,
         provenance=eval_prov,
     )
+    _stamp_metrics_sha256_into_verified_marker(
+        verified_f,
+        [m_path],
+        expected_benchmarks=exp_benches if benchmark_suites is None else None,
+    )
     run_prefix = f"{hf_client.subdir}/runs/{spec.run_id}"
     for fp in (eval_done_f, verified_f, m_path, p_path):
         if fp is not None and Path(fp).exists():
@@ -2920,10 +3241,11 @@ def _run_single_experiment_locked(
     if not is_stage2 and hf_client.file_exists(remote_done_path):
         return {"run_id": spec.run_id, "status": "skipped_completed"}
 
-    # Capture any previously authenticated per-variant (weights_sha256, paired_sha256, source_weights_sha256, training_hash)
+    # Capture any previously authenticated per-variant (weights_sha256, paired_sha256, metrics_sha256, source_weights_sha256, training_hash)
     # from VERIFIED.json BEFORE unlinking stale markers so _eval_all can NEVER recertify tampered cached metrics or swapped paired items!
     prior_verified_variants: Dict[str, Dict[str, str]] = {}
     prior_vf_path = out_dir / "VERIFIED.json"
+    had_prior_eval_evidence = prior_vf_path.is_file() or (out_dir / "EVAL_DONE.json").is_file()
     if prior_vf_path.is_file():
         try:
             _pvf = json.loads(prior_vf_path.read_text(encoding="utf-8"))
@@ -2942,15 +3264,19 @@ def _run_single_experiment_locked(
                             _vrid = str(_ve.get("run_id") or "").strip()
                             _vw = str(_ve.get("weights_sha256") or "").strip()
                             _vp = str(_ve.get("paired_sha256") or "").strip()
+                            _vm = str(_ve.get("metrics_sha256") or "").strip()
                             _vsw = str(_ve.get("source_weights_sha256") or _pvf.get("source_weights_sha256") or "").strip()
                             _vth = str(_ve.get("training_hash") or _pvf.get("training_hash") or "").strip()
                             if _vrid and len(_vw) == 64 and len(_vp) == 64 and len(_vsw) == 64 and _vth:
-                                prior_verified_variants[_vrid] = {
+                                _rec_pv = {
                                     "weights_sha256": _vw,
                                     "paired_sha256": _vp,
                                     "source_weights_sha256": _vsw,
                                     "training_hash": _vth,
                                 }
+                                if _vm:
+                                    _rec_pv["metrics_sha256"] = _vm
+                                prior_verified_variants[_vrid] = _rec_pv
         except Exception:
             prior_verified_variants = {}
 
@@ -3214,31 +3540,117 @@ def _run_single_experiment_locked(
             return public_scratch_transport.read_private_index(private_ckpt_idx_path) is not None
 
         local_resume = out_dir / "resume_state.pt"
+        prev_local_resume_bak = out_dir / "_prev_valid_local_resume_state.pt.bak"
+        prev_local_resume_bak.unlink(missing_ok=True)
         active_public_blob_rel: Optional[str] = None
         known_remote_ckpt_step: int = 0
         local_resume_step: int = 0
         had_valid_local_resume = False
+
+        # Shared canonical trainer-resume validator used across local_resume, encrypted public scratch, AND legacy remote_mid_ckpt!
+        from .train_kd import (
+            compute_expected_total_steps_and_training_hash,
+            validate_resume_checkpoint_payload,
+        )
+
+        probe_cfg = TrainKDConfig(
+            student_model=spec.student_model,
+            teacher_model=spec.teacher_model,
+            dataset_jsonl=dataset_jsonl,
+            probe_jsonl=probe_jsonl,
+            output_dir=str(out_dir),
+            wise_ft_lambdas=spec.wise_ft_lambdas,
+            run_id=spec.run_id,
+            parameterization=spec.parameterization,
+            scaling_rule=spec.scaling_rule,
+            lora_rank=spec.lora_rank,
+            ref_rank=spec.ref_rank,
+            ref_scaling=spec.ref_scaling,
+            amplitude_match_power=spec.amplitude_match_power,
+            ref_lr=spec.ref_lr,
+            loraplus_lr_ratio=spec.loraplus_lr_ratio,
+            init_lora_weights=spec.init_lora_weights,
+            target_modules=spec.target_modules,
+            objective=spec.objective,
+            on_policy_objective=spec.on_policy_objective,
+            on_policy_loss_type=spec.on_policy_loss_type,
+            on_policy_ce_ratio=spec.on_policy_ce_ratio,
+            offline_mixed_loss_control=spec.offline_mixed_loss_control,
+            kd_ratio=spec.kd_ratio,
+            skew_beta=spec.skew_beta,
+            eos_kd_mode=spec.eos_kd_mode,
+            teacher_chat_prefix_align=spec.teacher_chat_prefix_align,
+            teacher_tokenizer_name_or_path=spec.teacher_tokenizer_name_or_path,
+            on_policy_prob=spec.on_policy_prob,
+            use_intruder_damping=spec.use_intruder_damping,
+            damping_mode=spec.damping_mode,
+            use_seven_zone_weights=spec.use_seven_zone_weights,
+            seven_zone_format_weight=spec.seven_zone_format_weight,
+            token_weight_mode=spec.token_weight_mode,
+            weight_scope=spec.weight_scope,
+            cutoff_len=spec.cutoff_len,
+            per_device_batch_size=cur_sched.per_device_batch_size,
+            grad_accum_steps=cur_sched.grad_accum_steps,
+            learning_rate=spec.learning_rate,
+            num_epochs=spec.num_epochs,
+            max_steps=spec.max_steps,
+            seed=spec.seed,
+            require_probe=require_probe,
+            dataset_tag=spec.dataset_tag,
+            probe_tag=spec.probe_tag,
+            disallow_oom_mb_backoff=(spec.disallow_oom_mb_backoff or spec.on_policy_prob > 0.0),
+            remap_teacher_eos=spec.remap_teacher_eos,
+            spec_hash=spec.spec_hash,
+        )
+        exp_ds_sha_resume: Optional[str] = None
+        exp_tot_steps_resume: Optional[int] = None
+        exp_th_resume: Optional[str] = None
+        if Path(dataset_jsonl).is_file():
+            exp_ds_sha_resume, exp_tot_steps_resume, exp_th_resume = compute_expected_total_steps_and_training_hash(
+                probe_cfg,
+                world_size=cur_sched.world_size,
+            )
+        exp_pr_sha_resume = (
+            compute_bytes_sha256(probe_jsonl)
+            if (probe_jsonl and Path(probe_jsonl).is_file())
+            else ("__MISSING_PROBE__" if (probe_jsonl and require_probe) else None)
+        )
+        req_probe_hist = bool(
+            require_probe
+            or (exp_pr_sha_resume is not None)
+            or spec.batch_group in ("2D.1", "2D.2")
+            or spec.stage.startswith("stage2_wave3")
+            or spec.batch_group.startswith("W3_")
+        )
+
+        def _validate_ckpt_obj_strict(ckpt_obj: Any, source_label: str) -> int:
+            if not isinstance(ckpt_obj, dict):
+                raise RuntimeError(f"{source_label} checkpoint payload is not a dict")
+            if expected_spec_hash and ckpt_obj.get("spec_hash") != expected_spec_hash:
+                raise RuntimeError(
+                    f"{source_label} checkpoint spec_hash={ckpt_obj.get('spec_hash')!r} != expected {expected_spec_hash!r}"
+                )
+            return validate_resume_checkpoint_payload(
+                ckpt_obj,
+                probe_cfg,
+                expected_dataset_sha256=exp_ds_sha_resume,
+                expected_total_steps=exp_tot_steps_resume,
+                expected_training_hash=exp_th_resume,
+                expected_probe_sha256=exp_pr_sha_resume,
+                world_size=cur_sched.world_size,
+                require_probe_history=bool(req_probe_hist or (ckpt_obj.get("probe_sha256") is not None)),
+            )
+
         if local_resume.exists():
-            # CRITICAL P0-3 SAFETY: NEVER delete an existing local checkpoint on read/deserialization failure!
+            # CRITICAL P0-3 SAFETY: NEVER delete an existing local checkpoint on read/validation failure; preserve and fail closed!
             try:
                 _lr_obj = torch.load(str(local_resume), map_location="cpu", weights_only=False)
+                local_resume_step = _validate_ckpt_obj_strict(_lr_obj, f"Existing local ({local_resume})")
             except Exception as lr_exc:
                 raise RuntimeError(
-                    f"[encrypted-ckpt] Existing local checkpoint {local_resume} failed to load; preserving file and failing closed "
+                    f"[encrypted-ckpt] Existing local checkpoint {local_resume} failed strict validation; preserving file and failing closed "
                     f"rather than risking step regression: {lr_exc}"
                 ) from lr_exc
-            if not isinstance(_lr_obj, dict):
-                raise RuntimeError(f"[encrypted-ckpt] Existing local checkpoint {local_resume} is not a dict; preserving and failing closed!")
-            _lr_raw_step = _lr_obj.get("global_step") if "global_step" in _lr_obj else _lr_obj.get("step")
-            if type(_lr_raw_step) is not int or _lr_raw_step <= 0:
-                raise RuntimeError(
-                    f"[encrypted-ckpt] Existing local checkpoint {local_resume} has invalid global_step={_lr_raw_step!r}; preserving and failing closed!"
-                )
-            if _lr_obj.get("run_id") != spec.run_id:
-                raise RuntimeError(
-                    f"[encrypted-ckpt] Existing local checkpoint {local_resume} run_id={_lr_obj.get('run_id')!r} != {spec.run_id!r}!"
-                )
-            local_resume_step = _lr_raw_step
             had_valid_local_resume = True
 
         if is_lora and enable_encrypted_scratch:
@@ -3262,8 +3674,8 @@ def _run_single_experiment_locked(
                     assert isinstance(idx_obj, dict)
                     blob_rel = str(idx_obj["blob_path"]).strip()
                     active_public_blob_rel = blob_rel
-                    # Reconcile local vs remote step: restore into a temp file, inspect decrypted payload step & identity,
-                    # and atomically replace ONLY when restored_step == known_remote_ckpt_step > local_resume_step!
+                    # Reconcile local vs remote step: restore into a temp file, validate full trainer resume payload,
+                    # back up any existing valid local checkpoint, and atomically replace ONLY when restored_step == known_remote_ckpt_step > local_resume_step!
                     if (not had_valid_local_resume) or (local_resume_step < known_remote_ckpt_step):
                         dl_ok = False
                         if public_scratch_transport is not None:
@@ -3290,18 +3702,8 @@ def _run_single_experiment_locked(
                             expected_plaintext_sha256=str(idx_obj["plaintext_sha256"]),
                         )
                         restored_payload = torch.load(str(restored_resume_tmp), map_location="cpu", weights_only=False)
-                        if not isinstance(restored_payload, dict):
-                            raise RuntimeError("Decrypted checkpoint payload is not a dictionary")
-                        if restored_payload.get("run_id") != spec.run_id:
-                            raise RuntimeError(
-                                f"Decrypted checkpoint payload run_id={restored_payload.get('run_id')!r} != expected {spec.run_id!r}"
-                            )
-                        if expected_spec_hash and restored_payload.get("spec_hash") != expected_spec_hash:
-                            raise RuntimeError(
-                                f"Decrypted checkpoint payload spec_hash={restored_payload.get('spec_hash')!r} != expected {expected_spec_hash!r}"
-                            )
-                        restored_step = restored_payload.get("global_step")
-                        if type(restored_step) is not int or restored_step != known_remote_ckpt_step:
+                        restored_step = _validate_ckpt_obj_strict(restored_payload, "Decrypted public scratch")
+                        if restored_step != known_remote_ckpt_step:
                             raise RuntimeError(
                                 f"Decrypted checkpoint payload global_step={restored_step!r} != private index step={known_remote_ckpt_step}"
                             )
@@ -3309,126 +3711,14 @@ def _run_single_experiment_locked(
                             raise RuntimeError(
                                 f"Refusing checkpoint step regression: restored_step={restored_step} <= local_resume_step={local_resume_step}"
                             )
-                        # Validate full trainer resume compatibility BEFORE replacing any existing local checkpoint!
-                        probe_cfg = TrainKDConfig(
-                            student_model=spec.student_model,
-                            teacher_model=spec.teacher_model,
-                            dataset_jsonl=dataset_jsonl,
-                            probe_jsonl=probe_jsonl,
-                            output_dir=str(out_dir),
-                            wise_ft_lambdas=spec.wise_ft_lambdas,
-                            run_id=spec.run_id,
-                            parameterization=spec.parameterization,
-                            scaling_rule=spec.scaling_rule,
-                            lora_rank=spec.lora_rank,
-                            ref_rank=spec.ref_rank,
-                            ref_scaling=spec.ref_scaling,
-                            amplitude_match_power=spec.amplitude_match_power,
-                            ref_lr=spec.ref_lr,
-                            loraplus_lr_ratio=spec.loraplus_lr_ratio,
-                            init_lora_weights=spec.init_lora_weights,
-                            target_modules=spec.target_modules,
-                            objective=spec.objective,
-                            on_policy_objective=spec.on_policy_objective,
-                            on_policy_loss_type=spec.on_policy_loss_type,
-                            on_policy_ce_ratio=spec.on_policy_ce_ratio,
-                            offline_mixed_loss_control=spec.offline_mixed_loss_control,
-                            kd_ratio=spec.kd_ratio,
-                            skew_beta=spec.skew_beta,
-                            eos_kd_mode=spec.eos_kd_mode,
-                            teacher_chat_prefix_align=spec.teacher_chat_prefix_align,
-                            teacher_tokenizer_name_or_path=spec.teacher_tokenizer_name_or_path,
-                            on_policy_prob=spec.on_policy_prob,
-                            use_intruder_damping=spec.use_intruder_damping,
-                            damping_mode=spec.damping_mode,
-                            use_seven_zone_weights=spec.use_seven_zone_weights,
-                            seven_zone_format_weight=spec.seven_zone_format_weight,
-                            token_weight_mode=spec.token_weight_mode,
-                            weight_scope=spec.weight_scope,
-                            cutoff_len=spec.cutoff_len,
-                            per_device_batch_size=cur_sched.per_device_batch_size,
-                            grad_accum_steps=cur_sched.grad_accum_steps,
-                            learning_rate=spec.learning_rate,
-                            num_epochs=spec.num_epochs,
-                            max_steps=spec.max_steps,
-                            seed=spec.seed,
-                            require_probe=require_probe,
-                            dataset_tag=spec.dataset_tag,
-                            probe_tag=spec.probe_tag,
-                            disallow_oom_mb_backoff=(spec.disallow_oom_mb_backoff or spec.on_policy_prob > 0.0),
-                            remap_teacher_eos=spec.remap_teacher_eos,
-                            spec_hash=spec.spec_hash,
-                        )
-                        if Path(dataset_jsonl).is_file():
-                            from .train_kd import compute_expected_total_steps_and_training_hash
-
-                            exp_ds_sha, exp_tot_steps, exp_th_resume = compute_expected_total_steps_and_training_hash(
-                                probe_cfg,
-                                world_size=cur_sched.world_size,
-                            )
-                            if restored_payload.get("dataset_sha256") != exp_ds_sha:
-                                raise RuntimeError(
-                                    f"Decrypted checkpoint dataset_sha256={restored_payload.get('dataset_sha256')!r} != {exp_ds_sha!r}"
-                                )
-                            if restored_step >= exp_tot_steps:
-                                raise RuntimeError(
-                                    f"Decrypted checkpoint global_step={restored_step} >= total_steps={exp_tot_steps}"
-                                )
-                            if restored_payload.get("training_hash") != exp_th_resume:
-                                raise RuntimeError(
-                                    f"Decrypted checkpoint training_hash={restored_payload.get('training_hash')!r} != expected {exp_th_resume!r}"
-                                )
-                        exp_pr_sha_resume = (
-                            compute_bytes_sha256(probe_jsonl)
-                            if (probe_jsonl and Path(probe_jsonl).is_file())
-                            else ("__MISSING_PROBE__" if (probe_jsonl and require_probe) else None)
-                        )
-                        if (exp_pr_sha_resume is not None) or require_probe or (restored_payload.get("probe_sha256") is not None):
-                            if restored_payload.get("probe_sha256") != exp_pr_sha_resume:
-                                raise RuntimeError(
-                                    f"Decrypted checkpoint probe_sha256={restored_payload.get('probe_sha256')!r} != expected {exp_pr_sha_resume!r}"
-                                )
-                            if not isinstance(restored_payload.get("probe_trace_jsonl_text"), str):
-                                raise RuntimeError("Decrypted checkpoint missing authenticated probe_trace_jsonl_text string")
-                            _r_seen_st: set[int] = set()
-                            for _rln in str(restored_payload["probe_trace_jsonl_text"]).splitlines():
-                                if not _rln.strip():
-                                    continue
-                                _rj = json.loads(_rln)
-                                if not isinstance(_rj, dict) or _rj.get("run_id") != spec.run_id:
-                                    raise RuntimeError("Decrypted checkpoint probe_trace_jsonl_text has invalid/mismatched run_id")
-                                _rst = _rj.get("step")
-                                if type(_rst) is not int or _rst < 0 or _rst > restored_step or _rst in _r_seen_st:
-                                    raise RuntimeError(
-                                        f"Decrypted checkpoint probe_trace_jsonl_text has invalid, future, or duplicate step={_rst!r} (global_step={restored_step})"
-                                    )
-                                if "probe/ce" not in _rj or not math.isfinite(float(_rj["probe/ce"])):
-                                    raise RuntimeError("Decrypted checkpoint probe_trace_jsonl_text row lacks finite probe/ce")
-                                _r_seen_st.add(_rst)
-                            req_probe_milestones = {0} | set(
-                                range(int(probe_cfg.eval_probe_every), restored_step + 1, max(1, int(probe_cfg.eval_probe_every)))
-                            )
-                            if not req_probe_milestones.issubset(_r_seen_st):
-                                missing_ms = sorted(req_probe_milestones - _r_seen_st)
-                                raise RuntimeError(
-                                    f"Decrypted checkpoint probe_trace_jsonl_text missing required probe milestones {missing_ms} at step={restored_step}"
-                                )
-                        if restored_payload.get("world_size") != cur_sched.world_size:
-                            raise RuntimeError(
-                                f"Decrypted checkpoint world_size={restored_payload.get('world_size')!r} != {cur_sched.world_size}"
-                            )
-                        if restored_payload.get("effective_batch") != cur_sched.per_device_batch_size * cur_sched.grad_accum_steps:
-                            raise RuntimeError("Decrypted checkpoint effective_batch mismatch")
-                        if (spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff) and (
-                            restored_payload.get("saved_micro_batch_size"),
-                            restored_payload.get("saved_grad_accum_steps"),
-                        ) != (cur_sched.per_device_batch_size, cur_sched.grad_accum_steps):
-                            raise RuntimeError("Decrypted checkpoint (mb,ga) mismatch for locked schedule")
+                        if had_valid_local_resume and local_resume.is_file():
+                            shutil.copy2(str(local_resume), str(prev_local_resume_bak))
                         os.replace(str(restored_resume_tmp), str(local_resume))
                         had_valid_local_resume = True
                         local_resume_step = restored_step
             except Exception as exc:
                 restored_resume_tmp.unlink(missing_ok=True)
+                prev_local_resume_bak.unlink(missing_ok=True)
                 # CRITICAL P0-3 SAFETY: NEVER unlink local_resume here; preserve any existing local checkpoint and fail closed!
                 raise RuntimeError(
                     f"[encrypted-ckpt] Refused or failed restoring/reconciling existing checkpoint for {spec.run_id} "
@@ -3441,8 +3731,18 @@ def _run_single_experiment_locked(
         known_remote_ckpt_step = max(known_remote_ckpt_step, local_resume_step)
 
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
-            if not hf_client.download_file(remote_mid_ckpt, local_resume):
-                raise RuntimeError(f"Failed downloading existing remote checkpoint {remote_mid_ckpt} for {spec.run_id}")
+            leg_mid_tmp = out_dir / "_legacy_remote_mid_ckpt.pt.tmp"
+            try:
+                if not hf_client.download_file(remote_mid_ckpt, leg_mid_tmp):
+                    raise RuntimeError(f"Failed downloading existing remote checkpoint {remote_mid_ckpt} for {spec.run_id}")
+                _leg_obj = torch.load(str(leg_mid_tmp), map_location="cpu", weights_only=False)
+                _leg_step = _validate_ckpt_obj_strict(_leg_obj, f"Legacy private remote ({remote_mid_ckpt})")
+                os.replace(str(leg_mid_tmp), str(local_resume))
+                had_valid_local_resume = True
+                local_resume_step = _leg_step
+                known_remote_ckpt_step = max(known_remote_ckpt_step, _leg_step)
+            finally:
+                leg_mid_tmp.unlink(missing_ok=True)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
             # Cryptographically zero-leak 100-step checkpointing:
@@ -3480,13 +3780,19 @@ def _run_single_experiment_locked(
                         raise RuntimeError(
                             f"[encrypted-ckpt] Refusing to publish step {_step} for {spec.run_id}: Private HF revision SHA unavailable for CAS!"
                         )
-                    if not hf_client.file_exists(private_ckpt_idx_path):
+                    rev_sha = str(rev_sha).strip()
+                    if not hf_client.file_exists(private_ckpt_idx_path, revision=rev_sha, require_revision=True):
                         return 0, None, rev_sha
                     idx_in_file.unlink(missing_ok=True)
-                    if not hf_client.download_file(private_ckpt_idx_path, idx_in_file):
+                    if not hf_client.download_file(
+                        private_ckpt_idx_path,
+                        idx_in_file,
+                        revision=rev_sha,
+                        require_revision=True,
+                    ):
                         raise RuntimeError(
                             f"[encrypted-ckpt] Refusing to publish step {_step} for {spec.run_id}: existing remote index "
-                            f"{private_ckpt_idx_path} could not be downloaded for monotonic verification!"
+                            f"{private_ckpt_idx_path} could not be downloaded at pinned revision {rev_sha!r} for monotonic verification!"
                         )
                     existing_idx = json.loads(idx_in_file.read_text(encoding="utf-8"))
                 rem_s = _validate_encrypted_ckpt_index_schema(existing_idx, private_ckpt_idx_path)
@@ -3568,13 +3874,14 @@ def _run_single_experiment_locked(
                             rem_s3, rem_b3, _ = _read_and_verify_remote_index_step()
                             if rem_s3 == _step and rem_b3 == new_blob_rel:
                                 priv_ok = True
-                            elif rem_s3 >= _step and rem_b3 and rem_b3 != new_blob_rel:
+                            elif rem_s3 > _step and rem_b3 and rem_b3 != new_blob_rel:
                                 known_remote_ckpt_step = max(known_remote_ckpt_step, rem_s3)
                                 active_public_blob_rel = rem_b3
-                                _cleanup_orphan_public_blob(new_blob_rel)
+                                if not attempted_index_write:
+                                    _cleanup_orphan_public_blob(new_blob_rel)
                                 return None
                             else:
-                                # Uncertain commit status: NEVER delete new_blob_rel or prev_blob!
+                                # Uncertain commit status or same-step race: NEVER delete new_blob_rel or prev_blob!
                                 raise RuntimeError(f"[encrypted-ckpt] Private index commit failed for {spec.run_id} step {_step}")
                     else:
                         idx_out_file.write_text(json.dumps(idx_payload, indent=2), encoding="utf-8")
@@ -3587,7 +3894,8 @@ def _run_single_experiment_locked(
                             if rem_s2 >= _step:
                                 known_remote_ckpt_step = max(known_remote_ckpt_step, rem_s2)
                                 active_public_blob_rel = rem_b2 or active_public_blob_rel
-                                if rem_b2 and rem_b2 != new_blob_rel:
+                                # Once an index write was attempted, NEVER delete new_blob_rel on retry/readback (preserves potentially active blob!)
+                                if rem_b2 and rem_b2 != new_blob_rel and not attempted_index_write:
                                     _cleanup_orphan_public_blob(new_blob_rel)
                                 return None
                             if rem_b2:
@@ -3606,13 +3914,14 @@ def _run_single_experiment_locked(
                             rem_s3, rem_b3, _ = _read_and_verify_remote_index_step()
                             if rem_s3 == _step and rem_b3 == new_blob_rel:
                                 priv_ok = True
-                            elif rem_s3 >= _step and rem_b3 and rem_b3 != new_blob_rel:
+                            elif rem_s3 > _step and rem_b3 and rem_b3 != new_blob_rel:
                                 known_remote_ckpt_step = max(known_remote_ckpt_step, rem_s3)
                                 active_public_blob_rel = rem_b3
-                                _cleanup_orphan_public_blob(new_blob_rel)
+                                if not attempted_index_write:
+                                    _cleanup_orphan_public_blob(new_blob_rel)
                                 return None
                             else:
-                                # Uncertain commit status after upload attempt: NEVER delete new_blob_rel or prev_blob!
+                                # Uncertain commit status after upload attempt (or same-step race): NEVER delete new_blob_rel or prev_blob!
                                 if not attempted_index_write:
                                     _cleanup_orphan_public_blob(new_blob_rel)
                                 raise RuntimeError(
@@ -3623,7 +3932,8 @@ def _run_single_experiment_locked(
                     if committed_s > _step and committed_b and committed_b != new_blob_rel:
                         known_remote_ckpt_step = max(known_remote_ckpt_step, committed_s)
                         active_public_blob_rel = committed_b
-                        _cleanup_orphan_public_blob(new_blob_rel)
+                        if not attempted_index_write:
+                            _cleanup_orphan_public_blob(new_blob_rel)
                         return None
                     if committed_s != _step or committed_b != new_blob_rel:
                         # Uncertain or stale post-commit read: NEVER delete new_blob_rel or prev_blob!
@@ -3702,8 +4012,24 @@ def _run_single_experiment_locked(
             should_retry_oom = False
             try:
                 train_res = run_training(cfg, on_checkpoint_saved=_on_mid_ckpt)
+                prev_local_resume_bak.unlink(missing_ok=True)
                 break
             except Exception as exc:
+                # If a newly promoted remote checkpoint fails during trainer state loading before advancing past local_resume_step,
+                # roll back to the previous validated local fallback checkpoint so recoverable progress is never destroyed!
+                if prev_local_resume_bak.is_file():
+                    should_rollback_bak = True
+                    if local_resume.is_file():
+                        try:
+                            _cur_ck = torch.load(str(local_resume), map_location="cpu", weights_only=False)
+                            if isinstance(_cur_ck, dict) and type(_cur_ck.get("global_step")) is int and _cur_ck["global_step"] > local_resume_step:
+                                should_rollback_bak = False
+                        except Exception:
+                            should_rollback_bak = True
+                    if should_rollback_bak:
+                        os.replace(str(prev_local_resume_bak), str(local_resume))
+                    else:
+                        prev_local_resume_bak.unlink(missing_ok=True)
                 allow_backoff = not (spec.disallow_oom_mb_backoff or spec.on_policy_prob > 0.0)
                 if allow_backoff and is_oom_exception(exc) and cur_sched.per_device_batch_size > 1:
                     should_retry_oom = True
@@ -3928,20 +4254,40 @@ def _run_single_experiment_locked(
                     expected_run_id=spec.run_id,
                 ):
                     return False
-                v_res = verify_eval_outputs(local_metrics_p, expected_benchmarks=exp_benches, expected_run_id=sub_id)
+                v_res = _strict_verify_metrics_and_paired(local_metrics_p, expected_benchmarks=exp_benches, expected_run_id=sub_id)
                 if v_res.get("paired_sha256") != auth_rec.get("paired_sha256"):
+                    return False
+                if "metrics_sha256" in auth_rec and v_res.get("metrics_sha256") != auth_rec.get("metrics_sha256"):
                     return False
                 return True
 
+            partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
+            local_partial_p = res_dir / f"{sub_id}_{partial_name}"
+            local_partial_auth_p = res_dir / f"{sub_id}_{partial_name}.auth.json"
+            remote_partial_p = f"{run_prefix}/{partial_name}"
+            remote_partial_auth_p = f"{run_prefix}/{partial_name}.auth.json"
+            variant_cache_invalidated = bool(had_prior_eval_evidence or (sub_id in prior_verified_variants))
+
             def _purge_invalidated_local_variant_cache() -> None:
+                nonlocal variant_cache_invalidated
+                variant_cache_invalidated = True
                 for _bad_p in (
                     local_metrics_p,
                     res_dir / f"paired_{sub_id}.jsonl.zst",
                     res_dir / f"paired_{sub_id}.jsonl.gz",
                     res_dir / f"{sub_id}_partial_metrics.json",
                     res_dir / f"{sub_id}_partial_metrics_{sub_id}.json",
+                    local_partial_p,
+                    local_partial_auth_p,
                 ):
                     _bad_p.unlink(missing_ok=True)
+                if hf_client.available:
+                    for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
+                        if hf_client.file_exists(_rem_bad_part):
+                            hf_client.delete_file(
+                                _rem_bad_part,
+                                commit_message=f"neo_modern: purge invalidated partial {sub_id}",
+                            )
 
             skip_variant = False
             if local_metrics_p.exists() and not (keep_merged_export and not tpath.exists()):
@@ -3979,6 +4325,7 @@ def _run_single_experiment_locked(
                                 if isinstance(_ve, dict) and _ve.get("run_id") == sub_id:
                                     _vw = str(_ve.get("weights_sha256") or "").strip()
                                     _vp = str(_ve.get("paired_sha256") or "").strip()
+                                    _vm = str(_ve.get("metrics_sha256") or "").strip()
                                     _vsw = str(_ve.get("source_weights_sha256") or _rvf.get("source_weights_sha256") or "").strip()
                                     _vth = str(_ve.get("training_hash") or _rvf.get("training_hash") or "").strip()
                                     if len(_vw) == 64 and len(_vp) == 64 and len(_vsw) == 64 and _vth:
@@ -3988,6 +4335,10 @@ def _run_single_experiment_locked(
                                             "source_weights_sha256": _vsw,
                                             "training_hash": _vth,
                                         }
+                                        if _vm:
+                                            remote_auth_rec["metrics_sha256"] = _vm
+                                    else:
+                                        variant_cache_invalidated = True
                                     break
                     if remote_auth_rec is not None and hf_client.download_file(remote_sub_metrics, local_metrics_p):
                         if not any((res_dir / f"paired_{sub_id}{ext}").is_file() for ext in (".jsonl.zst", ".jsonl.gz")):
@@ -4075,14 +4426,110 @@ def _run_single_experiment_locked(
                         f"Fresh export_probe_consistency_gate for {sub_id} failed strict canonical validation: {export_probe_gate_meta}"
                     )
 
-            partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
-            local_partial_p = res_dir / f"{sub_id}_{partial_name}"
-            remote_partial_p = f"{run_prefix}/{partial_name}"
-            if not local_partial_p.exists() and hf_client.file_exists(remote_partial_p):
-                hf_client.download_file(remote_partial_p, local_partial_p)
+            def _canonical_partial_paired_sha256(p_by_b: Any) -> str:
+                return hashlib.sha256(
+                    json.dumps(p_by_b or {}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                ).hexdigest()
+
+            def _validate_authenticated_partial_files(part_p: Path, auth_p: Path) -> bool:
+                if not (part_p.is_file() and auth_p.is_file()):
+                    return False
+                try:
+                    p_bytes = part_p.read_bytes()
+                    p_sha = hashlib.sha256(p_bytes).hexdigest()
+                    p_obj = json.loads(p_bytes.decode("utf-8", errors="strict"), parse_constant=_reject_nonfinite_json_constant)
+                    a_obj = json.loads(auth_p.read_text(encoding="utf-8"))
+                    if not isinstance(p_obj, dict) or not isinstance(a_obj, dict):
+                        return False
+                    if a_obj.get("run_id") != sub_id or p_obj.get("run_id") != sub_id:
+                        return False
+                    if a_obj.get("partial_sha256") != p_sha:
+                        return False
+                    p_paired = p_obj.get("paired_by_benchmark")
+                    if not isinstance(p_paired, dict):
+                        return False
+                    if a_obj.get("paired_by_benchmark_sha256") != _canonical_partial_paired_sha256(p_paired):
+                        return False
+                    p_benches = p_obj.get("benchmarks")
+                    if not isinstance(p_benches, dict) or set(p_benches.keys()) != set(p_paired.keys()):
+                        return False
+                    for _bn, _bi in p_benches.items():
+                        if not isinstance(_bi, dict):
+                            return False
+                        _nit = _bi.get("n_items")
+                        _acc = _bi.get("accuracy")
+                        if type(_nit) is not int or _nit <= 0:
+                            return False
+                        if isinstance(_acc, bool) or not isinstance(_acc, (int, float)) or not math.isfinite(float(_acc)) or not (0.0 <= float(_acc) <= 1.0):
+                            return False
+                        _brows = p_paired.get(_bn)
+                        if not isinstance(_brows, list) or len(_brows) != _nit:
+                            return False
+                        _bids = [str(r.get("id") or "") for r in _brows if isinstance(r, dict)]
+                        if len(_bids) != _nit or any(not i for i in _bids) or len(set(_bids)) != _nit:
+                            return False
+                        _hits = 0.0
+                        for _r in _brows:
+                            _cv = _r.get("correct")
+                            if isinstance(_cv, bool) or not isinstance(_cv, (int, float)) or not math.isfinite(float(_cv)) or not (0.0 <= float(_cv) <= 1.0):
+                                return False
+                            _hits += float(_cv)
+                        if abs(_hits - float(_acc) * _nit) > 1e-4:
+                            return False
+                    return True
+                except Exception:
+                    return False
+
+            if variant_cache_invalidated:
+                local_partial_p.unlink(missing_ok=True)
+                local_partial_auth_p.unlink(missing_ok=True)
+                if hf_client.available:
+                    for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
+                        if hf_client.file_exists(_rem_bad_part):
+                            hf_client.delete_file(
+                                _rem_bad_part,
+                                commit_message=f"neo_modern: purge invalidated partial {sub_id}",
+                            )
+            else:
+                if local_partial_p.exists() and not _validate_authenticated_partial_files(local_partial_p, local_partial_auth_p):
+                    local_partial_p.unlink(missing_ok=True)
+                    local_partial_auth_p.unlink(missing_ok=True)
+                if (
+                    not local_partial_p.exists()
+                    and hf_client.file_exists(remote_partial_p)
+                    and hf_client.file_exists(remote_partial_auth_p)
+                ):
+                    if hf_client.download_file(remote_partial_p, local_partial_p) and hf_client.download_file(
+                        remote_partial_auth_p, local_partial_auth_p
+                    ):
+                        if not _validate_authenticated_partial_files(local_partial_p, local_partial_auth_p):
+                            local_partial_p.unlink(missing_ok=True)
+                            local_partial_auth_p.unlink(missing_ok=True)
+                    else:
+                        local_partial_p.unlink(missing_ok=True)
+                        local_partial_auth_p.unlink(missing_ok=True)
 
             def _on_bench(_bname: str, _payload: Dict[str, Any], pf: Path) -> None:
+                auth_doc = {
+                    "run_id": sub_id,
+                    "partial_sha256": compute_bytes_sha256(pf),
+                    "paired_by_benchmark_sha256": _canonical_partial_paired_sha256(_payload.get("paired_by_benchmark")),
+                    "weights_sha256": _payload.get("weights_sha256"),
+                    "source_weights_sha256": _payload.get("source_weights_sha256"),
+                    "training_hash": _payload.get("training_hash"),
+                    "spec_hash": _payload.get("spec_hash"),
+                    "eval_hash": _payload.get("eval_hash"),
+                    "core6_eval_hash": _payload.get("core6_eval_hash"),
+                }
+                tmp_ap = Path(f"{local_partial_auth_p}.tmp")
+                tmp_ap.write_text(json.dumps(auth_doc, indent=2), encoding="utf-8")
+                os.replace(str(tmp_ap), str(local_partial_auth_p))
                 hf_client.upload_file(pf, remote_partial_p, commit_message=f"neo_modern: partial {_bname} {sub_id}")
+                hf_client.upload_file(
+                    local_partial_auth_p,
+                    remote_partial_auth_p,
+                    commit_message=f"neo_modern: partial auth {_bname} {sub_id}",
+                )
 
             if use_subprocess and benchmark_suites is None and mcq_evaluator is None and vllm_evaluator is None:
                 last_metrics = _run_eval_subprocess(
@@ -4103,6 +4550,7 @@ def _run_single_experiment_locked(
                     provenance_dir=out_dir,
                     hf_sync=hf_sync,
                     hf_repo_id=hf_repo_id,
+                    no_remote_partial_recovery=variant_cache_invalidated,
                 )
                 # Ensure subprocess metrics JSON carries actual_export_mode and export_probe_consistency_gate!
                 if local_metrics_p.is_file():
@@ -4166,6 +4614,8 @@ def _run_single_experiment_locked(
                 if fp.exists():
                     hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: archive {sub_id}/{fp.name}")
             hf_client.delete_file(remote_partial_p, commit_message=f"neo_modern: cleanup partial {sub_id}")
+            hf_client.delete_file(remote_partial_auth_p, commit_message=f"neo_modern: cleanup partial auth {sub_id}")
+            local_partial_auth_p.unlink(missing_ok=True)
 
         # All WiSE-FT variants completed -> verify all & emit authoritative parent EVAL_DONE.json & VERIFIED.json
         if last_metrics_path is not None and variant_metrics_paths:
@@ -4192,6 +4642,11 @@ def _run_single_experiment_locked(
                         else {}
                     ),
                 },
+            )
+            _stamp_metrics_sha256_into_verified_marker(
+                verified_f,
+                variant_metrics_paths,
+                expected_benchmarks=exp_benches if benchmark_suites is None else None,
             )
             marker_upload_ok = True
             for fp in (
@@ -4669,6 +5124,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval_only_run_id", default=None)
     p.add_argument("--eval_parent_run_id", default=None)
     p.add_argument("--eval_partial_name", default="partial_metrics.json")
+    p.add_argument("--no_remote_partial_recovery", action="store_true")
     p.add_argument("--eval_limit", type=int, default=None)
     p.add_argument("--eval_vllm_mem_util", type=float, default=0.85)
     p.add_argument("--code_eval_protocol", default="P0_default", choices=["P0_default", "P1_no_fence_stop", "P2_plain_unopened", "P3_chat_template"])
@@ -4703,11 +5159,58 @@ if __name__ == "__main__":
         rid = args.eval_only_run_id or Path(args.eval_only_dir).name
         parent_rid = args.eval_parent_run_id or rid
         remote_partial = f"{hf_client.subdir}/runs/{parent_rid}/{args.eval_partial_name}"
+        remote_partial_auth = f"{remote_partial}.auth.json"
         local_partial = Path(args.results_dir) / f"{rid}_{args.eval_partial_name}"
-        if not local_partial.exists() and hf_client.file_exists(remote_partial):
-            hf_client.download_file(remote_partial, local_partial)
+        local_partial_auth = Path(f"{local_partial}.auth.json")
+        if args.no_remote_partial_recovery:
+            local_partial.unlink(missing_ok=True)
+            local_partial_auth.unlink(missing_ok=True)
+        else:
+            if local_partial.exists() and not local_partial_auth.is_file():
+                local_partial.unlink(missing_ok=True)
+            if (
+                not local_partial.exists()
+                and hf_client.file_exists(remote_partial)
+                and hf_client.file_exists(remote_partial_auth)
+            ):
+                if hf_client.download_file(remote_partial, local_partial) and hf_client.download_file(
+                    remote_partial_auth, local_partial_auth
+                ):
+                    try:
+                        _pa = json.loads(local_partial_auth.read_text(encoding="utf-8"))
+                        _pp = json.loads(local_partial.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json_constant)
+                        _exp_psha = hashlib.sha256(
+                            json.dumps(_pp.get("paired_by_benchmark") or {}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                        ).hexdigest()
+                        if (
+                            not isinstance(_pa, dict)
+                            or _pa.get("run_id") != rid
+                            or _pa.get("partial_sha256") != compute_bytes_sha256(local_partial)
+                            or _pa.get("paired_by_benchmark_sha256") != _exp_psha
+                        ):
+                            local_partial.unlink(missing_ok=True)
+                            local_partial_auth.unlink(missing_ok=True)
+                    except Exception:
+                        local_partial.unlink(missing_ok=True)
+                        local_partial_auth.unlink(missing_ok=True)
+                else:
+                    local_partial.unlink(missing_ok=True)
+                    local_partial_auth.unlink(missing_ok=True)
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util)
         t_benches = [x.strip() for x in args.target_benchmarks.split(",") if x.strip()] if args.target_benchmarks else None
+
+        def _on_subproc_bench(b: str, _pl: Dict[str, Any], pf: Path) -> None:
+            _auth_doc = {
+                "run_id": rid,
+                "partial_sha256": compute_bytes_sha256(pf),
+                "paired_by_benchmark_sha256": hashlib.sha256(
+                    json.dumps(_pl.get("paired_by_benchmark") or {}, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                ).hexdigest(),
+            }
+            local_partial_auth.write_text(json.dumps(_auth_doc, indent=2), encoding="utf-8")
+            hf_client.upload_file(pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}")
+            hf_client.upload_file(local_partial_auth, remote_partial_auth, commit_message=f"neo_modern: partial auth {b} {rid}")
+
         out = run_full_benchmark_suite(
             args.eval_only_dir,
             rid,
@@ -4723,9 +5226,7 @@ if __name__ == "__main__":
             include_zebralogic=args.include_zebralogic,
             zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,
             provenance_dir=args.provenance_dir,
-            on_benchmark_complete=lambda b, _pl, pf: hf_client.upload_file(
-                pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}"
-            ),
+            on_benchmark_complete=_on_subproc_bench,
         )
         print(json.dumps(out, indent=2, default=str))
         sys.exit(0)

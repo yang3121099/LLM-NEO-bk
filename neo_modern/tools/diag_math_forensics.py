@@ -631,6 +631,11 @@ def run_forensic_eval_on_target(
         man_p = bdir / "train_manifest.json"
         if man_p.is_file():
             train_manifest = json.loads(man_p.read_text(encoding="utf-8"))
+            man_w_sha = str(train_manifest.get("weights_sha256") or "").strip() or None
+            if man_w_sha and man_w_sha != actual_w_sha:
+                raise RuntimeError(
+                    f"Bundle {bdir} train_manifest.weights_sha256={man_w_sha} contradicts actual adapter weights_sha256={actual_w_sha}!"
+                )
             man_th = str(train_manifest.get("training_hash") or "").strip() or None
             if bundle_train_hash and man_th and bundle_train_hash != man_th:
                 raise RuntimeError(f"Bundle {bdir} training_hash mismatch: adapter_meta={bundle_train_hash} vs manifest={man_th}")
@@ -676,8 +681,18 @@ def run_forensic_eval_on_target(
             bundle_train_hash = str(am_obj.get("training_hash") or "") or None
         if (pdir / "train_manifest.json").is_file():
             train_manifest = json.loads((pdir / "train_manifest.json").read_text(encoding="utf-8"))
-            bundle_sha = bundle_sha or (str(train_manifest.get("weights_sha256") or "") or None)
-            bundle_train_hash = bundle_train_hash or (str(train_manifest.get("training_hash") or "") or None)
+            man_w_sha2 = str(train_manifest.get("weights_sha256") or "").strip() or None
+            if bundle_sha and man_w_sha2 and bundle_sha != man_w_sha2:
+                raise RuntimeError(
+                    f"Provenance {pdir} weights_sha256 conflict: adapter_meta={bundle_sha} != train_manifest={man_w_sha2}!"
+                )
+            man_th2 = str(train_manifest.get("training_hash") or "").strip() or None
+            if bundle_train_hash and man_th2 and bundle_train_hash != man_th2:
+                raise RuntimeError(
+                    f"Provenance {pdir} training_hash conflict: adapter_meta={bundle_train_hash} != train_manifest={man_th2}!"
+                )
+            bundle_sha = bundle_sha or man_w_sha2
+            bundle_train_hash = bundle_train_hash or man_th2
         if expected_source_weights_sha256 and bundle_sha != expected_source_weights_sha256:
             raise RuntimeError(f"Provenance source_weights_sha256 mismatch for {label}: {bundle_sha} != {expected_source_weights_sha256}")
         if expected_training_hash and bundle_train_hash != expected_training_hash:

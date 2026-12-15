@@ -347,7 +347,9 @@ def sync_forensic_jsons() -> None:
                             up_marker.unlink(missing_ok=True)
                             raise RuntimeError(f"Failed uploading forensic artifact {dst.name} to Private HF")
                         up_marker.write_text(f"{jf_sha}\n", encoding="utf-8")
-                    if not HF_CLIENT.file_exists(rem_fw3_path):
+                    # Authoritative g2_dual_export_comparison_*.json pointers in forensics_wave3/ are committed exclusively via mandatory CAS
+                    # inside wave3_decisive_verification.py; generic non-CAS fleet sync must NEVER overwrite or race that namespace!
+                    if not jf.name.startswith("g2_dual_export_comparison_") and not HF_CLIENT.file_exists(rem_fw3_path):
                         if not HF_CLIENT.upload_file(
                             jf,
                             rem_fw3_path,
@@ -358,10 +360,11 @@ def sync_forensic_jsons() -> None:
         raise RuntimeError("Private HF sync client is unavailable during Wave-3 forensic archival check!")
 
 
-G1_REQUIRED_SUMMARIES = (
-    "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json",
-    "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json",
+G1_REQUIRED_TARGETS = (
+    "g1_hist_orig_qwen3_1p7b_base",
+    "g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100",
 )
+G1_REQUIRED_SUMMARIES = tuple(f"forensic_summary_{t}.json" for t in G1_REQUIRED_TARGETS)
 G4_REQUIRED_SUMMARIES = (
     "forensic_summary_g4_hist_orig_qwen3_1p7b_base.json",
     "forensic_summary_g4_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json",
@@ -390,16 +393,20 @@ def _collect_validated_phase_artifacts_sha256(phase: str, *, work_dir: Path | No
                 raise RuntimeError(f"Wave-3 G1 summary {p} is empty or lacks validated interfaces/protocol_hash!")
             digests[fn] = compute_bytes_sha256(p)
         g1_sum_p = fdir / "w3_g1_historical_forensics_summary.json"
-        if g1_sum_p.is_file():
-            g1_sum_obj = json.loads(g1_sum_p.read_text(encoding="utf-8"))
-            if not isinstance(g1_sum_obj, dict) or g1_sum_obj.get("phase") != "G1":
-                raise RuntimeError(f"Wave-3 G1 summary {g1_sum_p} is malformed!")
-            digests[g1_sum_p.name] = compute_bytes_sha256(g1_sum_p)
+        if not g1_sum_p.is_file():
+            raise RuntimeError(f"Wave-3 G1 missing mandatory cohort summary {g1_sum_p} before PHASE_DONE publication!")
+        g1_sum_obj = json.loads(g1_sum_p.read_text(encoding="utf-8"))
+        if not isinstance(g1_sum_obj, dict) or g1_sum_obj.get("phase") != "G1":
+            raise RuntimeError(f"Wave-3 G1 summary {g1_sum_p} is malformed!")
+        digests[g1_sum_p.name] = compute_bytes_sha256(g1_sum_p)
         for arc in sorted(fdir.glob("forensic_texts_g1_*.jsonl.*")):
             if not arc.name.endswith(".tmp") and _decompress_and_verify_forensic_raw_archive(arc):
                 digests[arc.name] = compute_bytes_sha256(arc)
-        if len(digests) < 4:
-            raise RuntimeError(f"Wave-3 G1 incomplete forensic output set ({len(digests)} files < 4)!")
+        for g1_t in G1_REQUIRED_TARGETS:
+            if not any(
+                f"forensic_texts_{g1_t}_4shot_plain{ext}" in digests for ext in (".jsonl.zst", ".jsonl.gz")
+            ):
+                raise RuntimeError(f"Wave-3 G1 missing verified 4shot_plain raw archive for {g1_t} before PHASE_DONE!")
         return digests
 
     if phase == "G2":
@@ -503,22 +510,34 @@ def _is_valid_phase_done_marker_doc(
     if not allowed_owners:
         return False
     doc_role = doc.get("role")
-    if doc_role is not None and doc_role not in allowed_owners:
+    if not isinstance(doc_role, str) or not doc_role.strip() or doc_role not in allowed_owners:
+        return False
+    doc_attempt = doc.get("attempt_id")
+    if not isinstance(doc_attempt, str) or not doc_attempt.strip():
         return False
     req_attempt = expected_attempt_id if expected_attempt_id is not None else os.environ.get("NEO_WAVE3_ATTEMPT_ID")
-    if req_attempt and str(doc.get("attempt_id") or "") != str(req_attempt).strip():
+    if req_attempt and doc_attempt.strip() != str(req_attempt).strip():
         return False
     arts = doc.get("artifacts_sha256")
     if not isinstance(arts, dict) or not arts:
         return False
     for k, v in arts.items():
-        if not isinstance(k, str) or not k or not isinstance(v, str) or len(v) != 64:
+        if not isinstance(k, str) or not k or Path(k).name != k or k.endswith(".tmp"):
+            return False
+        if not isinstance(v, str) or len(v) != 64:
             return False
         if any(c not in "0123456789abcdefABCDEF" for c in v):
             return False
     if pred == "G1":
-        if not all(fn in arts for fn in G1_REQUIRED_SUMMARIES) or len(arts) < 4:
+        if "w3_g1_historical_forensics_summary.json" not in arts:
             return False
+        if not all(fn in arts for fn in G1_REQUIRED_SUMMARIES):
+            return False
+        for g1_t in G1_REQUIRED_TARGETS:
+            if not any(
+                f"forensic_texts_{g1_t}_4shot_plain{ext}" in arts for ext in (".jsonl.zst", ".jsonl.gz")
+            ):
+                return False
     elif pred == "G2":
         if not all(f"g2_dual_export_comparison_{rid}.json" in arts for rid in W3_G2_RUN_IDS):
             return False
@@ -540,31 +559,49 @@ def _is_valid_phase_done_marker_doc(
     return True
 
 
+def _cas_upload_phase_marker(eff_hf: Any, local_p: Path, remote_p: str, commit_msg: str) -> bool:
+    """Upload a phase marker using revision-checked CAS whenever get_repo_revision() is supported by eff_hf."""
+    get_rev = getattr(eff_hf, "get_repo_revision", None)
+    if callable(get_rev):
+        for _ in range(3):
+            rev = get_rev()
+            if rev and str(rev).strip():
+                try:
+                    ok = eff_hf.upload_file(
+                        local_p,
+                        remote_p,
+                        commit_message=commit_msg,
+                        parent_commit=str(rev).strip(),
+                        require_cas=True,
+                    )
+                except TypeError:
+                    ok = eff_hf.upload_file(local_p, remote_p, commit_message=commit_msg)
+                if ok:
+                    return True
+            else:
+                return bool(eff_hf.upload_file(local_p, remote_p, commit_message=commit_msg))
+        return False
+    return bool(eff_hf.upload_file(local_p, remote_p, commit_message=commit_msg))
+
+
 def _begin_wave3_phase_attempt(
     phase: str,
     *,
     role: str | None = None,
     work_dir: Path | None = None,
     hf_client: Any = None,
+    attempt_id: str | None = None,
 ) -> str:
-    """Invalidate any stale prior PHASE_DONE/PHASE_FAILED markers and publish PHASE_IN_PROGRESS before execution begins."""
+    """Publish PHASE_IN_PROGRESS FIRST (establishing active attempt barrier) and then clear stale PHASE_DONE/PHASE_FAILED markers."""
     eff_role = role if role is not None else ROLE
     allowed_owners = AUTHORIZED_WAVE3_PHASE_OWNERS.get(phase, ())
     if eff_role not in allowed_owners:
         raise RuntimeError(f"Role {eff_role!r} is NOT an authorized single-writer owner for Wave-3 phase {phase!r} (allowed={allowed_owners})!")
     eff_work = Path(work_dir) if work_dir is not None else WORK
     eff_hf = hf_client if hf_client is not None else HF_CLIENT
-    attempt_id = _current_wave3_attempt_id()
+    eff_attempt_id = str(attempt_id).strip() if (attempt_id and str(attempt_id).strip()) else _current_wave3_attempt_id()
     m_dir = eff_work / "forensics_wave3"
     m_dir.mkdir(parents=True, exist_ok=True)
-    for stale_fn in (f"PHASE_DONE_{phase}.json", f"PHASE_FAILED_{phase}.json"):
-        (m_dir / stale_fn).unlink(missing_ok=True)
-        if eff_hf is not None and eff_hf.available and eff_hf.file_exists(f"llm_neo_stage2_2027/forensics_wave3/{stale_fn}"):
-            if not eff_hf.delete_file(
-                f"llm_neo_stage2_2027/forensics_wave3/{stale_fn}",
-                commit_message=f"neo_modern: invalidate stale {stale_fn} before attempt {attempt_id}",
-            ):
-                raise RuntimeError(f"Failed deleting stale remote {stale_fn} before starting Wave-3 {phase}!")
     inprog_fn = f"PHASE_IN_PROGRESS_{phase}.json"
     inprog_p = m_dir / inprog_fn
     inprog_tmp = m_dir / f".{inprog_fn}.tmp"
@@ -573,7 +610,7 @@ def _begin_wave3_phase_attempt(
             {
                 "phase": phase,
                 "role": eff_role,
-                "attempt_id": attempt_id,
+                "attempt_id": eff_attempt_id,
                 "status": "in_progress",
                 "ts": time.time(),
             },
@@ -583,13 +620,23 @@ def _begin_wave3_phase_attempt(
     )
     os.replace(str(inprog_tmp), str(inprog_p))
     if eff_hf is not None and eff_hf.available:
-        if not eff_hf.upload_file(
+        rem_inprog = f"llm_neo_stage2_2027/forensics_wave3/{inprog_fn}"
+        if not _cas_upload_phase_marker(
+            eff_hf,
             inprog_p,
-            f"llm_neo_stage2_2027/forensics_wave3/{inprog_fn}",
-            commit_message=f"neo_modern: wave3 {inprog_fn} ({attempt_id})",
+            rem_inprog,
+            f"neo_modern: wave3 {inprog_fn} ({eff_attempt_id})",
         ):
             raise RuntimeError(f"Failed publishing {inprog_fn} to Private HF!")
-    return attempt_id
+    for stale_fn in (f"PHASE_DONE_{phase}.json", f"PHASE_FAILED_{phase}.json"):
+        (m_dir / stale_fn).unlink(missing_ok=True)
+        if eff_hf is not None and eff_hf.available and eff_hf.file_exists(f"llm_neo_stage2_2027/forensics_wave3/{stale_fn}"):
+            if not eff_hf.delete_file(
+                f"llm_neo_stage2_2027/forensics_wave3/{stale_fn}",
+                commit_message=f"neo_modern: invalidate stale {stale_fn} after starting attempt {eff_attempt_id}",
+            ):
+                raise RuntimeError(f"Failed deleting stale remote {stale_fn} before starting Wave-3 {phase}!")
+    return eff_attempt_id
 
 
 def _publish_wave3_phase_marker(
@@ -601,11 +648,12 @@ def _publish_wave3_phase_marker(
     role: str | None = None,
     work_dir: Path | None = None,
     hf_client: Any = None,
+    attempt_id: str | None = None,
 ) -> None:
     eff_role = role if role is not None else ROLE
     eff_work = Path(work_dir) if work_dir is not None else WORK
     eff_hf = hf_client if hf_client is not None else HF_CLIENT
-    attempt_id = _current_wave3_attempt_id()
+    eff_attempt_id = str(attempt_id).strip() if (attempt_id and str(attempt_id).strip()) else _current_wave3_attempt_id()
     m_dir = eff_work / "forensics_wave3"
     m_dir.mkdir(parents=True, exist_ok=True)
     fn = f"PHASE_DONE_{phase}.json" if succeeded else f"PHASE_FAILED_{phase}.json"
@@ -613,7 +661,7 @@ def _publish_wave3_phase_marker(
     payload: dict[str, object] = {
         "phase": phase,
         "role": eff_role,
-        "attempt_id": attempt_id,
+        "attempt_id": eff_attempt_id,
         "status": "done" if succeeded else "failed",
         "detail": detail,
         "ts": time.time(),
@@ -622,7 +670,7 @@ def _publish_wave3_phase_marker(
         if eff_role not in AUTHORIZED_WAVE3_PHASE_OWNERS.get(phase, ()):
             raise RuntimeError(f"Unauthorized role {eff_role!r} cannot publish PHASE_DONE_{phase}.json!")
         payload["artifacts_sha256"] = dict(artifacts_sha256 or {})
-        if not _is_valid_phase_done_marker_doc(phase, payload, expected_attempt_id=attempt_id):
+        if not _is_valid_phase_done_marker_doc(phase, payload, expected_attempt_id=eff_attempt_id):
             raise RuntimeError(f"Refusing to publish incomplete PHASE_DONE_{phase}.json payload!")
         if eff_hf is not None and eff_hf.available:
             for art_fn in sorted(artifacts_sha256 or {}):
@@ -635,31 +683,54 @@ def _publish_wave3_phase_marker(
                     raise RuntimeError(
                         f"Refusing to publish PHASE_DONE_{phase}.json: required artifact {art_fn!r} missing on Private HF!"
                     )
+    # Guard against an older finishing attempt overwriting or clearing a newer active PHASE_IN_PROGRESS!
+    live_inprog = _read_phase_marker_doc(f"PHASE_IN_PROGRESS_{phase}.json", hf_client=eff_hf, work_dir=eff_work)
+    if isinstance(live_inprog, dict):
+        live_att = str(live_inprog.get("attempt_id") or "").strip()
+        if live_att and live_att != eff_attempt_id:
+            raise RuntimeError(
+                f"Refusing to publish {fn} for superseded attempt {eff_attempt_id!r} while newer attempt {live_att!r} is active!"
+            )
+
     tmp = m_dir / f".{fn}.tmp"
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.replace(str(tmp), str(p))
-    (m_dir / f"PHASE_IN_PROGRESS_{phase}.json").unlink(missing_ok=True)
     if succeeded:
         (m_dir / f"PHASE_FAILED_{phase}.json").unlink(missing_ok=True)
     else:
         (m_dir / f"PHASE_DONE_{phase}.json").unlink(missing_ok=True)
     if eff_hf is not None and eff_hf.available:
-        for stale_other in (
-            f"PHASE_IN_PROGRESS_{phase}.json",
-            f"PHASE_FAILED_{phase}.json" if succeeded else f"PHASE_DONE_{phase}.json",
-        ):
-            if eff_hf.file_exists(f"llm_neo_stage2_2027/forensics_wave3/{stale_other}"):
-                eff_hf.delete_file(
-                    f"llm_neo_stage2_2027/forensics_wave3/{stale_other}",
-                    commit_message=f"neo_modern: clear stale {stale_other}",
-                )
-        ok = eff_hf.upload_file(
+        stale_opposite = f"PHASE_FAILED_{phase}.json" if succeeded else f"PHASE_DONE_{phase}.json"
+        if eff_hf.file_exists(f"llm_neo_stage2_2027/forensics_wave3/{stale_opposite}"):
+            eff_hf.delete_file(
+                f"llm_neo_stage2_2027/forensics_wave3/{stale_opposite}",
+                commit_message=f"neo_modern: clear stale {stale_opposite}",
+            )
+        # Upload terminal marker FIRST via CAS before clearing PHASE_IN_PROGRESS_{phase}.json!
+        ok = _cas_upload_phase_marker(
+            eff_hf,
             p,
             f"llm_neo_stage2_2027/forensics_wave3/{fn}",
-            commit_message=f"neo_modern: wave3 {fn} ({attempt_id})",
+            f"neo_modern: wave3 {fn} ({eff_attempt_id})",
         )
         if succeeded and not ok:
             raise RuntimeError(f"Failed publishing Wave-3 phase marker {fn} to Private HF!")
+        post_inprog = _read_phase_marker_doc(f"PHASE_IN_PROGRESS_{phase}.json", hf_client=eff_hf, work_dir=eff_work)
+        if isinstance(post_inprog, dict):
+            post_att = str(post_inprog.get("attempt_id") or "").strip()
+            if (not post_att) or post_att == eff_attempt_id:
+                eff_hf.delete_file(
+                    f"llm_neo_stage2_2027/forensics_wave3/PHASE_IN_PROGRESS_{phase}.json",
+                    commit_message=f"neo_modern: clear completed PHASE_IN_PROGRESS_{phase}.json ({eff_attempt_id})",
+                )
+    local_inprog_p = m_dir / f"PHASE_IN_PROGRESS_{phase}.json"
+    if local_inprog_p.is_file():
+        try:
+            loc_ip = json.loads(local_inprog_p.read_text(encoding="utf-8"))
+            if not isinstance(loc_ip, dict) or str(loc_ip.get("attempt_id") or "").strip() in ("", eff_attempt_id):
+                local_inprog_p.unlink(missing_ok=True)
+        except Exception:
+            local_inprog_p.unlink(missing_ok=True)
 
 
 def _read_phase_marker_doc(fn: str, *, hf_client: Any = None, work_dir: Path | None = None) -> dict | None:
@@ -719,7 +790,7 @@ def _reconcile_phase_done_remote_artifacts(
         try:
             if not eff_hf.download_file(matched_rem, dl_tmp):
                 return False
-            if dl_tmp.stat().st_size > 0 and compute_bytes_sha256(dl_tmp) != exp_sha:
+            if (not dl_tmp.is_file()) or dl_tmp.stat().st_size <= 0 or compute_bytes_sha256(dl_tmp) != exp_sha:
                 return False
         except Exception:
             return False
@@ -748,7 +819,19 @@ def _is_cross_role_wave3_predecessor_completed(pred: str, hf_client: Any = None,
     if not _is_valid_phase_done_marker_doc(pred, done_doc):
         return False
     assert isinstance(done_doc, dict)
-    return _reconcile_phase_done_remote_artifacts(pred, done_doc, hf_client=hf_client, work_dir=work_dir)
+    init_attempt_id = str(done_doc.get("attempt_id") or "").strip()
+    if not _reconcile_phase_done_remote_artifacts(pred, done_doc, hf_client=hf_client, work_dir=work_dir):
+        return False
+    # Revalidate active attempt state AFTER artifact reconciliation so a concurrent restart publishing
+    # PHASE_IN_PROGRESS or invalidating/replacing PHASE_DONE during reconciliation is never ignored!
+    if _read_phase_marker_doc(f"PHASE_FAILED_{pred}.json", hf_client=hf_client, work_dir=work_dir) is not None:
+        return False
+    if _read_phase_marker_doc(f"PHASE_IN_PROGRESS_{pred}.json", hf_client=hf_client, work_dir=work_dir) is not None:
+        return False
+    post_done_doc = _read_phase_marker_doc(f"PHASE_DONE_{pred}.json", hf_client=hf_client, work_dir=work_dir)
+    if not _is_valid_phase_done_marker_doc(pred, post_done_doc, expected_attempt_id=init_attempt_id):
+        return False
+    return True
 
 
 def wait_for_wave3_predecessors(phase: str, phys_gpu: int, stream_tag: str) -> None:
@@ -795,14 +878,14 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
     if rid.startswith("WAVE3_PHASE:"):
         phase = rid.split(":", 1)[1]
         wait_for_wave3_predecessors(phase, phys_gpu, stream_tag)
-        _begin_wave3_phase_attempt(phase)
+        active_attempt_id = _begin_wave3_phase_attempt(phase)
         log_file = LOG_DIR / f"gpu{phys_gpu}_{stream_tag}_wave3_{phase}.log"
         cmd = [
             PY, "-m", "neo_modern.tools.wave3_decisive_verification",
             "--phase", phase,
             "--work_root", str(WORK),
         ]
-        print(f"[GPU{phys_gpu}-{stream_tag}] LAUNCH WAVE3 PHASE {phase}", flush=True)
+        print(f"[GPU{phys_gpu}-{stream_tag}] LAUNCH WAVE3 PHASE {phase} (attempt={active_attempt_id})", flush=True)
         with log_file.open("w") as lf:
             rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
         print(f"[GPU{phys_gpu}-{stream_tag}] DONE WAVE3 PHASE {phase} rc={rc}", flush=True)
@@ -810,18 +893,29 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
         if rc != 0:
             GLOBAL_WAVE3_ABORT.set()
             try:
-                _publish_wave3_phase_marker(phase, succeeded=False, detail=f"rc={rc}")
+                _publish_wave3_phase_marker(phase, succeeded=False, detail=f"rc={rc}", attempt_id=active_attempt_id)
             except Exception:
                 pass
             raise RuntimeError(f"WAVE3 PHASE {phase} on GPU {phys_gpu} failed with rc={rc} (see {log_file})")
         try:
             sync_forensic_jsons()
             phase_arts = _collect_validated_phase_artifacts_sha256(phase)
-            _publish_wave3_phase_marker(phase, succeeded=True, detail="ok", artifacts_sha256=phase_arts)
+            _publish_wave3_phase_marker(
+                phase,
+                succeeded=True,
+                detail="ok",
+                artifacts_sha256=phase_arts,
+                attempt_id=active_attempt_id,
+            )
         except Exception as sync_exc:
             GLOBAL_WAVE3_ABORT.set()
             try:
-                _publish_wave3_phase_marker(phase, succeeded=False, detail=str(sync_exc))
+                _publish_wave3_phase_marker(
+                    phase,
+                    succeeded=False,
+                    detail=str(sync_exc),
+                    attempt_id=active_attempt_id,
+                )
             except Exception:
                 pass
             raise

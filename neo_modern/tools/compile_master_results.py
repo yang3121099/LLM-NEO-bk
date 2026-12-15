@@ -1384,6 +1384,27 @@ def freeze_blind_rankings(
             _add_eval_id(existing_eval_ids, str(m_obj.get("run_id") or ""))
         except Exception:
             pass
+    for part_ex in results_root.rglob("*partial_metrics*.json"):
+        pnm = part_ex.name
+        if pnm.endswith(".auth.json"):
+            pnm = pnm[: -len(".auth.json")]
+        if pnm.startswith("_summary_"):
+            pnm = pnm[len("_summary_") :]
+        if pnm.endswith("_partial_metrics.json"):
+            _add_eval_id(existing_eval_ids, pnm[: -len("_partial_metrics.json")])
+        elif "_partial_metrics_" in pnm and pnm.endswith(".json"):
+            _add_eval_id(existing_eval_ids, pnm.split("_partial_metrics_", 1)[0])
+            _add_eval_id(existing_eval_ids, pnm.split("_partial_metrics_", 1)[1][: -len(".json")])
+        elif pnm.startswith("partial_metrics_") and pnm.endswith(".json"):
+            _add_eval_id(existing_eval_ids, pnm[len("partial_metrics_") : -len(".json")])
+        elif pnm.startswith("partial_") and pnm.endswith(".json"):
+            _add_eval_id(existing_eval_ids, pnm[len("partial_") : -len(".json")])
+        try:
+            part_obj = json.loads(part_ex.read_text(encoding="utf-8"))
+            if isinstance(part_obj, dict):
+                _add_eval_id(existing_eval_ids, str(part_obj.get("run_id") or ""))
+        except Exception:
+            pass
     for pp_ex in results_root.rglob("paired_*.jsonl*"):
         nm = pp_ex.name[len("paired_") :]
         for suf in (".jsonl.zst", ".jsonl.gz", ".jsonl"):
@@ -1417,6 +1438,16 @@ def freeze_blind_rankings(
             f"Refusing to freeze blind rankings after evaluation outputs already exist for candidate(s): {existing_eval_outputs}"
         )
 
+    from neo_modern.orchestrator import compute_canonical_spec_amplitude_metrics
+    from neo_modern.scaling import (
+        compute_amplitude_matched_lr,
+        compute_update_amplitude_metrics,
+        resolve_scaling_spec,
+    )
+
+    reg_specs_by_id = {
+        s.run_id: s for s in build_stage2_manifest(batch_groups=["2D.1", "2D.2"])
+    }
     touched_reg_groups: set[str] = set()
     for rid, (sel_pt_sha, sel_pt_bytes, mf_path, mf) in sorted(manifest_by_rid.items()):
         if rid in reg_blind_by_id:
@@ -1434,6 +1465,55 @@ def freeze_blind_rankings(
         if amp_parsed is None:
             missing_amp.append(rid)
             continue
+        if rid in reg_specs_by_id:
+            canon_amp = compute_canonical_spec_amplitude_metrics(reg_specs_by_id[rid])
+            exp_u1 = float(canon_amp["u1_r_s_eta"])
+            exp_elr = float(canon_amp["effective_lr"])
+            if (
+                abs(float(amp_parsed["u1"]) - exp_u1) > max(1e-12, 1e-8 * abs(exp_u1))
+                or abs(float(amp_parsed["effective_lr"]) - exp_elr) > max(1e-12, 1e-8 * abs(exp_elr))
+            ):
+                raise ValueError(
+                    f"Tampered or inconsistent amplitude_metrics in train_manifest.json for registered candidate {rid!r}: "
+                    f"manifest=(u1={amp_parsed['u1']}, lr={amp_parsed['effective_lr']}) != canonical=({exp_u1}, {exp_elr})"
+                )
+            amp_parsed["u1"] = exp_u1
+            amp_parsed["effective_lr"] = exp_elr
+        elif isinstance(mf.get("config"), dict) and "parameterization" in mf["config"] and "learning_rate" in mf["config"]:
+            _cfg_d = mf["config"]
+            _sc = resolve_scaling_spec(
+                _cfg_d["parameterization"],
+                _cfg_d.get("scaling_rule"),
+                lora_rank=int(_cfg_d.get("lora_rank", 64)),
+                ref_rank=int(_cfg_d.get("ref_rank", 64)),
+                ref_scaling=float(_cfg_d.get("ref_scaling", 2.0)),
+            )
+            _elr = float(_cfg_d["learning_rate"])
+            if _cfg_d.get("amplitude_match_power") is not None and _sc is not None:
+                _anc = float(_cfg_d["ref_lr"] if _cfg_d.get("ref_lr") is not None else _cfg_d["learning_rate"])
+                _elr = compute_amplitude_matched_lr(
+                    int(_cfg_d.get("lora_rank", 64)),
+                    _sc.expected_scaling,
+                    amplitude_match_power=float(_cfg_d["amplitude_match_power"]),
+                    ref_rank=int(_cfg_d.get("ref_rank", 64)),
+                    ref_lr=_anc,
+                    ref_scaling=float(_cfg_d.get("ref_scaling", 2.0)),
+                )
+            _exp_u1 = (
+                float(compute_update_amplitude_metrics(int(_cfg_d.get("lora_rank", 64)), _sc.expected_scaling, _elr)["u1_r_s_eta"])
+                if _sc is not None
+                else _elr
+            )
+            if (
+                abs(float(amp_parsed["u1"]) - _exp_u1) > max(1e-12, 1e-8 * abs(_exp_u1))
+                or abs(float(amp_parsed["effective_lr"]) - _elr) > max(1e-12, 1e-8 * abs(_elr))
+            ):
+                raise ValueError(
+                    f"Tampered or inconsistent amplitude_metrics vs config in train_manifest.json for {rid!r}: "
+                    f"manifest=(u1={amp_parsed['u1']}, lr={amp_parsed['effective_lr']}) != config=({_exp_u1}, {_elr})"
+                )
+            amp_parsed["u1"] = _exp_u1
+            amp_parsed["effective_lr"] = _elr
 
         # Training completion / step milestone guard
         target_steps = int(mf.get("target_steps") or 0)
@@ -1541,6 +1621,10 @@ def freeze_blind_rankings(
             missing_spec_hashes.append(rid)
             continue
 
+        if rid in reg_specs_by_id and sp_h != reg_specs_by_id[rid].spec_hash:
+            missing_spec_hashes.append(f"{rid}(spec_hash={sp_h}!=registry={reg_specs_by_id[rid].spec_hash})")
+            continue
+
         mf_tr_h = str(mf.get("training_hash") or "").strip()
         mf_ds = str(mf.get("dataset_sha256") or "").strip()
         mf_w_sha = str(mf.get("weights_sha256") or "").strip()
@@ -1557,23 +1641,29 @@ def freeze_blind_rankings(
             continue
 
         if freeze_at_step is None and require_train_done:
-            # Strict 3-file top-level identity verification + authenticated final probe_trace_sha256 & probe_sha256 binding
+            # Strict 3-file + TRAIN_DONE.provenance identity verification for weights, dataset, training_hash, probe_sha256, AND probe_trace_sha256!
+            td_prov = td_obj.get("provenance") if isinstance(td_obj.get("provenance"), dict) else {}
             td_tr_h = str(td_obj.get("training_hash") or "").strip()
             td_w_sha = str(td_obj.get("weights_sha256") or "").strip()
             td_ds = str(td_obj.get("dataset_sha256") or "").strip()
             td_pr_sha = str(td_obj.get("probe_sha256") or "").strip()
             td_pt_sha = str(td_obj.get("probe_trace_sha256") or "").strip()
-            if not _is_valid_id_hash(td_tr_h) or td_tr_h != mf_tr_h:
-                missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level training_hash missing/mismatch)")
+            td_prov_tr_h = str(td_prov.get("training_hash") or "").strip()
+            td_prov_w_sha = str(td_prov.get("weights_sha256") or "").strip()
+            td_prov_ds = str(td_prov.get("dataset_sha256") or "").strip()
+            td_prov_pr_sha = str(td_prov.get("probe_sha256") or "").strip()
+            td_prov_pt_sha = str(td_prov.get("probe_trace_sha256") or "").strip()
+            if not _is_valid_id_hash(td_tr_h) or td_tr_h != mf_tr_h or (td_prov_tr_h and td_prov_tr_h != mf_tr_h):
+                missing_identity_hashes.append(f"{rid}(TRAIN_DONE training_hash missing/mismatch)")
                 continue
-            if not _is_hex64(td_w_sha):
-                missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level weights_sha256 invalid/missing)")
+            if not _is_hex64(td_w_sha) or (td_prov_w_sha and td_prov_w_sha != td_w_sha):
+                missing_identity_hashes.append(f"{rid}(TRAIN_DONE weights_sha256 invalid/mismatch)")
                 continue
-            if not _is_hex64(td_ds) or td_ds != mf_ds:
-                missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level dataset_sha256 missing/mismatch)")
+            if not _is_hex64(td_ds) or td_ds != mf_ds or (td_prov_ds and td_prov_ds != mf_ds):
+                missing_identity_hashes.append(f"{rid}(TRAIN_DONE dataset_sha256 missing/mismatch)")
                 continue
-            if td_pr_sha and (not _is_hex64(td_pr_sha) or td_pr_sha != mf_pr_sha):
-                missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level probe_sha256 mismatch)")
+            if not _is_hex64(td_pr_sha) or td_pr_sha != mf_pr_sha or (("probe_sha256" in td_prov or td_prov_pr_sha) and td_prov_pr_sha != mf_pr_sha):
+                missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level/provenance probe_sha256 missing/mismatch)")
                 continue
             if not _is_hex64(mf_w_sha) or mf_w_sha != td_w_sha:
                 missing_identity_hashes.append(f"{rid}(train_manifest top-level weights_sha256 missing/mismatch)")
@@ -1592,6 +1682,8 @@ def freeze_blind_rankings(
             am_w = str(am_obj.get("weights_sha256") or "").strip()
             am_t = str(am_obj.get("training_hash") or "").strip()
             am_ds = str(am_obj.get("dataset_sha256") or "").strip()
+            am_pr_sha = str(am_obj.get("probe_sha256") or "").strip()
+            am_pt_sha = str(am_obj.get("probe_trace_sha256") or "").strip()
             if not _is_hex64(am_w) or am_w != td_w_sha:
                 missing_identity_hashes.append(f"{rid}(adapter_meta.weights_sha256 missing/mismatch)")
                 continue
@@ -1601,49 +1693,129 @@ def freeze_blind_rankings(
             if not _is_hex64(am_ds) or am_ds != mf_ds:
                 missing_identity_hashes.append(f"{rid}(adapter_meta.dataset_sha256 missing/mismatch)")
                 continue
+            if not _is_hex64(am_pr_sha) or am_pr_sha != mf_pr_sha:
+                missing_identity_hashes.append(f"{rid}(adapter_meta.probe_sha256 missing/mismatch)")
+                continue
             if not local_probe.is_file() or not sel_pt_sha or not _is_hex64(sel_pt_sha):
                 missing_identity_hashes.append(f"{rid}(missing co-located probe_trace.jsonl sha256)")
                 continue
-            # Require authenticated training-finalization probe_trace_sha256 binding so stale/post-hoc traces cannot substitute!
-            auth_pt_sha = td_pt_sha or mf_pt_sha
-            if not _is_hex64(auth_pt_sha) or auth_pt_sha != sel_pt_sha or (td_pt_sha and mf_pt_sha and td_pt_sha != mf_pt_sha):
+            # Require ALL 3 finalized copies (train_manifest, TRAIN_DONE, adapter_meta) + TRAIN_DONE.provenance to match sel_pt_sha!
+            if (
+                not _is_hex64(mf_pt_sha)
+                or not _is_hex64(td_pt_sha)
+                or not _is_hex64(am_pt_sha)
+                or len({mf_pt_sha, td_pt_sha, am_pt_sha, sel_pt_sha}) != 1
+                or (("probe_trace_sha256" in td_prov or td_prov_pt_sha) and td_prov_pt_sha != sel_pt_sha)
+            ):
                 missing_identity_hashes.append(
-                    f"{rid}(probe_trace.jsonl sha256 {sel_pt_sha} missing or != finalized {auth_pt_sha!r})"
+                    f"{rid}(3-file probe_trace_sha256 missing or mismatch vs probe_trace.jsonl {sel_pt_sha})"
                 )
                 continue
             mf_comp_st = int(mf.get("completed_steps") or td_obj.get("completed_steps") or 0)
-            if mf_comp_st > 0 and mf_comp_st not in seen_probe_steps:
-                missing_identity_hashes.append(f"{rid}(probe_trace.jsonl missing final completed_steps={mf_comp_st} record)")
+            probe_ev = int(((mf.get("config") or {}) if isinstance(mf.get("config"), dict) else {}).get("eval_probe_every") or 100)
+            req_ms_done = {0, mf_comp_st} | set(range(max(1, probe_ev), mf_comp_st + 1, max(1, probe_ev)))
+            if mf_comp_st <= 0 or not req_ms_done.issubset(seen_probe_steps):
+                missing_identity_hashes.append(
+                    f"{rid}(probe_trace.jsonl missing required probe milestones up to completed_steps={mf_comp_st})"
+                )
                 continue
             eff_pt_sha = sel_pt_sha
         else:
-            # Step-level freeze before TRAIN_DONE: still require authenticated finalized/checkpointed probe_trace_sha256 binding!
+            # Step-level freeze before TRAIN_DONE: reject any conflicting recorded digests across all metadata files,
+            # and forbid resume_state.pt fallback if training has already completed (TRAIN_DONE.json / adapter_meta.json / completed_steps > 0)!
             if td_path.is_file() and not td_obj:
                 try:
                     td_obj = json.loads(td_path.read_text(encoding="utf-8"))
                 except Exception:
                     td_obj = {}
+            td_prov_step = td_obj.get("provenance") if isinstance(td_obj.get("provenance"), dict) else {}
+            am_step_p = mf_path.parent / "adapter_meta.json"
+            am_step_obj: Dict[str, Any] = {}
+            if am_step_p.is_file():
+                try:
+                    _amo = json.loads(am_step_p.read_text(encoding="utf-8"))
+                    if isinstance(_amo, dict):
+                        am_step_obj = _amo
+                except Exception:
+                    am_step_obj = {}
             td_w_sha = str(td_obj.get("weights_sha256") or "").strip()
-            td_pt_sha_step = str(td_obj.get("probe_trace_sha256") or "").strip()
             if not _is_hex64(td_w_sha or mf_w_sha):
                 missing_identity_hashes.append(f"{rid}(missing hex64 weights_sha256 for blind freeze)")
                 continue
             if sel_pt_bytes is None or not sel_pt_sha or not _is_hex64(sel_pt_sha):
                 missing_identity_hashes.append(f"{rid}(missing co-located probe_trace.jsonl sha256)")
                 continue
-            auth_pt_sha_step = td_pt_sha_step or mf_pt_sha
-            if not _is_hex64(auth_pt_sha_step) and (mf_path.parent / "resume_state.pt").is_file():
-                try:
-                    import torch as _torch_bf
+            recorded_pr_shas = {
+                x
+                for x in (
+                    mf_pr_sha,
+                    str(td_obj.get("probe_sha256") or "").strip(),
+                    str(td_prov_step.get("probe_sha256") or "").strip(),
+                    str(am_step_obj.get("probe_sha256") or "").strip(),
+                )
+                if x
+            }
+            if len(recorded_pr_shas) != 1:
+                missing_identity_hashes.append(f"{rid}(step-freeze conflicting/missing probe_sha256 across metadata)")
+                continue
+            recorded_pt_shas = {
+                x
+                for x in (
+                    mf_pt_sha,
+                    str(td_obj.get("probe_trace_sha256") or "").strip(),
+                    str(td_prov_step.get("probe_trace_sha256") or "").strip(),
+                    str(am_step_obj.get("probe_trace_sha256") or "").strip(),
+                )
+                if x
+            }
+            if len(recorded_pt_shas) > 1:
+                missing_identity_hashes.append(f"{rid}(step-freeze conflicting probe_trace_sha256 across metadata)")
+                continue
+            is_already_completed_bundle = bool(
+                td_path.is_file()
+                or am_step_p.is_file()
+                or int(mf.get("completed_steps") or 0) > 0
+            )
+            if is_already_completed_bundle:
+                # Completed bundle MUST carry all 3 finalized probe_trace_sha256 copies; checkpoint fallback is strictly forbidden!
+                if (
+                    not _is_hex64(mf_pt_sha)
+                    or (td_path.is_file() and str(td_obj.get("probe_trace_sha256") or "").strip() != mf_pt_sha)
+                    or (am_step_p.is_file() and str(am_step_obj.get("probe_trace_sha256") or "").strip() != mf_pt_sha)
+                    or mf_pt_sha != sel_pt_sha
+                ):
+                    missing_identity_hashes.append(
+                        f"{rid}(completed bundle in step-freeze missing or mismatched finalized 3-file probe_trace_sha256)"
+                    )
+                    continue
+                auth_pt_sha_step = mf_pt_sha
+            else:
+                auth_pt_sha_step = next(iter(recorded_pt_shas), "")
+                if (
+                    not _is_hex64(auth_pt_sha_step)
+                    and freeze_at_step is not None
+                    and (mf_path.parent / "resume_state.pt").is_file()
+                ):
+                    try:
+                        import torch as _torch_bf
 
-                    _ck_bf = _torch_bf.load(str(mf_path.parent / "resume_state.pt"), map_location="cpu", weights_only=False)
-                    if isinstance(_ck_bf, dict) and _ck_bf.get("run_id") == rid and isinstance(_ck_bf.get("probe_trace_jsonl_text"), str):
-                        auth_pt_sha_step = hashlib.sha256(str(_ck_bf["probe_trace_jsonl_text"]).encode("utf-8")).hexdigest()
-                except Exception:
-                    auth_pt_sha_step = ""
-            if not _is_hex64(auth_pt_sha_step) or auth_pt_sha_step != sel_pt_sha or (
-                td_pt_sha_step and mf_pt_sha and td_pt_sha_step != mf_pt_sha
-            ):
+                        _ck_bf = _torch_bf.load(str(mf_path.parent / "resume_state.pt"), map_location="cpu", weights_only=False)
+                        _ck_gstep = _ck_bf.get("global_step") if isinstance(_ck_bf, dict) else None
+                        if (
+                            isinstance(_ck_bf, dict)
+                            and _ck_bf.get("run_id") == rid
+                            and type(_ck_gstep) is int
+                            and _ck_gstep >= freeze_at_step
+                            and (not sp_h or _ck_bf.get("spec_hash") == sp_h)
+                            and _ck_bf.get("training_hash") == mf_tr_h
+                            and _ck_bf.get("dataset_sha256") == mf_ds
+                            and _ck_bf.get("probe_sha256") == mf_pr_sha
+                            and isinstance(_ck_bf.get("probe_trace_jsonl_text"), str)
+                        ):
+                            auth_pt_sha_step = hashlib.sha256(str(_ck_bf["probe_trace_jsonl_text"]).encode("utf-8")).hexdigest()
+                    except Exception:
+                        auth_pt_sha_step = ""
+            if not _is_hex64(auth_pt_sha_step) or auth_pt_sha_step != sel_pt_sha:
                 missing_identity_hashes.append(
                     f"{rid}(step-freeze probe_trace.jsonl sha256 {sel_pt_sha} missing or != authenticated {auth_pt_sha_step!r})"
                 )
@@ -1760,25 +1932,36 @@ def score_blind_rankings(
     cand_spec_hashes = frozen.get("candidate_spec_hashes")
     cand_w_hashes = frozen.get("candidate_weights_sha256")
     cand_t_hashes = frozen.get("candidate_training_hashes")
-    for map_name, mobj in (
+    cand_pt_hashes = frozen.get("candidate_probe_trace_sha256")
+    cand_pr_hashes = frozen.get("candidate_probe_sha256")
+    required_maps: List[Tuple[str, Any]] = [
         ("candidate_spec_hashes", cand_spec_hashes),
         ("candidate_weights_sha256", cand_w_hashes),
         ("candidate_training_hashes", cand_t_hashes),
-    ):
+    ]
+    if (not allow_partial) or (cand_pt_hashes is not None) or (cand_pr_hashes is not None):
+        required_maps.extend(
+            [
+                ("candidate_probe_trace_sha256", cand_pt_hashes),
+                ("candidate_probe_sha256", cand_pr_hashes),
+            ]
+        )
+    for map_name, mobj in required_maps:
         if not isinstance(mobj, dict) or set(mobj.keys()) != expected_cand_set:
             raise ValueError(f"Frozen blind rankings missing or incomplete `{map_name}`.")
         for cid, hv in mobj.items():
             if not isinstance(hv, str) or not hv.strip():
                 raise ValueError(f"Frozen blind rankings `{map_name}` has empty hash for {cid!r}.")
-            if map_name == "candidate_weights_sha256" and not _is_hex64(hv):
+            if map_name in ("candidate_weights_sha256", "candidate_probe_trace_sha256", "candidate_probe_sha256") and not _is_hex64(hv):
                 raise ValueError(f"Frozen blind rankings `{map_name}` for {cid!r} must be 64-char hex, got {hv!r}.")
             if map_name in ("candidate_spec_hashes", "candidate_training_hashes") and not _is_valid_id_hash(hv):
                 raise ValueError(f"Frozen blind rankings `{map_name}` for {cid!r} must be >=16-char lowercase hex, got {hv!r}.")
 
-    # R8-P0-A closure: in default strict mode, bind candidate set & spec_hashes against authoritative stage2_specs registry!
+    # R8/R9 closure: in default strict mode, bind candidate set, spec_hashes, probe homogeneity, AND canonical amplitude against stage2_specs!
     if not allow_partial:
+        from neo_modern.orchestrator import compute_canonical_spec_amplitude_metrics
+
         all_auth_specs = _load_authoritative_stage2_specs()
-        auth_by_id = {str(sp.run_id): sp for sp in all_auth_specs}
         prefixes_in_frozen = _parse_blind_prefixes(frozen.get("run_prefix"), frozen.get("run_prefixes"))
         touched_groups = sorted(
             {
@@ -1800,12 +1983,33 @@ def score_blind_rankings(
                 f"Blind scoring candidate set MUST strictly equal authoritative Stage-2 groups {touched_groups} "
                 f"(expected {len(auth_ids)}, got {len(expected_cand_set)}): missing={missing_auth[:5]}, extra={extra_auth[:5]}."
             )
+        assert isinstance(cand_pr_hashes, dict)
+        for grp_n in touched_groups:
+            grp_pr_set = {cand_pr_hashes[str(sp.run_id)] for sp in auth_group_specs if str(sp.batch_group) == grp_n}
+            if len(grp_pr_set) != 1:
+                raise ValueError(
+                    f"Blind scoring inconsistent `candidate_probe_sha256` across registered cohort {grp_n!r}: {sorted(grp_pr_set)}"
+                )
         for sp in auth_group_specs:
             rid = str(sp.run_id)
             exp_sh = str(getattr(sp, "spec_hash", "") or "")
             if not exp_sh or cand_spec_hashes[rid] != exp_sh:
                 raise ValueError(
                     f"Blind scoring registry spec_hash mismatch for {rid!r}: frozen={cand_spec_hashes[rid]!r} != registry={exp_sh!r}."
+                )
+            canon_amp_sc = compute_canonical_spec_amplitude_metrics(sp)
+            c_feats = cands_dict.get(rid)
+            if not isinstance(c_feats, dict):
+                raise ValueError(f"Blind scoring candidate {rid!r} missing feature dict.")
+            exp_u1_sc = float(canon_amp_sc["u1_r_s_eta"])
+            exp_elr_sc = float(canon_amp_sc["effective_lr"])
+            if (
+                abs(float(c_feats["min_u1"]) - exp_u1_sc) > max(1e-12, 1e-8 * abs(exp_u1_sc))
+                or abs(float(c_feats["min_effective_lr"]) - exp_elr_sc) > max(1e-12, 1e-8 * abs(exp_elr_sc))
+            ):
+                raise ValueError(
+                    f"Blind scoring unauthenticated amplitude mismatch for {rid!r}: "
+                    f"frozen=({c_feats['min_u1']}, {c_feats['min_effective_lr']}) != canonical=({exp_u1_sc}, {exp_elr_sc})"
                 )
 
     rankings_dict = frozen.get("rankings")
@@ -1817,17 +2021,29 @@ def score_blind_rankings(
     runs, _, _, _, _, _ = _collect_deduplicated_assets_full(results_root)
     verified_cands: set[str] = set()
     eval_summary: Dict[str, Any] = {}
-    for sel_key, _, desc in BLIND_SELECTORS:
+    for sel_key, lower_better, desc in BLIND_SELECTORS:
         raw_ranked_obj = rankings_dict.get(sel_key)
         if not isinstance(raw_ranked_obj, list):
             raise ValueError(f"Frozen ranking for '{sel_key}' must be a list of candidate IDs.")
         raw_ranked = [str(x) for x in raw_ranked_obj]
         if len(set(raw_ranked)) != len(raw_ranked) or not set(raw_ranked).issubset(expected_cand_set):
             raise ValueError(f"Frozen ranking for '{sel_key}' contains duplicate or unknown candidate IDs.")
-        if not allow_partial and (len(raw_ranked) != len(expected_cands) or set(raw_ranked) != expected_cand_set):
-            raise ValueError(
-                f"Frozen ranking for '{sel_key}' must be a duplicate-free permutation of all {len(expected_cands)} candidates."
-            )
+        if not allow_partial:
+            if len(raw_ranked) != len(expected_cands) or set(raw_ranked) != expected_cand_set:
+                raise ValueError(
+                    f"Frozen ranking for '{sel_key}' must be a duplicate-free permutation of all {len(expected_cands)} candidates."
+                )
+            exp_sel_order = [
+                r_id
+                for r_id, _ in sorted(
+                    ((r_id, float(cands_dict[r_id][sel_key])) for r_id in sorted(expected_cand_set)),
+                    key=lambda kv: (kv[1], kv[0]) if lower_better else (-kv[1], kv[0]),
+                )
+            ]
+            if raw_ranked != exp_sel_order:
+                raise ValueError(
+                    f"Frozen ranking for '{sel_key}' does not match canonical ordering of frozen candidate features!"
+                )
         resolved: List[Tuple[str, Dict[str, Any]]] = []
         missing: List[str] = []
         for rid in raw_ranked:
@@ -1836,6 +2052,9 @@ def score_blind_rankings(
                 if rid not in verified_cands:
                     prov = rm.get("provenance") or {}
                     tm_prov = prov.get("train_manifest") or {}
+                    epg_prov = prov.get("export_probe_consistency_gate") or rm.get("export_probe_consistency_gate") or {}
+                    if not isinstance(epg_prov, dict):
+                        epg_prov = {}
                     spec_vals = {
                         str(v).strip()
                         for v in (rm.get("spec_hash"), prov.get("spec_hash"), tm_prov.get("spec_hash"))
@@ -1878,6 +2097,45 @@ def score_blind_rankings(
                         raise ValueError(
                             f"Blind scoring training_hash mismatch for {rid!r}: metrics={tr_h!r} vs frozen={cand_t_hashes[rid]!r}"
                         )
+                    pr_vals = {
+                        str(v).strip()
+                        for v in (
+                            rm.get("probe_sha256"),
+                            prov.get("probe_sha256"),
+                            tm_prov.get("probe_sha256"),
+                            epg_prov.get("probe_sha256"),
+                        )
+                        if v is not None and str(v).strip()
+                    }
+                    if len(pr_vals) > 1:
+                        raise ValueError(
+                            f"Blind scoring conflicting probe_sha256 in metrics provenance for {rid!r}: {sorted(pr_vals)}"
+                        )
+                    if pr_vals and isinstance(cand_pr_hashes, dict):
+                        got_pr_m = next(iter(pr_vals))
+                        if not _is_hex64(got_pr_m) or got_pr_m != cand_pr_hashes[rid]:
+                            raise ValueError(
+                                f"Blind scoring probe_sha256 mismatch for {rid!r}: metrics={got_pr_m!r} vs frozen={cand_pr_hashes[rid]!r}"
+                            )
+                    pt_vals = {
+                        str(v).strip()
+                        for v in (
+                            rm.get("probe_trace_sha256"),
+                            prov.get("probe_trace_sha256"),
+                            tm_prov.get("probe_trace_sha256"),
+                        )
+                        if v is not None and str(v).strip()
+                    }
+                    if len(pt_vals) > 1:
+                        raise ValueError(
+                            f"Blind scoring conflicting probe_trace_sha256 in metrics provenance for {rid!r}: {sorted(pt_vals)}"
+                        )
+                    if pt_vals and isinstance(cand_pt_hashes, dict):
+                        got_pt_m = next(iter(pt_vals))
+                        if not _is_hex64(got_pt_m) or got_pt_m != cand_pt_hashes[rid]:
+                            raise ValueError(
+                                f"Blind scoring probe_trace_sha256 mismatch for {rid!r}: metrics={got_pt_m!r} vs frozen={cand_pt_hashes[rid]!r}"
+                            )
                     verified_cands.add(rid)
                 resolved.append((rid, rm))
             else:

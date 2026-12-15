@@ -232,8 +232,20 @@ def _claim_next(work_root: Path, mode: str):
             if not Path(ds_p).is_file():
                 continue
             rdir = runs_dir / rid
+            exp_pr_sha = (
+                hashlib.sha256(Path(pr_p).read_bytes()).hexdigest()
+                if (pr_p and Path(pr_p).is_file())
+                else "__MISSING_SUPPLIED_PROBE__"
+            )
             if train_only:
-                if is_train_completed(rid, runs_dir, expected_spec_hash=sp.spec_hash, require_steps_and_weights=True):
+                if is_train_completed(
+                    rid,
+                    runs_dir,
+                    expected_spec_hash=sp.spec_hash,
+                    require_steps_and_weights=True,
+                    expected_probe_sha256=exp_pr_sha,
+                    require_probe_trace=True,
+                ):
                     continue
             else:
                 if is_run_completed(
@@ -247,6 +259,8 @@ def _claim_next(work_root: Path, mode: str):
                     wise_ft_lambdas=sp.wise_ft_lambdas,
                     expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
                     eval_only_source=(sp.eval_only_model_source if sp.stage == "stage2_eval_only" else None),
+                    require_export_probe_gate=bool(sp.stage != "stage2_eval_only"),
+                    expected_probe_sha256=(exp_pr_sha if sp.stage != "stage2_eval_only" else None),
                 ):
                     continue
             if rdir.exists() and not (rdir / ".secondary_stream.marker").exists():

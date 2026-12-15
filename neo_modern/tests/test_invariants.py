@@ -4189,10 +4189,32 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         h = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
         return {**body, "sha256": h}
 
+    from neo_modern.orchestrator import BLIND_FREEZE_SELECTOR_DIRECTIONS, compute_canonical_spec_amplitude_metrics
+
     sel_keys = ("min_u1", "min_effective_lr", "min_func_drift_kl", "min_val_fkl", "max_cka_d25", "min_cka_d100")
     all_ids_22 = [sp.run_id for sp in real_2d1_all]
-    full_cands = {rid: {"run_id": rid, **{sk: float(idx + 1) * 1e-4 for sk in sel_keys}} for idx, rid in enumerate(all_ids_22)}
-    full_rankings = {sk: list(all_ids_22) for sk in sel_keys}
+    full_cands = {}
+    for idx, sp in enumerate(real_2d1_all):
+        _amp_c = compute_canonical_spec_amplitude_metrics(sp)
+        full_cands[sp.run_id] = {
+            "run_id": sp.run_id,
+            "min_u1": float(_amp_c["u1_r_s_eta"]),
+            "min_effective_lr": float(_amp_c["effective_lr"]),
+            "min_func_drift_kl": float(idx + 1) * 1e-4,
+            "min_val_fkl": float(idx + 1) * 1e-4,
+            "max_cka_d25": 0.99 - float(idx) * 1e-4,
+            "min_cka_d100": float(idx + 1) * 1e-4,
+        }
+    full_rankings = {
+        sk: [
+            r_id
+            for r_id, _ in sorted(
+                ((r_id, float(full_cands[r_id][sk])) for r_id in sorted(all_ids_22)),
+                key=lambda kv: (kv[1], kv[0]) if lb else (-kv[1], kv[0]),
+            )
+        ]
+        for sk, lb in BLIND_FREEZE_SELECTOR_DIRECTIONS
+    }
     full_spec_hashes = {sp.run_id: sp.spec_hash for sp in real_2d1_all}
     full_weight_hashes = {sp.run_id: f"{idx:064x}" for idx, sp in enumerate(real_2d1_all)}
     full_train_hashes = {sp.run_id: f"{idx:016x}" for idx, sp in enumerate(real_2d1_all)}
@@ -4206,7 +4228,16 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     # (b) Incomplete 21/22 registry rejected
     ids_21 = all_ids_22[:-1]
     cands_21 = {k: v for k, v in full_cands.items() if k != all_ids_22[-1]}
-    ranks_21 = {sk: list(ids_21) for sk in sel_keys}
+    ranks_21 = {
+        sk: [
+            r_id
+            for r_id, _ in sorted(
+                ((r_id, float(cands_21[r_id][sk])) for r_id in sorted(ids_21)),
+                key=lambda kv: (kv[1], kv[0]) if lb else (-kv[1], kv[0]),
+            )
+        ]
+        for sk, lb in BLIND_FREEZE_SELECTOR_DIRECTIONS
+    }
     freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_21, "candidates": cands_21, "rankings": ranks_21})), encoding="utf-8")
     with pytest.raises(ValueError, match="must strictly equal registry groups"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
@@ -4232,7 +4263,16 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     extra_id = "s2d1_extra_rogue_candidate_s42"
     ids_23 = list(all_ids_22) + [extra_id]
     cands_23 = {**full_cands, extra_id: {"run_id": extra_id, **{sk: 1e-3 for sk in sel_keys}}}
-    ranks_23 = {sk: list(ids_23) for sk in sel_keys}
+    ranks_23 = {
+        sk: [
+            r_id
+            for r_id, _ in sorted(
+                ((r_id, float(cands_23[r_id][sk])) for r_id in sorted(ids_23)),
+                key=lambda kv: (kv[1], kv[0]) if lb else (-kv[1], kv[0]),
+            )
+        ]
+        for sk, lb in BLIND_FREEZE_SELECTOR_DIRECTIONS
+    }
     sh_23 = {**full_spec_hashes, extra_id: "deadbeef"}
     freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": ids_23, "candidates": cands_23, "rankings": ranks_23, "candidate_spec_hashes": sh_23, "candidate_weights_sha256": {**full_weight_hashes, extra_id: "a" * 64}, "candidate_training_hashes": {**full_train_hashes, extra_id: "b" * 16}})), encoding="utf-8")
     with pytest.raises(ValueError, match="must strictly equal registry groups"):
@@ -4887,12 +4927,36 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     pt_2d1_p = o_2d1 / s2d1_0.run_id / "probe_trace.jsonl"
     assert pt_2d1_p.is_file()
     pt_2d1_sha = hashlib.sha256(pt_2d1_p.read_bytes()).hexdigest()
+    from neo_modern.orchestrator import BLIND_FREEZE_SELECTOR_DIRECTIONS, compute_canonical_spec_amplitude_metrics
+
     sel6 = ("min_u1", "min_effective_lr", "min_func_drift_kl", "min_val_fkl", "max_cka_d25", "min_cka_d100")
     ids22 = [sp.run_id for sp in all_2d1]
+    cands_r6 = {}
+    for _idx_r6, _sp_r6 in enumerate(all_2d1):
+        _ca_r6 = compute_canonical_spec_amplitude_metrics(_sp_r6)
+        cands_r6[_sp_r6.run_id] = {
+            "run_id": _sp_r6.run_id,
+            "min_u1": float(_ca_r6["u1_r_s_eta"]),
+            "min_effective_lr": float(_ca_r6["effective_lr"]),
+            "min_func_drift_kl": 0.1 + _idx_r6 * 1e-4,
+            "min_val_fkl": 0.1 + _idx_r6 * 1e-4,
+            "max_cka_d25": 0.99 - _idx_r6 * 1e-4,
+            "min_cka_d100": 0.1 + _idx_r6 * 1e-4,
+        }
+    ranks_r6 = {
+        sk: [
+            r_id
+            for r_id, _ in sorted(
+                ((r_id, float(cands_r6[r_id][sk])) for r_id in sorted(ids22)),
+                key=lambda kv: (kv[1], kv[0]) if lb else (-kv[1], kv[0]),
+            )
+        ]
+        for sk, lb in BLIND_FREEZE_SELECTOR_DIRECTIONS
+    }
     body_f = {
         "candidate_run_ids": ids22,
-        "candidates": {rid: {"run_id": rid, **{sk: 0.1 for sk in sel6}} for rid in ids22},
-        "rankings": {sk: list(ids22) for sk in sel6},
+        "candidates": cands_r6,
+        "rankings": ranks_r6,
         "candidate_spec_hashes": {sp.run_id: sp.spec_hash for sp in all_2d1},
         "candidate_weights_sha256": {sp.run_id: (td_2d1["weights_sha256"] if sp.run_id == s2d1_0.run_id else "a" * 64) for sp in all_2d1},
         "candidate_training_hashes": {sp.run_id: (td_2d1["training_hash"] if sp.run_id == s2d1_0.run_id else "b" * 16) for sp in all_2d1},
@@ -5665,6 +5729,12 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     import os as _os_r3
 
     bf_root = tmp_path / "bf_runs"
+    from neo_modern.orchestrator import compute_canonical_spec_amplitude_metrics as _cc_amp_r3
+    from neo_modern.stage2_specs import build_stage2_manifest as _bs2_r3
+
+    _all_2d1_r3 = _bs2_r3(batch_groups=["2D.1"])
+    _bf_sp = next(s for s in _all_2d1_r3 if s.run_id == "s2d1_qwen3_4b_skl_r8_lr2e-05_s42")
+    _bf_amp = _cc_amp_r3(_bf_sp)
     for sub_name, th_hex, w_hex, mtime_sec in (
         ("node_newer", "bbbbbbbbbbbbbbbb", "2" * 64, 2_000_000_000),
         ("node_older", "aaaaaaaaaaaaaaaa", "1" * 64, 1_700_000_000),
@@ -5673,18 +5743,21 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         rd.mkdir(parents=True)
         pt_p = rd / "probe_trace.jsonl"
         pt_p.write_text(
-            json.dumps(
-                {
-                    "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
-                    "step": 625,
-                    "probe/ce": 0.41,
-                    "probe/val_fkl": 0.35,
-                    "probe/func_drift_kl_orig": 0.12,
-                    "probe/cka_d25": 0.95,
-                    "probe/cka_d100": 0.82,
-                }
-            )
-            + "\n",
+            "".join(
+                json.dumps(
+                    {
+                        "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
+                        "step": _st_ms,
+                        "probe/ce": 0.41,
+                        "probe/val_fkl": 0.35,
+                        "probe/func_drift_kl_orig": 0.12,
+                        "probe/cka_d25": 0.95,
+                        "probe/cka_d100": 0.82,
+                    }
+                )
+                + "\n"
+                for _st_ms in (0, 100, 200, 300, 400, 500, 600, 625)
+            ),
             encoding="utf-8",
         )
         pt_sha_hex = _sha256_f(pt_p)
@@ -5694,7 +5767,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                 {
                     "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
                     "batch_group": "2D.1",
-                    "spec_hash": "1234567890abcdef",
+                    "spec_hash": _bf_sp.spec_hash,
                     "target_steps": 625,
                     "completed_steps": 625,
                     "training_hash": th_hex,
@@ -5702,12 +5775,18 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                     "dataset_sha256": "6" * 64,
                     "probe_sha256": "e" * 64,
                     "probe_trace_sha256": pt_sha_hex,
-                    "amplitude_metrics": {"scaling_s": 2.0, "u1": 3.2e-4, "effective_lr": 4.0e-5},
+                    "amplitude_metrics": {
+                        "scaling_s": float(_bf_amp["scaling_s"]),
+                        "u1_r_s_eta": float(_bf_amp["u1_r_s_eta"]),
+                        "effective_lr": float(_bf_amp["effective_lr"]),
+                    },
                     "config": {
-                        "parameterization": "lora",
-                        "lora_rank": 8,
-                        "lora_alpha": 16.0,
-                        "learning_rate": 2e-5,
+                        "parameterization": _bf_sp.parameterization,
+                        "scaling_rule": _bf_sp.scaling_rule,
+                        "lora_rank": _bf_sp.lora_rank,
+                        "ref_rank": _bf_sp.ref_rank,
+                        "ref_scaling": _bf_sp.ref_scaling,
+                        "learning_rate": _bf_sp.learning_rate,
                     },
                 }
             ),
@@ -5891,9 +5970,28 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         )
         is False
     )
-    # Matching step-625 probe_trace CE -> accepted!
+    # Truncated 1-line step-625 probe_trace (missing steps 0..600) MUST be rejected!
     r5_pt.write_text(
         json.dumps({"run_id": "r5_run", "step": 625, "probe/ce": 0.4234, "probe/valid_tokens": 34360.0}) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+            expected_run_id="r5_run",
+            train_manifest_path=r5_tm,
+            probe_trace_path=r5_pt,
+        )
+        is False
+    )
+    # Complete milestone probe_trace (0, 100, ..., 600, 625) with matching step-625 CE -> accepted!
+    r5_pt.write_text(
+        "".join(
+            json.dumps({"run_id": "r5_run", "step": _st_g, "probe/ce": 0.4234, "probe/valid_tokens": 34360.0}) + "\n"
+            for _st_g in (0, 100, 200, 300, 400, 500, 600, 625)
+        ),
         encoding="utf-8",
     )
     assert (
@@ -6030,36 +6128,42 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         crd.mkdir(parents=True)
         cpt = crd / "probe_trace.jsonl"
         cpt.write_text(
-            json.dumps(
-                {
-                    "run_id": cid,
-                    "step": 625,
-                    "probe/ce": 0.40 + 0.01 * idx_c,
-                    "probe/val_fkl": 0.34,
-                    "probe/func_drift_kl_orig": 0.11,
-                    "probe/cka_d25": 0.96,
-                    "probe/cka_d100": 0.83,
-                }
-            )
-            + "\n",
+            "".join(
+                json.dumps(
+                    {
+                        "run_id": cid,
+                        "step": _st_m,
+                        "probe/ce": 0.40 + 0.01 * idx_c,
+                        "probe/val_fkl": 0.34,
+                        "probe/func_drift_kl_orig": 0.11,
+                        "probe/cka_d25": 0.96,
+                        "probe/cka_d100": 0.83,
+                    }
+                )
+                + "\n"
+                for _st_m in (0, 100, 200, 300, 400, 500, 600, 625)
+            ),
             encoding="utf-8",
         )
         recorded_pt_sha = _sha256_f(cpt)
         if mutate_after:
             # Post-finalization tamper of probe_trace.jsonl without updating finalized TRAIN_DONE / train_manifest!
             cpt.write_text(
-                json.dumps(
-                    {
-                        "run_id": cid,
-                        "step": 625,
-                        "probe/ce": 0.19,
-                        "probe/val_fkl": 0.15,
-                        "probe/func_drift_kl_orig": 0.05,
-                        "probe/cka_d25": 0.99,
-                        "probe/cka_d100": 0.95,
-                    }
-                )
-                + "\n",
+                "".join(
+                    json.dumps(
+                        {
+                            "run_id": cid,
+                            "step": _st_m,
+                            "probe/ce": 0.19,
+                            "probe/val_fkl": 0.15,
+                            "probe/func_drift_kl_orig": 0.05,
+                            "probe/cka_d25": 0.99,
+                            "probe/cka_d100": 0.95,
+                        }
+                    )
+                    + "\n"
+                    for _st_m in (0, 100, 200, 300, 400, 500, 600, 625)
+                ),
                 encoding="utf-8",
             )
         (crd / "train_manifest.json").write_text(
@@ -6075,7 +6179,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                     "dataset_sha256": "6" * 64,
                     "probe_sha256": pr_sha_val,
                     "probe_trace_sha256": recorded_pt_sha,
-                    "amplitude_metrics": {"scaling_s": 2.0, "u1": 3.2e-4, "effective_lr": 4.0e-5},
+                    "amplitude_metrics": {"scaling_s": 2.0, "u1_r_s_eta": 3.2e-4, "effective_lr": 2.0e-5},
                     "config": {"parameterization": "lora", "lora_rank": 8, "lora_alpha": 16.0, "learning_rate": 2e-5},
                 }
             ),
@@ -6192,6 +6296,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     rem_g1_blobs = {
         f"llm_neo_stage2_2027/forensics_wave3/{fn}": f"blob_{fn}".encode("utf-8")
         for fn in (
+            "w3_g1_historical_forensics_summary.json",
             "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json",
             "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json",
             "forensic_texts_g1_hist_orig_qwen3_1p7b_base_4shot_plain.jsonl.zst",
@@ -6202,18 +6307,24 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         Path(k).name: _hl_r8.sha256(v).hexdigest()
         for k, v in rem_g1_blobs.items()
     }
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "failed", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
-    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": {}}, rem_g1_blobs), w3_tmp) is False
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "failed", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": {}}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}, rem_g1_blobs), w3_tmp) is False
+    # Missing role or missing attempt_id MUST be rejected!
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
     # Unauthorized role MUST be rejected!
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "UNAUTHORIZED_NODE", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "UNAUTHORIZED_NODE", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
     # Stale PHASE_DONE_G1 while new attempt is PHASE_IN_PROGRESS_G1 MUST NOT release successor!
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs, in_progress=True), w3_tmp) is False
-    # Removed remote artifact MUST return False!
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, {}), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs, in_progress=True), w3_tmp) is False
+    # Removed or zero-byte remote artifact MUST return False!
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, {}), w3_tmp) is False
+    zero_g1_blobs = dict(rem_g1_blobs)
+    zero_g1_blobs["llm_neo_stage2_2027/forensics_wave3/w3_g1_historical_forensics_summary.json"] = b""
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, zero_g1_blobs), w3_tmp) is False
     # Valid complete G1 marker with reconciled remote artifact digests -> True!
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is True
-    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "role": "GPU7_G1_RUNNER", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is True
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is True
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "role": "GPU7_G1_RUNNER", "attempt_id": "wave3_default_attempt_v1", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is True
 
     # (k) Round-8 fault-injection checks (Astra @ ultra Round-7 findings P0-1..P0-7):
     # 1. P0-3: _load_jsonl and compute_expected_total_steps_and_training_hash import cleanly and match TrainKDConfig
@@ -6308,6 +6419,136 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         )
     with pytest.raises(ValueError, match="sub-cohort prefix slicing"):
         freeze_blind_rankings(sub_slice_root, tmp_path / "frozen_subslice_fail.json", run_prefix="s2d1_qwen3_4b_skl_", probe_step=625)
+
+    # (l) Round-9 fault-injection checks (Astra @ ultra Round-8 findings P0-1..P0-5, P0-7):
+    # 1. P0-1.A: compute_bytes_sha256 is imported in wave3_decisive_verification and _select_verified_paired_archive selects valid archive
+    import neo_modern.tools.wave3_decisive_verification as _w3_mod_r9
+
+    assert callable(getattr(_w3_mod_r9, "compute_bytes_sha256", None))
+    r9_bdir = tmp_path / "r9_sel_bdir"
+    r9_rdir = tmp_path / "r9_sel_rdir"
+    r9_bdir.mkdir()
+    r9_rdir.mkdir()
+    r9_paired = r9_rdir / "paired_r9_test.jsonl.gz"
+    with _gz_r8.open(r9_paired, "wt", encoding="utf-8") as gzf:
+        gzf.write('{"benchmark":"math500","id":"m0","correct":1.0}\n')
+    r9_p_sha = _w3_mod_r9.compute_bytes_sha256(r9_paired)
+    (r9_bdir / "VERIFIED.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r9_test",
+                "status": "verified",
+                "variants": [{"run_id": "r9_test", "paired_sha256": r9_p_sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _w3_mod_r9._select_verified_paired_archive(r9_bdir, r9_rdir, "r9_test") == (r9_paired, r9_p_sha)
+
+    # 2. P0-2.B: _strict_verify_metrics_and_paired rejects "NaN" accuracy and float 500.9 n_items
+    from neo_modern.orchestrator import _strict_verify_metrics_and_paired
+
+    r9_mp = r9_rdir / "metrics_r9_test.json"
+    r9_mp.write_text(
+        json.dumps(
+            {
+                "run_id": "r9_test",
+                "macro_avg": 1.0,
+                "paired_file": str(r9_paired),
+                "benchmarks": {"math500": {"n_items": 1, "accuracy": 1.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert len(_strict_verify_metrics_and_paired(r9_mp, expected_benchmarks=["math500"], expected_run_id="r9_test")["metrics_sha256"]) == 64
+    r9_mp.write_text(
+        json.dumps(
+            {
+                "run_id": "r9_test",
+                "macro_avg": 1.0,
+                "paired_file": str(r9_paired),
+                "benchmarks": {"math500": {"n_items": 1, "accuracy": "NaN"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="accuracy"):
+        _strict_verify_metrics_and_paired(r9_mp, expected_benchmarks=["math500"], expected_run_id="r9_test")
+    r9_mp.write_text(
+        json.dumps(
+            {
+                "run_id": "r9_test",
+                "macro_avg": 1.0,
+                "paired_file": str(r9_paired),
+                "benchmarks": {"math500": {"n_items": 1.9, "accuracy": 1.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="n_items"):
+        _strict_verify_metrics_and_paired(r9_mp, expected_benchmarks=["math500"], expected_run_id="r9_test")
+
+    # 3. P0-4: _decompress_and_verify_forensic_raw_archive rejects mismatched label, interface, or summary score
+    r9_raw_gz = tmp_path / "r9_forensic.jsonl.gz"
+    with _gz_r8.open(r9_raw_gz, "wt", encoding="utf-8") as gzf:
+        gzf.write(
+            json.dumps(
+                {
+                    "label": "r9_obs1",
+                    "interface": "4shot_plain",
+                    "benchmark": "math500",
+                    "id": "m0",
+                    "raw_text": "\\boxed{4}",
+                    "core6_correct": 1.0,
+                    "strict_first_box_correct": 1.0,
+                    "strict_last_box_correct": 1.0,
+                }
+            )
+            + "\n"
+        )
+    assert (
+        _dv_raw_r8(
+            r9_raw_gz,
+            expected_counts={"math500": 1},
+            expected_label="r9_obs1",
+            expected_interface="4shot_plain",
+            expected_bench_summary={
+                "math500": {"core6_fallback_acc": 1.0, "strict_first_box_acc": 1.0, "strict_last_box_acc": 1.0}
+            },
+        )
+        is True
+    )
+    assert _dv_raw_r8(r9_raw_gz, expected_counts={"math500": 1}, expected_label="r9_obs2") is False
+    assert _dv_raw_r8(r9_raw_gz, expected_counts={"math500": 1}, expected_interface="chat_template") is False
+    assert (
+        _dv_raw_r8(
+            r9_raw_gz,
+            expected_counts={"math500": 1},
+            expected_label="r9_obs1",
+            expected_interface="4shot_plain",
+            expected_bench_summary={
+                "math500": {"core6_fallback_acc": 0.0, "strict_first_box_acc": 1.0, "strict_last_box_acc": 1.0}
+            },
+        )
+        is False
+    )
+
+    # 4. P0-7.A & D: freeze_blind_rankings rejects tampered amplitude_metrics AND pre-existing *_partial_metrics.json!
+    r9_bf_part_root = tmp_path / "r9_bf_partial"
+    shutil.copytree(bf_root / "node_older", r9_bf_part_root)
+    (r9_bf_part_root / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42_partial_metrics.json").write_text(
+        json.dumps({"run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42", "benchmarks": {"math500": {"n_items": 500, "accuracy": 0.5}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="evaluation outputs already exist"):
+        freeze_blind_rankings(r9_bf_part_root, tmp_path / "r9_part_fail.json", run_prefix="s2d1_", probe_step=625)
+    (r9_bf_part_root / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42_partial_metrics.json").unlink()
+    _tm_tamper_p = r9_bf_part_root / "s2d1_qwen3_4b_skl_r8_lr2e-05_s42" / "train_manifest.json"
+    _tm_t_obj = json.loads(_tm_tamper_p.read_text(encoding="utf-8"))
+    _tm_t_obj["amplitude_metrics"]["u1_r_s_eta"] = 1e-9
+    _tm_tamper_p.write_text(json.dumps(_tm_t_obj), encoding="utf-8")
+    with pytest.raises(ValueError, match="Tampered or inconsistent amplitude_metrics"):
+        freeze_blind_rankings(r9_bf_part_root, tmp_path / "r9_amp_fail.json", run_prefix="s2d1_", probe_step=625)
 
 
 

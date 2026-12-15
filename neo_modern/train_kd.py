@@ -802,6 +802,112 @@ def compute_expected_total_steps_and_training_hash(
     return dataset_sha256, total_steps, _compute_training_hash(cfg, dataset_sha256, total_steps)
 
 
+def validate_resume_checkpoint_payload(
+    resume_ckpt: Any,
+    cfg: TrainKDConfig,
+    *,
+    expected_dataset_sha256: Optional[str] = None,
+    expected_total_steps: Optional[int] = None,
+    expected_training_hash: Optional[str] = None,
+    expected_probe_sha256: Optional[str] = None,
+    world_size: int = 1,
+    require_probe_history: bool = False,
+) -> int:
+    """Shared fail-closed validator across local, encrypted public-scratch, legacy remote, and trainer resume paths."""
+    if not isinstance(resume_ckpt, dict):
+        raise ValueError("Resume checkpoint payload is not a dictionary.")
+    if resume_ckpt.get("run_id") != cfg.run_id:
+        raise ValueError(f"Checkpoint run_id={resume_ckpt.get('run_id')!r} != expected {cfg.run_id!r}.")
+    if cfg.spec_hash and resume_ckpt.get("spec_hash") != cfg.spec_hash:
+        raise ValueError(f"Checkpoint spec_hash={resume_ckpt.get('spec_hash')!r} != expected {cfg.spec_hash!r}.")
+    raw_gstep = resume_ckpt.get("global_step")
+    if type(raw_gstep) is not int or raw_gstep <= 0:
+        raise ValueError(f"Checkpoint global_step={raw_gstep!r} must be a positive integer.")
+    if expected_total_steps is not None and raw_gstep >= int(expected_total_steps):
+        raise ValueError(f"Checkpoint global_step={raw_gstep} >= expected_total_steps={expected_total_steps}.")
+    if expected_dataset_sha256 is not None and resume_ckpt.get("dataset_sha256") != expected_dataset_sha256:
+        raise ValueError(
+            f"Checkpoint dataset_sha256={resume_ckpt.get('dataset_sha256')!r} != expected {expected_dataset_sha256!r}."
+        )
+    if expected_training_hash is not None and resume_ckpt.get("training_hash") != expected_training_hash:
+        raise ValueError(
+            f"Checkpoint training_hash={resume_ckpt.get('training_hash')!r} != expected {expected_training_hash!r}."
+        )
+    if resume_ckpt.get("world_size") != int(world_size):
+        raise ValueError(f"Checkpoint world_size={resume_ckpt.get('world_size')!r} != current {world_size}.")
+    curr_eff_bsz = int(cfg.per_device_batch_size) * int(cfg.grad_accum_steps)
+    if resume_ckpt.get("effective_batch") != curr_eff_bsz:
+        raise ValueError(
+            f"Checkpoint effective_batch={resume_ckpt.get('effective_batch')!r} != current {curr_eff_bsz}."
+        )
+    saved_mb = resume_ckpt.get("saved_micro_batch_size", cfg.per_device_batch_size)
+    saved_ga = resume_ckpt.get("saved_grad_accum_steps", cfg.grad_accum_steps)
+    if type(saved_mb) is not int or type(saved_ga) is not int or saved_mb <= 0 or saved_ga <= 0:
+        raise ValueError(f"Checkpoint invalid (saved_micro_batch_size, saved_grad_accum_steps)=({saved_mb!r}, {saved_ga!r}).")
+    if (cfg.on_policy_prob > 0.0 or cfg.disallow_oom_mb_backoff) and (saved_mb, saved_ga) != (
+        int(cfg.per_device_batch_size),
+        int(cfg.grad_accum_steps),
+    ):
+        raise ValueError(
+            f"Locked/on-policy schedule forbids cross-(mb,ga) resume from ({saved_mb},{saved_ga}) to ({cfg.per_device_batch_size},{cfg.grad_accum_steps})."
+        )
+    # Require complete recoverable model, optimizer, scheduler, and epoch state BEFORE promoting over any fallback checkpoint!
+    tsd = resume_ckpt.get("trainable_state_dict")
+    osd = resume_ckpt.get("optimizer_state_dict")
+    ssd = resume_ckpt.get("scheduler_state_dict")
+    raw_epoch = resume_ckpt.get("start_epoch")
+    if not isinstance(tsd, dict) or not tsd or not all(torch.is_tensor(v) for v in tsd.values()):
+        raise ValueError("Checkpoint missing or invalid non-empty Tensor trainable_state_dict.")
+    if not isinstance(osd, dict) or "state" not in osd or "param_groups" not in osd:
+        raise ValueError("Checkpoint missing or invalid optimizer_state_dict.")
+    if not isinstance(ssd, dict):
+        raise ValueError("Checkpoint missing or invalid scheduler_state_dict.")
+    if type(raw_epoch) is not int or raw_epoch < 0:
+        raise ValueError(f"Checkpoint missing or invalid integer start_epoch={raw_epoch!r}.")
+    for req_rng_k in ("python_rng_state", "rollout_rng_state", "torch_cpu_rng_state"):
+        if req_rng_k not in resume_ckpt or resume_ckpt.get(req_rng_k) is None:
+            raise ValueError(f"Checkpoint missing required RNG state key {req_rng_k!r}.")
+
+    must_check_probe = bool(
+        require_probe_history
+        or cfg.require_probe
+        or (expected_probe_sha256 is not None)
+        or (resume_ckpt.get("probe_sha256") is not None)
+    )
+    if must_check_probe:
+        if resume_ckpt.get("probe_sha256") != expected_probe_sha256:
+            raise ValueError(
+                f"Checkpoint probe_sha256={resume_ckpt.get('probe_sha256')!r} != current {expected_probe_sha256!r}."
+            )
+        pt_text = resume_ckpt.get("probe_trace_jsonl_text")
+        if not isinstance(pt_text, str):
+            raise ValueError("Checkpoint missing authenticated probe_trace_jsonl_text string.")
+        seen_st: set[int] = set()
+        for ln in pt_text.splitlines():
+            if not ln.strip():
+                continue
+            row_j = json.loads(ln)
+            if not isinstance(row_j, dict) or row_j.get("run_id") != cfg.run_id:
+                raise ValueError("Checkpoint probe_trace_jsonl_text has anonymous or mismatched run_id.")
+            st = row_j.get("step")
+            if type(st) is not int or st < 0 or st > raw_gstep or st in seen_st:
+                raise ValueError(
+                    f"Checkpoint probe_trace_jsonl_text has invalid, future, or duplicate step={st!r} at global_step={raw_gstep}."
+                )
+            if "probe/ce" not in row_j or not math.isfinite(float(row_j["probe/ce"])):
+                raise ValueError("Checkpoint probe_trace_jsonl_text row missing finite 'probe/ce'.")
+            seen_st.add(st)
+        req_milestones = {0} | set(
+            range(int(cfg.eval_probe_every), raw_gstep + 1, max(1, int(cfg.eval_probe_every)))
+        )
+        if not req_milestones.issubset(seen_st):
+            missing_ms = sorted(req_milestones - seen_st)
+            raise ValueError(
+                f"Checkpoint probe_trace_jsonl_text missing required probe milestones {missing_ms} at global_step={raw_gstep}."
+            )
+    return raw_gstep
+
+
 def _compute_training_hash(cfg: TrainKDConfig, dataset_sha256: str, total_steps: int) -> str:
     payload = {
         "spec_hash": cfg.spec_hash,
@@ -1376,23 +1482,16 @@ def run_training(
             raise ValueError(f"Checkpoint world_size {resume_ckpt.get('world_size')} != current {world_size}")
         if resume_ckpt.get("dataset_sha256") != dataset_sha256:
             raise ValueError("Checkpoint dataset_sha256 missing or mismatch; refusing stale cross-dataset resume.")
-        if (probe_sha256 is not None) or cfg.require_probe or (resume_ckpt.get("probe_sha256") is not None):
-            if resume_ckpt.get("probe_sha256") != probe_sha256:
-                raise ValueError(
-                    f"Checkpoint probe_sha256 {resume_ckpt.get('probe_sha256')!r} != current {probe_sha256!r}; refusing cross-probe resume."
-                )
-        if resume_ckpt.get("training_hash") != training_hash:
-            raise ValueError("Checkpoint training_hash missing or mismatch; refusing inconsistent resume.")
-        if cfg.spec_hash and resume_ckpt.get("spec_hash") != cfg.spec_hash:
-            raise ValueError(
-                f"Checkpoint spec_hash={resume_ckpt.get('spec_hash')!r} missing or != cfg.spec_hash={cfg.spec_hash!r}."
-            )
-        saved_eff_bsz = resume_ckpt.get("effective_batch")
-        curr_eff_bsz = cfg.per_device_batch_size * cfg.grad_accum_steps
-        if saved_eff_bsz != curr_eff_bsz:
-            raise ValueError(
-                f"Checkpoint effective_batch {saved_eff_bsz} != current {curr_eff_bsz} (mb={cfg.per_device_batch_size}, ga={cfg.grad_accum_steps})."
-            )
+        validate_resume_checkpoint_payload(
+            resume_ckpt,
+            cfg,
+            expected_dataset_sha256=dataset_sha256,
+            expected_total_steps=total_steps,
+            expected_training_hash=training_hash,
+            expected_probe_sha256=probe_sha256,
+            world_size=world_size,
+            require_probe_history=bool(cfg.require_probe or bool(probe_batches)),
+        )
         base_stu = student.module if hasattr(student, "module") else student
         param_map = dict(base_stu.named_parameters())
         with torch.no_grad():
@@ -1475,11 +1574,16 @@ def run_training(
                         if ckpt_key == "probe_trace_jsonl_text":
                             raise ValueError(f"Invalid or missing integer step={raw_st!r} in authenticated probe_trace_jsonl_text")
                         continue
-                    if raw_st <= global_step:
-                        if ckpt_key == "probe_trace_jsonl_text" and raw_st in seen_steps:
-                            raise ValueError(f"Duplicate probe step={raw_st} in authenticated probe_trace_jsonl_text for {cfg.run_id}")
-                        seen_steps.add(raw_st)
-                        kept_lines.append(ln)
+                    if raw_st > global_step:
+                        if ckpt_key == "probe_trace_jsonl_text":
+                            raise ValueError(
+                                f"Future probe step={raw_st} > global_step={global_step} in authenticated probe_trace_jsonl_text for {cfg.run_id}"
+                            )
+                        continue
+                    if ckpt_key == "probe_trace_jsonl_text" and raw_st in seen_steps:
+                        raise ValueError(f"Duplicate probe step={raw_st} in authenticated probe_trace_jsonl_text for {cfg.run_id}")
+                    seen_steps.add(raw_st)
+                    kept_lines.append(ln)
                 log_p.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
     elif is_main:
         for log_p in (metrics_log_path, probe_log_path, rollout_log_path):

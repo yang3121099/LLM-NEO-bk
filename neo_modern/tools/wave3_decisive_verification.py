@@ -29,6 +29,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from neo_modern.encrypted_ckpt_transport import compute_bytes_sha256
 from neo_modern.eval_harness import compute_model_dir_weights_sha256
 from neo_modern.orchestrator import (
     ExperimentSpec,
@@ -716,6 +717,16 @@ def _decompress_and_verify_forensic_raw_archive(
     expected_counts: Optional[Dict[str, int]] = None,
 ) -> bool:
     """Decompress `.jsonl.zst` / `.jsonl.gz` raw forensic archive and verify valid JSON records & item counts."""
+def _decompress_and_verify_forensic_raw_archive(
+    path: Path,
+    *,
+    expected_counts: Optional[Dict[str, int]] = None,
+    expected_label: Optional[str] = None,
+    expected_interface: Optional[str] = None,
+    expected_bench_summary: Optional[Dict[str, Any]] = None,
+    out_ids_by_bench: Optional[Dict[str, set[str]]] = None,
+) -> bool:
+    """Verify compressed JSONL archive is non-tmp, cleanly decompresses, has unique benchmark IDs, and matches bound label/interface/scores."""
     if not path.is_file() or path.name.endswith(".tmp") or path.stat().st_size <= 0:
         return False
     req_counts = expected_counts if expected_counts is not None else {"math500": 500, "gsm8k": 1319}
@@ -739,12 +750,17 @@ def _decompress_and_verify_forensic_raw_archive(
             return False
 
         seen_ids: Dict[str, set[str]] = {}
+        rows_by_bm: Dict[str, List[Dict[str, Any]]] = {}
         line_count = 0
         for ln in raw_text.splitlines():
             if not ln.strip():
                 continue
             rec = json.loads(ln)
             if not isinstance(rec, dict):
+                return False
+            if expected_label is not None and rec.get("label") != expected_label:
+                return False
+            if expected_interface is not None and rec.get("interface") != expected_interface:
                 return False
             bm = str(rec.get("benchmark") or "").strip()
             iid = str(rec.get("id") or rec.get("item_id") or "").strip()
@@ -755,12 +771,50 @@ def _decompress_and_verify_forensic_raw_archive(
             if iid in b_set:
                 return False
             b_set.add(iid)
+            rows_by_bm.setdefault(bm, []).append(rec)
             line_count += 1
         if line_count <= 0:
+            return False
+        if set(seen_ids.keys()) != set(req_counts.keys()):
             return False
         for req_bm, exp_n in req_counts.items():
             if len(seen_ids.get(req_bm, set())) != exp_n:
                 return False
+        if expected_bench_summary is not None:
+            if not isinstance(expected_bench_summary, dict):
+                return False
+            for req_bm, exp_n in req_counts.items():
+                bm_sum = expected_bench_summary.get(req_bm)
+                if not isinstance(bm_sum, dict):
+                    return False
+                bm_rows = rows_by_bm.get(req_bm, [])
+                if len(bm_rows) != exp_n:
+                    return False
+                for raw_k, sum_k in (
+                    ("core6_correct", "core6_fallback_acc"),
+                    ("strict_first_box_correct", "strict_first_box_acc"),
+                    ("strict_last_box_correct", "strict_last_box_acc"),
+                ):
+                    if sum_k not in bm_sum:
+                        return False
+                    exp_acc = float(bm_sum[sum_k])
+                    if not math.isfinite(exp_acc) or not (0.0 <= exp_acc <= 1.0):
+                        return False
+                    vals: List[float] = []
+                    for r_item in bm_rows:
+                        if raw_k not in r_item or isinstance(r_item[raw_k], bool):
+                            return False
+                        rv = float(r_item[raw_k])
+                        if not math.isfinite(rv) or not (0.0 <= rv <= 1.0):
+                            return False
+                        vals.append(rv)
+                    recomp_acc = sum(vals) / float(exp_n)
+                    if abs(recomp_acc - exp_acc) > 1e-6:
+                        return False
+        if out_ids_by_bench is not None:
+            out_ids_by_bench.clear()
+            for k_bm, v_set in seen_ids.items():
+                out_ids_by_bench[k_bm] = set(v_set)
         return True
     except Exception:
         return False
@@ -791,18 +845,68 @@ def _select_verified_paired_archive(bdir: Path, res_dir: Path, run_id: str) -> O
     return None
 
 
-def _resolve_valid_g2_raw_archives(diag_dir: Path, run_id: str) -> Optional[List[Path]]:
-    """Return the exact 6 finalized, decompressed-verified raw generation archives (`.jsonl.zst` or `.jsonl.gz`, never `.tmp`), or None."""
+def _resolve_valid_g2_raw_archives(
+    diag_dir: Path,
+    run_id: str,
+    *,
+    s1_summary: Optional[Dict[str, Any]] = None,
+    s2_summary: Optional[Dict[str, Any]] = None,
+) -> Optional[List[Path]]:
+    """Return the exact 6 finalized raw generation archives bound to producer filename, label, interface, item IDs, and summary scores."""
     found: List[Path] = []
-    for obs_tag in ("obs1_in_process_export", "obs2_saved_bundle_remerge"):
+    canonical_ids_by_bench: Optional[Dict[str, set[str]]] = None
+    obs_pairs: Tuple[Tuple[str, Optional[Dict[str, Any]]], ...] = (
+        ("obs1_in_process_export", s1_summary),
+        ("obs2_saved_bundle_remerge", s2_summary),
+    )
+    for obs_tag, s_obs in obs_pairs:
+        exp_label = f"{run_id}_{obs_tag}"
+        if s_obs is not None:
+            if not isinstance(s_obs, dict) or s_obs.get("label") != exp_label:
+                return None
+            raw_map = s_obs.get("raw_text_archives_by_interface")
+            ifaces_map = s_obs.get("interfaces")
+            if not isinstance(raw_map, dict) or not isinstance(ifaces_map, dict):
+                return None
+        else:
+            raw_map = None
+            ifaces_map = None
         for req_iface in G2_REQUIRED_INTERFACES:
+            stem = f"forensic_texts_{exp_label}_{req_iface}"
             chosen: Optional[Path] = None
-            for ext in (".jsonl.zst", ".jsonl.gz"):
-                cand = diag_dir / f"forensic_texts_{run_id}_{obs_tag}_{req_iface}{ext}"
-                if _decompress_and_verify_forensic_raw_archive(cand):
+            cur_ids: Dict[str, set[str]] = {}
+            if raw_map is not None and ifaces_map is not None:
+                rec_arc = str(raw_map.get(req_iface) or "").strip()
+                if not rec_arc:
+                    return None
+                rec_arc_name = Path(rec_arc).name
+                if rec_arc_name not in (f"{stem}.jsonl.zst", f"{stem}.jsonl.gz"):
+                    return None
+                cand = diag_dir / rec_arc_name
+                if _decompress_and_verify_forensic_raw_archive(
+                    cand,
+                    expected_label=exp_label,
+                    expected_interface=req_iface,
+                    expected_bench_summary=ifaces_map.get(req_iface),
+                    out_ids_by_bench=cur_ids,
+                ):
                     chosen = cand
-                    break
+            else:
+                for ext in (".jsonl.zst", ".jsonl.gz"):
+                    cand = diag_dir / f"{stem}{ext}"
+                    if _decompress_and_verify_forensic_raw_archive(
+                        cand,
+                        expected_label=exp_label,
+                        expected_interface=req_iface,
+                        out_ids_by_bench=cur_ids,
+                    ):
+                        chosen = cand
+                        break
             if chosen is None:
+                return None
+            if canonical_ids_by_bench is None:
+                canonical_ids_by_bench = {k: set(v) for k, v in cur_ids.items()}
+            elif cur_ids != canonical_ids_by_bench:
                 return None
             found.append(chosen)
     return found if len(found) == 6 else None
@@ -1156,13 +1260,12 @@ def _is_valid_g2_dual_export_record(
             expected_run_id=sp.run_id,
         ):
             return False
-        valid_raw = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id)
+        valid_raw = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id, s1_summary=s1_j, s2_summary=s2_j)
         if valid_raw is None:
             return False
         rec_raw_files = cmp_j.get("raw_text_files")
-        if isinstance(rec_raw_files, list):
-            if len(rec_raw_files) != 6 or set(str(x) for x in rec_raw_files) != {p.name for p in valid_raw}:
-                return False
+        if not isinstance(rec_raw_files, list) or len(rec_raw_files) != 6 or set(str(x) for x in rec_raw_files) != {p.name for p in valid_raw}:
+            return False
     return True
 
 
@@ -1280,7 +1383,7 @@ def _verify_and_record_g2_dual_export(
             raise RuntimeError(f"G2 dual-export training_hash mismatch across observations for {sp.run_id}!")
 
         tensor_cmp = compare_exported_model_dirs(live_inproc_export_dir, remerged_dir)
-        valid_raw_archives = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id)
+        valid_raw_archives = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id, s1_summary=s1, s2_summary=s2)
         if valid_raw_archives is None:
             raise RuntimeError(f"G2 dual-export for {sp.run_id} did not produce all 6 finalized raw generation archives!")
 
@@ -1539,55 +1642,192 @@ def _reconcile_remote_g2_artifacts(
     imm_shas = rc_doc.get("immutable_artifacts_sha256")
     exp_src_w = str(rc_doc.get("source_weights_sha256") or "").strip()
 
-    if imm_pref and isinstance(imm_shas, dict) and imm_shas:
+    if imm_pref or (imm_shas is not None):
+        if not imm_pref or not isinstance(imm_shas, dict) or not imm_shas:
+            raise RuntimeError(f"Malformed immutable G2 manifest for {sp.run_id}: prefix={imm_pref!r}, shas={type(imm_shas).__name__}")
+        rec_raw_list = rc_doc.get("raw_text_files")
+        if not isinstance(rec_raw_list, list) or len(rec_raw_list) != 6 or len(set(str(x) for x in rec_raw_list)) != 6:
+            raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} missing exact 6 raw_text_files: {rec_raw_list!r}")
+        exp_raw_set: set[str] = set()
+        for obs_t in ("obs1_in_process_export", "obs2_saved_bundle_remerge"):
+            for req_if in G2_REQUIRED_INTERFACES:
+                stem_if = f"forensic_texts_{sp.run_id}_{obs_t}_{req_if}"
+                matches_if = [str(x) for x in rec_raw_list if str(x) in (f"{stem_if}.jsonl.zst", f"{stem_if}.jsonl.gz")]
+                if len(matches_if) != 1:
+                    raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} missing exact raw archive for {stem_if}: {rec_raw_list!r}")
+                exp_raw_set.add(matches_if[0])
+        paired_candidates = [
+            k for k in imm_shas.keys() if k in (f"paired_{sp.run_id}.jsonl.zst", f"paired_{sp.run_id}.jsonl.gz")
+        ]
+        rec_paired_fn = str(rc_doc.get("verified_paired_file") or "").strip()
+        if rec_paired_fn:
+            if rec_paired_fn not in (f"paired_{sp.run_id}.jsonl.zst", f"paired_{sp.run_id}.jsonl.gz"):
+                raise RuntimeError(f"Invalid verified_paired_file={rec_paired_fn!r} in G2 comparison for {sp.run_id}")
+            paired_fn = rec_paired_fn
+        elif len(paired_candidates) == 1:
+            paired_fn = paired_candidates[0]
+        else:
+            raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} must contain exactly 1 paired archive, got {paired_candidates!r}")
+        rec_paired_sha = str(rc_doc.get("verified_paired_sha256") or "").strip()
+        if rec_paired_sha and imm_shas.get(paired_fn) != rec_paired_sha:
+            raise RuntimeError(
+                f"Immutable G2 manifest paired digest mismatch for {sp.run_id}: {imm_shas.get(paired_fn)!r} != {rec_paired_sha!r}"
+            )
+        obs1_sum_fn = f"forensic_summary_{sp.run_id}_obs1_in_process_export.json"
+        obs2_sum_fn = f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json"
+        if rc_doc.get("obs1_summary_file") != obs1_sum_fn or rc_doc.get("obs2_summary_file") != obs2_sum_fn:
+            raise RuntimeError(f"Immutable G2 manifest summary filename mismatch for {sp.run_id}")
+        expected_17_keys = {
+            "train_done_adapter.tar.zst",
+            f"metrics_{sp.run_id}.json",
+            paired_fn,
+            "TRAIN_DONE.json",
+            "train_manifest.json",
+            "adapter_meta.json",
+            "probe_trace.jsonl",
+            "EVAL_DONE.json",
+            "VERIFIED.json",
+            obs1_sum_fn,
+            obs2_sum_fn,
+            *exp_raw_set,
+        }
+        if len(expected_17_keys) != 17 or set(imm_shas.keys()) != expected_17_keys:
+            missing_k = sorted(expected_17_keys - set(imm_shas.keys()))
+            extra_k = sorted(set(imm_shas.keys()) - expected_17_keys)
+            raise RuntimeError(
+                f"Immutable G2 manifest for {sp.run_id} must contain exact 17 required artifacts: "
+                f"missing={missing_k}, extra={extra_k}"
+            )
         for fn, exp_sha in sorted(imm_shas.items()):
-            if not fn or Path(fn).name != fn or fn.endswith(".tmp") or not isinstance(exp_sha, str) or len(exp_sha) != 64:
+            if (
+                not fn
+                or Path(fn).name != fn
+                or fn.endswith(".tmp")
+                or not isinstance(exp_sha, str)
+                or len(exp_sha) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in exp_sha)
+            ):
                 raise RuntimeError(f"Invalid immutable G2 artifact manifest entry {fn!r}: {exp_sha!r}")
-            rem_f = f"{imm_pref}/{fn}"
-            if not hf_c.file_exists(rem_f):
-                raise RuntimeError(f"Missing remote immutable G2 artifact {rem_f}!")
-            if fn == "train_done_adapter.tar.zst":
-                w_loc = b_local / "adapter_weights.safetensors"
-                need_unpack = (not w_loc.is_file()) or (compute_model_dir_weights_sha256(w_loc) != exp_src_w)
-                if need_unpack:
-                    stage_d = runs_dir / f".g2_stage_{sp.run_id}_{os.getpid()}"
-                    shutil.rmtree(stage_d, ignore_errors=True)
-                    stage_d.mkdir(parents=True, exist_ok=True)
-                    tar_p = stage_d / fn
-                    try:
-                        if not hf_c.download_file(rem_f, tar_p) or compute_bytes_sha256(tar_p) != exp_sha:
-                            raise RuntimeError(f"Digest mismatch or download failure on immutable bundle {rem_f}!")
-                        _unpack_bundle_tar_zst(tar_p, stage_d)
-                        tar_p.unlink(missing_ok=True)
-                        for old_f in b_local.iterdir():
-                            if old_f.is_file():
-                                old_f.unlink()
-                        for ex_f in stage_d.iterdir():
-                            if ex_f.is_file():
-                                os.replace(str(ex_f), str(b_local / ex_f.name))
-                    finally:
-                        shutil.rmtree(stage_d, ignore_errors=True)
-                continue
-            if fn.startswith(("metrics_", "paired_")):
-                dst_p = res_dir / fn
-            elif fn.startswith(("forensic_summary_", "forensic_texts_")):
-                dst_p = diag_dir / fn
+
+        # Always authenticate EVERY remote immutable artifact into an isolated staging tree (including cached retries!),
+        # unpack train_done_adapter.tar.zst FIRST, restore sidecars AFTERWARDS, rewrite staged paired_file path if needed,
+        # validate the complete staged evidence, and atomically promote!
+        stage_root = runs_dir / f".g2_reconcile_stage_{sp.run_id}_{os.getpid()}"
+        shutil.rmtree(stage_root, ignore_errors=True)
+        st_runs = stage_root / "runs"
+        st_bdir = st_runs / sp.run_id
+        st_res = stage_root / "results"
+        st_diag = stage_root / "diag"
+        st_dl = stage_root / "downloads"
+        for _sd in (st_bdir, st_res, st_diag, st_dl):
+            _sd.mkdir(parents=True, exist_ok=True)
+        try:
+            for fn, exp_sha in sorted(imm_shas.items()):
+                rem_f = f"{imm_pref}/{fn}"
+                if not hf_c.file_exists(rem_f):
+                    raise RuntimeError(f"Missing remote immutable G2 artifact {rem_f}!")
+                dl_p = st_dl / fn
+                if not hf_c.download_file(rem_f, dl_p) or (not dl_p.is_file()) or dl_p.stat().st_size <= 0:
+                    raise RuntimeError(f"Failed downloading non-empty immutable G2 artifact {rem_f}!")
+                if compute_bytes_sha256(dl_p) != exp_sha:
+                    raise RuntimeError(f"SHA-256 digest mismatch on remote immutable G2 artifact {rem_f}!")
+
+            # Step 1: Unpack training bundle FIRST so later sidecar restoration (EVAL_DONE.json, VERIFIED.json) is never overwritten/deleted!
+            _unpack_bundle_tar_zst(st_dl / "train_done_adapter.tar.zst", st_bdir)
+            st_w = st_bdir / "adapter_weights.safetensors"
+            if not st_w.is_file() or (exp_src_w and compute_model_dir_weights_sha256(st_w) != exp_src_w):
+                raise RuntimeError(f"Restored immutable G2 adapter_weights.safetensors missing or SHA-256 != {exp_src_w!r}!")
+
+            # Step 2: Place all authenticated sidecars into their staged destinations AFTER bundle extraction!
+            for fn in sorted(expected_17_keys - {"train_done_adapter.tar.zst"}):
+                src_dl = st_dl / fn
+                if fn.startswith(("metrics_", "paired_")):
+                    shutil.copy2(src_dl, st_res / fn)
+                elif fn.startswith(("forensic_summary_", "forensic_texts_")):
+                    shutil.copy2(src_dl, st_diag / fn)
+                else:
+                    shutil.copy2(src_dl, st_bdir / fn)
+
+            # Rebind host-relative paths inside staged metrics_*.json / VERIFIED.json to target host's final res_dir ONLY if needed
+            # Wait: verify_eval_outputs reads `paired_file` from `metrics_{rid}.json` and matches `str(mp)` in `VERIFIED.json["variants"]`.
+            # First promote atomically ONLY after verifying staged integrity!
+            st_mp = st_res / f"metrics_{sp.run_id}.json"
+            st_pf = st_res / paired_fn
+            st_vf = st_bdir / "VERIFIED.json"
+            st_m_obj = json.loads(st_mp.read_text(encoding="utf-8"))
+            st_vf_obj = json.loads(st_vf.read_text(encoding="utf-8"))
+            orig_m_bytes = st_mp.read_bytes()
+            orig_vf_bytes = st_vf.read_bytes()
+            # Temporarily point staged copies at staged paths if the original producer host path does not exist locally
+            st_m_check = dict(st_m_obj)
+            st_m_check["paired_file"] = str(st_pf)
+            st_mp.write_text(json.dumps(st_m_check, indent=2, ensure_ascii=False), encoding="utf-8")
+            st_mp_sha_chk = compute_bytes_sha256(st_mp)
+            if isinstance(st_vf_obj.get("variants"), list):
+                st_vf_check = json.loads(orig_vf_bytes.decode("utf-8"))
+                for _ve in st_vf_check["variants"]:
+                    if isinstance(_ve, dict) and _ve.get("run_id") == sp.run_id:
+                        _ve["metrics_file"] = str(st_mp)
+                        _ve["paired_file"] = str(st_pf)
+                        if "metrics_sha256" in _ve:
+                            _ve["metrics_sha256"] = st_mp_sha_chk
+                st_vf.write_text(json.dumps(st_vf_check, indent=2, ensure_ascii=False), encoding="utf-8")
+            if not _is_valid_g2_dual_export_record(
+                rc_doc,
+                st_m_check,
+                sp,
+                st_diag,
+                runs_dir=st_runs,
+                res_dir=st_res,
+                require_local_summaries=True,
+                require_hf_archived=True,
+            ):
+                raise RuntimeError(f"Staged immutable G2 restoration for {sp.run_id} failed strict canonical validation!")
+
+            # Restore exact authenticated bytes (or rebind paths if restoring onto a different node directory layout)
+            final_mp = res_dir / f"metrics_{sp.run_id}.json"
+            final_pf = res_dir / paired_fn
+            same_host_paths = (
+                Path(str(st_m_obj.get("paired_file") or "")) == final_pf
+                and any(
+                    isinstance(_v, dict) and _v.get("run_id") == sp.run_id and Path(str(_v.get("metrics_file") or "")) == final_mp
+                    for _v in (st_vf_obj.get("variants") or [])
+                )
+            )
+            if same_host_paths:
+                st_mp.write_bytes(orig_m_bytes)
+                st_vf.write_bytes(orig_vf_bytes)
             else:
-                dst_p = b_local / fn
-            if (not dst_p.is_file()) or (compute_bytes_sha256(dst_p) != exp_sha):
-                dl_tmp = dst_p.parent / f".reconcile_{fn}.{os.getpid()}.tmp"
-                try:
-                    if not hf_c.download_file(rem_f, dl_tmp):
-                        raise RuntimeError(f"Failed downloading immutable G2 artifact {rem_f}!")
-                    if compute_bytes_sha256(dl_tmp) != exp_sha:
-                        raise RuntimeError(f"SHA-256 digest mismatch on restored immutable G2 artifact {rem_f}!")
-                    os.replace(str(dl_tmp), str(dst_p))
-                finally:
-                    dl_tmp.unlink(missing_ok=True)
-            # Remove any conflicting stale paired archive with the other extension
-            if fn.startswith("paired_"):
-                other_ext = ".jsonl.gz" if fn.endswith(".jsonl.zst") else ".jsonl.zst"
-                (res_dir / f"paired_{sp.run_id}{other_ext}").unlink(missing_ok=True)
+                st_m_final = dict(st_m_obj)
+                st_m_final["paired_file"] = str(final_pf)
+                st_mp.write_text(json.dumps(st_m_final, indent=2, ensure_ascii=False), encoding="utf-8")
+                final_m_sha = compute_bytes_sha256(st_mp)
+                st_vf_final = json.loads(orig_vf_bytes.decode("utf-8"))
+                for _ve in (st_vf_final.get("variants") or []):
+                    if isinstance(_ve, dict) and _ve.get("run_id") == sp.run_id:
+                        _ve["metrics_file"] = str(final_mp)
+                        _ve["paired_file"] = str(final_pf)
+                        if "metrics_sha256" in _ve:
+                            _ve["metrics_sha256"] = final_m_sha
+                st_vf.write_text(json.dumps(st_vf_final, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            # Atomic promotion to live directories (clearing stale files in b_local and conflicting paired extension)
+            for old_f in list(b_local.iterdir()):
+                if old_f.is_file():
+                    old_f.unlink()
+            for b_f in sorted(st_bdir.iterdir()):
+                if b_f.is_file():
+                    os.replace(str(b_f), str(b_local / b_f.name))
+            for r_f in sorted(st_res.iterdir()):
+                if r_f.is_file():
+                    os.replace(str(r_f), str(res_dir / r_f.name))
+            other_ext = ".jsonl.gz" if paired_fn.endswith(".jsonl.zst") else ".jsonl.zst"
+            (res_dir / f"paired_{sp.run_id}{other_ext}").unlink(missing_ok=True)
+            for d_f in sorted(st_diag.iterdir()):
+                if d_f.is_file():
+                    os.replace(str(d_f), str(diag_dir / d_f.name))
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
         return
 
     # Legacy pre-immutable G2 record reconciliation

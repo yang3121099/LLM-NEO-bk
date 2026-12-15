@@ -385,6 +385,37 @@ def verify_exported_model_probe_ce(
         if expected_final_probe_rec is None or not isinstance(expected_final_probe_rec, dict):
             raise RuntimeError("Export probe consistency gate (enforce_gate=True) requires non-empty expected_final_probe_rec!")
 
+    probe_sha = compute_bytes_sha256(probe_jsonl)
+    manifest_probe_sha = str((train_manifest or {}).get("probe_sha256") or "").strip() or None
+    eff_expected_probe_sha = expected_probe_sha256 or manifest_probe_sha
+    if eff_expected_probe_sha and probe_sha != eff_expected_probe_sha:
+        raise RuntimeError(
+            f"Probe dataset SHA-256 mismatch: actual {probe_sha} != expected {eff_expected_probe_sha}"
+        )
+
+    if expected_final_probe_rec is not None:
+        if "probe/ce" not in expected_final_probe_rec or "probe/valid_tokens" not in expected_final_probe_rec:
+            raise KeyError(f"Final probe record missing 'probe/ce' or 'probe/valid_tokens': {list(expected_final_probe_rec.keys())}")
+        if train_manifest is not None:
+            man_rid = str(train_manifest.get("run_id") or "")
+            rec_rid = str(expected_final_probe_rec.get("run_id") or "")
+            if not man_rid or rec_rid != man_rid:
+                raise RuntimeError(f"Probe record run_id mismatch: {rec_rid!r} != manifest {man_rid!r}")
+            comp_steps = int(train_manifest.get("completed_steps") or 0)
+            targ_steps = int(train_manifest.get("target_steps") or comp_steps)
+            rec_step = int(expected_final_probe_rec.get("step") or -1)
+            if comp_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
+                raise RuntimeError(
+                    f"Stale or incomplete final probe step for {man_rid}: probe_step={rec_step}, "
+                    f"completed_steps={comp_steps}, target_steps={targ_steps}"
+                )
+        pre_inproc_ce = float(expected_final_probe_rec["probe/ce"])
+        pre_inproc_toks = float(expected_final_probe_rec["probe/valid_tokens"])
+        if not math.isfinite(pre_inproc_ce) or not math.isfinite(pre_inproc_toks) or pre_inproc_toks <= 0.0:
+            raise RuntimeError(
+                f"Invalid non-finite or non-positive in-process probe record: ce={pre_inproc_ce}, valid_tokens={pre_inproc_toks}"
+            )
+
     cfg_dict = (train_manifest or {}).get("config") or {}
     cutoff_len = int(cfg_dict.get("cutoff_len") or 4096)
     mb = max(1, int(cfg_dict.get("per_device_batch_size") or 4))
@@ -392,7 +423,8 @@ def verify_exported_model_probe_ce(
     prefix_align = bool(cfg_dict.get("teacher_chat_prefix_align") or False)
     teacher_tok_name = cfg_dict.get("teacher_tokenizer_name_or_path") or cfg_dict.get("teacher_model")
 
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    has_cuda_dev = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
+    device = torch.device("cuda:0" if has_cuda_dev else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     tok = AutoTokenizer.from_pretrained(str(exported_model_dir))
     if tok.pad_token_id is None:

@@ -5663,6 +5663,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             + "\n",
             encoding="utf-8",
         )
+        pt_sha_hex = _sha256_f(pt_p)
         tm_p = rd / "train_manifest.json"
         tm_p.write_text(
             json.dumps(
@@ -5675,6 +5676,8 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                     "training_hash": th_hex,
                     "weights_sha256": w_hex,
                     "dataset_sha256": "6" * 64,
+                    "probe_sha256": "e" * 64,
+                    "probe_trace_sha256": pt_sha_hex,
                     "amplitude_metrics": {"scaling_s": 2.0, "u1": 3.2e-4, "effective_lr": 4.0e-5},
                     "config": {
                         "parameterization": "lora",
@@ -5687,7 +5690,15 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             encoding="utf-8",
         )
         (rd / "adapter_meta.json").write_text(
-            json.dumps({"training_hash": th_hex, "weights_sha256": w_hex, "dataset_sha256": "6" * 64}),
+            json.dumps(
+                {
+                    "training_hash": th_hex,
+                    "weights_sha256": w_hex,
+                    "dataset_sha256": "6" * 64,
+                    "probe_sha256": "e" * 64,
+                    "probe_trace_sha256": pt_sha_hex,
+                }
+            ),
             encoding="utf-8",
         )
         (rd / "TRAIN_DONE.json").write_text(
@@ -5698,6 +5709,8 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                     "training_hash": th_hex,
                     "weights_sha256": w_hex,
                     "dataset_sha256": "6" * 64,
+                    "probe_sha256": "e" * 64,
+                    "probe_trace_sha256": pt_sha_hex,
                 }
             ),
             encoding="utf-8",
@@ -5978,6 +5991,151 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     )
     with pytest.raises(RuntimeError, match="Anonymous|run_id"):
         freeze_blind_rankings(bf_root, tmp_path / "frozen_anon_fail.json", run_prefix="s2d1_", probe_step=625)
+
+    # (j) Round-7 fault-injection checks:
+    # 1. freeze_blind_rankings rejects post-finalization probe_trace.jsonl mutation (probe_trace_sha256 mismatch)
+    #    and rejects heterogeneous probe_sha256 across candidates in the same frozen cohort!
+    mut_root = tmp_path / "bf_r7_mut"
+    for idx_c, (cid, pr_sha_val, mutate_after) in enumerate(
+        (
+            ("s2d1_cand_a", "e" * 64, False),
+            ("s2d1_cand_b", "e" * 64, True),
+        )
+    ):
+        crd = mut_root / cid
+        crd.mkdir(parents=True)
+        cpt = crd / "probe_trace.jsonl"
+        cpt.write_text(
+            json.dumps(
+                {
+                    "run_id": cid,
+                    "step": 625,
+                    "probe/ce": 0.40 + 0.01 * idx_c,
+                    "probe/val_fkl": 0.34,
+                    "probe/func_drift_kl_orig": 0.11,
+                    "probe/cka_d25": 0.96,
+                    "probe/cka_d100": 0.83,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        recorded_pt_sha = _sha256_f(cpt)
+        if mutate_after:
+            # Post-finalization tamper of probe_trace.jsonl without updating finalized TRAIN_DONE / train_manifest!
+            cpt.write_text(
+                json.dumps(
+                    {
+                        "run_id": cid,
+                        "step": 625,
+                        "probe/ce": 0.19,
+                        "probe/val_fkl": 0.15,
+                        "probe/func_drift_kl_orig": 0.05,
+                        "probe/cka_d25": 0.99,
+                        "probe/cka_d100": 0.95,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        (crd / "train_manifest.json").write_text(
+            json.dumps(
+                {
+                    "run_id": cid,
+                    "batch_group": "2D.1",
+                    "spec_hash": f"abcd1234ef56789{idx_c}",
+                    "target_steps": 625,
+                    "completed_steps": 625,
+                    "training_hash": f"111122223333444{idx_c}",
+                    "weights_sha256": str(idx_c + 3) * 64,
+                    "dataset_sha256": "6" * 64,
+                    "probe_sha256": pr_sha_val,
+                    "probe_trace_sha256": recorded_pt_sha,
+                    "amplitude_metrics": {"scaling_s": 2.0, "u1": 3.2e-4, "effective_lr": 4.0e-5},
+                    "config": {"parameterization": "lora", "lora_rank": 8, "lora_alpha": 16.0, "learning_rate": 2e-5},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (crd / "TRAIN_DONE.json").write_text(
+            json.dumps(
+                {
+                    "run_id": cid,
+                    "completed_steps": 625,
+                    "training_hash": f"111122223333444{idx_c}",
+                    "weights_sha256": str(idx_c + 3) * 64,
+                    "dataset_sha256": "6" * 64,
+                    "probe_sha256": pr_sha_val,
+                    "probe_trace_sha256": recorded_pt_sha,
+                }
+            ),
+            encoding="utf-8",
+        )
+    with pytest.raises(RuntimeError, match="probe_trace_sha256"):
+        freeze_blind_rankings(mut_root, tmp_path / "frozen_mut_fail.json", run_prefix="s2d1_", probe_step=625)
+
+    # Fix probe_trace_sha256 on cand_b, then make cand_b use a DIFFERENT probe_sha256 ("f"*64 vs "e"*64) -> MUST fail!
+    cb_dir = mut_root / "s2d1_cand_b"
+    cb_sha_fixed = _sha256_f(cb_dir / "probe_trace.jsonl")
+    for fn_b in ("train_manifest.json", "TRAIN_DONE.json"):
+        jb = json.loads((cb_dir / fn_b).read_text(encoding="utf-8"))
+        jb["probe_trace_sha256"] = cb_sha_fixed
+        jb["probe_sha256"] = "f" * 64
+        (cb_dir / fn_b).write_text(json.dumps(jb), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="probe_sha256"):
+        freeze_blind_rankings(mut_root, tmp_path / "frozen_het_probe_fail.json", run_prefix="s2d1_", probe_step=625)
+
+    # 2. PrivateHFSyncClient.upload_file(require_cas=True) fails closed when parent_commit is omitted
+    #    or when hf_api.upload_file lacks parent_commit support!
+    from neo_modern.orchestrator import PrivateHFSyncClient as _PrivHF_R7
+
+    class _LegacyNoCasApi:
+        def upload_file(self, path_or_fileobj, path_in_repo, repo_id, repo_type):
+            return True
+
+    cas_cli_legacy = _PrivHF_R7(repo_id="org/priv", token="tok_test", hf_api_factory=lambda: _LegacyNoCasApi())
+    cas_tmp_f = tmp_path / "cas_idx_r7.json"
+    cas_tmp_f.write_text('{"step": 200}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="parent_commit"):
+        cas_cli_legacy.upload_file(cas_tmp_f, "idx.json", parent_commit=None, require_cas=True)
+    with pytest.raises(RuntimeError, match="parent_commit"):
+        cas_cli_legacy.upload_file(cas_tmp_f, "idx.json", parent_commit="deadbeef", require_cas=True)
+
+    # 3. Verify float step (625.8) is rejected strictly by validate_export_probe_gate_evidence (type is int)
+    r5_ev_float = dict(r5_ev)
+    r5_ev_float["inproc_final_step"] = 625.8
+    assert (
+        validate_export_probe_gate_evidence(
+            r5_ev_float,
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+        )
+        is False
+    )
+
+    # 4. Cross-role PHASE_DONE marker validation rejects incomplete/failed markers and accepts valid markers
+    from neo_modern.tools.h200_fleet_runner import _is_cross_role_wave3_predecessor_completed as _pred_ok_fleet
+    from neo_modern.tools.gpu7_g1_and_olmo_runner import _is_cross_role_wave3_predecessor_completed as _pred_ok_g7
+
+    class _FakeDoneHF:
+        def __init__(self, payload):
+            self.payload = payload
+            self.available = True
+
+        def file_exists(self, rel):
+            return rel.endswith("PHASE_DONE_G1.json") and self.payload is not None
+
+        def download_file(self, rel, dst):
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_text(json.dumps(self.payload), encoding="utf-8")
+            return True
+
+    w3_tmp = tmp_path / "w3_pred_r7"
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "failed", "artifacts_sha256": {"a": "1" * 64}}), w3_tmp) is False
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {}}), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}), w3_tmp) is True
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}), w3_tmp) is True
+
 
 
 

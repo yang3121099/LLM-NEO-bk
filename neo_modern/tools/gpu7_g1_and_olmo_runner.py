@@ -63,6 +63,47 @@ def main() -> None:
     all_train = {s.run_id: s for s in build_stage2_manifest()}
     hf_client = resolve_hf_sync_client(hf_sync=True, hf_repo_id="yang31210999/gemini-icml2027-ops", subdir="llm_neo_stage2_2027")
 
+    g1_req_summaries = (
+        "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json",
+        "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json",
+    )
+
+    def _publish_g1_phase_marker(*, succeeded: bool, detail: str, artifacts_sha256: dict[str, str] | None = None) -> None:
+        m_dir = work / "forensics_wave3"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        fn = "PHASE_DONE_G1.json" if succeeded else "PHASE_FAILED_G1.json"
+        p = m_dir / fn
+        payload: dict[str, object] = {
+            "phase": "G1",
+            "role": "GPU7_G1_RUNNER",
+            "status": "done" if succeeded else "failed",
+            "detail": detail,
+            "ts": time.time(),
+        }
+        if succeeded:
+            payload["artifacts_sha256"] = dict(artifacts_sha256 or {})
+        tmp = m_dir / f".{fn}.tmp"
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(p))
+        if succeeded:
+            (m_dir / "PHASE_FAILED_G1.json").unlink(missing_ok=True)
+        else:
+            (m_dir / "PHASE_DONE_G1.json").unlink(missing_ok=True)
+        if hf_client.available:
+            stale_other = "PHASE_FAILED_G1.json" if succeeded else "PHASE_DONE_G1.json"
+            if hf_client.file_exists(f"llm_neo_stage2_2027/forensics_wave3/{stale_other}"):
+                hf_client.delete_file(
+                    f"llm_neo_stage2_2027/forensics_wave3/{stale_other}",
+                    commit_message=f"neo_modern: clear stale {stale_other}",
+                )
+            ok = hf_client.upload_file(
+                p,
+                f"llm_neo_stage2_2027/forensics_wave3/{fn}",
+                commit_message=f"neo_modern: wave3 {fn}",
+            )
+            if succeeded and not ok:
+                raise RuntimeError("Failed publishing PHASE_DONE_G1.json to Private HF!")
+
     def run_g1() -> None:
         print("[GPU7-G1] LAUNCH WAVE3 G1 (vllm_util=0.34)", flush=True)
         with (log_dir / "gpu7_G1_forensics.log").open("w") as lf:
@@ -74,21 +115,37 @@ def main() -> None:
                 stderr=subprocess.STDOUT,
             )
         if rc != 0:
+            try:
+                _publish_g1_phase_marker(succeeded=False, detail=f"rc={rc}")
+            except Exception:
+                pass
             raise RuntimeError(f"Wave-3 G1 forensic phase failed with non-zero exit code rc={rc}")
         fdir = work / "forensics_wave3_g1"
         require_hf = os.environ.get("NEO_ALLOW_OFFLINE_FORENSIC_SYNC") != "1"
-        if require_hf and not hf_client.available:
-            raise RuntimeError(
-                "Private HF sync client is unavailable; refusing to mark Wave-3 G1 complete without durable remote archival!"
-            )
-        if fdir.exists():
+        try:
+            if require_hf and not hf_client.available:
+                raise RuntimeError(
+                    "Private HF sync client is unavailable; refusing to mark Wave-3 G1 complete without durable remote archival!"
+                )
+            if not fdir.is_dir():
+                raise RuntimeError(f"Wave-3 G1 output directory {fdir} missing!")
+            g1_digests: dict[str, str] = {}
+            for req_fn in g1_req_summaries:
+                req_p = fdir / req_fn
+                if not req_p.is_file():
+                    raise RuntimeError(f"Wave-3 G1 missing mandatory summary {req_p}!")
+                s_obj = json.loads(req_p.read_text(encoding="utf-8"))
+                if not isinstance(s_obj, dict) or not s_obj.get("interfaces") or not s_obj.get("diagnostic_protocol_hash"):
+                    raise RuntimeError(f"Wave-3 G1 summary {req_p} is empty or lacks validated interfaces!")
+                g1_digests[req_fn] = compute_bytes_sha256(req_p)
             for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
                 for jf in sorted(fdir.glob(pat)):
-                    if jf.name.endswith(".tmp"):
+                    if jf.name.endswith(".tmp") or jf.stat().st_size == 0:
                         continue
+                    jf_sha = compute_bytes_sha256(jf)
+                    g1_digests[jf.name] = jf_sha
                     dst = res_dir / f"forensic_g1_{jf.name}"
                     up_marker = res_dir / f".uploaded_{dst.name}.sha256"
-                    jf_sha = compute_bytes_sha256(jf)
                     shutil.copy2(jf, dst)
                     already_up = up_marker.is_file() and up_marker.read_text(encoding="utf-8").strip() == jf_sha
                     if hf_client.available and not already_up:
@@ -101,6 +158,15 @@ def main() -> None:
                             dst.unlink(missing_ok=True)
                             raise RuntimeError(f"Failed uploading G1 forensic artifact {dst.name} to Private HF")
                         up_marker.write_text(f"{jf_sha}\n", encoding="utf-8")
+            if len(g1_digests) < 4:
+                raise RuntimeError(f"Wave-3 G1 incomplete forensic artifact count ({len(g1_digests)} < 4)!")
+            _publish_g1_phase_marker(succeeded=True, detail="ok", artifacts_sha256=g1_digests)
+        except Exception as g1_exc:
+            try:
+                _publish_g1_phase_marker(succeeded=False, detail=str(g1_exc))
+            except Exception:
+                pass
+            raise
         print(f"[GPU7-G1] DONE rc={rc}", flush=True)
 
     def run_olmo(rid: str, tag: str, is_comp: bool = False) -> None:

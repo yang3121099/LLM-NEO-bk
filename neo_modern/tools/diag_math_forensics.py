@@ -391,6 +391,10 @@ def verify_exported_model_probe_ce(
 
     probe_sha = compute_bytes_sha256(probe_jsonl)
     manifest_probe_sha = str((train_manifest or {}).get("probe_sha256") or "").strip() or None
+    if expected_probe_sha256 and manifest_probe_sha and expected_probe_sha256 != manifest_probe_sha:
+        raise RuntimeError(
+            f"Contradictory expected_probe_sha256 ({expected_probe_sha256}) vs train_manifest['probe_sha256'] ({manifest_probe_sha})!"
+        )
     eff_expected_probe_sha = expected_probe_sha256 or manifest_probe_sha
     if enforce_gate and (not eff_expected_probe_sha or len(eff_expected_probe_sha) != 64):
         raise RuntimeError(
@@ -404,17 +408,23 @@ def verify_exported_model_probe_ce(
     if expected_final_probe_rec is not None:
         if "probe/ce" not in expected_final_probe_rec or "probe/valid_tokens" not in expected_final_probe_rec:
             raise KeyError(f"Final probe record missing 'probe/ce' or 'probe/valid_tokens': {list(expected_final_probe_rec.keys())}")
+        raw_rec_step = expected_final_probe_rec.get("step")
+        if type(raw_rec_step) is not int or raw_rec_step <= 0:
+            raise RuntimeError(f"Final probe record requires positive integer step, got {raw_rec_step!r}")
         if train_manifest is not None:
             man_rid = str(train_manifest.get("run_id") or "")
             rec_rid = str(expected_final_probe_rec.get("run_id") or "")
             if not man_rid or rec_rid != man_rid:
                 raise RuntimeError(f"Probe record run_id mismatch: {rec_rid!r} != manifest {man_rid!r}")
-            comp_steps = int(train_manifest.get("completed_steps") or 0)
-            targ_steps = int(train_manifest.get("target_steps") or 0)
-            rec_step = int(expected_final_probe_rec.get("step") or -1)
-            if comp_steps <= 0 or targ_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
+            comp_steps = train_manifest.get("completed_steps")
+            targ_steps = train_manifest.get("target_steps")
+            if type(comp_steps) is not int or type(targ_steps) is not int:
                 raise RuntimeError(
-                    f"Stale or incomplete final probe step for {man_rid}: probe_step={rec_step}, "
+                    f"Manifest completed_steps ({comp_steps!r}) and target_steps ({targ_steps!r}) must be strict integers"
+                )
+            if comp_steps <= 0 or targ_steps <= 0 or comp_steps != targ_steps or raw_rec_step != comp_steps:
+                raise RuntimeError(
+                    f"Stale or incomplete final probe step for {man_rid}: probe_step={raw_rec_step}, "
                     f"completed_steps={comp_steps}, target_steps={targ_steps}"
                 )
         pre_inproc_ce = float(expected_final_probe_rec["probe/ce"])
@@ -493,6 +503,10 @@ def verify_exported_model_probe_ce(
 
     probe_sha = compute_bytes_sha256(probe_jsonl)
     manifest_probe_sha = str((train_manifest or {}).get("probe_sha256") or "").strip() or None
+    if expected_probe_sha256 and manifest_probe_sha and expected_probe_sha256 != manifest_probe_sha:
+        raise RuntimeError(
+            f"Contradictory expected_probe_sha256 ({expected_probe_sha256}) vs train_manifest['probe_sha256'] ({manifest_probe_sha})!"
+        )
     eff_expected_probe_sha = expected_probe_sha256 or manifest_probe_sha
     if eff_expected_probe_sha and probe_sha != eff_expected_probe_sha:
         raise RuntimeError(
@@ -510,17 +524,23 @@ def verify_exported_model_probe_ce(
     if expected_final_probe_rec is not None:
         if "probe/ce" not in expected_final_probe_rec or "probe/valid_tokens" not in expected_final_probe_rec:
             raise KeyError(f"Final probe record missing 'probe/ce' or 'probe/valid_tokens': {list(expected_final_probe_rec.keys())}")
+        raw_rec_step2 = expected_final_probe_rec.get("step")
+        if type(raw_rec_step2) is not int or raw_rec_step2 <= 0:
+            raise RuntimeError(f"Final probe record requires positive integer step, got {raw_rec_step2!r}")
         if train_manifest is not None:
             man_rid = str(train_manifest.get("run_id") or "")
             rec_rid = str(expected_final_probe_rec.get("run_id") or "")
             if not man_rid or rec_rid != man_rid:
                 raise RuntimeError(f"Probe record run_id mismatch: {rec_rid!r} != manifest {man_rid!r}")
-            comp_steps = int(train_manifest.get("completed_steps") or 0)
-            targ_steps = int(train_manifest.get("target_steps") or 0)
-            rec_step = int(expected_final_probe_rec.get("step") or -1)
-            if comp_steps <= 0 or targ_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
+            comp_steps = train_manifest.get("completed_steps")
+            targ_steps = train_manifest.get("target_steps")
+            if type(comp_steps) is not int or type(targ_steps) is not int:
                 raise RuntimeError(
-                    f"Stale or incomplete final probe step for {man_rid}: probe_step={rec_step}, "
+                    f"Manifest completed_steps ({comp_steps!r}) and target_steps ({targ_steps!r}) must be strict integers"
+                )
+            if comp_steps <= 0 or targ_steps <= 0 or comp_steps != targ_steps or raw_rec_step2 != comp_steps:
+                raise RuntimeError(
+                    f"Stale or incomplete final probe step for {man_rid}: probe_step={raw_rec_step2}, "
                     f"completed_steps={comp_steps}, target_steps={targ_steps}"
                 )
         inproc_ce = float(expected_final_probe_rec["probe/ce"])

@@ -598,12 +598,24 @@ def run_historical_forensic_phase(
                         _rf_g4 = f"{hf_c_g4.subdir}/forensics_wave3/{_fn_g4}"
                         if not hf_c_g4.file_exists(_rf_g4) or not hf_c_g4.download_file(_rf_g4, g2_diag_dir / _fn_g4):
                             raise RuntimeError(f"G4 failed restoring required G2 forensic evidence file {_rf_g4}!")
+                for _mfn_g4 in ("EVAL_DONE.json", "VERIFIED.json"):
+                    if not (gb_dir / _mfn_g4).is_file():
+                        _rmk_g4 = f"{hf_c_g4.subdir}/runs/{gs.run_id}/{_mfn_g4}"
+                        if hf_c_g4.file_exists(_rmk_g4):
+                            hf_c_g4.download_file(_rmk_g4, gb_dir / _mfn_g4)
+                if not any((g2_res_dir / f"paired_{gs.run_id}{ext}").is_file() for ext in (".jsonl.zst", ".jsonl.gz")):
+                    for _pext in (".jsonl.zst", ".jsonl.gz"):
+                        _rp_g4 = f"{hf_c_g4.subdir}/runs/{gs.run_id}/paired_{gs.run_id}{_pext}"
+                        if hf_c_g4.file_exists(_rp_g4):
+                            hf_c_g4.download_file(_rp_g4, g2_res_dir / f"paired_{gs.run_id}{_pext}")
+                            break
             if not _is_valid_g2_dual_export_record(
                 cmp_doc_g4,
                 m_doc_g4,
                 gs,
                 g2_diag_dir,
                 runs_dir=wave3_runs,
+                res_dir=g2_res_dir,
                 require_local_summaries=True,
                 require_hf_archived=bool(hf_c_g4.available),
             ):
@@ -688,6 +700,15 @@ def _resolve_valid_g2_raw_archives(diag_dir: Path, run_id: str) -> Optional[List
     return found if len(found) == 6 else None
 
 
+def _expected_lora_alpha_for_spec(sp: ExperimentSpec) -> float:
+    r = float(sp.lora_rank)
+    if sp.scaling_rule == "fixed_alpha" or sp.parameterization == "fixed_alpha":
+        return float(sp.ref_scaling) * float(sp.ref_rank)
+    if sp.scaling_rule == "rslora" or sp.parameterization == "rslora":
+        return float(sp.ref_scaling) * math.sqrt(r)
+    return float(sp.ref_scaling) * r
+
+
 def _is_valid_g2_dual_export_record(
     cmp_j: Any,
     m_j: Any,
@@ -695,11 +716,19 @@ def _is_valid_g2_dual_export_record(
     diag_dir: Path,
     *,
     runs_dir: Optional[Path] = None,
+    res_dir: Optional[Path] = None,
     require_local_summaries: bool = True,
     require_hf_archived: bool = False,
 ) -> bool:
     """Strict shared validator for G2 dual-export comparison evidence before publication, recovery, or G4 consumption."""
-    from neo_modern.orchestrator import is_train_completed, validate_export_probe_gate_evidence
+    from neo_modern.orchestrator import (
+        _expected_benchmarks_for_spec,
+        _expected_core6_eval_hash_for_spec,
+        _expected_eval_hash_for_spec,
+        is_eval_completed,
+        is_train_completed,
+        validate_export_probe_gate_evidence,
+    )
 
     if not isinstance(cmp_j, dict) or not isinstance(m_j, dict):
         return False
@@ -758,8 +787,24 @@ def _is_valid_g2_dual_export_record(
             runs_dir,
             expected_spec_hash=sp.spec_hash,
             require_steps_and_weights=True,
+            expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
+            require_probe_trace=True,
         ):
             return False
+        if res_dir is not None:
+            if not is_eval_completed(
+                sp.run_id,
+                res_dir,
+                runs_dir,
+                expected_spec_hash=sp.spec_hash,
+                expected_eval_hash=_expected_eval_hash_for_spec(sp),
+                expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
+                wise_ft_lambdas=sp.wise_ft_lambdas,
+                expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
+                require_export_probe_gate=True,
+                expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
+            ):
+                return False
         try:
             if compute_model_dir_weights_sha256(w_p) != src_w:
                 return False
@@ -768,7 +813,7 @@ def _is_valid_g2_dual_export_record(
             td_j = json.loads(td_p.read_text(encoding="utf-8"))
             if not (isinstance(am_j, dict) and isinstance(tm_j, dict) and isinstance(td_j, dict)):
                 return False
-            if td_j.get("status") != "completed" or td_j.get("run_id") != sp.run_id or tm_j.get("run_id") != sp.run_id:
+            if td_j.get("status") not in ("train_completed", "completed") or td_j.get("run_id") != sp.run_id or tm_j.get("run_id") != sp.run_id:
                 return False
             if (
                 am_j.get("spec_hash") != sp.spec_hash
@@ -800,6 +845,21 @@ def _is_valid_g2_dual_export_record(
                 return False
             if tm_cfg.get("per_device_batch_size") != exp_mb or tm_cfg.get("grad_accum_steps") != exp_ga:
                 return False
+            # Bind adapter reconstruction & training hyperparameters strictly to the registered ExperimentSpec!
+            if am_j.get("parameterization") != sp.parameterization or tm_cfg.get("parameterization") != sp.parameterization:
+                return False
+            if int(am_j.get("lora_rank", -1)) != int(sp.lora_rank) or int(tm_cfg.get("lora_rank", -1)) != int(sp.lora_rank):
+                return False
+            exp_alpha = _expected_lora_alpha_for_spec(sp)
+            if abs(float(am_j.get("lora_alpha", -999.0)) - exp_alpha) > 1e-6:
+                return False
+            exp_s = exp_alpha / max(1.0, float(sp.lora_rank))
+            if am_j.get("scaling_s") is not None and abs(float(am_j["scaling_s"]) - exp_s) > 1e-6:
+                return False
+            if abs(float(tm_cfg.get("learning_rate", -1.0)) - float(sp.learning_rate)) > 1e-12:
+                return False
+            if tm_cfg.get("objective") != sp.objective or int(tm_cfg.get("seed", -1)) != int(sp.seed):
+                return False
         except Exception:
             return False
         tm_p_gate = tm_p
@@ -825,8 +885,20 @@ def _is_valid_g2_dual_export_record(
         expected_run_id=sp.run_id,
     ):
         return False
-    if m_j.get("run_id") != sp.run_id or not m_j.get("benchmarks"):
+    m_benches = m_j.get("benchmarks")
+    if m_j.get("run_id") != sp.run_id or not isinstance(m_benches, dict):
         return False
+    req_benches = _expected_benchmarks_for_spec(sp, None)
+    for rb in req_benches:
+        b_entry = m_benches.get(rb)
+        if not isinstance(b_entry, dict):
+            return False
+        try:
+            b_acc = float(b_entry["accuracy"])
+        except Exception:
+            return False
+        if not math.isfinite(b_acc) or not (0.0 <= b_acc <= 1.0):
+            return False
     m_prov = m_j.get("provenance") or {}
     m_sh = str(m_j.get("spec_hash") or m_prov.get("spec_hash") or "")
     if m_sh != sp.spec_hash:
@@ -887,6 +959,23 @@ def _is_valid_g2_dual_export_record(
                 or tp.get("probe_sha256") != CANONICAL_QWEN3_PROBE_SHA256
             ):
                 return False
+            ifaces_obs = s_obs.get("interfaces")
+            if not isinstance(ifaces_obs, dict):
+                return False
+            for req_if in G2_REQUIRED_INTERFACES:
+                if_dict = ifaces_obs.get(req_if)
+                if not isinstance(if_dict, dict):
+                    return False
+                for req_bm in ("math500", "gsm8k"):
+                    bm_dict = if_dict.get(req_bm)
+                    if not isinstance(bm_dict, dict):
+                        return False
+                    try:
+                        bm_acc = float(bm_dict["core6_fallback_acc"])
+                    except Exception:
+                        return False
+                    if not math.isfinite(bm_acc) or not (0.0 <= bm_acc <= 1.0):
+                        return False
         if not validate_export_probe_gate_evidence(
             s1_j.get("probe_consistency_gate"),
             expected_probe_sha256=CANONICAL_QWEN3_PROBE_SHA256,
@@ -1058,6 +1147,7 @@ def _verify_and_record_g2_dual_export(
             sp,
             diag_dir,
             runs_dir=runs_dir,
+            res_dir=res_dir,
             require_local_summaries=True,
             require_hf_archived=False,
         ):
@@ -1068,10 +1158,33 @@ def _verify_and_record_g2_dual_export(
             diag_dir / f"forensic_summary_{sp.run_id}_obs2_saved_bundle_remerge.json",
             *valid_raw_archives,
         ]
-        # Upload all underlying run artifacts (retained bundle, metrics, markers, traces) AND forensic summaries/archives
-        # FIRST (requiring every single upload to return True) before setting hf_archived=True and publishing comparison!
+        paired_candidates = [
+            p for p in (res_dir / f"paired_{sp.run_id}.jsonl.zst", res_dir / f"paired_{sp.run_id}.jsonl.gz") if p.is_file()
+        ]
+        if not paired_candidates:
+            raise RuntimeError(f"G2 dual-export for {sp.run_id} missing mandatory verified paired archive in {res_dir}!")
+        if not ((bdir / "EVAL_DONE.json").is_file() and (bdir / "VERIFIED.json").is_file()):
+            raise RuntimeError(f"G2 dual-export for {sp.run_id} missing mandatory EVAL_DONE.json or VERIFIED.json in {bdir}!")
+
+        cmp_out = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json"
+        # Single-writer remote guard + mandatory underlying artifact uploads BEFORE setting hf_archived=True!
         if hf_c_up.available:
             from neo_modern.orchestrator import _pack_bundle_tar_zst
+
+            r_cmp_target = f"{hf_c_up.subdir}/forensics_wave3/{cmp_out.name}"
+            if hf_c_up.file_exists(r_cmp_target):
+                _existing_cmp_tmp = diag_dir / f".existing_{cmp_out.name}.tmp"
+                try:
+                    if not hf_c_up.download_file(r_cmp_target, _existing_cmp_tmp):
+                        raise RuntimeError(f"Failed downloading existing remote G2 comparison {r_cmp_target} for writer reconciliation!")
+                    _ex_cmp_j = json.loads(_existing_cmp_tmp.read_text(encoding="utf-8"))
+                    if isinstance(_ex_cmp_j, dict) and _ex_cmp_j.get("source_weights_sha256") != src_w_sha:
+                        raise RuntimeError(
+                            f"Concurrent writer conflict on {r_cmp_target}: remote comparison already published with "
+                            f"source_weights_sha256={_ex_cmp_j.get('source_weights_sha256')!r} != local {src_w_sha!r}!"
+                        )
+                finally:
+                    _existing_cmp_tmp.unlink(missing_ok=True)
 
             r_run_pref = f"{hf_c_up.subdir}/runs/{sp.run_id}"
             bund_tmp = bdir / "_g2_verify_train_done_adapter.tar.zst"
@@ -1096,19 +1209,14 @@ def _verify_and_record_g2_dual_export(
                 bund_tmp.unlink(missing_ok=True)
             req_run_uploads = [
                 m_path,
+                paired_candidates[0],
                 bdir / "TRAIN_DONE.json",
                 bdir / "train_manifest.json",
                 bdir / "adapter_meta.json",
                 bdir / "probe_trace.jsonl",
-            ]
-            for opt_p in (
                 bdir / "EVAL_DONE.json",
                 bdir / "VERIFIED.json",
-                res_dir / f"paired_{sp.run_id}.jsonl.zst",
-                res_dir / f"paired_{sp.run_id}.jsonl.gz",
-            ):
-                if opt_p.is_file():
-                    req_run_uploads.append(opt_p)
+            ]
             for run_up_p in req_run_uploads:
                 if not run_up_p.is_file():
                     raise RuntimeError(f"Missing required G2 underlying run artifact before upload: {run_up_p}")
@@ -1130,17 +1238,19 @@ def _verify_and_record_g2_dual_export(
                     raise RuntimeError(f"Failed to archive G2 forensic artifact {up_p.name} to Private HF!")
             pair_record["hf_archived"] = True
 
-        cmp_out = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json"
         tmp_c = diag_dir / f"g2_dual_export_comparison_{sp.run_id}.json.tmp"
         cmp_out.unlink(missing_ok=True)
         tmp_c.write_text(json.dumps(pair_record, indent=2, ensure_ascii=False), encoding="utf-8")
         try:
             if hf_c_up.available:
-                # Upload from tmp_c FIRST and only atomically commit local cmp_out AFTER durable remote publication!
+                rev_before_cmp = hf_c_up.get_repo_revision()
+                # Upload from tmp_c FIRST (using CAS when revision is available) and only atomically commit local cmp_out AFTER durable remote publication!
                 ok_cmp = hf_c_up.upload_file(
                     tmp_c,
                     f"{hf_c_up.subdir}/forensics_wave3/{cmp_out.name}",
                     commit_message=f"neo_modern: archive G2 dual-export comparison {cmp_out.name}",
+                    parent_commit=rev_before_cmp,
+                    require_cas=bool(rev_before_cmp is not None),
                 )
                 if not ok_cmp:
                     raise RuntimeError(f"Failed to archive G2 comparison record {cmp_out.name} to Private HF!")
@@ -1306,13 +1416,31 @@ def run_wave3_phase(
                             raise RuntimeError(f"Failed downloading retained G2 bundle {r_bund}; failing closed!")
                         _unpack_bundle_tar_zst(_tar_tmp, b_local)
                         _tar_tmp.unlink(missing_ok=True)
-                    for req_meta_fn in ("train_manifest.json", "TRAIN_DONE.json", "adapter_meta.json", "probe_trace.jsonl"):
+                    for req_meta_fn in (
+                        "train_manifest.json",
+                        "TRAIN_DONE.json",
+                        "adapter_meta.json",
+                        "probe_trace.jsonl",
+                        "EVAL_DONE.json",
+                        "VERIFIED.json",
+                    ):
                         if not (b_local / req_meta_fn).is_file():
                             r_meta_f = f"{hf_c.subdir}/runs/{sp.run_id}/{req_meta_fn}"
                             if not hf_c.file_exists(r_meta_f) or not hf_c.download_file(r_meta_f, b_local / req_meta_fn):
                                 raise RuntimeError(
-                                    f"Remote G2 comparison exists for {sp.run_id}, but required bundle metadata {r_meta_f} is missing or failed to restore!"
+                                    f"Remote G2 comparison exists for {sp.run_id}, but required bundle metadata/marker {r_meta_f} is missing or failed to restore!"
                                 )
+                    if not any((res_dir / f"paired_{sp.run_id}{ext}").is_file() for ext in (".jsonl.zst", ".jsonl.gz")):
+                        restored_paired = False
+                        for _pext in (".jsonl.zst", ".jsonl.gz"):
+                            _rp_f = f"{hf_c.subdir}/runs/{sp.run_id}/paired_{sp.run_id}{_pext}"
+                            if hf_c.file_exists(_rp_f) and hf_c.download_file(_rp_f, res_dir / f"paired_{sp.run_id}{_pext}"):
+                                restored_paired = True
+                                break
+                        if not restored_paired:
+                            raise RuntimeError(
+                                f"Remote G2 comparison exists for {sp.run_id}, but required verified paired archive is missing or failed to restore!"
+                            )
 
             if cmp_done_p.is_file() and m_done_p.is_file():
                 try:
@@ -1324,12 +1452,39 @@ def run_wave3_phase(
                             f"Remote G2 comparison or metrics for {sp.run_id} failed JSON parsing after restoration: {parse_exc}"
                         ) from parse_exc
                     cmp_j, m_j = None, None
-                if _is_valid_g2_dual_export_record(
+                remote_durable_ok = True
+                if hf_c.available:
+                    # Reconcile local hf_archived=True claims against actual remote Private HF existence!
+                    r_run_p = f"{hf_c.subdir}/runs/{sp.run_id}"
+                    r_fw3_p = f"{hf_c.subdir}/forensics_wave3"
+                    req_remote_paths = [
+                        f"{r_fw3_p}/{cmp_done_p.name}",
+                        f"{r_run_p}/metrics_{sp.run_id}.json",
+                        f"{r_run_p}/train_done_adapter.tar.zst",
+                        f"{r_run_p}/TRAIN_DONE.json",
+                        f"{r_run_p}/train_manifest.json",
+                        f"{r_run_p}/adapter_meta.json",
+                        f"{r_run_p}/probe_trace.jsonl",
+                        f"{r_run_p}/EVAL_DONE.json",
+                        f"{r_run_p}/VERIFIED.json",
+                    ]
+                    if isinstance(cmp_j, dict):
+                        for _s_k in ("obs1_summary_file", "obs2_summary_file"):
+                            if cmp_j.get(_s_k):
+                                req_remote_paths.append(f"{r_fw3_p}/{cmp_j[_s_k]}")
+                        for _r_fn in (cmp_j.get("raw_text_files") or []):
+                            req_remote_paths.append(f"{r_fw3_p}/{_r_fn}")
+                    has_remote_paired = hf_c.file_exists(f"{r_run_p}/paired_{sp.run_id}.jsonl.zst") or hf_c.file_exists(
+                        f"{r_run_p}/paired_{sp.run_id}.jsonl.gz"
+                    )
+                    remote_durable_ok = has_remote_paired and all(hf_c.file_exists(rp) for rp in req_remote_paths)
+                if remote_durable_ok and _is_valid_g2_dual_export_record(
                     cmp_j,
                     m_j,
                     sp,
                     diag_dir,
                     runs_dir=runs_dir,
+                    res_dir=res_dir,
                     require_local_summaries=True,
                     require_hf_archived=bool(hf_c.available),
                 ):
@@ -1337,7 +1492,7 @@ def run_wave3_phase(
                     continue
                 if remote_cmp_existed:
                     raise RuntimeError(
-                        f"Restored remote G2 dual-export evidence for {sp.run_id} failed canonical validation (corrupt weights, null metrics, or mismatched evidence); failing closed instead of wiping and retraining!"
+                        f"Restored remote G2 dual-export evidence for {sp.run_id} failed canonical validation (corrupt weights, null metrics, missing remote archive, or mismatched evidence); failing closed instead of wiping and retraining!"
                     )
             # CRITICAL P0-5 NON-DESTRUCTIVE RESTART INTEGRITY:
             # Clear ONLY local incomplete final markers (preserving 100-step encrypted recovery checkpoints AND preserving

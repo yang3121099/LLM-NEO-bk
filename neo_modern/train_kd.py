@@ -1991,14 +1991,42 @@ def run_training(
                     tokenizer=tokenizer,
                 )
 
+    final_probe_trace_sha256: Optional[str] = None
+    if is_main and probe_log_path.is_file():
+        final_probe_trace_sha256 = _file_sha256(probe_log_path)
+
     final_provenance = dict(provenance_summary)
     final_provenance["completed_steps"] = global_step
     final_provenance["effective_supervised_tokens"] = effective_supervised_tokens
     final_provenance["samples_consumed"] = total_samples_consumed
     if saved_weights_sha256 is not None:
         final_provenance["weights_sha256"] = saved_weights_sha256
+    if probe_sha256 is not None:
+        final_provenance["probe_sha256"] = probe_sha256
+    if final_probe_trace_sha256 is not None:
+        final_provenance["probe_trace_sha256"] = final_probe_trace_sha256
 
     if is_main:
+        manifest_final_p = out_dir / "train_manifest.json"
+        tmp_mf = Path(f"{manifest_final_p}.tmp")
+        tmp_mf.write_text(json.dumps(final_provenance, indent=2), encoding="utf-8")
+        os.replace(str(tmp_mf), str(manifest_final_p))
+
+        am_final_p = out_dir / "adapter_meta.json"
+        if am_final_p.is_file():
+            try:
+                am_doc = json.loads(am_final_p.read_text(encoding="utf-8"))
+                if isinstance(am_doc, dict):
+                    if probe_sha256 is not None:
+                        am_doc["probe_sha256"] = probe_sha256
+                    if final_probe_trace_sha256 is not None:
+                        am_doc["probe_trace_sha256"] = final_probe_trace_sha256
+                    tmp_am = Path(f"{am_final_p}.tmp")
+                    tmp_am.write_text(json.dumps(am_doc, indent=2), encoding="utf-8")
+                    os.replace(str(tmp_am), str(am_final_p))
+            except Exception:
+                pass
+
         train_done_payload = {
             "run_id": cfg.run_id,
             "status": "train_completed",
@@ -2009,6 +2037,8 @@ def run_training(
             "weights_sha256": saved_weights_sha256,
             "training_hash": training_hash,
             "dataset_sha256": dataset_sha256,
+            "probe_sha256": probe_sha256,
+            "probe_trace_sha256": final_probe_trace_sha256,
             "integrity": asdict(integrity),
             "provenance": final_provenance,
         }

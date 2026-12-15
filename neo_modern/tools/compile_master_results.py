@@ -1287,6 +1287,7 @@ def freeze_blind_rankings(
     require_train_done: bool = True,
     freeze_at_step: Optional[int] = None,
     expected_count: Optional[int] = None,
+    expected_probe_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Scan ONLY `train_manifest.json` + `TRAIN_DONE.json` + `probe_trace.jsonl` (never reading `metrics_*.json`).
@@ -1342,6 +1343,7 @@ def freeze_blind_rankings(
     candidate_weights_sha256: Dict[str, str] = {}
     candidate_training_hashes: Dict[str, str] = {}
     candidate_probe_trace_sha256: Dict[str, str] = {}
+    candidate_probe_sha256: Dict[str, str] = {}
     missing_amp: List[str] = []
     missing_probes: List[str] = []
     incomplete_training: List[str] = []
@@ -1508,18 +1510,25 @@ def freeze_blind_rankings(
         mf_tr_h = str(mf.get("training_hash") or "").strip()
         mf_ds = str(mf.get("dataset_sha256") or "").strip()
         mf_w_sha = str(mf.get("weights_sha256") or "").strip()
+        mf_pr_sha = str(mf.get("probe_sha256") or "").strip()
+        mf_pt_sha = str(mf.get("probe_trace_sha256") or "").strip()
         if not _is_valid_id_hash(mf_tr_h):
             missing_identity_hashes.append(f"{rid}(train_manifest.training_hash invalid/missing)")
             continue
         if not _is_hex64(mf_ds):
             missing_identity_hashes.append(f"{rid}(train_manifest.dataset_sha256 invalid/missing)")
             continue
+        if not _is_hex64(mf_pr_sha):
+            missing_identity_hashes.append(f"{rid}(train_manifest.probe_sha256 invalid/missing)")
+            continue
 
         if freeze_at_step is None and require_train_done:
-            # Strict 3-file top-level identity verification (P0-D: zero fallback to provenance, adapter_meta.json mandatory)
+            # Strict 3-file top-level identity verification + authenticated final probe_trace_sha256 & probe_sha256 binding
             td_tr_h = str(td_obj.get("training_hash") or "").strip()
             td_w_sha = str(td_obj.get("weights_sha256") or "").strip()
             td_ds = str(td_obj.get("dataset_sha256") or "").strip()
+            td_pr_sha = str(td_obj.get("probe_sha256") or "").strip()
+            td_pt_sha = str(td_obj.get("probe_trace_sha256") or "").strip()
             if not _is_valid_id_hash(td_tr_h) or td_tr_h != mf_tr_h:
                 missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level training_hash missing/mismatch)")
                 continue
@@ -1528,6 +1537,9 @@ def freeze_blind_rankings(
                 continue
             if not _is_hex64(td_ds) or td_ds != mf_ds:
                 missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level dataset_sha256 missing/mismatch)")
+                continue
+            if td_pr_sha and (not _is_hex64(td_pr_sha) or td_pr_sha != mf_pr_sha):
+                missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level probe_sha256 mismatch)")
                 continue
             if not _is_hex64(mf_w_sha) or mf_w_sha != td_w_sha:
                 missing_identity_hashes.append(f"{rid}(train_manifest top-level weights_sha256 missing/mismatch)")
@@ -1558,6 +1570,17 @@ def freeze_blind_rankings(
             if not local_probe.is_file() or not sel_pt_sha or not _is_hex64(sel_pt_sha):
                 missing_identity_hashes.append(f"{rid}(missing co-located probe_trace.jsonl sha256)")
                 continue
+            # Require authenticated training-finalization probe_trace_sha256 binding so stale/post-hoc traces cannot substitute!
+            auth_pt_sha = td_pt_sha or mf_pt_sha
+            if not _is_hex64(auth_pt_sha) or auth_pt_sha != sel_pt_sha or (td_pt_sha and mf_pt_sha and td_pt_sha != mf_pt_sha):
+                missing_identity_hashes.append(
+                    f"{rid}(probe_trace.jsonl sha256 {sel_pt_sha} missing or != finalized {auth_pt_sha!r})"
+                )
+                continue
+            mf_comp_st = int(mf.get("completed_steps") or td_obj.get("completed_steps") or 0)
+            if mf_comp_st > 0 and mf_comp_st not in seen_probe_steps:
+                missing_identity_hashes.append(f"{rid}(probe_trace.jsonl missing final completed_steps={mf_comp_st} record)")
+                continue
             eff_pt_sha = sel_pt_sha
         else:
             # Step-level freeze before TRAIN_DONE: accept weights_sha256 from manifest or TRAIN_DONE if present, else require valid hex64
@@ -1571,11 +1594,18 @@ def freeze_blind_rankings(
             td_w_sha = td_w_sha or mf_w_sha
             eff_pt_sha = sel_pt_sha
 
+        if expected_probe_sha256 and mf_pr_sha != str(expected_probe_sha256).strip():
+            missing_identity_hashes.append(
+                f"{rid}(train_manifest.probe_sha256 {mf_pr_sha} != expected {expected_probe_sha256})"
+            )
+            continue
+
         candidates[rid] = {"run_id": rid, **feat_map}
         candidate_spec_hashes[rid] = sp_h
         candidate_weights_sha256[rid] = td_w_sha
         candidate_training_hashes[rid] = mf_tr_h
         candidate_probe_trace_sha256[rid] = eff_pt_sha
+        candidate_probe_sha256[rid] = mf_pr_sha
 
     if missing_amp:
         raise ValueError(f"Candidates missing amplitude_metrics in train_manifest.json: {missing_amp}")
@@ -1591,6 +1621,12 @@ def freeze_blind_rankings(
         raise ValueError(f"Candidates missing or mismatched required hex64 weights_sha256 / hex>=16 training_hash: {missing_identity_hashes}")
     if not candidates:
         raise ValueError(f"No blind early-selection candidates matched prefixes={active_prefixes} under {results_root}")
+    for pref in active_prefixes:
+        pref_pshas = {psha for rid, psha in candidate_probe_sha256.items() if rid.startswith(pref)}
+        if len(pref_pshas) > 1:
+            raise ValueError(
+                f"Inconsistent probe_sha256 across blind cohort prefix {pref!r}: {sorted(pref_pshas)}"
+            )
     if expected_count is not None and len(candidates) != expected_count:
         raise ValueError(
             f"Blind freeze expected exactly {expected_count} candidates for prefixes={active_prefixes}, found {len(candidates)}: {sorted(candidates)}"
@@ -1616,6 +1652,7 @@ def freeze_blind_rankings(
         "candidate_weights_sha256": candidate_weights_sha256,
         "candidate_training_hashes": candidate_training_hashes,
         "candidate_probe_trace_sha256": candidate_probe_trace_sha256,
+        "candidate_probe_sha256": candidate_probe_sha256,
         "candidates": candidates,
         "rankings": rankings,
     }

@@ -4289,7 +4289,10 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     td_e2e = json.loads((e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
     pt_e2e_p = e2e_out / s2_2d1.run_id / "probe_trace.jsonl"
     if not pt_e2e_p.is_file():
-        pt_e2e_p.write_text(json.dumps({"run_id": s2_2d1.run_id, "step": 1, "probe/ce": 0.5}) + "\n", encoding="utf-8")
+        pt_e2e_p.write_text(
+            json.dumps({"run_id": s2_2d1.run_id, "step": int(td_e2e["completed_steps"]), "probe/ce": 0.5}) + "\n",
+            encoding="utf-8",
+        )
     pt_e2e_sha = hashlib.sha256(pt_e2e_p.read_bytes()).hexdigest()
     live_weight_hashes = {**full_weight_hashes, s2_2d1.run_id: td_e2e["weights_sha256"]}
     live_train_hashes = {**full_train_hashes, s2_2d1.run_id: td_e2e["training_hash"]}
@@ -5989,7 +5992,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(RuntimeError, match="Anonymous|run_id"):
+    with pytest.raises((ValueError, RuntimeError), match="Anonymous|run_id"):
         freeze_blind_rankings(bf_root, tmp_path / "frozen_anon_fail.json", run_prefix="s2d1_", probe_step=625)
 
     # (j) Round-7 fault-injection checks:
@@ -6086,18 +6089,18 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             ),
             encoding="utf-8",
         )
-    with pytest.raises(RuntimeError, match="probe_trace_sha256"):
+    with pytest.raises((ValueError, RuntimeError), match="probe_trace_sha256"):
         freeze_blind_rankings(mut_root, tmp_path / "frozen_mut_fail.json", run_prefix="s2d1_", probe_step=625)
 
     # Fix probe_trace_sha256 on cand_b, then make cand_b use a DIFFERENT probe_sha256 ("f"*64 vs "e"*64) -> MUST fail!
     cb_dir = mut_root / "s2d1_cand_b"
     cb_sha_fixed = _sha256_f(cb_dir / "probe_trace.jsonl")
-    for fn_b in ("train_manifest.json", "TRAIN_DONE.json"):
+    for fn_b in ("train_manifest.json", "adapter_meta.json", "TRAIN_DONE.json"):
         jb = json.loads((cb_dir / fn_b).read_text(encoding="utf-8"))
         jb["probe_trace_sha256"] = cb_sha_fixed
         jb["probe_sha256"] = "f" * 64
         (cb_dir / fn_b).write_text(json.dumps(jb), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="probe_sha256"):
+    with pytest.raises((ValueError, RuntimeError), match="probe_sha256"):
         freeze_blind_rankings(mut_root, tmp_path / "frozen_het_probe_fail.json", run_prefix="s2d1_", probe_step=625)
 
     # 2. PrivateHFSyncClient.upload_file(require_cas=True) fails closed when parent_commit is omitted

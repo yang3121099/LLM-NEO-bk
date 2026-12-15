@@ -6108,6 +6108,9 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     from neo_modern.orchestrator import PrivateHFSyncClient as _PrivHF_R7
 
     class _LegacyNoCasApi:
+        def repo_info(self, repo_id, repo_type=None):
+            return type("R", (), {"private": True})()
+
         def upload_file(self, path_or_fileobj, path_in_repo, repo_id, repo_type):
             return True
 

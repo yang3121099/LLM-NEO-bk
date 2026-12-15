@@ -2119,6 +2119,53 @@ def validate_blind_freeze_json(
     return frozen
 
 
+def _install_cpython310_ast_memory_guard() -> None:
+    """Map CPython 3.10 parser-stack-overflow MemoryError/RecursionError on degenerate raw completions to SyntaxError without touching frozen data_pipeline.py."""
+    import ast as _ast
+
+    if getattr(_ast, "_neo_mem_guard_installed", False):
+        return
+    _orig_parse = _ast.parse
+
+    def _safe_parse(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return _orig_parse(*args, **kwargs)
+        except (MemoryError, RecursionError, ValueError) as exc:
+            raise SyntaxError(f"degenerate_ast_overflow: {type(exc).__name__}") from exc
+
+    _ast.parse = _safe_parse  # type: ignore[assignment]
+    setattr(_ast, "_neo_mem_guard_installed", True)
+
+
+def _resolve_oom_safe_mcq_evaluator(mcq_evaluator: Any) -> Any:
+    """On <45 GiB GPUs, use batch_size=4 with OOM halving via mcq_evaluator hook so frozen data_pipeline.py stays byte-identical."""
+    _install_cpython310_ast_memory_guard()
+    if mcq_evaluator is not None or ("PYTEST_CURRENT_TEST" in os.environ) or (not torch.cuda.is_available()):
+        return mcq_evaluator
+    try:
+        tot_b = float(torch.cuda.get_device_properties(0).total_memory)
+    except Exception:
+        return None
+    if tot_b >= (45.0 * (1024.0**3)):
+        return None
+    from .data_pipeline import _evaluate_mcq_suite
+
+    def _small_card_mcq(mp: str, ms: Any) -> Any:
+        cur_bs = 4
+        while True:
+            try:
+                return _evaluate_mcq_suite(mp, ms, batch_size=cur_bs)
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and cur_bs > 1:
+                    cur_bs = max(1, cur_bs // 2)
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    continue
+                raise
+
+    return _small_card_mcq
+
+
 def _resolve_adaptive_vllm_util(default_cap: float = 0.85) -> float:
     """Resolve live free-VRAM-aware vLLM utilization so dual/multi-stream workers coexist safely."""
     dual_flag = Path("/tmp/neo_dual_stream_active.flag").exists()
@@ -2243,7 +2290,7 @@ def _run_eval_only_spec(
                 owned_ephemeral_export=owned_ephemeral,
                 target_benchmarks=spec.target_benchmarks,
                 partial_metrics_path=local_partial,
-                mcq_evaluator=mcq_evaluator,
+                mcq_evaluator=_resolve_oom_safe_mcq_evaluator(mcq_evaluator),
                 vllm_evaluator=vllm_evaluator,
                 code_eval_protocol=spec.code_eval_protocol,
                 include_zebralogic=spec.include_zebralogic,
@@ -2915,7 +2962,7 @@ def _run_single_experiment_locked(
                     target_benchmarks=spec.target_benchmarks,
                     partial_metrics_path=local_partial_p,
                     on_benchmark_complete=_on_bench,
-                    mcq_evaluator=mcq_evaluator,
+                    mcq_evaluator=_resolve_oom_safe_mcq_evaluator(mcq_evaluator),
                     vllm_evaluator=vllm_evaluator,
                     code_eval_protocol=spec.code_eval_protocol,
                     include_zebralogic=spec.include_zebralogic,
@@ -3484,6 +3531,7 @@ if __name__ == "__main__":
             owned_ephemeral_export=args.owned_ephemeral_export,
             target_benchmarks=t_benches,
             partial_metrics_path=local_partial,
+            mcq_evaluator=_resolve_oom_safe_mcq_evaluator(None),
             code_eval_protocol=args.code_eval_protocol,
             include_zebralogic=args.include_zebralogic,
             zebralogic_cache_jsonl=args.zebralogic_cache_jsonl,

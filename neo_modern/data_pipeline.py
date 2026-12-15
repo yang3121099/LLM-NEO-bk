@@ -1470,7 +1470,7 @@ def _extract_ast_entry_point_code(code: str, entry_point: str) -> Optional[str]:
         return None
     try:
         tree = ast.parse(code)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    except SyntaxError:
         return None
     lines = code.splitlines()
     target_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == entry_point]
@@ -1731,35 +1731,13 @@ def _evaluate_mcq_suite(
     if tokenizer.pad_token_id is None and getattr(tokenizer, "eos_token_id", None) is not None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype).to(device)
-    if hasattr(model, "config"):
-        model.config.use_cache = False
     model.eval()
-
-    eff_bs = int(batch_size)
-    if torch.cuda.is_available():
-        try:
-            if float(torch.cuda.get_device_properties(device).total_memory) < (40.0 * (1024.0**3)):
-                eff_bs = min(eff_bs, 4)
-        except Exception:
-            pass
 
     summaries: Dict[str, Dict[str, Any]] = {}
     paired: List[Dict[str, Any]] = []
     try:
         for bname, items in suites.items():
-            cur_bs = max(1, eff_bs)
-            while True:
-                try:
-                    preds = score_mcq_loglikelihood_batch(model, tokenizer, items, batch_size=cur_bs, auto_format=True)
-                    break
-                except RuntimeError as exc:
-                    if "out of memory" in str(exc).lower() and cur_bs > 1:
-                        cur_bs = max(1, cur_bs // 2)
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        continue
-                    raise
+            preds = score_mcq_loglikelihood_batch(model, tokenizer, items, batch_size=batch_size, auto_format=True)
             correct = 0
             bench_paired: List[Dict[str, Any]] = []
             for item, (pred_idx, _) in zip(items, preds):

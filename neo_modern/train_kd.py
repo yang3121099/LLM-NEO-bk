@@ -1143,9 +1143,11 @@ def run_training(
             p.requires_grad_(False)
 
     small_vram_card = False
+    card_vram_gb = 80.0
     if torch.cuda.is_available():
         try:
-            small_vram_card = float(torch.cuda.get_device_properties(device).total_memory) < (36.0 * (1024.0**3))
+            card_vram_gb = float(torch.cuda.get_device_properties(device).total_memory) / (1024.0**3)
+            small_vram_card = card_vram_gb < 36.0
         except Exception:
             small_vram_card = False
     teacher_probe_only = (
@@ -1154,7 +1156,10 @@ def run_training(
         and cfg.on_policy_prob == 0.0
         and (not cfg.offline_mixed_loss_control)
     )
-    if small_vram_card and (not teacher_probe_only) and teacher is not None:
+    need_4b_full_80g_offload = (
+        card_vram_gb < 88.0 and ("4B" in cfg.student_model) and (cfg.parameterization == "full")
+    )
+    if (small_vram_card or need_4b_full_80g_offload) and (not teacher_probe_only) and teacher is not None:
         t_bytes = sum(p.numel() * p.element_size() for p in teacher.parameters())
         if t_bytes > int(10 * (1024**3)):
             offload_mods: List[torch.nn.Module] = []
@@ -1165,8 +1170,9 @@ def run_training(
                     offload_mods.append(teacher.lm_head)
             t_inner = getattr(teacher, "model", None)
             t_layers = getattr(t_inner, "layers", None) if t_inner is not None else None
-            if t_layers is not None and len(t_layers) >= 8:
-                for lyr in list(t_layers)[-4:]:
+            n_off = 12 if need_4b_full_80g_offload else 4
+            if t_layers is not None and len(t_layers) >= max(8, n_off):
+                for lyr in list(t_layers)[-n_off:]:
                     offload_mods.append(lyr)
             for mod in offload_mods:
                 mod.to("cpu")

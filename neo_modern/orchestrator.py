@@ -1816,8 +1816,13 @@ def validate_spec_hardware_and_schedule(
     Batch 2C GKD+controls; `mb=1` for 4B LoRA on 80G), and disable companion / OOM backoff for 2C.
     """
     min_vram = min((d.vram_gb for d in profile.devices), default=0.0)
-    allow_94g_130 = os.environ.get("NEO_ALLOW_94G_FOR_130G_SPECS") == "1"
-    eff_req_vram = 90.0 if (allow_94g_130 and spec.require_min_vram_gib == 130) else float(spec.require_min_vram_gib)
+    allow_80g_all = os.environ.get("NEO_ALLOW_80G_ALL_STAGE2") == "1"
+    allow_94g_130 = allow_80g_all or (os.environ.get("NEO_ALLOW_94G_FOR_130G_SPECS") == "1")
+    eff_req_vram = (
+        75.0
+        if (allow_80g_all and spec.require_min_vram_gib == 130)
+        else (90.0 if (allow_94g_130 and spec.require_min_vram_gib == 130) else float(spec.require_min_vram_gib))
+    )
     if spec.require_min_vram_gib > 0 and ((not profile.devices) or min_vram < eff_req_vram):
         raise RuntimeError(
             f"Hardware pre-flight rejected {spec.run_id}: requires >= {spec.require_min_vram_gib} GiB VRAM, "
@@ -1826,8 +1831,8 @@ def validate_spec_hardware_and_schedule(
     sched = profile.batch_schedule
     is_batch_2c = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c")
     if is_batch_2c:
-        # Batch 2C is locked to strictly 1 physical GPU (>=130 GiB H200/B200, or >=90 GiB H100-NVL/PRO6000 with grad_ckpt+128-chunk, world_size=1) with exact (mb=8, ga=2)
-        eff_2c_min = 90.0 if allow_94g_130 else 130.0
+        # Batch 2C is locked to strictly 1 physical GPU with exact (mb=8, ga=2) (~34.4 GiB empirical single-stream VRAM)
+        eff_2c_min = 75.0 if allow_80g_all else (90.0 if allow_94g_130 else 130.0)
         if len(profile.devices) != 1 or min_vram < eff_2c_min:
             raise RuntimeError(
                 f"Batch 2C GKD {spec.run_id} requires strictly 1 physical >=130 GiB GPU (H200/B200) for locked (mb=8, ga=2), "
@@ -1859,7 +1864,7 @@ def validate_spec_hardware_and_schedule(
 
     if profile.devices and "4B" in spec.student_model and spec.parameterization == "full" and min_vram < 170.0:
         per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
-        cap_full = 2 if (allow_94g_130 and min_vram < 120.0) else 4
+        cap_full = 1 if (allow_80g_all and min_vram < 88.0) else (2 if (allow_94g_130 and min_vram < 120.0) else 4)
         mb_full = min(sched.per_device_batch_size, cap_full)
         while mb_full > 1 and per_rank % mb_full != 0:
             mb_full //= 2
@@ -2522,10 +2527,13 @@ def _run_single_experiment_locked(
 
     # On <125 GiB GPUs (e.g. 96GB PRO 6000), if a >=65 GiB exclusive job (Batch 2C or 4B Full-KD) is spawned onto a GPU
     # that still has a secondary dual-stream worker finishing up, wait in 0-VRAM CPU space until that peer exits.
-    is_heavy_excl = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c") or any(
-        t in spec.run_id for t in ("4b_fullkd_", "4b_densekd_", "4b_skl_full")
-    )
     min_dev_vram = min((float(getattr(d, "vram_gb", 80.0)) for d in (profile.devices or [])), default=80.0)
+    heavy_excl_tags = ["4b_fullkd_", "4b_densekd_", "4b_skl_full"]
+    if min_dev_vram < 88.0:
+        heavy_excl_tags.extend(["1p7b_fullkd_", "1p7b_densekd_"])
+    is_heavy_excl = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c") or any(
+        t in spec.run_id for t in heavy_excl_tags
+    )
     if is_heavy_excl and min_dev_vram < 125.0 and ("PYTEST_CURRENT_TEST" not in os.environ):
         vis_raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         target_gpu = vis_raw.split(",")[0].strip() if vis_raw else str(gpu_index)

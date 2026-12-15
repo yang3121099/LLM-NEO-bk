@@ -62,11 +62,14 @@ def _gpu_total_gib(gpu_id: int) -> float:
         return 80.0
 
 
-def _gpu_has_heavy_single_stream_job(gpu_id: str) -> bool:
-    """Return True if an exclusive >=70 GiB job (Batch 2C `s2c_` or Full-KD `_full_`) is active on `gpu_id`."""
+def _gpu_has_heavy_single_stream_job(gpu_id: str, tot_g: float = 96.0) -> bool:
+    """Return True if an exclusive heavy job (Batch 2C `s2c_`, 4B Full-KD, or 1.7B Full/Dense-KD on <=88G) is active on `gpu_id`."""
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return False
+    heavy_tags = [" s2c_", "4b_fullkd_", "4b_densekd_", "4b_skl_full"]
+    if tot_g < 88.0:
+        heavy_tags.extend(["1p7b_fullkd_", "1p7b_densekd_"])
     for p in proc_root.iterdir():
         if not p.name.isdigit():
             continue
@@ -75,7 +78,7 @@ def _gpu_has_heavy_single_stream_job(gpu_id: str) -> bool:
             if b"neo_modern.orchestrator" not in cmd_raw:
                 continue
             cmd_str = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-            if not any(tag in cmd_str for tag in (" s2c_", "4b_fullkd_", "4b_densekd_", "4b_skl_full")):
+            if not any(tag in cmd_str for tag in heavy_tags):
                 continue
             env_raw = (p / "environ").read_bytes().split(b"\x00")
             for kv in env_raw:
@@ -311,13 +314,13 @@ def main() -> None:
                 time.sleep(8)
                 continue
             if tot_g < 125.0:
-                if _gpu_has_heavy_single_stream_job(str(gpu_id)):
+                if _gpu_has_heavy_single_stream_job(str(gpu_id), tot_g):
                     time.sleep(12)
                     continue
                 # Give Primary stage2_packer an 8s head-start on empty cards to claim any pending >=70G 2C/4B-Full job first!
                 if _gpu_free_gib(int(gpu_id)) > (tot_g - 4.0):
                     time.sleep(8)
-                    if _gpu_has_heavy_single_stream_job(str(gpu_id)):
+                    if _gpu_has_heavy_single_stream_job(str(gpu_id), tot_g):
                         time.sleep(12)
                         continue
             free_g = _gpu_free_gib(int(gpu_id))

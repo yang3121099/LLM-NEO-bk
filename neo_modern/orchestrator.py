@@ -2625,8 +2625,8 @@ def _run_single_experiment_locked(
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
             if not (is_lora and hf_client.available and ckpt_file.exists()):
                 return None
-            # Throttle real 625-step cloud runs to every 200 steps (~11 min) while allowing small unit-test steps (<50)
-            if _step >= 50 and (_step % 200 != 0):
+            # Upload mid-run checkpoints at steps 200, 400, ... on real 625-step runs (never on tiny <200-step unit tests)
+            if _step < 200 or (_step % 200 != 0):
                 return None
             try:
                 sz = ckpt_file.stat().st_size

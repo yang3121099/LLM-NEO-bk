@@ -6057,6 +6057,21 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             ),
             encoding="utf-8",
         )
+        (crd / "adapter_meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": cid,
+                    "spec_hash": f"abcd1234ef56789{idx_c}",
+                    "weights_file": "adapter_weights.safetensors",
+                    "training_hash": f"111122223333444{idx_c}",
+                    "weights_sha256": str(idx_c + 3) * 64,
+                    "dataset_sha256": "6" * 64,
+                    "probe_sha256": pr_sha_val,
+                    "probe_trace_sha256": recorded_pt_sha,
+                }
+            ),
+            encoding="utf-8",
+        )
         (crd / "TRAIN_DONE.json").write_text(
             json.dumps(
                 {

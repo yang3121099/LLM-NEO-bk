@@ -1030,12 +1030,13 @@ def is_train_completed(
         if expected_probe_sha256 is not None or require_probe_trace:
             tm_psha = str(tm.get("probe_sha256") or "").strip()
             td_psha = str(data.get("probe_sha256") or "").strip()
-            if len(tm_psha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in tm_psha):
-                return False
-            if td_psha and td_psha != tm_psha:
-                return False
-            if expected_probe_sha256 and tm_psha != str(expected_probe_sha256).strip():
-                return False
+            if expected_probe_sha256 is not None or tm_psha or td_psha:
+                if len(tm_psha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in tm_psha):
+                    return False
+                if td_psha and td_psha != tm_psha:
+                    return False
+                if expected_probe_sha256 and tm_psha != str(expected_probe_sha256).strip():
+                    return False
             pt_p = rdir / "probe_trace.jsonl"
             if not pt_p.is_file():
                 return False

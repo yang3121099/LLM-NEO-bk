@@ -2679,14 +2679,18 @@ def _run_single_experiment_locked(
             hf_client.download_file(remote_mid_ckpt, local_resume)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
+            # Disabled Private HF upload of multi-GB rolling_mid_ckpt/*.pt to prevent Git-LFS quota bloat;
+            # rolling checkpoints remain saved on local SSD (`resume_state.pt`) and final lightweight
+            # `train_done_adapter.tar.zst` + JSONs sync to HF upon TRAIN_DONE (unless NEO_ENABLE_HF_MID_CKPT=1).
+            if os.environ.get("NEO_ENABLE_HF_MID_CKPT") != "1":
+                return None
             if not (is_lora and hf_client.available and ckpt_file.exists()):
                 return None
-            # Upload mid-run checkpoints every 100 steps (100, 200, ...) on real 625-step runs (never on tiny <100-step unit tests)
-            if _step < 100 or (_step % 100 != 0):
+            if _step < 400 or (_step % 400 != 0):
                 return None
             try:
                 sz = ckpt_file.stat().st_size
-                if 0 < sz <= 3200 * 1024 * 1024:
+                if 0 < sz <= 250 * 1024 * 1024:
                     hf_client.upload_file(
                         ckpt_file,
                         remote_mid_ckpt,

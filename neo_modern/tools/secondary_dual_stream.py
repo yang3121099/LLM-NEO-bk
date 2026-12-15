@@ -143,10 +143,13 @@ def _build_candidates(work_root: Path, mode: str):
             if "/" in str(esp.eval_only_model_source or ""):
                 queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
     elif mode in ("h200_node", "pro6000_4x_2c_2b_2d1"):
-        # While Primary runs 2C (~76 GiB), 2B Full/Dense (~42 GiB), or 2D.1 Full-KD (~74 GiB), Secondary drains 2D.1 4B-LoRA blind train runs whenever GPU has no heavy single-stream job and free_gib >= 30 GiB!
+        # While Primary runs 2C (~69 GiB), 2B Full/Dense (~42 GiB), or 2D.1 Full-KD (~74 GiB), Secondary drains 2D.1 4B-LoRA blind train + 2B r=512 runs whenever GPU has no heavy single-stream job and free_gib >= 30 GiB!
         for sp in reversed(build_stage2_manifest(batch_groups=["2D.1"])):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
+        for sp in reversed(build_stage2_manifest(batch_groups=["2B"])):
+            if sp.parameterization != "full":
+                queue.append((sp, False, ds_map[sp.dataset_tag]))
         for esp in build_stage2_eval_only_manifest(batch_groups=["2C", "2D.1"]):
             if "/" in str(esp.eval_only_model_source or ""):
                 queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
@@ -305,11 +308,18 @@ def main() -> None:
             # Wait until Primary stage2_packer has actually started so we never interfere with initial corpus DP generation!
             out_ps = subprocess.check_output(["ps", "-eo", "args"], text=True, errors="ignore")
             if "neo_modern.stage2_packer" not in out_ps:
-                time.sleep(10)
+                time.sleep(8)
                 continue
-            if tot_g < 125.0 and ("--batch_groups 2C" in out_ps or _gpu_has_heavy_single_stream_job(str(gpu_id))):
-                time.sleep(15)
-                continue
+            if tot_g < 125.0:
+                if _gpu_has_heavy_single_stream_job(str(gpu_id)):
+                    time.sleep(12)
+                    continue
+                # Give Primary stage2_packer an 8s head-start on empty cards to claim any pending >=70G 2C/4B-Full job first!
+                if _gpu_free_gib(int(gpu_id)) > (tot_g - 4.0):
+                    time.sleep(8)
+                    if _gpu_has_heavy_single_stream_job(str(gpu_id)):
+                        time.sleep(12)
+                        continue
             free_g = _gpu_free_gib(int(gpu_id))
             if free_g < min_free_req:
                 time.sleep(12)

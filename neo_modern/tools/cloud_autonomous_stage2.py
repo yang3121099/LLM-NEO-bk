@@ -497,26 +497,19 @@ def main() -> None:
         common_packer.append("--dry_run")
         common_packer.append("--no_strict_arch_check")
 
-    # Phase 1A: Non-blind batches (split 2C into its own sub-step first so <125G secondary stream holds cleanly during 2C)
+    # Phase 1A: Non-blind batches in a single barrier-free work-stealing queue (no multi-GPU wait between 2C and 2B!)
     if non_blind_groups:
-        nb_parts = [g.strip() for g in non_blind_groups.split(",") if g.strip()]
-        if "2C" in nb_parts and len(nb_parts) > 1:
-            rest_nb = ",".join(g for g in nb_parts if g != "2C")
-            nb_seq = ["2C", rest_nb]
-        else:
-            nb_seq = [non_blind_groups]
-        for sub_nb in nb_seq:
-            p1a_cmd = [*common_packer, "--manifest", "stage2", "--batch_groups", sub_nb, "--prepare_family_assets_if_missing"]
-            if non_blind_regex:
-                p1a_cmd.extend(["--run_id_regex", non_blind_regex])
-            _run_step(
-                f"phase1a_train_eval_{sub_nb}",
-                p1a_cmd,
-                env=base_env,
-                cwd=REPO_ROOT,
-                log_file=log_file,
-                dry_run=False if args.dry_run else False,
-            )
+        p1a_cmd = [*common_packer, "--manifest", "stage2", "--batch_groups", non_blind_groups, "--prepare_family_assets_if_missing"]
+        if non_blind_regex:
+            p1a_cmd.extend(["--run_id_regex", non_blind_regex])
+        _run_step(
+            f"phase1a_train_eval_{non_blind_groups.replace(',', '_')}",
+            p1a_cmd,
+            env=base_env,
+            cwd=REPO_ROOT,
+            log_file=log_file,
+            dry_run=False if args.dry_run else False,
+        )
 
     # Lock offline mode once public model/dataset caches & family trajectories are staged (unless Private HF sync is active)
     offline_env = ({**base_env, "HF_HUB_OFFLINE": "1"} if (not args.dry_run and not args.enable_hf_sync) else base_env)

@@ -3452,6 +3452,30 @@ def _run_single_experiment_locked(
                             pass
                     hf_client.delete_file(private_ckpt_idx_path, commit_message=f"neo_modern: cleanup ckpt index {spec.run_id}")
 
+        # Invalidate superseded remote evaluation artifacts ONLY AFTER replacement training & bundle upload have durably succeeded
+        # (and never during G2 dual-export replacement, where prior remote finals stay intact until fresh eval overwrites them).
+        if hf_client.available and local_durable_bundle_ok and (remote_bundle_uploaded_ok or not is_lora) and (not ignore_remote_final_for_g2):
+            for lam, _ in targets:
+                sub_id = spec.run_id if len(targets) == 1 else f"{spec.run_id}_lam{lam:g}"
+                partial_name = "partial_metrics.json" if len(targets) == 1 else f"partial_metrics_{sub_id}.json"
+                for remote_stale in (
+                    f"{run_prefix}/{partial_name}",
+                    f"{run_prefix}/metrics_{sub_id}.json",
+                    f"{run_prefix}/paired_{sub_id}.jsonl.zst",
+                    f"{run_prefix}/paired_{sub_id}.jsonl.gz",
+                ):
+                    if hf_client.file_exists(remote_stale) and not hf_client.delete_file(
+                        remote_stale,
+                        commit_message=f"neo_modern: invalidate superseded eval artifact after durable retrain {sub_id}",
+                    ):
+                        raise RuntimeError(f"Failed deleting superseded remote eval artifact {remote_stale} after retraining {spec.run_id}")
+            for remote_marker in (f"{run_prefix}/EVAL_DONE.json", f"{run_prefix}/VERIFIED.json"):
+                if hf_client.file_exists(remote_marker) and not hf_client.delete_file(
+                    remote_marker,
+                    commit_message=f"neo_modern: invalidate superseded eval marker after durable retrain {spec.run_id}",
+                ):
+                    raise RuntimeError(f"Failed deleting superseded remote marker {remote_marker} after retraining {spec.run_id}")
+
     if not require_eval:
         if spec.cleanup_model_cache:
             _cleanup_hf_model_cache(spec.student_model)

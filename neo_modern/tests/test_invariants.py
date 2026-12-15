@@ -526,7 +526,7 @@ def test_fp32_wise_ft_merge_spectral_and_eos_integrity(tmp_path: Path) -> None:
             self.q_proj = nn.Linear(dim, dim, bias=False)
             self.lm_head = nn.Linear(dim, vocab, bias=False)
 
-        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True):
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True, **kwargs):
             h0 = self.emb(input_ids)
             h1 = torch.tanh(self.q_proj(h0))
             logits = self.lm_head(h1)
@@ -821,7 +821,7 @@ def test_train_kd_tail_batch_and_method_a_integration(tmp_path: Path, monkeypatc
             self.q_proj = nn.Linear(dim, dim, bias=False)
             self.lm_head = nn.Linear(dim, vocab, bias=False)
 
-        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True):
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True, **kwargs):
             h0 = self.emb(input_ids)
             h1 = torch.tanh(self.q_proj(h0))
             logits = self.lm_head(h1)
@@ -1238,7 +1238,7 @@ def _install_toy_transformers_for_resume(monkeypatch: pytest.MonkeyPatch, tmp_pa
                 self.q_proj.weight.copy_(torch.randn(dim, dim, generator=g) * 0.1)
                 self.lm_head.weight.copy_(torch.randn(vocab, dim, generator=g) * 0.1)
 
-        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True):
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False, return_dict: bool = True, **kwargs):
             h0 = self.emb(input_ids)
             h1 = torch.tanh(self.q_proj(h0))
             logits = self.lm_head(h1)

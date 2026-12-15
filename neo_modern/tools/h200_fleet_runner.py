@@ -255,7 +255,6 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
         "--output_root", str(stream_runs_dir),
         "--results_dir", str(RES_DIR),
         "--save_every_steps", "100",
-        "--vllm_gpu_mem_util", BASE_ENV["NEO_ORCH_VLLM_UTIL"],
     ]
     if is_train:
         cmd.extend(["--dataset_jsonl", ds_p, "--probe_jsonl", pr_p, "--require_probe"])

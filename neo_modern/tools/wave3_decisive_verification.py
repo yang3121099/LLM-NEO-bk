@@ -781,11 +781,6 @@ def run_wave3_phase(
             str(res_dir),
             "--save_every_steps",
             "100",
-            *(
-                ["--vllm_gpu_mem_util", os.environ["NEO_ORCH_VLLM_UTIL"]]
-                if os.environ.get("NEO_ORCH_VLLM_UTIL")
-                else []
-            ),
         ]
         if dry_run:
             executed.append(

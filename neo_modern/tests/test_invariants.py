@@ -5624,7 +5624,18 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
         rd.mkdir(parents=True)
         pt_p = rd / "probe_trace.jsonl"
         pt_p.write_text(
-            json.dumps({"step": 625, "probe/ce": 0.41, "probe/kl_to_orig": 0.12, "probe/cka_mean": 0.88}) + "\n",
+            json.dumps(
+                {
+                    "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
+                    "step": 625,
+                    "probe/ce": 0.41,
+                    "probe/val_fkl": 0.35,
+                    "probe/func_drift_kl_orig": 0.12,
+                    "probe/cka_d25": 0.95,
+                    "probe/cka_d100": 0.82,
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
         tm_p = rd / "train_manifest.json"
@@ -5633,10 +5644,18 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
                 {
                     "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
                     "batch_group": "2D.1",
+                    "spec_hash": "1234567890abcdef",
+                    "target_steps": 625,
+                    "completed_steps": 625,
                     "training_hash": th_hex,
                     "weights_sha256": w_hex,
                     "dataset_sha256": "6" * 64,
-                    "final_metrics": {"probe/ce": 0.41, "probe/kl_to_orig": 0.12, "probe/cka_mean": 0.88},
+                    "config": {
+                        "parameterization": "lora",
+                        "lora_rank": 8,
+                        "lora_alpha": 16.0,
+                        "learning_rate": 2e-5,
+                    },
                 }
             ),
             encoding="utf-8",
@@ -5646,13 +5665,21 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
             encoding="utf-8",
         )
         (rd / "TRAIN_DONE.json").write_text(
-            json.dumps({"training_hash": th_hex, "weights_sha256": w_hex, "dataset_sha256": "6" * 64}),
+            json.dumps(
+                {
+                    "run_id": "s2d1_qwen3_4b_skl_r8_lr2e-05_s42",
+                    "completed_steps": 625,
+                    "training_hash": th_hex,
+                    "weights_sha256": w_hex,
+                    "dataset_sha256": "6" * 64,
+                }
+            ),
             encoding="utf-8",
         )
         _os_r3.utime(tm_p, (mtime_sec, mtime_sec))
 
     fb_out = tmp_path / "frozen_blind_2d1.json"
-    fb_doc = freeze_blind_rankings(bf_root, batch_group="2D.1", output_path=fb_out)
+    fb_doc = freeze_blind_rankings(bf_root, fb_out, run_prefix="s2d1_", probe_step=625)
     # Even though node_newer has a much newer mtime, lexicographically smaller training_hash ('aaaa...') MUST win!
     assert fb_doc["candidate_training_hashes"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"] == "aaaaaaaaaaaaaaaa"
     assert fb_doc["candidate_weights_sha256"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"] == "1" * 64

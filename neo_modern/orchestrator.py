@@ -2472,6 +2472,38 @@ def _run_single_experiment_locked(
     cur_sched, eff_companion = validate_spec_hardware_and_schedule(
         spec, profile, enable_companion_stream=enable_companion_stream
     )
+
+    # On <125 GiB GPUs (e.g. 96GB PRO 6000), if a >=65 GiB exclusive job (Batch 2C or 4B Full-KD) is spawned onto a GPU
+    # that still has a secondary dual-stream worker finishing up, wait in 0-VRAM CPU space until that peer exits.
+    is_heavy_excl = (spec.batch_group == "2C") or (spec.stage == "stage2_batch2c") or any(
+        t in spec.run_id for t in ("4b_fullkd_", "4b_densekd_", "4b_skl_full")
+    )
+    min_dev_vram = min((float(getattr(d, "vram_gb", 80.0)) for d in (profile.devices or [])), default=80.0)
+    if is_heavy_excl and min_dev_vram < 125.0 and ("PYTEST_CURRENT_TEST" not in os.environ):
+        vis_raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        target_gpu = vis_raw.split(",")[0].strip() if vis_raw else str(gpu_index)
+        proc_root = Path("/proc")
+        if proc_root.is_dir() and target_gpu:
+            my_pid = str(os.getpid())
+            target_kv = f"CUDA_VISIBLE_DEVICES={target_gpu}".encode("utf-8")
+            while True:
+                peer_busy = False
+                for entry in proc_root.iterdir():
+                    if not entry.name.isdigit() or entry.name == my_pid:
+                        continue
+                    try:
+                        cmd_b = (entry / "cmdline").read_bytes()
+                        if b"neo_modern.orchestrator" not in cmd_b and b"vllm" not in cmd_b:
+                            continue
+                        if target_kv in (entry / "environ").read_bytes().split(b"\x00"):
+                            peer_busy = True
+                            break
+                    except Exception:
+                        continue
+                if not peer_busy:
+                    break
+                time.sleep(4.0)
+
     merged_base = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
     use_bf16 = torch.cuda.is_available()
     targets = _export_targets_for_spec(merged_base, spec.wise_ft_lambdas)

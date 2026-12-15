@@ -3468,13 +3468,13 @@ def _run_single_experiment_locked(
                         remote_stale,
                         commit_message=f"neo_modern: invalidate superseded eval artifact after durable retrain {sub_id}",
                     ):
-                        raise RuntimeError(f"Failed deleting superseded remote eval artifact {remote_stale} after retraining {spec.run_id}")
+                        raise RuntimeError(f"Failed to delete stale remote eval artifact {remote_stale} after retraining {spec.run_id}")
             for remote_marker in (f"{run_prefix}/EVAL_DONE.json", f"{run_prefix}/VERIFIED.json"):
                 if hf_client.file_exists(remote_marker) and not hf_client.delete_file(
                     remote_marker,
                     commit_message=f"neo_modern: invalidate superseded eval marker after durable retrain {spec.run_id}",
                 ):
-                    raise RuntimeError(f"Failed deleting superseded remote marker {remote_marker} after retraining {spec.run_id}")
+                    raise RuntimeError(f"Failed to delete stale remote marker {remote_marker} after retraining {spec.run_id}")
 
     if not require_eval:
         if spec.cleanup_model_cache:

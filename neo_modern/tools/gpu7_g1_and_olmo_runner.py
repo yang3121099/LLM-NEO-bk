@@ -108,6 +108,8 @@ def main() -> None:
         with (log_dir / f"gpu7_{tag}_clean_{rid}.log").open("w") as lf:
             rc = subprocess.call(cmd, cwd=str(repo), env=env, stdout=lf, stderr=subprocess.STDOUT)
         print(f"[GPU7-{tag}] DONE {rid} rc={rc}", flush=True)
+        if rc != 0:
+            raise RuntimeError(f"OLMo-2 run {rid} ({tag}) failed with rc={rc}")
 
     olmo_a = [
         "s2d2_olmo2_fkl_r64_lr2e-05_s42",
@@ -129,13 +131,35 @@ def main() -> None:
         "s2d2_olmo2_skl_r64_lr2e-05_s42",
     ]
 
-    t_a = threading.Thread(target=lambda: [run_olmo(r, "OLMO_A", False) for r in olmo_a], daemon=False)
-    t_b = threading.Thread(target=lambda: (time.sleep(10), [run_olmo(r, "OLMO_B", True) for r in olmo_b]), daemon=False)
+    worker_errs: list[str] = []
+    err_lock = threading.Lock()
+
+    def _run_queue(items: list[str], tag: str, is_comp: bool, delay: float = 0.0) -> None:
+        if delay > 0:
+            time.sleep(delay)
+        for r in items:
+            try:
+                run_olmo(r, tag, is_comp)
+            except Exception as exc:
+                with err_lock:
+                    worker_errs.append(f"{tag}:{r}:{exc}")
+                raise
+
+    t_a = threading.Thread(target=_run_queue, args=(olmo_a, "OLMO_A", False, 0.0), daemon=False)
+    t_b = threading.Thread(target=_run_queue, args=(olmo_b, "OLMO_B", True, 10.0), daemon=False)
     t_a.start()
     t_b.start()
-    run_g1()
-    t_a.join()
-    t_b.join()
+    try:
+        run_g1()
+    except Exception as exc:
+        with err_lock:
+            worker_errs.append(f"G1:{exc}")
+        raise
+    finally:
+        t_a.join()
+        t_b.join()
+    if worker_errs:
+        raise RuntimeError(f"GPU7 worker failures: {worker_errs}")
     print("[GPU7] ALL DONE!", flush=True)
 
 

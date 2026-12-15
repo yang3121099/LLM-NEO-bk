@@ -4182,6 +4182,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     full_spec_hashes = {sp.run_id: sp.spec_hash for sp in real_2d1_all}
     full_weight_hashes = {sp.run_id: f"{idx:064x}" for idx, sp in enumerate(real_2d1_all)}
     full_train_hashes = {sp.run_id: f"{idx:016x}" for idx, sp in enumerate(real_2d1_all)}
+    full_probe_hashes = {sp.run_id: f"{(idx + 1000):064x}" for idx, sp in enumerate(real_2d1_all)}
 
     freeze_f = tmp_path / "freeze.json"
     # (a) Tampered SHA rejected
@@ -4239,7 +4240,7 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
         validate_blind_freeze_json(freeze_f, [s2_2d1])
     # Valid complete signed freeze
     freeze_f.write_text(
-        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes})),
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes, "candidate_probe_trace_sha256": full_probe_hashes})),
         encoding="utf-8",
     )
     run_o = tmp_path / "blind_out"
@@ -4272,10 +4273,15 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     assert phase1["status"] == "completed" and (e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").exists()
     assert not (e2e_out / s2_2d1.run_id / "EVAL_DONE.json").exists()
     td_e2e = json.loads((e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    pt_e2e_p = e2e_out / s2_2d1.run_id / "probe_trace.jsonl"
+    if not pt_e2e_p.is_file():
+        pt_e2e_p.write_text(json.dumps({"run_id": s2_2d1.run_id, "step": 1, "probe/ce": 0.5}) + "\n", encoding="utf-8")
+    pt_e2e_sha = hashlib.sha256(pt_e2e_p.read_bytes()).hexdigest()
     live_weight_hashes = {**full_weight_hashes, s2_2d1.run_id: td_e2e["weights_sha256"]}
     live_train_hashes = {**full_train_hashes, s2_2d1.run_id: td_e2e["training_hash"]}
+    live_probe_hashes = {**full_probe_hashes, s2_2d1.run_id: pt_e2e_sha}
     freeze_f.write_text(
-        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": live_weight_hashes, "candidate_training_hashes": live_train_hashes})),
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": live_weight_hashes, "candidate_training_hashes": live_train_hashes, "candidate_probe_trace_sha256": live_probe_hashes})),
         encoding="utf-8",
     )
     monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
@@ -4840,6 +4846,10 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     assert m_2d1["provenance"].get("blind_freeze_barrier_skipped") is True
 
     td_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+    pt_2d1_p = o_2d1 / s2d1_0.run_id / "probe_trace.jsonl"
+    if not pt_2d1_p.is_file():
+        pt_2d1_p.write_text(json.dumps({"run_id": s2d1_0.run_id, "step": 1, "probe/ce": 0.5}) + "\n", encoding="utf-8")
+    pt_2d1_sha = hashlib.sha256(pt_2d1_p.read_bytes()).hexdigest()
     sel6 = ("min_u1", "min_effective_lr", "min_func_drift_kl", "min_val_fkl", "max_cka_d25", "min_cka_d100")
     ids22 = [sp.run_id for sp in all_2d1]
     body_f = {
@@ -4849,6 +4859,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         "candidate_spec_hashes": {sp.run_id: sp.spec_hash for sp in all_2d1},
         "candidate_weights_sha256": {sp.run_id: (td_2d1["weights_sha256"] if sp.run_id == s2d1_0.run_id else "a" * 64) for sp in all_2d1},
         "candidate_training_hashes": {sp.run_id: (td_2d1["training_hash"] if sp.run_id == s2d1_0.run_id else "b" * 16) for sp in all_2d1},
+        "candidate_probe_trace_sha256": {sp.run_id: (pt_2d1_sha if sp.run_id == s2d1_0.run_id else "c" * 64) for sp in all_2d1},
     }
     f_sha = hashlib.sha256(json.dumps(body_f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
     f_path = tmp_path / "r6_freeze.json"
@@ -5685,6 +5696,91 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     assert fb_doc["candidate_training_hashes"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"] == "aaaaaaaaaaaaaaaa"
     assert fb_doc["candidate_weights_sha256"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"] == "1" * 64
     assert len(fb_doc["candidate_probe_trace_sha256"]["s2d1_qwen3_4b_skl_r8_lr2e-05_s42"]) == 64
+
+    # (g) Round-4 P0-2, P0-5, P0-6 strictness checks:
+    from neo_modern.orchestrator import validate_export_probe_gate_evidence
+    from neo_modern.tools.wave3_decisive_verification import _is_valid_g2_dual_export_record
+
+    # Contradictory CE gate {"passed": True, "abs_probe_ce_diff": 0.05, "inproc_final_step": 100} MUST be rejected!
+    assert (
+        validate_export_probe_gate_evidence(
+            {
+                "passed": True,
+                "probe_sha256": "e" * 64,
+                "exported_probe_ce": 0.48,
+                "inproc_final_probe_ce": 0.43,
+                "exported_valid_tokens": 34360.0,
+                "inproc_valid_tokens": 34360.0,
+                "inproc_final_step": 100,
+                "abs_probe_ce_diff": 0.05,
+            },
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+        )
+        is False
+    )
+    assert (
+        validate_export_probe_gate_evidence(
+            {
+                "passed": True,
+                "probe_sha256": "e" * 64,
+                "exported_probe_ce": 0.4248,
+                "inproc_final_probe_ce": 0.4234,
+                "exported_valid_tokens": 34360.0,
+                "inproc_valid_tokens": 34360.0,
+                "inproc_final_step": 625,
+                "abs_probe_ce_diff": 0.0014,
+            },
+            expected_probe_sha256="e" * 64,
+            expected_completed_steps=625,
+        )
+        is True
+    )
+    # Incomplete G2 comparison with empty tensor_comparison MUST be rejected!
+    assert (
+        _is_valid_g2_dual_export_record(
+            {
+                "obs1_export_mode": "in_process_export",
+                "obs2_export_mode": "saved_bundle_remerge",
+                "tensor_comparison": {},
+            },
+            {},
+            specs[0],
+            tmp_path,
+        )
+        is False
+    )
+    # Hardware policy: H800 / A800 / MI300X rejected; B300 accepted!
+    for disallowed_gpu in ("NVIDIA H800", "NVIDIA A800-SXM4-80GB", "AMD Instinct MI300X"):
+        p_dis = HardwareProfile(
+            cuda_available=True,
+            gpu_count=1,
+            devices=[GPUDeviceSpec(0, disallowed_gpu, 80.0, 9, 0)],
+            cuda_arch_list=["sm_90"],
+            arch_supported=True,
+            upgrade_hint=None,
+            shm_free_gb=64.0,
+            var_tmp_free_gb=200.0,
+            merged_temp_root=str(tmp_path / "m_dis"),
+            shm_fallback_used=False,
+            batch_schedule=BatchSchedule(4, 4, 1, 16, False, 0.25),
+        )
+        with pytest.raises(RuntimeError, match="allowlist"):
+            validate_wave3_datacenter_hardware(p_dis, context_label="unit_test")
+    p_b300 = HardwareProfile(
+        cuda_available=True,
+        gpu_count=1,
+        devices=[GPUDeviceSpec(0, "NVIDIA B300", 288.0, 10, 0)],
+        cuda_arch_list=["sm_100"],
+        arch_supported=True,
+        upgrade_hint=None,
+        shm_free_gb=64.0,
+        var_tmp_free_gb=200.0,
+        merged_temp_root=str(tmp_path / "m_b300"),
+        shm_fallback_used=False,
+        batch_schedule=BatchSchedule(8, 2, 1, 16, False, 0.44),
+    )
+    validate_wave3_datacenter_hardware(p_b300, context_label="unit_test")
 
 
 

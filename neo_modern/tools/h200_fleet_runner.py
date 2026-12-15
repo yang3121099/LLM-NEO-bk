@@ -184,20 +184,32 @@ def cleanup_run_scratch(rid: str) -> None:
                 shutil.rmtree(p, ignore_errors=True)
 
 
+WORKER_ERRORS: list[str] = []
+WORKER_ERRORS_LOCK = threading.Lock()
+
+
+def record_worker_error(msg: str) -> None:
+    with WORKER_ERRORS_LOCK:
+        WORKER_ERRORS.append(msg)
+
+
 def sync_forensic_jsons() -> None:
     for fdir in WORK.glob("forensics_wave3*"):
         for pat in ("*.json", "*.jsonl.zst", "*.jsonl.gz"):
             for jf in sorted(fdir.glob(pat)):
                 dst = RES_DIR / f"forensic_{fdir.name}_{jf.name}"
-                if not dst.is_file():
-                    shutil.copy2(jf, dst)
+                up_marker = RES_DIR / f".uploaded_{dst.name}.ok"
+                shutil.copy2(jf, dst)
+                if HF_CLIENT.available and not up_marker.is_file():
                     ok = HF_CLIENT.upload_file(
                         dst,
                         f"llm_neo_stage2_2027/results/{dst.name}",
                         commit_message=f"neo_modern: archive {dst.name}",
                     )
-                    if HF_CLIENT.available and not ok:
+                    if not ok:
+                        dst.unlink(missing_ok=True)
                         raise RuntimeError(f"Failed uploading forensic artifact {dst.name} to Private HF")
+                    up_marker.write_text("ok\n", encoding="utf-8")
 
 
 def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = False) -> None:
@@ -268,39 +280,61 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
         rc = subprocess.call(cmd, cwd=str(REPO), env=env, stdout=lf, stderr=subprocess.STDOUT)
     print(f"[GPU{phys_gpu}-{stream_tag}] DONE {rid} rc={rc}", flush=True)
     cleanup_run_scratch(rid)
+    if rc != 0:
+        raise RuntimeError(f"Run {rid} on GPU {phys_gpu} ({stream_tag}) failed with rc={rc} (see {log_file})")
 
 
 def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue: list[str], comp2_queue: list[str] | None = None) -> None:
+    abort_gpu_wave3 = threading.Event()
+
     def companion_worker(q: list[str], tag: str, min_free_gib: float, delay_sec: float):
         time.sleep(delay_sec)
         for rid in q:
+            if abort_gpu_wave3.is_set() and rid.startswith("WAVE3_PHASE:"):
+                record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after prior WAVE3 failure")
+                break
             while gpu_free_gib(phys_gpu) < min_free_gib:
                 time.sleep(12)
             try:
                 run_one_item(phys_gpu, rid, stream_tag=tag, is_companion=True)
             except Exception as exc:
-                print(f"[GPU{phys_gpu}-{tag}] ERROR {rid}: {exc}", flush=True)
+                err_s = f"[GPU{phys_gpu}-{tag}] ERROR {rid}: {exc}"
+                print(err_s, flush=True)
+                record_worker_error(err_s)
+                if rid.startswith("WAVE3_PHASE:"):
+                    abort_gpu_wave3.set()
+                    break
             time.sleep(3)
 
     threads = []
     if comp1_queue:
-        t1 = threading.Thread(target=companion_worker, args=(comp1_queue, "COMP1", 34.0, 16.0), daemon=True)
+        t1 = threading.Thread(target=companion_worker, args=(comp1_queue, "COMP1", 34.0, 16.0), daemon=False)
         t1.start()
         threads.append(t1)
     if comp2_queue:
-        t2 = threading.Thread(target=companion_worker, args=(comp2_queue, "COMP2", 38.0, 38.0), daemon=True)
+        t2 = threading.Thread(target=companion_worker, args=(comp2_queue, "COMP2", 38.0, 38.0), daemon=False)
         t2.start()
         threads.append(t2)
 
     for rid in pri_queue:
+        if abort_gpu_wave3.is_set() and rid.startswith("WAVE3_PHASE:"):
+            err_ab = f"[GPU{phys_gpu}-PRI] ABORTING dependent {rid} after prior WAVE3_PHASE failure!"
+            print(err_ab, flush=True)
+            record_worker_error(err_ab)
+            break
         try:
             run_one_item(phys_gpu, rid, stream_tag="PRI", is_companion=False)
         except Exception as exc:
-            print(f"[GPU{phys_gpu}-PRI] ERROR {rid}: {exc}", flush=True)
+            err_s = f"[GPU{phys_gpu}-PRI] ERROR {rid}: {exc}"
+            print(err_s, flush=True)
+            record_worker_error(err_s)
+            if rid.startswith("WAVE3_PHASE:"):
+                abort_gpu_wave3.set()
+                break
 
     for t in threads:
         t.join()
-    print(f"[GPU{phys_gpu}] ALL STREAMS COMPLETED!", flush=True)
+    print(f"[GPU{phys_gpu}] STREAM THREADS FINISHED (errors={len(WORKER_ERRORS)})", flush=True)
 
 
 if ROLE == "H200_8X_GPUS_2_7":
@@ -513,6 +547,15 @@ for g_id, (p_q, c1_q, c2_q) in GPU_PLAN.items():
 
 for th in gpu_threads:
     th.join()
+
+if WORKER_ERRORS:
+    (WORK / "ALL_H200_DONE.json").unlink(missing_ok=True)
+    (WORK / "ALL_H200_FAILED.json").write_text(
+        json.dumps({"role": ROLE, "status": "failed", "errors": WORKER_ERRORS, "ts": time.time()}, indent=2),
+        encoding="utf-8",
+    )
+    print(f"[{ROLE}] FAILED WITH {len(WORKER_ERRORS)} ERRORS: {WORKER_ERRORS[:5]}", flush=True)
+    sys.exit(1)
 
 (WORK / "ALL_H200_DONE.json").write_text(json.dumps({"role": ROLE, "status": "done", "ts": time.time()}), encoding="utf-8")
 print(f"[{ROLE}] ALL_H200_DONE!", flush=True)

@@ -1337,23 +1337,6 @@ def freeze_blind_rankings(
         _, best_mf_path, best_mf, best_pt_sha = cand_list[0]
         manifest_by_rid[rid] = (best_pt_sha, best_mf_path, best_mf)
 
-    probe_by_rid: Dict[str, Dict[int, Dict[str, Any]]] = {}
-    for pp in sorted(results_root.rglob("*probe*.jsonl")):
-        recs: List[Dict[str, Any]] = []
-        for ln in pp.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ln.strip():
-                try:
-                    recs.append(json.loads(ln))
-                except Exception:
-                    continue
-        if not recs:
-            continue
-        p_rid = str(recs[0].get("run_id") or pp.parent.name)
-        by_s = probe_by_rid.setdefault(p_rid, {})
-        for r in recs:
-            if "step" in r:
-                by_s[int(r["step"])] = r
-
     candidates: Dict[str, Dict[str, Any]] = {}
     candidate_spec_hashes: Dict[str, str] = {}
     candidate_weights_sha256: Dict[str, str] = {}
@@ -1444,15 +1427,18 @@ def freeze_blind_rankings(
                     incomplete_training.append(f"{rid}(completed={done_steps}!=target={target_steps})")
                     continue
         else:
-            seen_max_step = max(probe_by_rid.get(rid, {}).keys(), default=-1)
-            tm_log = mf_path.parent / "train_metrics.jsonl"
-            if tm_log.is_file():
-                for ln in tm_log.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if ln.strip():
-                        try:
-                            seen_max_step = max(seen_max_step, int(json.loads(ln).get("step", -1)))
-                        except Exception:
-                            pass
+            seen_max_step = -1
+            for local_step_log in (mf_path.parent / "probe_trace.jsonl", mf_path.parent / "train_metrics.jsonl"):
+                if local_step_log.is_file():
+                    for ln in local_step_log.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if ln.strip():
+                            try:
+                                rec_s = json.loads(ln)
+                                if rec_s.get("run_id") and str(rec_s["run_id"]) != rid:
+                                    continue
+                                seen_max_step = max(seen_max_step, int(rec_s.get("step", -1)))
+                            except Exception:
+                                pass
             if seen_max_step < freeze_at_step:
                 incomplete_training.append(f"{rid}(max_step={seen_max_step}<freeze_at_step={freeze_at_step})")
                 continue
@@ -1472,9 +1458,7 @@ def freeze_blind_rankings(
                         break
                 except Exception:
                     continue
-        if step_rec is None and not (freeze_at_step is None and require_train_done):
-            # Cross-directory probe fallback is strictly forbidden for authoritative completed-bundle freezes!
-            step_rec = probe_by_rid.get(rid, {}).get(probe_step)
+        # Cross-directory probe fallback is strictly forbidden in ALL blind-freeze modes!
 
         if step_rec is None:
             missing_probes.append(rid)
@@ -1566,8 +1550,11 @@ def freeze_blind_rankings(
             if not _is_hex64(td_w_sha or mf_w_sha):
                 missing_identity_hashes.append(f"{rid}(missing hex64 weights_sha256 for blind freeze)")
                 continue
+            if not local_probe.is_file() or not sel_pt_sha or not _is_hex64(sel_pt_sha):
+                missing_identity_hashes.append(f"{rid}(missing co-located probe_trace.jsonl sha256)")
+                continue
             td_w_sha = td_w_sha or mf_w_sha
-            eff_pt_sha = sel_pt_sha or hashlib.sha256(json.dumps(step_rec, sort_keys=True).encode("utf-8")).hexdigest()
+            eff_pt_sha = sel_pt_sha
 
         candidates[rid] = {"run_id": rid, **feat_map}
         candidate_spec_hashes[rid] = sp_h

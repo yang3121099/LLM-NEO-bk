@@ -1210,6 +1210,32 @@ def run_training(
 
     git_rev = _git_revision()
     training_hash = _compute_training_hash(cfg, dataset_sha256, total_steps)
+    train_gpu_devices: List[Dict[str, Any]] = []
+    if torch.cuda.is_available():
+        try:
+            for d_idx in range(torch.cuda.device_count()):
+                p_dev = torch.cuda.get_device_properties(d_idx)
+                train_gpu_devices.append(
+                    {
+                        "index": d_idx,
+                        "name": str(getattr(p_dev, "name", "unknown")),
+                        "vram_gb": round(float(getattr(p_dev, "total_memory", 0)) / (1024**3), 2),
+                        "sm_arch": f"sm_{getattr(p_dev, 'major', 0)}{getattr(p_dev, 'minor', 0)}",
+                    }
+                )
+        except Exception:
+            pass
+    train_software_stack: Dict[str, str] = {
+        "torch": str(getattr(torch, "__version__", "unknown")),
+        "cuda": str(getattr(torch.version, "cuda", "none")),
+    }
+    for _pkg in ("transformers", "vllm", "safetensors"):
+        try:
+            import importlib.metadata as _im_meta
+
+            train_software_stack[_pkg] = str(_im_meta.version(_pkg))
+        except Exception:
+            train_software_stack[_pkg] = "unavailable"
     provenance_summary: Dict[str, Any] = {
         "run_id": cfg.run_id,
         "spec_hash": cfg.spec_hash,
@@ -1220,6 +1246,8 @@ def run_training(
         "dataset_sha256": dataset_sha256,
         "probe_sha256": probe_sha256,
         "training_hash": training_hash,
+        "gpu_devices": train_gpu_devices,
+        "software_stack": train_software_stack,
         "student_eos_token_id": tokenizer.eos_token_id,
         "teacher_eos_token_id": raw_teacher_eos_id,
         "remap_teacher_eos": cfg.remap_teacher_eos,

@@ -388,6 +388,10 @@ def verify_exported_model_probe_ce(
     probe_sha = compute_bytes_sha256(probe_jsonl)
     manifest_probe_sha = str((train_manifest or {}).get("probe_sha256") or "").strip() or None
     eff_expected_probe_sha = expected_probe_sha256 or manifest_probe_sha
+    if enforce_gate and (not eff_expected_probe_sha or len(eff_expected_probe_sha) != 64):
+        raise RuntimeError(
+            "Export probe consistency gate (enforce_gate=True) requires 64-char hex expected_probe_sha256 or train_manifest['probe_sha256']!"
+        )
     if eff_expected_probe_sha and probe_sha != eff_expected_probe_sha:
         raise RuntimeError(
             f"Probe dataset SHA-256 mismatch: actual {probe_sha} != expected {eff_expected_probe_sha}"
@@ -402,9 +406,9 @@ def verify_exported_model_probe_ce(
             if not man_rid or rec_rid != man_rid:
                 raise RuntimeError(f"Probe record run_id mismatch: {rec_rid!r} != manifest {man_rid!r}")
             comp_steps = int(train_manifest.get("completed_steps") or 0)
-            targ_steps = int(train_manifest.get("target_steps") or comp_steps)
+            targ_steps = int(train_manifest.get("target_steps") or 0)
             rec_step = int(expected_final_probe_rec.get("step") or -1)
-            if comp_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
+            if comp_steps <= 0 or targ_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
                 raise RuntimeError(
                     f"Stale or incomplete final probe step for {man_rid}: probe_step={rec_step}, "
                     f"completed_steps={comp_steps}, target_steps={targ_steps}"
@@ -480,7 +484,7 @@ def verify_exported_model_probe_ce(
 
     exported_ce = float(res["probe/ce"])
     exported_valid_toks = float(res["probe/valid_tokens"])
-    if not math.isfinite(exported_ce) or exported_valid_toks <= 0:
+    if not math.isfinite(exported_ce) or not math.isfinite(exported_valid_toks) or exported_valid_toks <= 0.0:
         raise RuntimeError(f"Invalid exported probe metrics: ce={exported_ce}, valid_tokens={exported_valid_toks}")
 
     probe_sha = compute_bytes_sha256(probe_jsonl)
@@ -508,9 +512,9 @@ def verify_exported_model_probe_ce(
             if not man_rid or rec_rid != man_rid:
                 raise RuntimeError(f"Probe record run_id mismatch: {rec_rid!r} != manifest {man_rid!r}")
             comp_steps = int(train_manifest.get("completed_steps") or 0)
-            targ_steps = int(train_manifest.get("target_steps") or comp_steps)
+            targ_steps = int(train_manifest.get("target_steps") or 0)
             rec_step = int(expected_final_probe_rec.get("step") or -1)
-            if comp_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
+            if comp_steps <= 0 or targ_steps <= 0 or comp_steps != targ_steps or rec_step != comp_steps:
                 raise RuntimeError(
                     f"Stale or incomplete final probe step for {man_rid}: probe_step={rec_step}, "
                     f"completed_steps={comp_steps}, target_steps={targ_steps}"
@@ -785,12 +789,16 @@ def run_forensic_eval_on_target(
             "probe_consistency_gate": probe_gate,
             "training_provenance": {
                 "run_id": (train_manifest or {}).get("run_id"),
+                "spec_hash": (train_manifest or {}).get("spec_hash"),
                 "git_rev": (train_manifest or {}).get("git_rev"),
                 "dataset_sha256": (train_manifest or {}).get("dataset_sha256"),
                 "probe_sha256": (train_manifest or {}).get("probe_sha256"),
                 "per_device_batch_size": ((train_manifest or {}).get("config") or {}).get("per_device_batch_size"),
                 "grad_accum_steps": ((train_manifest or {}).get("config") or {}).get("grad_accum_steps"),
                 "completed_steps": (train_manifest or {}).get("completed_steps"),
+                "target_steps": (train_manifest or {}).get("target_steps"),
+                "gpu_devices": (train_manifest or {}).get("gpu_devices"),
+                "software_stack": (train_manifest or {}).get("software_stack"),
             }
             if train_manifest
             else None,
@@ -833,7 +841,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu_memory_utilization", type=float, default=0.78)
     p.add_argument("--max_tokens", type=int, default=2048)
     p.add_argument("--no_enforce_probe_gate", action="store_true")
-    p.add_argument("--no_enforce_hardware_gate", action="store_true")
     return p
 
 
@@ -857,7 +864,7 @@ def main() -> None:
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_tokens=args.max_tokens,
         enforce_probe_gate=(not args.no_enforce_probe_gate),
-        enforce_hardware_gate=(not args.no_enforce_hardware_gate),
+        enforce_hardware_gate=True,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 

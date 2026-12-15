@@ -41,6 +41,7 @@ from .eval_harness import (
     compute_zebralogic_eval_hash,
 )
 from .encrypted_ckpt_transport import (
+    compute_bytes_sha256,
     decrypt_and_verify_file_aes256_etm,
     encrypt_file_aes256_etm,
 )
@@ -1013,6 +1014,50 @@ def is_train_completed(
         return False
 
 
+def validate_export_probe_gate_evidence(
+    gate_dict: Any,
+    *,
+    expected_probe_sha256: Optional[str] = None,
+    expected_completed_steps: Optional[int] = None,
+    max_allowed_ce_diff: float = 0.01,
+) -> bool:
+    """Strict shared validator for live, cached, and completed `export_probe_consistency_gate` evidence."""
+    if not isinstance(gate_dict, dict) or gate_dict.get("passed") is not True:
+        return False
+    p_sha = str(gate_dict.get("probe_sha256") or "").strip()
+    if len(p_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in p_sha):
+        return False
+    if expected_probe_sha256 and p_sha != str(expected_probe_sha256).strip():
+        return False
+    try:
+        final_step = int(gate_dict.get("inproc_final_step") or 0)
+        exp_ce = float(gate_dict["exported_probe_ce"])
+        inp_ce = float(gate_dict["inproc_final_probe_ce"])
+        exp_toks = float(gate_dict["exported_valid_tokens"])
+        inp_toks = float(gate_dict["inproc_valid_tokens"])
+        rec_diff = float(gate_dict["abs_probe_ce_diff"])
+    except Exception:
+        return False
+    if final_step <= 0:
+        return False
+    if expected_completed_steps is not None and int(expected_completed_steps) > 0 and final_step != int(expected_completed_steps):
+        return False
+    if not (
+        math.isfinite(exp_ce)
+        and math.isfinite(inp_ce)
+        and math.isfinite(exp_toks)
+        and math.isfinite(inp_toks)
+        and math.isfinite(rec_diff)
+    ):
+        return False
+    if exp_toks <= 0.0 or inp_toks <= 0.0 or abs(exp_toks - inp_toks) > 1e-3:
+        return False
+    recomp_diff = abs(exp_ce - inp_ce)
+    if recomp_diff > max_allowed_ce_diff or abs(rec_diff - recomp_diff) > 1e-5:
+        return False
+    return True
+
+
 def is_eval_completed(
     run_id: str,
     results_dir: str | Path,
@@ -1154,7 +1199,23 @@ def is_eval_completed(
                     )
                     if is_lam1_var:
                         epg = m_prov.get("export_probe_consistency_gate") or cand_m.get("export_probe_consistency_gate")
-                        if not isinstance(epg, dict) or epg.get("passed") is not True:
+                        man_check_p = Path(output_root) / run_id / "train_manifest.json"
+                        pt_check_p = Path(output_root) / run_id / "probe_trace.jsonl"
+                        exp_p_sha: Optional[str] = None
+                        exp_c_steps: Optional[int] = None
+                        if man_check_p.is_file():
+                            if not pt_check_p.is_file():
+                                return False
+                            tm_chk = json.loads(man_check_p.read_text(encoding="utf-8"))
+                            exp_p_sha = str(tm_chk.get("probe_sha256") or "").strip() or None
+                            exp_c_steps = int(tm_chk.get("completed_steps") or tm_chk.get("target_steps") or 0)
+                            if exp_c_steps <= 0:
+                                return False
+                        if not validate_export_probe_gate_evidence(
+                            epg,
+                            expected_probe_sha256=exp_p_sha,
+                            expected_completed_steps=exp_c_steps,
+                        ):
                             return False
                 variant_w_by_id[vid] = v_w
 
@@ -1650,19 +1711,16 @@ def _export_targets_for_spec(base_export_dir: Path, wise_ft_lambdas: str) -> Lis
 
 WAVE3_POSITIVE_DATACENTER_GPU_ALLOWLIST: Tuple[str, ...] = (
     "a100",
-    "a800",
     "h100",
-    "h800",
     "h200",
-    "b100",
     "b200",
-    "gb200",
+    "b300",
     "gh200",
     "rtx pro 6000",
     "pro 6000",
     "rtx 6000 ada",
     "l40s",
-    "mi300x",
+    "a40",
 )
 WAVE3_CONSUMER_GPU_DENYLIST: Tuple[str, ...] = (
     "5090",
@@ -2720,21 +2778,10 @@ def _run_single_experiment_locked(
 
     # Tier-1 check: Did training already finish cleanly with matching spec_hash and actual weights file?
     weights_file = "adapter_weights.safetensors" if is_lora else "tuned_weights.safetensors"
-    local_bundle_ready = (out_dir / "adapter_meta.json").is_file() and (out_dir / weights_file).is_file()
-    if not local_bundle_ready and hf_client.file_exists(remote_train_bundle):
-        local_archive = out_dir / Path(remote_train_bundle).name
-        if not hf_client.download_file(remote_train_bundle, local_archive):
-            raise RuntimeError(
-                f"Remote completed training bundle {remote_train_bundle} exists on Private HF, "
-                f"but download failed; refusing to wipe remote markers or retrain {spec.run_id}!"
-            )
-        _unpack_bundle_tar_zst(local_archive, out_dir)
-        local_archive.unlink(missing_ok=True)
-        local_bundle_ready = (out_dir / "adapter_meta.json").is_file() and (out_dir / weights_file).is_file()
-        if not local_bundle_ready:
-            raise RuntimeError(f"Downloaded {remote_train_bundle} for {spec.run_id}, but unpacked bundle is incomplete!")
 
-    if local_bundle_ready:
+    def _validate_local_bundle_candidate() -> bool:
+        if not ((out_dir / "adapter_meta.json").is_file() and (out_dir / weights_file).is_file()):
+            return False
         try:
             meta = json.loads((out_dir / "adapter_meta.json").read_text(encoding="utf-8"))
             meta_sh = str(meta.get("spec_hash") or "")
@@ -2744,17 +2791,35 @@ def _run_single_experiment_locked(
                 or int(meta.get("lora_rank", spec.lora_rank)) != int(spec.lora_rank)
                 or (is_stage2 and meta_sh != spec.spec_hash)
             ):
-                local_bundle_ready = False
-            elif eval_pending_only or (out_dir / "TRAIN_DONE.json").is_file() or (is_stage2 and spec.batch_group in ("2D.1", "2D.2")):
+                return False
+            if eval_pending_only or (out_dir / "TRAIN_DONE.json").is_file() or (is_stage2 and spec.batch_group in ("2D.1", "2D.2")):
                 if not is_train_completed(
                     spec.run_id,
                     output_root,
                     expected_spec_hash=(spec.spec_hash if is_stage2 else None),
                     require_steps_and_weights=True,
                 ):
-                    local_bundle_ready = False
+                    return False
+            return True
         except Exception:
-            local_bundle_ready = False
+            return False
+
+    local_bundle_ready = _validate_local_bundle_candidate()
+    if not local_bundle_ready and hf_client.file_exists(remote_train_bundle):
+        # Wipe malformed/incomplete local files first so we can cleanly restore the remote bundle without pre-deleting remote finals!
+        for bad_local_f in ("adapter_meta.json", "train_manifest.json", "TRAIN_DONE.json", weights_file):
+            (out_dir / bad_local_f).unlink(missing_ok=True)
+        local_archive = out_dir / Path(remote_train_bundle).name
+        if not hf_client.download_file(remote_train_bundle, local_archive):
+            raise RuntimeError(
+                f"Remote completed training bundle {remote_train_bundle} exists on Private HF, "
+                f"but download failed; refusing to wipe remote markers or retrain {spec.run_id}!"
+            )
+        _unpack_bundle_tar_zst(local_archive, out_dir)
+        local_archive.unlink(missing_ok=True)
+        if not ((out_dir / "adapter_meta.json").is_file() and (out_dir / weights_file).is_file()):
+            raise RuntimeError(f"Downloaded {remote_train_bundle} for {spec.run_id}, but unpacked bundle is incomplete!")
+        local_bundle_ready = _validate_local_bundle_candidate()
 
     if eval_pending_only and not local_bundle_ready:
         raise RuntimeError(
@@ -2813,24 +2878,27 @@ def _run_single_experiment_locked(
                     ):
                         raise RuntimeError(f"Failed to delete stale remote artifact {remote_stale} before retraining {spec.run_id}")
         if hf_client.available:
+            # Never pre-delete remote final training bundles (`TRAIN_DONE.json`, `train_manifest.json`,
+            # `adapter_meta.json`, `remote_train_bundle`) before replacement training durably uploads;
+            # clear only stale remote evaluation markers!
             for remote_marker in (
-                f"{run_prefix}/TRAIN_DONE.json",
                 f"{run_prefix}/EVAL_DONE.json",
                 f"{run_prefix}/VERIFIED.json",
-                f"{run_prefix}/train_manifest.json",
-                f"{run_prefix}/adapter_meta.json",
-                remote_train_bundle,
             ):
                 if hf_client.file_exists(remote_marker) and not hf_client.delete_file(
                     remote_marker,
-                    commit_message=f"neo_modern: reset stale remote marker before retrain {spec.run_id}",
+                    commit_message=f"neo_modern: reset stale remote eval marker before retrain {spec.run_id}",
                 ):
                     raise RuntimeError(f"Failed to delete stale remote marker {remote_marker} before retraining {spec.run_id}")
         for stale_out_p in out_dir.glob("*partial_metrics*.json"):
             stale_out_p.unlink(missing_ok=True)
         for stale_res_p in list(res_dir.glob(f"*{spec.run_id}*partial_metrics*.json")) + list(res_dir.glob(f"_summary_*{spec.run_id}*")):
             stale_res_p.unlink(missing_ok=True)
-        public_scratch_repo = os.environ.get("NEO_PUBLIC_SCRATCH_REPO", "yang31210999/tmp-ckpt-scratch-a")
+        public_scratch_repo = (
+            os.environ.get("NEO_PUBLIC_SCRATCH_REPO")
+            or os.environ.get("NEO_PUBLIC_CKPT_REPO")
+            or "yang31210999/tmp-ckpt-scratch-a"
+        )
         private_ckpt_idx_path = f"{hf_client.subdir}/manifests/public_ckpt_index/{spec.run_id}.json"
         enable_encrypted_scratch = (public_scratch_transport is not None) or (
             os.environ.get("NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT") == "1" and hf_client.available
@@ -2839,7 +2907,17 @@ def _run_single_experiment_locked(
         local_resume = out_dir / "resume_state.pt"
         active_public_blob_rel: Optional[str] = None
         known_remote_ckpt_step: int = 0
-        if not local_resume.exists() and is_lora and enable_encrypted_scratch:
+        local_resume_step: int = 0
+        if local_resume.exists():
+            try:
+                _lr_obj = torch.load(str(local_resume), map_location="cpu", weights_only=False)
+                if isinstance(_lr_obj, dict):
+                    local_resume_step = int(_lr_obj.get("global_step") or _lr_obj.get("step") or 0)
+            except Exception:
+                local_resume.unlink(missing_ok=True)
+                local_resume_step = 0
+
+        if is_lora and enable_encrypted_scratch:
             idx_tmp = out_dir / "_pub_ckpt_idx.json"
             ct_dl_tmp = out_dir / "_pub_ckpt_cipher.bin.tmp"
             remote_idx_exists = False
@@ -2859,41 +2937,46 @@ def _run_single_experiment_locked(
                     blob_rel = str(idx_obj["blob_path"])
                     active_public_blob_rel = blob_rel
                     known_remote_ckpt_step = int(idx_obj.get("step") or 0)
-                    dl_ok = False
-                    if public_scratch_transport is not None:
-                        dl_ok = public_scratch_transport.download_public_blob(blob_rel, ct_dl_tmp)
-                    else:
-                        from huggingface_hub import hf_hub_download  # type: ignore
+                    # Reconcile local vs remote step: if local resume is absent OR behind remote step, restore the newer remote checkpoint!
+                    if (not local_resume.exists()) or (local_resume_step < known_remote_ckpt_step):
+                        dl_ok = False
+                        if public_scratch_transport is not None:
+                            dl_ok = public_scratch_transport.download_public_blob(blob_rel, ct_dl_tmp)
+                        else:
+                            from huggingface_hub import hf_hub_download  # type: ignore
 
-                        dl_cached = hf_hub_download(
-                            repo_id=str(idx_obj.get("public_repo") or public_scratch_repo),
-                            filename=blob_rel,
-                            repo_type="model",
+                            dl_cached = hf_hub_download(
+                                repo_id=str(idx_obj.get("public_repo") or public_scratch_repo),
+                                filename=blob_rel,
+                                repo_type="model",
+                            )
+                            shutil.copy2(dl_cached, str(ct_dl_tmp))
+                            dl_ok = True
+                        if not dl_ok:
+                            raise RuntimeError(f"Failed downloading encrypted public checkpoint blob {blob_rel} for {spec.run_id}")
+                        # Authenticates ciphertext SHA-256 + constant-time HMAC-SHA256 BEFORE decrypting; torch.load NEVER called on untrusted data!
+                        decrypt_and_verify_file_aes256_etm(
+                            ct_dl_tmp,
+                            local_resume,
+                            enc_key_hex=str(idx_obj["enc_key_hex"]),
+                            mac_key_hex=str(idx_obj["mac_key_hex"]),
+                            expected_ciphertext_sha256=str(idx_obj["ciphertext_sha256"]),
+                            expected_plaintext_sha256=str(idx_obj["plaintext_sha256"]),
                         )
-                        shutil.copy2(dl_cached, str(ct_dl_tmp))
-                        dl_ok = True
-                    if not dl_ok:
-                        raise RuntimeError(f"Failed downloading encrypted public checkpoint blob {blob_rel} for {spec.run_id}")
-                    # Authenticates ciphertext SHA-256 + constant-time HMAC-SHA256 BEFORE decrypting; torch.load NEVER called on untrusted data!
-                    decrypt_and_verify_file_aes256_etm(
-                        ct_dl_tmp,
-                        local_resume,
-                        enc_key_hex=str(idx_obj["enc_key_hex"]),
-                        mac_key_hex=str(idx_obj["mac_key_hex"]),
-                        expected_ciphertext_sha256=str(idx_obj["ciphertext_sha256"]),
-                        expected_plaintext_sha256=str(idx_obj["plaintext_sha256"]),
-                    )
+                        local_resume_step = known_remote_ckpt_step
             except Exception as exc:
-                local_resume.unlink(missing_ok=True)
-                # CRITICAL P0-3 SAFETY: Whenever a private recovery index exists, NEVER swallow transient download/auth
-                # failures and restart from step 0 (which would later overwrite the step-600 index and delete the step-600 blob!).
+                if not local_resume.exists() or local_resume_step < known_remote_ckpt_step or remote_idx_exists:
+                    local_resume.unlink(missing_ok=True)
+                # CRITICAL P0-3 SAFETY: Whenever a private recovery index exists or index check fails, NEVER swallow
+                # download/auth failures and proceed from an older local step or step 0!
                 raise RuntimeError(
-                    f"[encrypted-ckpt] Refused or failed restoring existing checkpoint for {spec.run_id} "
+                    f"[encrypted-ckpt] Refused or failed restoring/reconciling existing checkpoint for {spec.run_id} "
                     f"(preserving last known-good remote state at step={known_remote_ckpt_step}): {exc}"
                 ) from exc
             finally:
                 idx_tmp.unlink(missing_ok=True)
                 ct_dl_tmp.unlink(missing_ok=True)
+        known_remote_ckpt_step = max(known_remote_ckpt_step, local_resume_step)
 
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
             if not hf_client.download_file(remote_mid_ckpt, local_resume):
@@ -2920,21 +3003,27 @@ def _run_single_experiment_locked(
             ct_tmp = out_dir / f"_{new_blob_id}.bin.tmp"
             idx_file = out_dir / "_pub_ckpt_idx_out.json.tmp"
             try:
-                # Re-check remote index step if we did not restore in this process to prevent cross-worker regression
-                if known_remote_ckpt_step == 0:
-                    existing_idx: Optional[Dict[str, Any]] = None
-                    if public_scratch_transport is not None:
-                        existing_idx = public_scratch_transport.read_private_index(private_ckpt_idx_path)
-                    elif hf_client.file_exists(private_ckpt_idx_path) and hf_client.download_file(private_ckpt_idx_path, idx_file):
-                        existing_idx = json.loads(idx_file.read_text(encoding="utf-8"))
-                    if isinstance(existing_idx, dict):
-                        rem_s = int(existing_idx.get("step") or 0)
-                        if rem_s >= _step:
-                            known_remote_ckpt_step = rem_s
-                            active_public_blob_rel = str(existing_idx.get("blob_path") or "") or active_public_blob_rel
-                            return None
-                        if not prev_blob and existing_idx.get("blob_path"):
-                            prev_blob = str(existing_idx["blob_path"])
+                # Always verify monotonic progress against remote index before publishing, failing closed if remote index exists and cannot be read!
+                existing_idx: Optional[Dict[str, Any]] = None
+                if public_scratch_transport is not None:
+                    existing_idx = public_scratch_transport.read_private_index(private_ckpt_idx_path)
+                elif hf_client.file_exists(private_ckpt_idx_path):
+                    if not hf_client.download_file(private_ckpt_idx_path, idx_file):
+                        raise RuntimeError(
+                            f"[encrypted-ckpt] Refusing to publish step {_step} for {spec.run_id}: existing remote index "
+                            f"{private_ckpt_idx_path} could not be downloaded for monotonic verification!"
+                        )
+                    existing_idx = json.loads(idx_file.read_text(encoding="utf-8"))
+                    if not isinstance(existing_idx, dict):
+                        raise RuntimeError(f"[encrypted-ckpt] Corrupt remote index object at {private_ckpt_idx_path}")
+                if isinstance(existing_idx, dict):
+                    rem_s = int(existing_idx.get("step") or 0)
+                    if rem_s >= _step:
+                        known_remote_ckpt_step = max(known_remote_ckpt_step, rem_s)
+                        active_public_blob_rel = str(existing_idx.get("blob_path") or "") or active_public_blob_rel
+                        return None
+                    if not prev_blob and existing_idx.get("blob_path"):
+                        prev_blob = str(existing_idx["blob_path"])
                 enc_meta = encrypt_file_aes256_etm(ckpt_file, ct_tmp)
                 sz = int(enc_meta["ciphertext_bytes"])
                 if 0 < sz <= 3200 * 1024 * 1024:
@@ -2992,6 +3081,8 @@ def _run_single_experiment_locked(
                         else:
                             warnings.warn(f"[encrypted-ckpt] Private index upload failed for {spec.run_id} step {_step}")
             except Exception as exc:
+                if "[encrypted-ckpt] Refusing to publish" in str(exc) or "[encrypted-ckpt] Corrupt remote index" in str(exc):
+                    raise
                 warnings.warn(f"[encrypted-ckpt] Non-fatal 100-step encrypted upload warning for {spec.run_id}: {exc}")
                 if public_scratch_transport is not None:
                     raise
@@ -3103,9 +3194,12 @@ def _run_single_experiment_locked(
                 )
             archive_local.unlink(missing_ok=True)
         # Never delete remote recovery checkpoints unless the final bundle was durably uploaded to remote HF
-        # (or in local injected-transport tests where hf_sync=False and local_durable_bundle_ok is True).
-        can_prune_recovery = local_durable_bundle_ok and (
-            remote_bundle_uploaded_ok or (public_scratch_transport is not None and not hf_client.available)
+        # AND we are NOT in a G2 dual-export run (`NEO_KEEP_MERGED_EXPORT=1`) whose dual-export verification still needs step-600 fallback!
+        defer_recovery_prune_for_dual_export = os.environ.get("NEO_KEEP_MERGED_EXPORT") == "1"
+        can_prune_recovery = (
+            (not defer_recovery_prune_for_dual_export)
+            and local_durable_bundle_ok
+            and (remote_bundle_uploaded_ok or (public_scratch_transport is not None and not hf_client.available))
         )
         if can_prune_recovery:
             if local_resume.exists():
@@ -3187,8 +3281,21 @@ def _run_single_experiment_locked(
             # Only skip an already-evaluated WiSE-FT variant if outputs verify and match current eval/core6/spec/weights/train hashes
             keep_merged_export = os.environ.get("NEO_KEEP_MERGED_EXPORT") == "1"
             variant_requires_ce_gate = bool(must_enforce_export_ce_gate and abs(float(lam) - 1.0) < 1e-9)
+            cur_man_p = out_dir / "train_manifest.json"
+            cur_pt_p = out_dir / "probe_trace.jsonl"
+            cur_exp_probe_sha: Optional[str] = None
+            cur_exp_comp_steps: Optional[int] = None
+            if cur_man_p.is_file():
+                try:
+                    _cm_j = json.loads(cur_man_p.read_text(encoding="utf-8"))
+                    cur_exp_probe_sha = str(_cm_j.get("probe_sha256") or "").strip() or None
+                    cur_exp_comp_steps = int(_cm_j.get("completed_steps") or _cm_j.get("target_steps") or 0) or None
+                except Exception:
+                    pass
+            if probe_jsonl and Path(probe_jsonl).is_file() and not cur_exp_probe_sha:
+                cur_exp_probe_sha = compute_bytes_sha256(probe_jsonl)
             skip_variant = False
-            if local_metrics_p.exists():
+            if local_metrics_p.exists() and not (keep_merged_export and not tpath.exists()):
                 try:
                     cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
                     m_prov = cand_m.get("provenance") or {}
@@ -3199,7 +3306,12 @@ def _run_single_experiment_locked(
                     got_sw = m_prov.get("source_weights_sha256")
                     epg_cached = m_prov.get("export_probe_consistency_gate") or cand_m.get("export_probe_consistency_gate")
                     ce_gate_ok = (not variant_requires_ce_gate) or (
-                        isinstance(epg_cached, dict) and epg_cached.get("passed") is True
+                        cur_pt_p.is_file()
+                        and validate_export_probe_gate_evidence(
+                            epg_cached,
+                            expected_probe_sha256=cur_exp_probe_sha,
+                            expected_completed_steps=cur_exp_comp_steps,
+                        )
                     )
                     id_ok = (cand_m.get("run_id") == sub_id)
                     th_ok = (not cur_train_hash) or (got_th == cur_train_hash)
@@ -3227,7 +3339,7 @@ def _run_single_experiment_locked(
                     shutil.rmtree(tpath, ignore_errors=True)
                 continue
 
-            if hf_client.file_exists(remote_sub_metrics) and hf_client.download_file(remote_sub_metrics, local_metrics_p):
+            if (not (keep_merged_export and not tpath.exists())) and hf_client.file_exists(remote_sub_metrics) and hf_client.download_file(remote_sub_metrics, local_metrics_p):
                 try:
                     cand_m = json.loads(local_metrics_p.read_text(encoding="utf-8"))
                     m_prov = cand_m.get("provenance") or {}
@@ -3238,7 +3350,12 @@ def _run_single_experiment_locked(
                     got_sw = m_prov.get("source_weights_sha256")
                     epg_cached = m_prov.get("export_probe_consistency_gate") or cand_m.get("export_probe_consistency_gate")
                     ce_gate_ok = (not variant_requires_ce_gate) or (
-                        isinstance(epg_cached, dict) and epg_cached.get("passed") is True
+                        cur_pt_p.is_file()
+                        and validate_export_probe_gate_evidence(
+                            epg_cached,
+                            expected_probe_sha256=cur_exp_probe_sha,
+                            expected_completed_steps=cur_exp_comp_steps,
+                        )
                     )
                     id_ok = (cand_m.get("run_id") == sub_id)
                     th_ok = (not cur_train_hash) or (got_th == cur_train_hash)
@@ -3564,6 +3681,11 @@ def run_orchestrator(
             if s.run_id in offloaded_ids:
                 return True
 
+        sched_req_ce_gate = bool(
+            s.stage.startswith("stage2_wave3")
+            or s.batch_group.startswith("W3_")
+            or (is_s2 and s.stage != "stage2_eval_only" and require_probe)
+        )
         if is_run_completed(
             s.run_id,
             results_dir,
@@ -3575,6 +3697,7 @@ def run_orchestrator(
             wise_ft_lambdas=s.wise_ft_lambdas,
             expected_benchmarks=exp_b,
             eval_only_source=(s.eval_only_model_source if s.stage == "stage2_eval_only" else None),
+            require_export_probe_gate=sched_req_ce_gate,
         ):
             return True
         if not is_s2:

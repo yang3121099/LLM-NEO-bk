@@ -31,7 +31,7 @@ Separating strict 4-literal wrong-answer matches (`/ 500`) from the earlier oper
 | Representative Arm | Hardware / `(mb, ga)` | `MATH-500` Acc | **Exact 4-Literal Demo Wrong Matches (`[2,5)`, `24`, `16`, `\frac{5}{6}`)** | Operand-Inclusive (`+ 2, 12`) |
 |---|---|---:|---:|---:|
 | `s2a_qwen3_1p7b_skl_r8_lr2e-05_s42` (`vast_65852707` canonical) | Datacenter `A100` `(2,8)` | `53.2%` | **`8 / 500` (`1.6%`)** | `29 / 500` (`5.8%`) |
-| `s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42` (`vast_65993250` live export) | Datacenter `A100` `(4,4)` | `56.8%` | **`10 / 500` (`2.0%`)** | `31 / 500` (`6.2%`) |
+| `s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42` (`vast_65993250` live export) | Datacenter `A100` `(4,4)` | `56.8%` | **`10 / 500` (`2.0%`)** | `25 / 500` (`5.0%`) |
 | `g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100` (`vast_66043164` `G1` re-merge) | Datacenter `H200` `(4,4)` | `58.0%` | **`4 / 500` (`0.8%`)** | — |
 | `s2b_qwen3_1p7b_skl_lowlr_r8_lr2p5e-06_s42` | `vast_65875732` `(1,16)` | `24.0%` | **`51 / 500` (`10.2%`)** | `108 / 500` (`21.6%`) |
 | `s2b_qwen3_1p7b_skl_lowlr_r8_lr1e-05_s42` | `vast_65875732` `(1,16)` | `18.6%` | **`101 / 500` (`20.2%`)** | `175 / 500` (`35.0%`) |

@@ -766,8 +766,9 @@ def compute_expected_total_steps_and_training_hash(
     cfg: TrainKDConfig,
     *,
     world_size: int = 1,
-) -> Tuple[str, int, str]:
-    """Compute trainer-identical `(dataset_sha256, total_steps, training_hash)` using actual tokenized items & DataLoader geometry."""
+    return_num_train_items: bool = False,
+) -> Any:
+    """Compute trainer-identical `(dataset_sha256, total_steps, training_hash[, num_train_items])` using actual tokenized items & DataLoader geometry."""
     from transformers import AutoTokenizer
 
     dataset_sha256 = _file_sha256(cfg.dataset_jsonl)
@@ -799,7 +800,39 @@ def compute_expected_total_steps_and_training_hash(
         if cfg.max_steps is not None
         else max(1, int(math.ceil(steps_per_epoch * float(cfg.num_epochs))))
     )
-    return dataset_sha256, total_steps, _compute_training_hash(cfg, dataset_sha256, total_steps)
+    th = _compute_training_hash(cfg, dataset_sha256, total_steps)
+    if return_num_train_items:
+        return dataset_sha256, total_steps, th, len(train_items)
+    return dataset_sha256, total_steps, th
+
+
+def compute_expected_resume_cursor(
+    global_step: int,
+    *,
+    num_train_items: int,
+    per_device_batch_size: int,
+    grad_accum_steps: int,
+    world_size: int = 1,
+) -> Tuple[int, int, int, int]:
+    """Return exact deterministic `(start_epoch, resume_batch_idx, epoch_samples_consumed, total_samples_consumed)` at `global_step`."""
+    if global_step <= 0 or num_train_items <= 0 or per_device_batch_size <= 0 or grad_accum_steps <= 0:
+        raise ValueError("global_step, num_train_items, per_device_batch_size, and grad_accum_steps must all be positive.")
+    eff_ws = max(1, int(world_size))
+    per_rank_items = int(math.ceil(num_train_items / eff_ws)) if eff_ws > 1 else int(num_train_items)
+    n_batches = max(1, int(math.ceil(per_rank_items / int(per_device_batch_size))))
+    steps_per_epoch = max(1, int(math.ceil(n_batches / int(grad_accum_steps))))
+    full_epochs = int(global_step) // steps_per_epoch
+    rem_steps = int(global_step) % steps_per_epoch
+    if rem_steps == 0:
+        exp_epoch = full_epochs
+        exp_batch_idx = 0
+        exp_epoch_samples = 0
+    else:
+        exp_epoch = full_epochs
+        exp_batch_idx = rem_steps * int(grad_accum_steps)
+        exp_epoch_samples = min(per_rank_items, exp_batch_idx * int(per_device_batch_size))
+    exp_total_samples = full_epochs * per_rank_items + exp_epoch_samples
+    return exp_epoch, exp_batch_idx, exp_epoch_samples, exp_total_samples
 
 
 def validate_resume_checkpoint_payload(
@@ -810,6 +843,8 @@ def validate_resume_checkpoint_payload(
     expected_total_steps: Optional[int] = None,
     expected_training_hash: Optional[str] = None,
     expected_probe_sha256: Optional[str] = None,
+    expected_num_train_items: Optional[int] = None,
+    expected_trainable_shapes: Optional[Dict[str, Tuple[int, ...]]] = None,
     world_size: int = 1,
     require_probe_history: bool = False,
 ) -> int:
@@ -840,10 +875,12 @@ def validate_resume_checkpoint_payload(
         raise ValueError(
             f"Checkpoint effective_batch={resume_ckpt.get('effective_batch')!r} != current {curr_eff_bsz}."
         )
-    saved_mb = resume_ckpt.get("saved_micro_batch_size", cfg.per_device_batch_size)
-    saved_ga = resume_ckpt.get("saved_grad_accum_steps", cfg.grad_accum_steps)
+    saved_mb = resume_ckpt.get("saved_micro_batch_size")
+    saved_ga = resume_ckpt.get("saved_grad_accum_steps")
     if type(saved_mb) is not int or type(saved_ga) is not int or saved_mb <= 0 or saved_ga <= 0:
-        raise ValueError(f"Checkpoint invalid (saved_micro_batch_size, saved_grad_accum_steps)=({saved_mb!r}, {saved_ga!r}).")
+        raise ValueError(f"Checkpoint missing or invalid (saved_micro_batch_size, saved_grad_accum_steps)=({saved_mb!r}, {saved_ga!r}).")
+    if saved_mb * saved_ga != curr_eff_bsz:
+        raise ValueError(f"Checkpoint saved_mb*saved_ga={saved_mb * saved_ga} != effective_batch={curr_eff_bsz}.")
     if (cfg.on_policy_prob > 0.0 or cfg.disallow_oom_mb_backoff) and (saved_mb, saved_ga) != (
         int(cfg.per_device_batch_size),
         int(cfg.grad_accum_steps),
@@ -851,22 +888,150 @@ def validate_resume_checkpoint_payload(
         raise ValueError(
             f"Locked/on-policy schedule forbids cross-(mb,ga) resume from ({saved_mb},{saved_ga}) to ({cfg.per_device_batch_size},{cfg.grad_accum_steps})."
         )
-    # Require complete recoverable model, optimizer, scheduler, and epoch state BEFORE promoting over any fallback checkpoint!
+
+    # Require complete recoverable model, optimizer, scheduler, RNG, and exact schedule-consistent cursor state!
     tsd = resume_ckpt.get("trainable_state_dict")
     osd = resume_ckpt.get("optimizer_state_dict")
     ssd = resume_ckpt.get("scheduler_state_dict")
     raw_epoch = resume_ckpt.get("start_epoch")
-    if not isinstance(tsd, dict) or not tsd or not all(torch.is_tensor(v) for v in tsd.values()):
+    raw_bidx = resume_ckpt.get("resume_batch_idx")
+    raw_ep_samp = resume_ckpt.get("epoch_samples_consumed")
+    raw_tot_samp = resume_ckpt.get("total_samples_consumed")
+    raw_samp = resume_ckpt.get("samples_consumed")
+    if not isinstance(tsd, dict) or not tsd or not all(isinstance(k, str) and k and torch.is_tensor(v) for k, v in tsd.items()):
         raise ValueError("Checkpoint missing or invalid non-empty Tensor trainable_state_dict.")
-    if not isinstance(osd, dict) or "state" not in osd or "param_groups" not in osd:
+    for tk, tv in tsd.items():
+        if tv.numel() > 0 and not bool(torch.isfinite(tv).all().item()):
+            raise ValueError(f"Checkpoint trainable tensor {tk!r} contains NaN/Inf!")
+    if expected_trainable_shapes is not None:
+        if set(tsd.keys()) != set(expected_trainable_shapes.keys()):
+            missing_p = sorted(set(expected_trainable_shapes.keys()) - set(tsd.keys()))[:5]
+            extra_p = sorted(set(tsd.keys()) - set(expected_trainable_shapes.keys()))[:5]
+            raise ValueError(
+                f"Checkpoint trainable_state_dict parameter set mismatch: missing={missing_p}, extra={extra_p}"
+            )
+        for tk, exp_shape in expected_trainable_shapes.items():
+            if tuple(tsd[tk].shape) != tuple(exp_shape):
+                raise ValueError(f"Checkpoint trainable tensor {tk!r} shape {tuple(tsd[tk].shape)} != expected {tuple(exp_shape)}")
+    elif cfg.parameterization in ("lora", "rslora", "fixed_alpha", "dora"):
+        a_prefixes: Dict[str, Tuple[int, ...]] = {}
+        b_prefixes: Dict[str, Tuple[int, ...]] = {}
+        mag_prefixes: set[str] = set()
+        for tk, tv in tsd.items():
+            if ".lora_A." in tk:
+                pref = tk.split(".lora_A.", 1)[0]
+                if tv.ndim != 2 or int(tv.shape[0]) != int(cfg.lora_rank):
+                    raise ValueError(f"Checkpoint LoRA A tensor {tk!r} shape {tuple(tv.shape)} != rank {cfg.lora_rank}")
+                a_prefixes[pref] = tuple(tv.shape)
+            elif ".lora_B." in tk:
+                pref = tk.split(".lora_B.", 1)[0]
+                if tv.ndim != 2 or int(tv.shape[1]) != int(cfg.lora_rank):
+                    raise ValueError(f"Checkpoint LoRA B tensor {tk!r} shape {tuple(tv.shape)} != rank {cfg.lora_rank}")
+                b_prefixes[pref] = tuple(tv.shape)
+            elif "lora_magnitude_vector" in tk:
+                pref = tk.split(".lora_magnitude_vector", 1)[0]
+                mag_prefixes.add(pref)
+        if not a_prefixes or set(a_prefixes.keys()) != set(b_prefixes.keys()):
+            raise ValueError(
+                f"Checkpoint LoRA trainable_state_dict has unpaired lora_A/lora_B modules: "
+                f"only_A={sorted(set(a_prefixes) - set(b_prefixes))[:5]}, only_B={sorted(set(b_prefixes) - set(a_prefixes))[:5]}"
+            )
+        if cfg.parameterization == "dora" and mag_prefixes != set(a_prefixes.keys()):
+            raise ValueError("Checkpoint DoRA trainable_state_dict missing paired lora_magnitude_vector tensors.")
+        req_mod_suffixes = set(
+            cfg.target_modules
+            if isinstance(cfg.target_modules, (list, tuple))
+            else [x.strip() for x in str(cfg.target_modules).split(",") if x.strip()]
+        )
+        present_mod_suffixes = {p.rsplit(".", 1)[-1] for p in a_prefixes.keys()}
+        if req_mod_suffixes and present_mod_suffixes != req_mod_suffixes:
+            raise ValueError(
+                f"Checkpoint LoRA target module coverage {sorted(present_mod_suffixes)} != required {sorted(req_mod_suffixes)}"
+            )
+        layer_indices = {
+            p.split(".layers.", 1)[1].split(".", 1)[0]
+            for p in a_prefixes.keys()
+            if ".layers." in p
+        }
+        if layer_indices:
+            for l_idx in sorted(layer_indices):
+                l_mods = {
+                    p.rsplit(".", 1)[-1]
+                    for p in a_prefixes.keys()
+                    if f".layers.{l_idx}." in p
+                }
+                if req_mod_suffixes and l_mods != req_mod_suffixes:
+                    raise ValueError(
+                        f"Checkpoint LoRA layer {l_idx} missing target modules: got {sorted(l_mods)} != {sorted(req_mod_suffixes)}"
+                    )
+
+    if not isinstance(osd, dict) or not isinstance(osd.get("state"), dict) or not isinstance(osd.get("param_groups"), list) or not osd["param_groups"]:
         raise ValueError("Checkpoint missing or invalid optimizer_state_dict.")
-    if not isinstance(ssd, dict):
-        raise ValueError("Checkpoint missing or invalid scheduler_state_dict.")
-    if type(raw_epoch) is not int or raw_epoch < 0:
-        raise ValueError(f"Checkpoint missing or invalid integer start_epoch={raw_epoch!r}.")
-    for req_rng_k in ("python_rng_state", "rollout_rng_state", "torch_cpu_rng_state"):
-        if req_rng_k not in resume_ckpt or resume_ckpt.get(req_rng_k) is None:
-            raise ValueError(f"Checkpoint missing required RNG state key {req_rng_k!r}.")
+    opt_param_ids: List[Any] = []
+    for pg in osd["param_groups"]:
+        if not isinstance(pg, dict) or not isinstance(pg.get("params"), list) or "lr" not in pg:
+            raise ValueError("Checkpoint optimizer_state_dict contains malformed param_group.")
+        opt_param_ids.extend(pg["params"])
+    if len(opt_param_ids) != len(tsd) or len(set(opt_param_ids)) != len(tsd):
+        raise ValueError(
+            f"Checkpoint optimizer_state_dict parameter count {len(opt_param_ids)} != trainable_state_dict count {len(tsd)}."
+        )
+    if len(osd["state"]) != len(tsd):
+        raise ValueError(
+            f"Checkpoint optimizer_state_dict state entries {len(osd['state'])} != trainable_state_dict count {len(tsd)} at step {raw_gstep}."
+        )
+
+    if (
+        not isinstance(ssd, dict)
+        or not ssd
+        or type(ssd.get("last_epoch")) is not int
+        or ssd["last_epoch"] != raw_gstep
+        or not isinstance(ssd.get("base_lrs"), list)
+        or not ssd["base_lrs"]
+        or not isinstance(ssd.get("_last_lr"), list)
+        or len(ssd["_last_lr"]) != len(ssd["base_lrs"])
+    ):
+        raise ValueError("Checkpoint missing, empty, or step-inconsistent scheduler_state_dict.")
+
+    if (
+        type(raw_epoch) is not int
+        or raw_epoch < 0
+        or type(raw_bidx) is not int
+        or raw_bidx < 0
+        or type(raw_ep_samp) is not int
+        or raw_ep_samp < 0
+        or type(raw_tot_samp) is not int
+        or raw_tot_samp <= 0
+    ):
+        raise ValueError(
+            f"Checkpoint missing or invalid integer cursor fields: epoch={raw_epoch!r}, batch_idx={raw_bidx!r}, "
+            f"epoch_samples={raw_ep_samp!r}, total_samples={raw_tot_samp!r}."
+        )
+    if raw_samp is not None and (type(raw_samp) is not int or raw_samp != raw_tot_samp):
+        raise ValueError(f"Checkpoint samples_consumed={raw_samp!r} != total_samples_consumed={raw_tot_samp!r}.")
+    if expected_num_train_items is not None:
+        exp_ep, exp_bidx, exp_ep_samp, exp_tot_samp = compute_expected_resume_cursor(
+            raw_gstep,
+            num_train_items=int(expected_num_train_items),
+            per_device_batch_size=saved_mb,
+            grad_accum_steps=saved_ga,
+            world_size=int(world_size),
+        )
+        if (raw_epoch, raw_bidx, raw_ep_samp, raw_tot_samp) != (exp_ep, exp_bidx, exp_ep_samp, exp_tot_samp):
+            raise ValueError(
+                f"Checkpoint cursor mismatch at step={raw_gstep}: got (epoch={raw_epoch}, batch_idx={raw_bidx}, "
+                f"epoch_samples={raw_ep_samp}, total_samples={raw_tot_samp}) != expected "
+                f"({exp_ep}, {exp_bidx}, {exp_ep_samp}, {exp_tot_samp})."
+            )
+
+    for req_byte_rng in ("loader_gen_state", "epoch_loader_gen_state", "data_gen_state", "torch_cpu_rng_state"):
+        r_ten = resume_ckpt.get(req_byte_rng)
+        if not torch.is_tensor(r_ten) or r_ten.dtype != torch.uint8 or r_ten.ndim != 1 or r_ten.numel() <= 0:
+            raise ValueError(f"Checkpoint missing or invalid uint8 ByteTensor RNG state {req_byte_rng!r}.")
+    for req_py_rng in ("python_rng_state", "rollout_rng_state"):
+        p_st = resume_ckpt.get(req_py_rng)
+        if not isinstance(p_st, (tuple, list)) or len(p_st) != 3:
+            raise ValueError(f"Checkpoint missing or malformed Python RNG state {req_py_rng!r}.")
 
     must_check_probe = bool(
         require_probe_history
@@ -1476,12 +1641,11 @@ def run_training(
 
     if ckpt_candidate is not None:
         resume_ckpt = torch.load(str(ckpt_candidate), map_location="cpu", weights_only=False)
-        if resume_ckpt.get("run_id") != cfg.run_id:
-            raise ValueError(f"Checkpoint run_id {resume_ckpt.get('run_id')!r} != cfg.run_id {cfg.run_id!r}")
-        if resume_ckpt.get("world_size") != world_size:
-            raise ValueError(f"Checkpoint world_size {resume_ckpt.get('world_size')} != current {world_size}")
-        if resume_ckpt.get("dataset_sha256") != dataset_sha256:
-            raise ValueError("Checkpoint dataset_sha256 missing or mismatch; refusing stale cross-dataset resume.")
+        base_stu = student.module if hasattr(student, "module") else student
+        param_map = dict(base_stu.named_parameters())
+        expected_trainable_shapes = {
+            k: tuple(p.shape) for k, p in base_stu.named_parameters() if p.requires_grad
+        }
         validate_resume_checkpoint_payload(
             resume_ckpt,
             cfg,
@@ -1489,15 +1653,14 @@ def run_training(
             expected_total_steps=total_steps,
             expected_training_hash=training_hash,
             expected_probe_sha256=probe_sha256,
+            expected_num_train_items=len(dataset),
+            expected_trainable_shapes=expected_trainable_shapes,
             world_size=world_size,
             require_probe_history=bool(cfg.require_probe or bool(probe_batches)),
         )
-        base_stu = student.module if hasattr(student, "module") else student
-        param_map = dict(base_stu.named_parameters())
         with torch.no_grad():
             for pname, pval in resume_ckpt["trainable_state_dict"].items():
-                if pname in param_map:
-                    param_map[pname].copy_(pval.to(device=param_map[pname].device, dtype=param_map[pname].dtype))
+                param_map[pname].copy_(pval.to(device=param_map[pname].device, dtype=param_map[pname].dtype))
         optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
         scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         global_step = int(resume_ckpt["global_step"])

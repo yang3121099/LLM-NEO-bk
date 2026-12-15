@@ -525,6 +525,23 @@ def main() -> None:
     for grp, prefix, exp_n in blind_list:
         f_json = freeze_dir / f"frozen_blind_{grp.lower().replace('.', '')}.json"
         freeze_files.append((grp, f_json, exp_n))
+        # Fail-closed pre-train contamination check: refuse to launch blind training if any prior eval/partial outcome exists
+        if not args.dry_run:
+            prior_blind_evals: List[str] = []
+            for p_hit in (
+                *list(work_root.rglob(f"metrics_{prefix}*.json")),
+                *list(work_root.rglob(f"paired_{prefix}*.jsonl*")),
+                *list(work_root.rglob(f"*{prefix}*partial*.json")),
+            ):
+                prior_blind_evals.append(str(p_hit))
+            for mk_hit in (*list(work_root.rglob("EVAL_DONE.json")), *list(work_root.rglob("VERIFIED.json"))):
+                if mk_hit.parent.name.startswith(prefix):
+                    prior_blind_evals.append(str(mk_hit))
+            if prior_blind_evals:
+                raise RuntimeError(
+                    f"Blind contamination guard ({grp}): refusing Phase 1B --train_only_no_eval because prior evaluation/partial outcomes "
+                    f"already exist and must NEVER be erased before blind freezing: {prior_blind_evals[:5]}"
+                )
         # Stage 1: Train ONLY (zero final benchmark evaluation!)
         _run_step(
             f"phase1b_blind_train_only_{grp}",

@@ -1384,7 +1384,7 @@ def freeze_blind_rankings(
             _add_eval_id(existing_eval_ids, str(m_obj.get("run_id") or ""))
         except Exception:
             pass
-    for part_ex in results_root.rglob("*partial_metrics*.json"):
+    for part_ex in results_root.rglob("*partial*.json"):
         pnm = part_ex.name
         if pnm.endswith(".auth.json"):
             pnm = pnm[: -len(".auth.json")]
@@ -1392,6 +1392,8 @@ def freeze_blind_rankings(
             pnm = pnm[len("_summary_") :]
         if pnm.endswith("_partial_metrics.json"):
             _add_eval_id(existing_eval_ids, pnm[: -len("_partial_metrics.json")])
+        elif pnm.endswith("_partial.json"):
+            _add_eval_id(existing_eval_ids, pnm[: -len("_partial.json")])
         elif "_partial_metrics_" in pnm and pnm.endswith(".json"):
             _add_eval_id(existing_eval_ids, pnm.split("_partial_metrics_", 1)[0])
             _add_eval_id(existing_eval_ids, pnm.split("_partial_metrics_", 1)[1][: -len(".json")])
@@ -1418,10 +1420,16 @@ def freeze_blind_rankings(
             try:
                 mk_obj = json.loads(mk_p.read_text(encoding="utf-8"))
                 _add_eval_id(existing_eval_ids, str(mk_obj.get("run_id") or ""))
-                for v_key, v_info in (mk_obj.get("variants") or {}).items():
-                    _add_eval_id(existing_eval_ids, str(v_key))
-                    if isinstance(v_info, dict) and v_info.get("run_id"):
-                        _add_eval_id(existing_eval_ids, str(v_info.get("run_id")))
+                mk_vars = mk_obj.get("variants")
+                if isinstance(mk_vars, dict):
+                    for v_key, v_info in mk_vars.items():
+                        _add_eval_id(existing_eval_ids, str(v_key))
+                        if isinstance(v_info, dict) and v_info.get("run_id"):
+                            _add_eval_id(existing_eval_ids, str(v_info.get("run_id")))
+                elif isinstance(mk_vars, list):
+                    for v_info in mk_vars:
+                        if isinstance(v_info, dict) and v_info.get("run_id"):
+                            _add_eval_id(existing_eval_ids, str(v_info.get("run_id")))
             except Exception:
                 pass
 
@@ -1449,6 +1457,22 @@ def freeze_blind_rankings(
         s.run_id: s for s in build_stage2_manifest(batch_groups=["2D.1", "2D.2"])
     }
     touched_reg_groups: set[str] = set()
+    for _pref_chk in active_prefixes:
+        if _pref_chk.startswith("s2d1"):
+            touched_reg_groups.add("2D.1")
+        if _pref_chk.startswith("s2d2"):
+            touched_reg_groups.add("2D.2")
+    for _rid_pre, (_, _, _, _mf_pre) in manifest_by_rid.items():
+        if _rid_pre in reg_blind_by_id:
+            touched_reg_groups.add(reg_blind_by_id[_rid_pre])
+        elif str(_mf_pre.get("batch_group") or "") in ("2D.1", "2D.2"):
+            touched_reg_groups.add(str(_mf_pre.get("batch_group")))
+    if touched_reg_groups:
+        if freeze_at_step is not None or not require_train_done:
+            raise ValueError(
+                f"Registered Stage-2 blind cohort(s) {sorted(touched_reg_groups)} strictly forbid step-level/partial freeze "
+                f"(freeze_at_step={freeze_at_step!r}, require_train_done={require_train_done!r}); full completed 3-file bundles are mandatory."
+            )
     for rid, (sel_pt_sha, sel_pt_bytes, mf_path, mf) in sorted(manifest_by_rid.items()):
         if rid in reg_blind_by_id:
             r_grp = reg_blind_by_id[rid]
@@ -1552,7 +1576,7 @@ def freeze_blind_rankings(
                             except RuntimeError:
                                 raise
                             except Exception as exc_s:
-                                raise RuntimeError(f"Malformed JSON line in {step_log} for {rid}: {exc_s}") from exc_s
+                                raise RuntimeError(f"Malformed JSON line in {local_step_log} for {rid}: {exc_s}") from exc_s
             if seen_max_step < freeze_at_step:
                 incomplete_training.append(f"{rid}(max_step={seen_max_step}<freeze_at_step={freeze_at_step})")
                 continue
@@ -1642,7 +1666,10 @@ def freeze_blind_rankings(
 
         if freeze_at_step is None and require_train_done:
             # Strict 3-file + TRAIN_DONE.provenance identity verification for weights, dataset, training_hash, probe_sha256, AND probe_trace_sha256!
-            td_prov = td_obj.get("provenance") if isinstance(td_obj.get("provenance"), dict) else {}
+            if not isinstance(td_obj.get("provenance"), dict):
+                missing_identity_hashes.append(f"{rid}(TRAIN_DONE missing mandatory provenance dict)")
+                continue
+            td_prov = td_obj["provenance"]
             td_tr_h = str(td_obj.get("training_hash") or "").strip()
             td_w_sha = str(td_obj.get("weights_sha256") or "").strip()
             td_ds = str(td_obj.get("dataset_sha256") or "").strip()
@@ -1662,7 +1689,7 @@ def freeze_blind_rankings(
             if not _is_hex64(td_ds) or td_ds != mf_ds or (td_prov_ds and td_prov_ds != mf_ds):
                 missing_identity_hashes.append(f"{rid}(TRAIN_DONE dataset_sha256 missing/mismatch)")
                 continue
-            if not _is_hex64(td_pr_sha) or td_pr_sha != mf_pr_sha or (("probe_sha256" in td_prov or td_prov_pr_sha) and td_prov_pr_sha != mf_pr_sha):
+            if not _is_hex64(td_pr_sha) or td_pr_sha != mf_pr_sha or not _is_hex64(td_prov_pr_sha) or td_prov_pr_sha != mf_pr_sha:
                 missing_identity_hashes.append(f"{rid}(TRAIN_DONE top-level/provenance probe_sha256 missing/mismatch)")
                 continue
             if not _is_hex64(mf_w_sha) or mf_w_sha != td_w_sha:
@@ -1704,11 +1731,11 @@ def freeze_blind_rankings(
                 not _is_hex64(mf_pt_sha)
                 or not _is_hex64(td_pt_sha)
                 or not _is_hex64(am_pt_sha)
-                or len({mf_pt_sha, td_pt_sha, am_pt_sha, sel_pt_sha}) != 1
-                or (("probe_trace_sha256" in td_prov or td_prov_pt_sha) and td_prov_pt_sha != sel_pt_sha)
+                or not _is_hex64(td_prov_pt_sha)
+                or len({mf_pt_sha, td_pt_sha, am_pt_sha, td_prov_pt_sha, sel_pt_sha}) != 1
             ):
                 missing_identity_hashes.append(
-                    f"{rid}(3-file probe_trace_sha256 missing or mismatch vs probe_trace.jsonl {sel_pt_sha})"
+                    f"{rid}(3-file + TRAIN_DONE.provenance probe_trace_sha256 missing or mismatch vs probe_trace.jsonl {sel_pt_sha})"
                 )
                 continue
             mf_comp_st = int(mf.get("completed_steps") or td_obj.get("completed_steps") or 0)
@@ -1777,15 +1804,22 @@ def freeze_blind_rankings(
                 or int(mf.get("completed_steps") or 0) > 0
             )
             if is_already_completed_bundle:
-                # Completed bundle MUST carry all 3 finalized probe_trace_sha256 copies; checkpoint fallback is strictly forbidden!
+                # Completed bundle MUST carry all 3 files + TRAIN_DONE.provenance finalized probe_sha256 & probe_trace_sha256 copies!
                 if (
-                    not _is_hex64(mf_pt_sha)
-                    or (td_path.is_file() and str(td_obj.get("probe_trace_sha256") or "").strip() != mf_pt_sha)
-                    or (am_step_p.is_file() and str(am_step_obj.get("probe_trace_sha256") or "").strip() != mf_pt_sha)
+                    not td_path.is_file()
+                    or not am_step_p.is_file()
+                    or not isinstance(td_obj.get("provenance"), dict)
+                    or not _is_hex64(mf_pt_sha)
+                    or str(td_obj.get("probe_sha256") or "").strip() != mf_pr_sha
+                    or str(td_prov_step.get("probe_sha256") or "").strip() != mf_pr_sha
+                    or str(am_step_obj.get("probe_sha256") or "").strip() != mf_pr_sha
+                    or str(td_obj.get("probe_trace_sha256") or "").strip() != mf_pt_sha
+                    or str(td_prov_step.get("probe_trace_sha256") or "").strip() != mf_pt_sha
+                    or str(am_step_obj.get("probe_trace_sha256") or "").strip() != mf_pt_sha
                     or mf_pt_sha != sel_pt_sha
                 ):
                     missing_identity_hashes.append(
-                        f"{rid}(completed bundle in step-freeze missing or mismatched finalized 3-file probe_trace_sha256)"
+                        f"{rid}(completed bundle in step-freeze missing TRAIN_DONE/adapter_meta or mismatched finalized 3-file+provenance probe digests)"
                     )
                     continue
                 auth_pt_sha_step = mf_pt_sha
@@ -1860,6 +1894,17 @@ def freeze_blind_rankings(
         if len(tree_grp_pshas) > 1:
             raise ValueError(
                 f"Inconsistent probe_sha256 across registered Stage-2 cohort {t_grp!r} under {results_root}: {sorted(tree_grp_pshas)}"
+            )
+    if touched_reg_groups:
+        exp_reg_cohort_ids = {
+            s.run_id for s in build_stage2_manifest(batch_groups=sorted(touched_reg_groups))
+        }
+        if set(candidates.keys()) != exp_reg_cohort_ids:
+            miss_c = sorted(exp_reg_cohort_ids - set(candidates.keys()))
+            extra_c = sorted(set(candidates.keys()) - exp_reg_cohort_ids)
+            raise ValueError(
+                f"Blind freeze for registered Stage-2 cohort(s) {sorted(touched_reg_groups)} MUST cover the complete cohort "
+                f"({len(exp_reg_cohort_ids)} specs, found {len(candidates)}): missing={miss_c[:8]}, extra={extra_c[:8]}."
             )
     if expected_count is not None and len(candidates) != expected_count:
         raise ValueError(
@@ -1957,9 +2002,20 @@ def score_blind_rankings(
             if map_name in ("candidate_spec_hashes", "candidate_training_hashes") and not _is_valid_id_hash(hv):
                 raise ValueError(f"Frozen blind rankings `{map_name}` for {cid!r} must be >=16-char lowercase hex, got {hv!r}.")
 
-    # R8/R9 closure: in default strict mode, bind candidate set, spec_hashes, probe homogeneity, AND canonical amplitude against stage2_specs!
+    # R8-R10 closure: in default strict mode, bind candidate set, freeze_at_step=None, spec_hashes, probe homogeneity,
+    # canonical amplitude, AND co-located 3-file + probe_trace.jsonl step-100 feature regeneration against stage2_specs!
     if not allow_partial:
         from neo_modern.orchestrator import compute_canonical_spec_amplitude_metrics
+
+        if frozen.get("freeze_at_step") is not None:
+            raise ValueError(
+                f"Strict blind scoring forbids step-level freeze JSON (`freeze_at_step`={frozen.get('freeze_at_step')!r}); "
+                "requires full-cohort completed training freeze (`freeze_at_step=None`)."
+            )
+        raw_ps_sc = frozen.get("probe_step", 100)
+        if type(raw_ps_sc) is not int or raw_ps_sc <= 0:
+            raise ValueError(f"Strict blind scoring requires positive integer `probe_step`, got {raw_ps_sc!r}.")
+        probe_step_sc = int(raw_ps_sc)
 
         all_auth_specs = _load_authoritative_stage2_specs()
         prefixes_in_frozen = _parse_blind_prefixes(frozen.get("run_prefix"), frozen.get("run_prefixes"))
@@ -1984,12 +2040,46 @@ def score_blind_rankings(
                 f"(expected {len(auth_ids)}, got {len(expected_cand_set)}): missing={missing_auth[:5]}, extra={extra_auth[:5]}."
             )
         assert isinstance(cand_pr_hashes, dict)
+        assert isinstance(cand_pt_hashes, dict)
         for grp_n in touched_groups:
             grp_pr_set = {cand_pr_hashes[str(sp.run_id)] for sp in auth_group_specs if str(sp.batch_group) == grp_n}
             if len(grp_pr_set) != 1:
                 raise ValueError(
                     f"Blind scoring inconsistent `candidate_probe_sha256` across registered cohort {grp_n!r}: {sorted(grp_pr_set)}"
                 )
+
+        # Locate authenticated 3-file + probe_trace.jsonl training bundle for every registered cohort candidate under results_root
+        sc_bundles_by_rid: Dict[str, Tuple[Path, Dict[str, Any], Dict[str, Any], Dict[str, Any], bytes]] = {}
+        for mf_sc_p in sorted(results_root.rglob("train_manifest.json")):
+            try:
+                mf_sc = json.loads(mf_sc_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(mf_sc, dict):
+                continue
+            rid_sc = str(mf_sc.get("run_id") or mf_sc_p.parent.name)
+            if rid_sc not in auth_ids:
+                continue
+            rdir_sc = mf_sc_p.parent
+            td_sc_p = rdir_sc / "TRAIN_DONE.json"
+            am_sc_p = rdir_sc / "adapter_meta.json"
+            pt_sc_p = rdir_sc / "probe_trace.jsonl"
+            if not (td_sc_p.is_file() and am_sc_p.is_file() and pt_sc_p.is_file()):
+                continue
+            try:
+                td_sc = json.loads(td_sc_p.read_text(encoding="utf-8"))
+                am_sc = json.loads(am_sc_p.read_text(encoding="utf-8"))
+                pt_sc_b = pt_sc_p.read_bytes()
+            except Exception:
+                continue
+            if not (isinstance(td_sc, dict) and isinstance(am_sc, dict)):
+                continue
+            pt_sc_sha = hashlib.sha256(pt_sc_b).hexdigest()
+            if pt_sc_sha == cand_pt_hashes.get(rid_sc) and rid_sc not in sc_bundles_by_rid:
+                sc_bundles_by_rid[rid_sc] = (rdir_sc, mf_sc, td_sc, am_sc, pt_sc_b)
+            elif rid_sc not in sc_bundles_by_rid:
+                sc_bundles_by_rid[rid_sc] = (rdir_sc, mf_sc, td_sc, am_sc, pt_sc_b)
+
         for sp in auth_group_specs:
             rid = str(sp.run_id)
             exp_sh = str(getattr(sp, "spec_hash", "") or "")
@@ -2011,6 +2101,98 @@ def score_blind_rankings(
                     f"Blind scoring unauthenticated amplitude mismatch for {rid!r}: "
                     f"frozen=({c_feats['min_u1']}, {c_feats['min_effective_lr']}) != canonical=({exp_u1_sc}, {exp_elr_sc})"
                 )
+            if rid not in sc_bundles_by_rid:
+                raise ValueError(
+                    f"Strict blind scoring requires co-located 3-file metadata (`train_manifest.json`, `TRAIN_DONE.json`, "
+                    f"`adapter_meta.json`) + `probe_trace.jsonl` under {results_root} to authenticate step-{probe_step_sc} features for {rid!r}."
+                )
+            rdir_b, mf_b, td_b, am_b, pt_b_raw = sc_bundles_by_rid[rid]
+            td_b_prov = td_b.get("provenance") if isinstance(td_b.get("provenance"), dict) else None
+            if td_b_prov is None:
+                raise ValueError(f"Blind scoring TRAIN_DONE.json missing provenance dict for {rid!r} at {rdir_b}.")
+            t_st_b = mf_b.get("target_steps")
+            c_st_b = td_b.get("completed_steps")
+            if type(t_st_b) is not int or type(c_st_b) is not int or t_st_b <= 0 or c_st_b != t_st_b:
+                raise ValueError(f"Blind scoring incomplete training steps ({c_st_b}!={t_st_b}) for {rid!r} at {rdir_b}.")
+            if (
+                str(mf_b.get("spec_hash") or "") != exp_sh
+                or str(td_b_prov.get("spec_hash") or "") != exp_sh
+                or str(am_b.get("spec_hash") or "") != exp_sh
+            ):
+                raise ValueError(f"Blind scoring 3-file spec_hash mismatch for {rid!r} at {rdir_b}.")
+            exp_w_b = cand_w_hashes[rid]
+            if (
+                str(mf_b.get("weights_sha256") or "") != exp_w_b
+                or str(td_b.get("weights_sha256") or "") != exp_w_b
+                or str(am_b.get("weights_sha256") or "") != exp_w_b
+                or (td_b_prov.get("weights_sha256") and str(td_b_prov.get("weights_sha256")) != exp_w_b)
+            ):
+                raise ValueError(f"Blind scoring 3-file weights_sha256 mismatch vs frozen hash for {rid!r} at {rdir_b}.")
+            exp_t_b = cand_t_hashes[rid]
+            if (
+                str(mf_b.get("training_hash") or "") != exp_t_b
+                or str(td_b.get("training_hash") or "") != exp_t_b
+                or str(am_b.get("training_hash") or "") != exp_t_b
+                or (td_b_prov.get("training_hash") and str(td_b_prov.get("training_hash")) != exp_t_b)
+            ):
+                raise ValueError(f"Blind scoring 3-file training_hash mismatch vs frozen hash for {rid!r} at {rdir_b}.")
+            exp_pr_b = cand_pr_hashes[rid]
+            if (
+                str(mf_b.get("probe_sha256") or "").strip() != exp_pr_b
+                or str(td_b.get("probe_sha256") or "").strip() != exp_pr_b
+                or str(td_b_prov.get("probe_sha256") or "").strip() != exp_pr_b
+                or str(am_b.get("probe_sha256") or "").strip() != exp_pr_b
+            ):
+                raise ValueError(f"Blind scoring 3-file+provenance probe_sha256 mismatch vs frozen hash for {rid!r} at {rdir_b}.")
+            exp_pt_b = cand_pt_hashes[rid]
+            live_pt_b = hashlib.sha256(pt_b_raw).hexdigest()
+            if (
+                live_pt_b != exp_pt_b
+                or str(mf_b.get("probe_trace_sha256") or "").strip() != exp_pt_b
+                or str(td_b.get("probe_trace_sha256") or "").strip() != exp_pt_b
+                or str(td_b_prov.get("probe_trace_sha256") or "").strip() != exp_pt_b
+                or str(am_b.get("probe_trace_sha256") or "").strip() != exp_pt_b
+            ):
+                raise ValueError(f"Blind scoring 3-file+provenance probe_trace_sha256 mismatch vs probe_trace.jsonl for {rid!r} at {rdir_b}.")
+            seen_sc_steps: set[int] = set()
+            step_rec_sc: Optional[Dict[str, Any]] = None
+            for ln_sc in pt_b_raw.decode("utf-8", errors="strict").splitlines():
+                if not ln_sc.strip():
+                    continue
+                row_sc = json.loads(ln_sc)
+                if not isinstance(row_sc, dict) or row_sc.get("run_id") != rid:
+                    raise ValueError(f"Blind scoring invalid run_id in {rdir_b / 'probe_trace.jsonl'} for {rid!r}.")
+                st_sc = row_sc.get("step")
+                if type(st_sc) is not int or st_sc < 0 or st_sc > c_st_b or st_sc in seen_sc_steps:
+                    raise ValueError(f"Blind scoring invalid or duplicate step={st_sc!r} in {rdir_b / 'probe_trace.jsonl'} for {rid!r}.")
+                seen_sc_steps.add(st_sc)
+                if st_sc == probe_step_sc:
+                    step_rec_sc = row_sc
+            probe_ev_sc = int(((mf_b.get("config") or {}) if isinstance(mf_b.get("config"), dict) else {}).get("eval_probe_every") or 100)
+            req_ms_sc = {0, c_st_b} | set(range(max(1, probe_ev_sc), c_st_b + 1, max(1, probe_ev_sc)))
+            if not req_ms_sc.issubset(seen_sc_steps) or step_rec_sc is None:
+                raise ValueError(f"Blind scoring incomplete milestones or missing step={probe_step_sc} in {rdir_b / 'probe_trace.jsonl'} for {rid!r}.")
+            sh_sc, fn_sc, _ = _relative_cka_extract(step_rec_sc)
+            kl_sc = step_rec_sc.get("probe/func_drift_kl_orig_top64_tail")
+            if kl_sc is None:
+                kl_sc = step_rec_sc.get("probe/func_drift_kl_orig")
+            vfkl_sc = step_rec_sc.get("probe/val_fkl")
+            if vfkl_sc is None:
+                vfkl_sc = step_rec_sc.get("probe/kd")
+            if sh_sc is None or fn_sc is None or kl_sc is None or vfkl_sc is None:
+                raise ValueError(f"Blind scoring missing step={probe_step_sc} probe feature(s) in {rdir_b / 'probe_trace.jsonl'} for {rid!r}.")
+            regen_feats_sc = {
+                "min_func_drift_kl": float(kl_sc),
+                "min_val_fkl": float(vfkl_sc),
+                "max_cka_d25": float(sh_sc),
+                "min_cka_d100": float(fn_sc),
+            }
+            for fk_sc, fv_sc in regen_feats_sc.items():
+                got_fv = float(c_feats[fk_sc])
+                if abs(got_fv - fv_sc) > max(1e-9, 1e-7 * abs(fv_sc)):
+                    raise ValueError(
+                        f"Blind scoring tampered frozen feature {fk_sc!r} for {rid!r}: frozen={got_fv} != authenticated probe_trace={fv_sc}"
+                    )
 
     rankings_dict = frozen.get("rankings")
     expected_sel_keys = {k for k, _, _ in BLIND_SELECTORS}
@@ -2111,6 +2293,10 @@ def score_blind_rankings(
                         raise ValueError(
                             f"Blind scoring conflicting probe_sha256 in metrics provenance for {rid!r}: {sorted(pr_vals)}"
                         )
+                    if not allow_partial and not pr_vals:
+                        raise ValueError(
+                            f"Strict blind scoring requires non-empty `probe_sha256` in metrics provenance for {rid!r}."
+                        )
                     if pr_vals and isinstance(cand_pr_hashes, dict):
                         got_pr_m = next(iter(pr_vals))
                         if not _is_hex64(got_pr_m) or got_pr_m != cand_pr_hashes[rid]:
@@ -2129,6 +2315,10 @@ def score_blind_rankings(
                     if len(pt_vals) > 1:
                         raise ValueError(
                             f"Blind scoring conflicting probe_trace_sha256 in metrics provenance for {rid!r}: {sorted(pt_vals)}"
+                        )
+                    if not allow_partial and not pt_vals:
+                        raise ValueError(
+                            f"Strict blind scoring requires non-empty `probe_trace_sha256` in metrics provenance for {rid!r}."
                         )
                     if pt_vals and isinstance(cand_pt_hashes, dict):
                         got_pt_m = next(iter(pt_vals))

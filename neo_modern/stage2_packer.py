@@ -159,6 +159,7 @@ class Stage2ArtifactCleaner:
         retained_run_ids: Optional[Iterable[str]] = None,
         active_run_ids_fn: Optional[Callable[[], Set[str]]] = None,
         spec_by_id: Optional[Dict[str, ExperimentSpec]] = None,
+        expected_benchmark_counts: Optional[Dict[str, int]] = None,
         interval_sec: float = DEFAULT_CLEAN_INTERVAL_SEC,
         max_retained_adapter_bytes: int = MAX_RETAINED_ADAPTER_BYTES,
     ) -> None:
@@ -168,6 +169,9 @@ class Stage2ArtifactCleaner:
         self.retained_run_ids: Set[str] = set(retained_run_ids or ())
         self.active_run_ids_fn = active_run_ids_fn
         self.spec_by_id: Dict[str, ExperimentSpec] = dict(spec_by_id or {})
+        self.expected_benchmark_counts: Optional[Dict[str, int]] = (
+            dict(expected_benchmark_counts) if expected_benchmark_counts is not None else None
+        )
         self.interval_sec = max(float(interval_sec), 0.1)
         self.max_retained_adapter_bytes = int(max_retained_adapter_bytes)
         self._stop_evt = threading.Event()
@@ -189,11 +193,21 @@ class Stage2ArtifactCleaner:
                     expected_eval_hash=_expected_eval_hash_for_spec(spec),
                     wise_ft_lambdas=spec.wise_ft_lambdas,
                     expected_benchmarks=_expected_benchmarks_for_spec(spec, None),
+                    expected_benchmark_counts=self.expected_benchmark_counts,
                     eval_only_source=(spec.eval_only_model_source if spec.stage == "stage2_eval_only" else None),
                 )
                 and is_run_verified(run_id, self.output_root)
             )
-        return is_eval_completed(run_id, self.results_dir, self.output_root) and is_run_verified(run_id, self.output_root)
+        return (
+            is_eval_completed(
+                run_id,
+                self.results_dir,
+                self.output_root,
+                expected_benchmarks=(list(self.expected_benchmark_counts.keys()) if self.expected_benchmark_counts else None),
+                expected_benchmark_counts=self.expected_benchmark_counts,
+            )
+            and is_run_verified(run_id, self.output_root)
+        )
 
     def _write_weights_reaped_receipt(self, run_dir: Path, rid: str, weight_path: Path) -> None:
         td_j: Dict[str, Any] = {}

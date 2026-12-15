@@ -38,7 +38,7 @@ from neo_modern.orchestrator import (
     resolve_hf_sync_client,
     validate_wave3_datacenter_hardware,
 )
-from neo_modern.tools.diag_math_forensics import compare_exported_model_dirs
+from neo_modern.tools.diag_math_forensics import compare_exported_model_dirs, score_forensic_math_item
 from neo_modern.train_kd import TrainKDConfig, _compute_training_hash
 
 CANONICAL_QWEN3_DATASET_SHA256 = "61bf48ffb9dc3cca725b786a5b3631ac681f6da0f61c2866504dcf8ea1ef1bd5"
@@ -717,6 +717,40 @@ def _decompress_and_verify_forensic_raw_archive(
     expected_counts: Optional[Dict[str, int]] = None,
 ) -> bool:
     """Decompress `.jsonl.zst` / `.jsonl.gz` raw forensic archive and verify valid JSON records & item counts."""
+_CACHED_CANONICAL_FORENSIC_GOLD: Optional[Dict[str, Dict[str, str]]] = None
+_CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED: bool = False
+
+
+def _try_get_cached_canonical_forensic_gold() -> Optional[Dict[str, Dict[str, str]]]:
+    """Return canonical gold answers for `math500` (500) and `gsm8k` (1319) if available locally without failing offline synthetic tests."""
+    global _CACHED_CANONICAL_FORENSIC_GOLD, _CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED
+    if _CACHED_CANONICAL_FORENSIC_GOLD is not None:
+        return _CACHED_CANONICAL_FORENSIC_GOLD
+    if _CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED:
+        return None
+    _CACHED_CANONICAL_FORENSIC_GOLD_ATTEMPTED = True
+    try:
+        prev_off = os.environ.get("HF_HUB_OFFLINE")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        try:
+            from neo_modern.data_pipeline import load_benchmark_suites_from_hf
+
+            suites = load_benchmark_suites_from_hf(names=["math500", "gsm8k"], include_zebralogic=False)
+        finally:
+            if prev_off is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_off
+        if len(suites.get("math500", ())) == 500 and len(suites.get("gsm8k", ())) == 1319:
+            _CACHED_CANONICAL_FORENSIC_GOLD = {
+                bm: {str(it["id"]): str(it["answer"]).strip() for it in suites[bm]}
+                for bm in ("math500", "gsm8k")
+            }
+    except Exception:
+        _CACHED_CANONICAL_FORENSIC_GOLD = None
+    return _CACHED_CANONICAL_FORENSIC_GOLD
+
+
 def _decompress_and_verify_forensic_raw_archive(
     path: Path,
     *,
@@ -725,11 +759,17 @@ def _decompress_and_verify_forensic_raw_archive(
     expected_interface: Optional[str] = None,
     expected_bench_summary: Optional[Dict[str, Any]] = None,
     out_ids_by_bench: Optional[Dict[str, set[str]]] = None,
+    rescore_generations: Optional[bool] = None,
 ) -> bool:
-    """Verify compressed JSONL archive is non-tmp, cleanly decompresses, has unique benchmark IDs, and matches bound label/interface/scores."""
+    """Verify compressed JSONL archive is non-tmp, cleanly decompresses, has unique benchmark IDs, rescored binary generation accuracy, and bound label/interface/scores."""
     if not path.is_file() or path.name.endswith(".tmp") or path.stat().st_size <= 0:
         return False
     req_counts = expected_counts if expected_counts is not None else {"math500": 500, "gsm8k": 1319}
+    canon_gold = (
+        _try_get_cached_canonical_forensic_gold()
+        if req_counts == {"math500": 500, "gsm8k": 1319}
+        else None
+    )
     try:
         if path.name.endswith(".jsonl.gz"):
             import gzip
@@ -764,13 +804,55 @@ def _decompress_and_verify_forensic_raw_archive(
                 return False
             bm = str(rec.get("benchmark") or "").strip()
             iid = str(rec.get("id") or rec.get("item_id") or "").strip()
-            gen_txt = rec.get("raw_text", rec.get("text"))
+            gen_txt = rec.get("text") if isinstance(rec.get("text"), str) else rec.get("raw_text")
             if not bm or not iid or not isinstance(gen_txt, str):
                 return False
             b_set = seen_ids.setdefault(bm, set())
             if iid in b_set:
                 return False
             b_set.add(iid)
+
+            must_rescore = (
+                rescore_generations
+                if rescore_generations is not None
+                else bool(
+                    expected_bench_summary is not None
+                    or ("gold" in rec)
+                    or ("gold_raw" in rec)
+                    or ("core6_correct" in rec)
+                )
+            )
+            if must_rescore and bm in ("math500", "gsm8k"):
+                raw_gold = rec.get("gold") if rec.get("gold") is not None else rec.get("gold_raw")
+                if canon_gold is not None and bm in canon_gold:
+                    if iid not in canon_gold[bm]:
+                        return False
+                    exp_gold = canon_gold[bm][iid]
+                    if raw_gold is not None and str(raw_gold).strip() != exp_gold:
+                        return False
+                    gold_str = exp_gold
+                else:
+                    if not isinstance(raw_gold, str) or not raw_gold.strip():
+                        return False
+                    gold_str = raw_gold.strip()
+                rescored = score_forensic_math_item(
+                    bname=bm,
+                    gold_raw=gold_str,
+                    text=gen_txt,
+                    num_tokens=int(rec.get("num_tokens") or 0),
+                    finish_reason=rec.get("finish_reason"),
+                    stop_reason=rec.get("stop_reason"),
+                    item_id=iid,
+                )
+                for raw_k in ("core6_correct", "strict_first_box_correct", "strict_last_box_correct"):
+                    if raw_k not in rec or isinstance(rec[raw_k], bool) or not isinstance(rec[raw_k], (int, float)):
+                        return False
+                    rv_chk = float(rec[raw_k])
+                    if rv_chk not in (0.0, 1.0):
+                        return False
+                    if abs(rv_chk - float(rescored[raw_k])) > 1e-9:
+                        return False
+
             rows_by_bm.setdefault(bm, []).append(rec)
             line_count += 1
         if line_count <= 0:
@@ -795,17 +877,17 @@ def _decompress_and_verify_forensic_raw_archive(
                     ("strict_first_box_correct", "strict_first_box_acc"),
                     ("strict_last_box_correct", "strict_last_box_acc"),
                 ):
-                    if sum_k not in bm_sum:
+                    if sum_k not in bm_sum or isinstance(bm_sum[sum_k], bool):
                         return False
                     exp_acc = float(bm_sum[sum_k])
                     if not math.isfinite(exp_acc) or not (0.0 <= exp_acc <= 1.0):
                         return False
                     vals: List[float] = []
                     for r_item in bm_rows:
-                        if raw_k not in r_item or isinstance(r_item[raw_k], bool):
+                        if raw_k not in r_item or isinstance(r_item[raw_k], bool) or not isinstance(r_item[raw_k], (int, float)):
                             return False
                         rv = float(r_item[raw_k])
-                        if not math.isfinite(rv) or not (0.0 <= rv <= 1.0):
+                        if rv not in (0.0, 1.0):
                             return False
                         vals.append(rv)
                     recomp_acc = sum(vals) / float(exp_n)
@@ -961,13 +1043,33 @@ def _is_valid_g2_dual_export_record(
     expected_th = expected_training_hash_for_wave3_spec(sp)
     if tr_h != expected_th:
         return False
-    if require_hf_archived and cmp_j.get("hf_archived") is not True:
-        return False
+    if require_hf_archived:
+        if cmp_j.get("hf_archived") is not True:
+            return False
+        imm_p_chk = str(cmp_j.get("immutable_attempt_prefix") or "").strip()
+        imm_s_chk = cmp_j.get("immutable_artifacts_sha256")
+        if not imm_p_chk or not isinstance(imm_s_chk, dict) or len(imm_s_chk) != 17:
+            return False
     tc = cmp_j.get("tensor_comparison")
     if not isinstance(tc, dict):
         return False
+    raw_nt = tc.get("n_tensors")
+    raw_mtc = tc.get("mismatched_tensor_count")
+    raw_ez = tc.get("exact_zero_diff")
+    raw_weq = tc.get("weights_sha256_equal")
+    if (
+        type(raw_nt) is not int
+        or raw_nt <= 0
+        or type(raw_mtc) is not int
+        or raw_mtc < 0
+        or raw_mtc > raw_nt
+        or not isinstance(raw_ez, bool)
+        or not isinstance(raw_weq, bool)
+        or isinstance(tc.get("max_abs_diff"), bool)
+    ):
+        return False
     try:
-        n_t = int(tc.get("n_tensors") or 0)
+        n_t = raw_nt
         m_diff = float(tc["max_abs_diff"])
         sha_a = str(tc.get("dir_a_weights_sha256") or "")
         sha_b = str(tc.get("dir_b_weights_sha256") or "")
@@ -982,6 +1084,18 @@ def _is_valid_g2_dual_export_record(
         or any(c not in "0123456789abcdefABCDEF" for c in sha_a + sha_b)
     ):
         return False
+    if raw_weq != (sha_a == sha_b):
+        return False
+    if (m_diff == 0.0) != (raw_mtc == 0):
+        return False
+    if raw_ez != (m_diff == 0.0 and raw_mtc == 0):
+        return False
+    if (not raw_ez) and raw_weq:
+        return False
+    if "mismatched_keys_sample" in tc:
+        mks = tc.get("mismatched_keys_sample")
+        if not isinstance(mks, list) or len(mks) != min(16, raw_mtc):
+            return False
 
     tm_p_gate: Optional[Path] = None
     pt_p_gate: Optional[Path] = None
@@ -1260,6 +1374,23 @@ def _is_valid_g2_dual_export_record(
             expected_run_id=sp.run_id,
         ):
             return False
+        if cmp_j.get("obs1_probe_gate") != s1_j.get("probe_consistency_gate") or cmp_j.get("obs2_probe_gate") != s2_j.get("probe_consistency_gate"):
+            return False
+        s1_4shot_m = float(s1_j["interfaces"]["4shot_plain"]["math500"]["core6_fallback_acc"])
+        s2_4shot_m = float(s2_j["interfaces"]["4shot_plain"]["math500"]["core6_fallback_acc"])
+        c_obs1_m = cmp_j.get("obs1_4shot_math500_acc")
+        c_obs2_m = cmp_j.get("obs2_4shot_math500_acc")
+        if (
+            isinstance(c_obs1_m, bool)
+            or not isinstance(c_obs1_m, (int, float))
+            or isinstance(c_obs2_m, bool)
+            or not isinstance(c_obs2_m, (int, float))
+            or not math.isfinite(float(c_obs1_m))
+            or not math.isfinite(float(c_obs2_m))
+            or abs(float(c_obs1_m) - s1_4shot_m) > 1e-9
+            or abs(float(c_obs2_m) - s2_4shot_m) > 1e-9
+        ):
+            return False
         valid_raw = _resolve_valid_g2_raw_archives(diag_dir, sp.run_id, s1_summary=s1_j, s2_summary=s2_j)
         if valid_raw is None:
             return False
@@ -1444,12 +1575,13 @@ def _verify_and_record_g2_dual_export(
                 raise RuntimeError(
                     f"Refusing G2 publication for {sp.run_id}: Private HF revision SHA unavailable for mandatory CAS!"
                 )
+            init_rev = str(init_rev).strip()
             r_cmp_target = f"{hf_c_up.subdir}/forensics_wave3/{cmp_out.name}"
-            if hf_c_up.file_exists(r_cmp_target):
+            if hf_c_up.file_exists(r_cmp_target, revision=init_rev, require_revision=True):
                 _existing_cmp_tmp = diag_dir / f".existing_{cmp_out.name}.{os.getpid()}.tmp"
                 try:
-                    if not hf_c_up.download_file(r_cmp_target, _existing_cmp_tmp):
-                        raise RuntimeError(f"Failed downloading existing remote G2 comparison {r_cmp_target} for writer reconciliation!")
+                    if not hf_c_up.download_file(r_cmp_target, _existing_cmp_tmp, revision=init_rev, require_revision=True):
+                        raise RuntimeError(f"Failed downloading existing remote G2 comparison {r_cmp_target} at {init_rev}!")
                     _ex_cmp_j = json.loads(_existing_cmp_tmp.read_text(encoding="utf-8"))
                     if isinstance(_ex_cmp_j, dict) and _ex_cmp_j.get("source_weights_sha256") != src_w_sha:
                         raise RuntimeError(
@@ -1534,11 +1666,12 @@ def _verify_and_record_g2_dual_export(
                         cur_rev = hf_c_up.get_repo_revision()
                         if not cur_rev or not str(cur_rev).strip():
                             raise RuntimeError(f"Missing Private HF revision SHA during CAS commit of {r_cmp_target}!")
-                        if hf_c_up.file_exists(r_cmp_target):
+                        cur_rev = str(cur_rev).strip()
+                        if hf_c_up.file_exists(r_cmp_target, revision=cur_rev, require_revision=True):
                             _chk_tmp = diag_dir / f".cas_chk_{cmp_out.name}.{os.getpid()}.tmp"
                             try:
-                                if not hf_c_up.download_file(r_cmp_target, _chk_tmp):
-                                    raise RuntimeError(f"Failed reading existing {r_cmp_target} during CAS reconciliation!")
+                                if not hf_c_up.download_file(r_cmp_target, _chk_tmp, revision=cur_rev, require_revision=True):
+                                    raise RuntimeError(f"Failed reading existing {r_cmp_target} at pinned revision {cur_rev}!")
                                 _chk_j = json.loads(_chk_tmp.read_text(encoding="utf-8"))
                             finally:
                                 _chk_tmp.unlink(missing_ok=True)
@@ -1559,11 +1692,16 @@ def _verify_and_record_g2_dual_export(
                             cas_committed = True
                             break
                     if not cas_committed:
-                        # Final lost-ack check
-                        if hf_c_up.file_exists(r_cmp_target):
+                        # Final pinned lost-ack check
+                        fin_rev = hf_c_up.get_repo_revision()
+                        if fin_rev and str(fin_rev).strip() and hf_c_up.file_exists(
+                            r_cmp_target, revision=str(fin_rev).strip(), require_revision=True
+                        ):
                             _chk_tmp2 = diag_dir / f".cas_chk2_{cmp_out.name}.{os.getpid()}.tmp"
                             try:
-                                if hf_c_up.download_file(r_cmp_target, _chk_tmp2):
+                                if hf_c_up.download_file(
+                                    r_cmp_target, _chk_tmp2, revision=str(fin_rev).strip(), require_revision=True
+                                ):
                                     _chk_j2 = json.loads(_chk_tmp2.read_text(encoding="utf-8"))
                                     if isinstance(_chk_j2, dict) and _chk_j2.get("immutable_attempt_prefix") == imm_prefix:
                                         cas_committed = True
@@ -1572,11 +1710,15 @@ def _verify_and_record_g2_dual_export(
                     if not cas_committed:
                         raise RuntimeError(f"Failed mandatory CAS commit of G2 comparison pointer {r_cmp_target}!")
 
-                    # Post-commit readback verification of authoritative remote pointer
+                    # Post-commit pinned readback verification of authoritative remote pointer
+                    post_rev = hf_c_up.get_repo_revision()
+                    if not post_rev or not str(post_rev).strip():
+                        raise RuntimeError(f"Missing Private HF revision SHA during post-CAS readback of {r_cmp_target}!")
+                    post_rev = str(post_rev).strip()
                     _post_tmp = diag_dir / f".post_cas_{cmp_out.name}.{os.getpid()}.tmp"
                     try:
-                        if not hf_c_up.download_file(r_cmp_target, _post_tmp):
-                            raise RuntimeError(f"Post-CAS readback failed for {r_cmp_target}!")
+                        if not hf_c_up.download_file(r_cmp_target, _post_tmp, revision=post_rev, require_revision=True):
+                            raise RuntimeError(f"Post-CAS readback failed for {r_cmp_target} at {post_rev}!")
                         _post_j = json.loads(_post_tmp.read_text(encoding="utf-8"))
                         if not isinstance(_post_j, dict) or _post_j.get("immutable_attempt_prefix") != imm_prefix:
                             raise RuntimeError(
@@ -1642,9 +1784,12 @@ def _reconcile_remote_g2_artifacts(
     imm_shas = rc_doc.get("immutable_artifacts_sha256")
     exp_src_w = str(rc_doc.get("source_weights_sha256") or "").strip()
 
-    if imm_pref or (imm_shas is not None):
-        if not imm_pref or not isinstance(imm_shas, dict) or not imm_shas:
-            raise RuntimeError(f"Malformed immutable G2 manifest for {sp.run_id}: prefix={imm_pref!r}, shas={type(imm_shas).__name__}")
+    if not imm_pref or not isinstance(imm_shas, dict) or not imm_shas:
+        raise RuntimeError(
+            f"Refusing non-immutable G2 recovery for {sp.run_id}: authoritative Wave-3 G2 records MUST carry "
+            f"non-empty immutable_attempt_prefix and 17-entry immutable_artifacts_sha256 (got prefix={imm_pref!r}, shas={type(imm_shas).__name__})!"
+        )
+    if True:
         rec_raw_list = rc_doc.get("raw_text_files")
         if not isinstance(rec_raw_list, list) or len(rec_raw_list) != 6 or len(set(str(x) for x in rec_raw_list)) != 6:
             raise RuntimeError(f"Immutable G2 manifest for {sp.run_id} missing exact 6 raw_text_files: {rec_raw_list!r}")
@@ -1748,9 +1893,7 @@ def _reconcile_remote_g2_artifacts(
                 else:
                     shutil.copy2(src_dl, st_bdir / fn)
 
-            # Rebind host-relative paths inside staged metrics_*.json / VERIFIED.json to target host's final res_dir ONLY if needed
-            # Wait: verify_eval_outputs reads `paired_file` from `metrics_{rid}.json` and matches `str(mp)` in `VERIFIED.json["variants"]`.
-            # First promote atomically ONLY after verifying staged integrity!
+            # Authenticate original producer VERIFIED.json receipts (metrics_sha256 & paired_sha256) BEFORE any cross-host path rebinding!
             st_mp = st_res / f"metrics_{sp.run_id}.json"
             st_pf = st_res / paired_fn
             st_vf = st_bdir / "VERIFIED.json"
@@ -1758,20 +1901,40 @@ def _reconcile_remote_g2_artifacts(
             st_vf_obj = json.loads(st_vf.read_text(encoding="utf-8"))
             orig_m_bytes = st_mp.read_bytes()
             orig_vf_bytes = st_vf.read_bytes()
-            # Temporarily point staged copies at staged paths if the original producer host path does not exist locally
+            orig_m_sha = compute_bytes_sha256(st_mp)
+            orig_pf_sha = compute_bytes_sha256(st_pf)
+            if orig_m_sha != imm_shas[f"metrics_{sp.run_id}.json"] or orig_pf_sha != imm_shas[paired_fn]:
+                raise RuntimeError(f"Staged G2 metrics/paired SHA-256 mismatch for {sp.run_id}!")
+            if not isinstance(st_vf_obj, dict) or not isinstance(st_vf_obj.get("variants"), list):
+                raise RuntimeError(f"Malformed immutable G2 VERIFIED.json for {sp.run_id}!")
+            matched_orig_ve = [
+                _ve for _ve in st_vf_obj["variants"] if isinstance(_ve, dict) and _ve.get("run_id") == sp.run_id
+            ]
+            if len(matched_orig_ve) != 1:
+                raise RuntimeError(f"Immutable G2 VERIFIED.json missing exact variant entry for {sp.run_id}!")
+            orig_ve = matched_orig_ve[0]
+            if orig_ve.get("paired_sha256") != orig_pf_sha:
+                raise RuntimeError(
+                    f"Immutable G2 VERIFIED.json paired_sha256={orig_ve.get('paired_sha256')!r} != {orig_pf_sha!r} before path rebinding!"
+                )
+            orig_ve_msha = str(orig_ve.get("metrics_sha256") or "").strip()
+            if len(orig_ve_msha) != 64 or orig_ve_msha != orig_m_sha:
+                raise RuntimeError(
+                    f"Immutable G2 VERIFIED.json missing or mismatched producer metrics_sha256={orig_ve_msha!r} != {orig_m_sha!r} before path rebinding!"
+                )
+
+            # Temporarily point staged copies at staged paths to validate complete staged tree
             st_m_check = dict(st_m_obj)
             st_m_check["paired_file"] = str(st_pf)
             st_mp.write_text(json.dumps(st_m_check, indent=2, ensure_ascii=False), encoding="utf-8")
             st_mp_sha_chk = compute_bytes_sha256(st_mp)
-            if isinstance(st_vf_obj.get("variants"), list):
-                st_vf_check = json.loads(orig_vf_bytes.decode("utf-8"))
-                for _ve in st_vf_check["variants"]:
-                    if isinstance(_ve, dict) and _ve.get("run_id") == sp.run_id:
-                        _ve["metrics_file"] = str(st_mp)
-                        _ve["paired_file"] = str(st_pf)
-                        if "metrics_sha256" in _ve:
-                            _ve["metrics_sha256"] = st_mp_sha_chk
-                st_vf.write_text(json.dumps(st_vf_check, indent=2, ensure_ascii=False), encoding="utf-8")
+            st_vf_check = json.loads(orig_vf_bytes.decode("utf-8"))
+            for _ve in st_vf_check["variants"]:
+                if isinstance(_ve, dict) and _ve.get("run_id") == sp.run_id:
+                    _ve["metrics_file"] = str(st_mp)
+                    _ve["paired_file"] = str(st_pf)
+                    _ve["metrics_sha256"] = st_mp_sha_chk
+            st_vf.write_text(json.dumps(st_vf_check, indent=2, ensure_ascii=False), encoding="utf-8")
             if not _is_valid_g2_dual_export_record(
                 rc_doc,
                 st_m_check,
@@ -1789,10 +1952,7 @@ def _reconcile_remote_g2_artifacts(
             final_pf = res_dir / paired_fn
             same_host_paths = (
                 Path(str(st_m_obj.get("paired_file") or "")) == final_pf
-                and any(
-                    isinstance(_v, dict) and _v.get("run_id") == sp.run_id and Path(str(_v.get("metrics_file") or "")) == final_mp
-                    for _v in (st_vf_obj.get("variants") or [])
-                )
+                and Path(str(orig_ve.get("metrics_file") or "")) == final_mp
             )
             if same_host_paths:
                 st_mp.write_bytes(orig_m_bytes)
@@ -1807,90 +1967,64 @@ def _reconcile_remote_g2_artifacts(
                     if isinstance(_ve, dict) and _ve.get("run_id") == sp.run_id:
                         _ve["metrics_file"] = str(final_mp)
                         _ve["paired_file"] = str(final_pf)
-                        if "metrics_sha256" in _ve:
-                            _ve["metrics_sha256"] = final_m_sha
+                        _ve["metrics_sha256"] = final_m_sha
                 st_vf.write_text(json.dumps(st_vf_final, indent=2, ensure_ascii=False), encoding="utf-8")
 
-            # Atomic promotion to live directories (clearing stale files in b_local and conflicting paired extension)
-            for old_f in list(b_local.iterdir()):
-                if old_f.is_file():
-                    old_f.unlink()
-            for b_f in sorted(st_bdir.iterdir()):
-                if b_f.is_file():
-                    os.replace(str(b_f), str(b_local / b_f.name))
-            for r_f in sorted(st_res.iterdir()):
-                if r_f.is_file():
-                    os.replace(str(r_f), str(res_dir / r_f.name))
-            other_ext = ".jsonl.gz" if paired_fn.endswith(".jsonl.zst") else ".jsonl.zst"
-            (res_dir / f"paired_{sp.run_id}{other_ext}").unlink(missing_ok=True)
-            for d_f in sorted(st_diag.iterdir()):
-                if d_f.is_file():
-                    os.replace(str(d_f), str(diag_dir / d_f.name))
+            # Preserve any existing local recovery checkpoints across generation-level directory swap!
+            for keep_ckpt_fn in ("resume_state.pt", "_prev_valid_local_resume_state.pt.bak", "retain_adapter.flag"):
+                if (b_local / keep_ckpt_fn).is_file() and not (st_bdir / keep_ckpt_fn).exists():
+                    shutil.copy2(str(b_local / keep_ckpt_fn), str(st_bdir / keep_ckpt_fn))
+
+            # Recoverable generation-level promotion: atomic directory rename for b_local + rollback on any mid-promotion failure!
+            b_bak = runs_dir / f".g2_bak_{sp.run_id}_{os.getpid()}"
+            shutil.rmtree(b_bak, ignore_errors=True)
+            had_b_local = b_local.exists()
+            res_baks: List[Tuple[Path, Optional[bytes]]] = []
+            diag_baks: List[Tuple[Path, Optional[bytes]]] = []
+            b_swapped = False
+            try:
+                for r_f in sorted(st_res.iterdir()):
+                    if r_f.is_file():
+                        tgt_r = res_dir / r_f.name
+                        res_baks.append((tgt_r, tgt_r.read_bytes() if tgt_r.is_file() else None))
+                for d_f in sorted(st_diag.iterdir()):
+                    if d_f.is_file():
+                        tgt_d = diag_dir / d_f.name
+                        diag_baks.append((tgt_d, tgt_d.read_bytes() if tgt_d.is_file() else None))
+                if had_b_local:
+                    os.replace(str(b_local), str(b_bak))
+                os.replace(str(st_bdir), str(b_local))
+                b_swapped = True
+                for r_f in sorted(st_res.iterdir()):
+                    if r_f.is_file():
+                        os.replace(str(r_f), str(res_dir / r_f.name))
+                for d_f in sorted(st_diag.iterdir()):
+                    if d_f.is_file():
+                        os.replace(str(d_f), str(diag_dir / d_f.name))
+                other_ext = ".jsonl.gz" if paired_fn.endswith(".jsonl.zst") else ".jsonl.zst"
+                (res_dir / f"paired_{sp.run_id}{other_ext}").unlink(missing_ok=True)
+            except Exception:
+                # Roll back every partial change so b_local is NEVER left empty or missing resume_state.pt!
+                if b_bak.exists():
+                    if b_local.exists() and b_swapped:
+                        shutil.rmtree(b_local, ignore_errors=True)
+                    if not b_local.exists():
+                        os.replace(str(b_bak), str(b_local))
+                for tgt_p, old_b in [*res_baks, *diag_baks]:
+                    try:
+                        if old_b is None:
+                            tgt_p.unlink(missing_ok=True)
+                        else:
+                            tgt_p.write_bytes(old_b)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if b_swapped and b_bak.exists():
+                    shutil.rmtree(b_bak, ignore_errors=True)
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
         return
-
-    # Legacy pre-immutable G2 record reconciliation
-    r_run_p = f"{hf_c.subdir}/runs/{sp.run_id}"
-    r_fw3_p = f"{hf_c.subdir}/forensics_wave3"
-    m_done_p = res_dir / f"metrics_{sp.run_id}.json"
-    r_m_p = f"{r_run_p}/metrics_{sp.run_id}.json"
-    if not m_done_p.is_file():
-        if not hf_c.file_exists(r_m_p) or not hf_c.download_file(r_m_p, m_done_p):
-            raise RuntimeError(f"Remote G2 comparison exists for {sp.run_id}, but metrics {r_m_p} missing or download failed!")
-    raw_names = rc_doc.get("raw_text_files")
-    if isinstance(raw_names, list) and len(raw_names) == 6 and all(
-        str(x).endswith((".jsonl.zst", ".jsonl.gz")) for x in raw_names
-    ):
-        exp_raw_names = [str(x) for x in raw_names]
-    else:
-        exp_raw_names = [
-            f"forensic_texts_{sp.run_id}_{obs_t}_{if_n}.jsonl.zst"
-            for obs_t in ("obs1_in_process_export", "obs2_saved_bundle_remerge")
-            for if_n in G2_REQUIRED_INTERFACES
-        ]
-    for _fn in [str(rc_doc.get("obs1_summary_file") or ""), str(rc_doc.get("obs2_summary_file") or ""), *exp_raw_names]:
-        if not _fn or Path(_fn).name != _fn or _fn.endswith(".tmp"):
-            raise RuntimeError(f"Remote G2 comparison for {sp.run_id} contains invalid artifact filename {_fn!r}")
-        _rf = f"{r_fw3_p}/{_fn}"
-        if not hf_c.file_exists(_rf):
-            raise RuntimeError(f"Missing remote G2 forensic artifact {_rf}!")
-        if not (diag_dir / _fn).is_file() and not hf_c.download_file(_rf, diag_dir / _fn):
-            raise RuntimeError(f"Failed restoring required remote G2 forensic artifact {_rf}!")
-    r_bund = f"{r_run_p}/train_done_adapter.tar.zst"
-    if not hf_c.file_exists(r_bund):
-        raise RuntimeError(f"Remote G2 comparison exists for {sp.run_id}, but retained bundle {r_bund} is missing!")
-    w_loc = b_local / "adapter_weights.safetensors"
-    if (not w_loc.is_file()) or (exp_src_w and compute_model_dir_weights_sha256(w_loc) != exp_src_w):
-        stage_d = runs_dir / f".g2_stage_leg_{sp.run_id}_{os.getpid()}"
-        shutil.rmtree(stage_d, ignore_errors=True)
-        stage_d.mkdir(parents=True, exist_ok=True)
-        _tar_tmp = stage_d / "train_done_adapter.tar.zst"
-        try:
-            if not hf_c.download_file(r_bund, _tar_tmp):
-                raise RuntimeError(f"Failed downloading retained G2 bundle {r_bund}!")
-            _unpack_bundle_tar_zst(_tar_tmp, stage_d)
-            _tar_tmp.unlink(missing_ok=True)
-            for ex_f in stage_d.iterdir():
-                if ex_f.is_file():
-                    os.replace(str(ex_f), str(b_local / ex_f.name))
-        finally:
-            shutil.rmtree(stage_d, ignore_errors=True)
-    for req_meta_fn in ("train_manifest.json", "TRAIN_DONE.json", "adapter_meta.json", "probe_trace.jsonl", "EVAL_DONE.json", "VERIFIED.json"):
-        r_meta_f = f"{r_run_p}/{req_meta_fn}"
-        if not hf_c.file_exists(r_meta_f):
-            raise RuntimeError(f"Missing remote G2 metadata/marker {r_meta_f}!")
-        if not (b_local / req_meta_fn).is_file() and not hf_c.download_file(r_meta_f, b_local / req_meta_fn):
-            raise RuntimeError(f"Failed restoring remote G2 metadata/marker {r_meta_f}!")
-    if _select_verified_paired_archive(b_local, res_dir, sp.run_id) is None:
-        for _pext in (".jsonl.zst", ".jsonl.gz"):
-            _rp_f = f"{r_run_p}/paired_{sp.run_id}{_pext}"
-            if hf_c.file_exists(_rp_f) and hf_c.download_file(_rp_f, res_dir / f"paired_{sp.run_id}{_pext}"):
-                if _select_verified_paired_archive(b_local, res_dir, sp.run_id) is not None:
-                    break
-                (res_dir / f"paired_{sp.run_id}{_pext}").unlink(missing_ok=True)
-        if _select_verified_paired_archive(b_local, res_dir, sp.run_id) is None:
-            raise RuntimeError(f"Failed restoring verified paired archive matching VERIFIED.json for {sp.run_id}!")
 def run_wave3_phase(
     phase: str,
     work_root: Path,

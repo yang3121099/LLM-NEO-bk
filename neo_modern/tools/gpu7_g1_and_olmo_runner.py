@@ -82,6 +82,7 @@ def main() -> None:
         detail: str,
         artifacts_sha256: dict[str, str] | None = None,
         attempt_id: str | None = None,
+        owner_token: str | None = None,
     ) -> None:
         _publish_wave3_phase_marker(
             "G1",
@@ -92,11 +93,12 @@ def main() -> None:
             work_dir=work,
             hf_client=hf_client,
             attempt_id=attempt_id,
+            owner_token=owner_token,
         )
 
     def run_g1() -> None:
-        g1_att = _begin_wave3_phase_attempt("G1", role="GPU7_G1_RUNNER", work_dir=work, hf_client=hf_client)
-        print(f"[GPU7-G1] LAUNCH WAVE3 G1 (vllm_util=0.34, attempt={g1_att})", flush=True)
+        g1_att, g1_owner = _begin_wave3_phase_attempt("G1", role="GPU7_G1_RUNNER", work_dir=work, hf_client=hf_client)
+        print(f"[GPU7-G1] LAUNCH WAVE3 G1 (vllm_util=0.34, attempt={g1_att}, owner={g1_owner})", flush=True)
         with (log_dir / "gpu7_G1_forensics.log").open("w") as lf:
             rc = subprocess.call(
                 [py, "-m", "neo_modern.tools.wave3_decisive_verification", "--phase", "G1", "--work_root", str(work)],
@@ -107,7 +109,7 @@ def main() -> None:
             )
         if rc != 0:
             try:
-                _publish_g1_phase_marker(succeeded=False, detail=f"rc={rc}", attempt_id=g1_att)
+                _publish_g1_phase_marker(succeeded=False, detail=f"rc={rc}", attempt_id=g1_att, owner_token=g1_owner)
             except Exception:
                 pass
             raise RuntimeError(f"Wave-3 G1 forensic phase failed with non-zero exit code rc={rc}")
@@ -155,10 +157,16 @@ def main() -> None:
                             ):
                                 raise RuntimeError(f"Failed uploading G1 forensic artifact {rem_fw3_p} to Private HF")
             g1_digests = _collect_validated_phase_artifacts_sha256("G1", work_dir=work)
-            _publish_g1_phase_marker(succeeded=True, detail="ok", artifacts_sha256=g1_digests, attempt_id=g1_att)
+            _publish_g1_phase_marker(
+                succeeded=True,
+                detail="ok",
+                artifacts_sha256=g1_digests,
+                attempt_id=g1_att,
+                owner_token=g1_owner,
+            )
         except Exception as g1_exc:
             try:
-                _publish_g1_phase_marker(succeeded=False, detail=str(g1_exc), attempt_id=g1_att)
+                _publish_g1_phase_marker(succeeded=False, detail=str(g1_exc), attempt_id=g1_att, owner_token=g1_owner)
             except Exception:
                 pass
             raise

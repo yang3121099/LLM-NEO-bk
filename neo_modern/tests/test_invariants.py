@@ -5361,7 +5361,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
         var_tmp_free_gb=200.0,
         merged_temp_root=str(tmp_path / "merged"),
         shm_fallback_used=False,
-        batch_schedule=BatchSchedule(per_device_batch_size=1, grad_accum_steps=16, world_size=1),
+        batch_schedule=BatchSchedule(1, 16, 1, 16, True, 0.0),
     )
     with pytest.raises(RuntimeError, match="75 GiB|5090"):
         validate_spec_hardware_and_schedule(specs[0], prof_5090, enable_companion_stream=False)
@@ -5377,7 +5377,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(tmp_path: P
         var_tmp_free_gb=200.0,
         merged_temp_root=str(tmp_path / "merged"),
         shm_fallback_used=False,
-        batch_schedule=BatchSchedule(per_device_batch_size=4, grad_accum_steps=4, world_size=1),
+        batch_schedule=BatchSchedule(4, 4, 1, 16, False, 0.25),
     )
     locked_sched, _ = validate_spec_hardware_and_schedule(specs[0], prof_a100, enable_companion_stream=False)
     assert locked_sched.world_size == 1

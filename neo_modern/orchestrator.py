@@ -49,8 +49,8 @@ TierName = Literal["tier0", "tier1", "tier2", "tier3"]
 DEFAULT_HF_PRIVATE_REPO = "yang31210999/gemini-icml2027-ops"
 DEFAULT_HF_SUBDIR = os.environ.get("NEO_HF_SUBDIR", "llm_neo_2027")
 DEFAULT_LRS: Tuple[float, ...] = (2e-5, 7e-5, 2e-4, 6e-4)
-MAX_HF_ADAPTER_BUNDLE_BYTES = 150 * 1024 * 1024
-MAX_RETAINED_HF_ADAPTER_BUNDLE_BYTES = 512 * 1024 * 1024
+MAX_HF_ADAPTER_BUNDLE_BYTES = 2048 * 1024 * 1024
+MAX_RETAINED_HF_ADAPTER_BUNDLE_BYTES = 2048 * 1024 * 1024
 
 _OOM_SIGNATURES = (
     "out of memory",
@@ -2681,8 +2681,8 @@ def _run_single_experiment_locked(
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
             if not (is_lora and hf_client.available and ckpt_file.exists()):
                 return None
-            # Upload mid-run checkpoints at steps 200, 400, ... on real 625-step runs (never on tiny <200-step unit tests)
-            if _step < 200 or (_step % 200 != 0):
+            # Upload mid-run checkpoints every 100 steps (100, 200, ...) on real 625-step runs (never on tiny <100-step unit tests)
+            if _step < 100 or (_step % 100 != 0):
                 return None
             try:
                 sz = ckpt_file.stat().st_size

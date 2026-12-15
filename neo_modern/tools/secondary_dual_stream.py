@@ -109,7 +109,8 @@ def _build_candidates(work_root: Path, mode: str):
     queue = []
     if mode in ("all_h200", "h200_no_q35"):
         # H200 140G: co-schedule 2D.1 4B-LoRA blind train alongside Primary 2C (~76G + ~36G = 112G/140G!), banking smallest ranks first
-        for sp in sorted(build_stage2_manifest(batch_groups=["2D.1"]), key=lambda s: (s.lora_rank, s.run_id)):
+        uk_inflight = {"s2d1_qwen3_4b_skl_std_r8_lr2e-05_s42", "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42"}
+        for sp in sorted(build_stage2_manifest(batch_groups=["2D.1"]), key=lambda s: (1 if s.run_id in uk_inflight else 0, s.lora_rank, s.run_id)):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
         for grp in ("2B", "2A"):
@@ -155,7 +156,8 @@ def _build_candidates(work_root: Path, mode: str):
                 queue.append((esp, False, (str(cache / "qwen3_8b_10k.jsonl"), None)))
     elif mode in ("h200_node", "pro6000_4x_2c_2b_2d1"):
         # Bank fast low/mid-rank 2D.1 4B-LoRA blind train runs first (resuming any rolling_mid_ckpt), then r=256 and 2B LoRA fallback
-        for sp in sorted(build_stage2_manifest(batch_groups=["2D.1"]), key=lambda s: (s.lora_rank, s.run_id)):
+        uk_inflight = {"s2d1_qwen3_4b_skl_std_r8_lr2e-05_s42", "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42"}
+        for sp in sorted(build_stage2_manifest(batch_groups=["2D.1"]), key=lambda s: (1 if s.run_id in uk_inflight else 0, s.lora_rank, s.run_id)):
             if sp.parameterization != "full":
                 queue.append((sp, True, ds_map[sp.dataset_tag]))
         for sp in reversed(build_stage2_manifest(batch_groups=["2B"])):

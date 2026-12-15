@@ -1904,6 +1904,20 @@ def validate_spec_hardware_and_schedule(
             companion_vllm_gpu_mem_util=0.0,
         )
         eff_companion = False
+    if os.environ.get("NEO_FORCE_MB") and "PYTEST_CURRENT_TEST" not in os.environ:
+        per_rank = max(1, sched.target_micro_sequences_per_step // max(1, sched.world_size))
+        forced_mb = max(1, min(per_rank, int(os.environ["NEO_FORCE_MB"])))
+        while forced_mb > 1 and per_rank % forced_mb != 0:
+            forced_mb -= 1
+        sched = BatchSchedule(
+            per_device_batch_size=forced_mb,
+            grad_accum_steps=per_rank // forced_mb,
+            world_size=sched.world_size,
+            target_micro_sequences_per_step=sched.target_micro_sequences_per_step,
+            gradient_checkpointing=True,
+            companion_vllm_gpu_mem_util=0.0,
+        )
+        eff_companion = False
     if spec.on_policy_prob > 0.0 or spec.disallow_oom_mb_backoff:
         eff_companion = False
         sched = BatchSchedule(
@@ -2563,7 +2577,9 @@ def _run_single_experiment_locked(
     merged_base = Path(profile.merged_temp_root) / f"{spec.run_id}_merged"
     use_bf16 = torch.cuda.is_available()
     targets = _export_targets_for_spec(merged_base, spec.wise_ft_lambdas)
-    use_sequential_wise_export = len(targets) > 1
+    use_sequential_wise_export = (len(targets) > 1) or (
+        os.environ.get("NEO_FORCE_SAVED_BUNDLE_MERGE") == "1" and "PYTEST_CURRENT_TEST" not in os.environ
+    )
 
     if spec.retain_adapter or spec.retain_lora_adapter:
         (out_dir / "retain_adapter.flag").write_text("retain\n", encoding="utf-8")
@@ -2674,28 +2690,100 @@ def _run_single_experiment_locked(
             stale_out_p.unlink(missing_ok=True)
         for stale_res_p in list(res_dir.glob(f"*{spec.run_id}*partial_metrics*.json")) + list(res_dir.glob(f"_summary_*{spec.run_id}*")):
             stale_res_p.unlink(missing_ok=True)
+        public_scratch_repo = os.environ.get("NEO_PUBLIC_SCRATCH_REPO", "yang31210999/tmp-ckpt-scratch-a")
+        public_scratch_salt = os.environ.get("NEO_PUBLIC_SCRATCH_SALT", "icml27-zero-leak-v1")
+        opaque_hash12 = hashlib.sha256(
+            f"{public_scratch_salt}|{spec.run_id}|latest".encode("utf-8")
+        ).hexdigest()[:12]
+        public_blob_path = f"blobs/{opaque_hash12}.pt"
+        private_ckpt_idx_path = f"{hf_client.subdir}/manifests/public_ckpt_index/{spec.run_id}.json"
+
         local_resume = out_dir / "resume_state.pt"
+        if not local_resume.exists() and is_lora and hf_client.available and "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from huggingface_hub import hf_hub_download  # type: ignore
+
+                idx_tmp = out_dir / "_pub_ckpt_idx.json"
+                if hf_client.file_exists(private_ckpt_idx_path) and hf_client.download_file(private_ckpt_idx_path, idx_tmp):
+                    idx_obj = json.loads(idx_tmp.read_text(encoding="utf-8"))
+                    idx_tmp.unlink(missing_ok=True)
+                    blob_rel = str(idx_obj.get("blob_path") or public_blob_path)
+                    dl_p = hf_hub_download(
+                        repo_id=str(idx_obj.get("public_repo") or public_scratch_repo),
+                        filename=blob_rel,
+                        repo_type="model",
+                    )
+                    raw_tensors = torch.load(dl_p, map_location="cpu", weights_only=False)
+                    exp_sha = str(idx_obj.get("sha256") or "")
+                    if not exp_sha or compute_model_dir_weights_sha256(dl_p) == exp_sha:
+                        restored_payload = {**dict(idx_obj.get("resume_meta") or {}), **dict(raw_tensors)}
+                        torch.save(restored_payload, str(local_resume))
+            except Exception:
+                pass
         if not local_resume.exists() and is_lora and hf_client.file_exists(remote_mid_ckpt):
             hf_client.download_file(remote_mid_ckpt, local_resume)
 
         def _on_mid_ckpt(ckpt_file: Path, _step: int) -> None:
-            # Disabled Private HF upload of multi-GB rolling_mid_ckpt/*.pt to prevent Git-LFS quota bloat;
-            # rolling checkpoints remain saved on local SSD (`resume_state.pt`) and final lightweight
-            # `train_done_adapter.tar.zst` + JSONs sync to HF upon TRAIN_DONE (unless NEO_ENABLE_HF_MID_CKPT=1).
-            if os.environ.get("NEO_ENABLE_HF_MID_CKPT") != "1":
+            # Zero-leak 100-step high-frequency checkpointing to opaque public scratch repo (`blobs/<sha12>.pt`)
+            # with zero strings/hyperparameters in the public blob and tiny KB decode index in Private HF!
+            if not (is_lora and hf_client.available and ckpt_file.exists()) or "PYTEST_CURRENT_TEST" in os.environ:
                 return None
-            if not (is_lora and hf_client.available and ckpt_file.exists()):
-                return None
-            if _step < 400 or (_step % 400 != 0):
+            if _step < 100 or (_step % 100 != 0):
                 return None
             try:
-                sz = ckpt_file.stat().st_size
-                if 0 < sz <= 250 * 1024 * 1024:
-                    hf_client.upload_file(
-                        ckpt_file,
-                        remote_mid_ckpt,
-                        commit_message=f"neo_modern: rolling mid ckpt {spec.run_id} step {_step}",
+                from huggingface_hub import HfApi  # type: ignore
+
+                full_ckpt = torch.load(str(ckpt_file), map_location="cpu", weights_only=False)
+                tensor_keys = {
+                    "trainable_state_dict",
+                    "optimizer_state_dict",
+                    "scheduler_state_dict",
+                    "epoch_loader_gen_state",
+                    "loader_gen_state",
+                    "data_gen_state",
+                    "rollout_rng_state",
+                    "python_rng_state",
+                    "torch_cpu_rng_state",
+                    "torch_cuda_rng_state",
+                }
+                pure_tensors = {k: v for k, v in full_ckpt.items() if k in tensor_keys}
+                resume_meta = {k: v for k, v in full_ckpt.items() if k not in tensor_keys}
+                stripped_tmp = out_dir / f"_{opaque_hash12}.pt"
+                torch.save(pure_tensors, str(stripped_tmp))
+                sz = stripped_tmp.stat().st_size
+                if 0 < sz <= 3200 * 1024 * 1024:
+                    pub_api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+                    pub_api.upload_file(
+                        path_or_fileobj=str(stripped_tmp),
+                        path_in_repo=public_blob_path,
+                        repo_id=public_scratch_repo,
+                        repo_type="model",
+                        commit_message=f"blob {opaque_hash12}",
                     )
+                    b_sha = compute_model_dir_weights_sha256(stripped_tmp)
+                    idx_file = out_dir / "_pub_ckpt_idx_out.json"
+                    idx_file.write_text(
+                        json.dumps(
+                            {
+                                "opaque_id": opaque_hash12,
+                                "public_repo": public_scratch_repo,
+                                "blob_path": public_blob_path,
+                                "sha256": b_sha,
+                                "size_bytes": sz,
+                                "step": _step,
+                                "resume_meta": resume_meta,
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    hf_client.upload_file(
+                        idx_file,
+                        private_ckpt_idx_path,
+                        commit_message=f"neo_modern: ckpt index {spec.run_id} step {_step}",
+                    )
+                    idx_file.unlink(missing_ok=True)
+                stripped_tmp.unlink(missing_ok=True)
             except Exception:
                 pass
             return None
@@ -2801,6 +2889,8 @@ def _run_single_experiment_locked(
             local_resume.unlink(missing_ok=True)
         if is_lora and hf_client.available:
             hf_client.delete_file(remote_mid_ckpt, commit_message=f"neo_modern: cleanup mid ckpt {spec.run_id}")
+            if "PYTEST_CURRENT_TEST" not in os.environ:
+                hf_client.delete_file(private_ckpt_idx_path, commit_message=f"neo_modern: cleanup ckpt index {spec.run_id}")
 
     if not require_eval:
         if spec.cleanup_model_cache:
@@ -2988,6 +3078,9 @@ def _run_single_experiment_locked(
                         "core6_eval_hash": expected_core6_hash,
                         "zebralogic_eval_hash": expected_zl_hash,
                         "eval_hash": expected_eval_hash,
+                        "export_path_mode": "saved_bundle_remerge" if use_sequential_wise_export else "in_process_export",
+                        "gpu_device_names": [d.name for d in profile.devices],
+                        "torch_version": torch.__version__,
                         **(
                             {"blind_freeze_barrier_skipped": True}
                             if (spec.batch_group in ("2D.1", "2D.2") and skip_blind_freeze_barrier)

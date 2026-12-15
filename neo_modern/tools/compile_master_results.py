@@ -2236,10 +2236,9 @@ def score_blind_rankings(
         got_sels = sorted(rankings_dict.keys()) if isinstance(rankings_dict, dict) else None
         raise ValueError(f"Frozen blind rankings selectors {got_sels} != exact required {sorted(expected_sel_keys)}.")
 
-    runs, _, _, _, _, _ = _collect_deduplicated_assets_full(results_root)
-    verified_cands: set[str] = set()
-    eval_summary: Dict[str, Any] = {}
-    for sel_key, lower_better, desc in BLIND_SELECTORS:
+    # Validate ALL 6 selector permutations & exact regenerated feature orders BEFORE scanning/resolving any final metrics!
+    validated_rankings: Dict[str, List[str]] = {}
+    for sel_key, lower_better, _ in BLIND_SELECTORS:
         raw_ranked_obj = rankings_dict.get(sel_key)
         if not isinstance(raw_ranked_obj, list):
             raise ValueError(f"Frozen ranking for '{sel_key}' must be a list of candidate IDs.")
@@ -2262,6 +2261,13 @@ def score_blind_rankings(
                 raise ValueError(
                     f"Frozen ranking for '{sel_key}' disagrees with exact regenerated canonical feature order!"
                 )
+        validated_rankings[sel_key] = raw_ranked
+
+    runs, _, _, _, _, _ = _collect_deduplicated_assets_full(results_root)
+    verified_cands: set[str] = set()
+    eval_summary: Dict[str, Any] = {}
+    for sel_key, lower_better, desc in BLIND_SELECTORS:
+        raw_ranked = validated_rankings[sel_key]
         resolved: List[Tuple[str, Dict[str, Any]]] = []
         missing: List[str] = []
         for rid in raw_ranked:

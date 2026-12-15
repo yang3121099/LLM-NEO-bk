@@ -535,7 +535,6 @@ def run_forensic_eval_on_target(
         validate_wave3_datacenter_hardware,
     )
     from transformers import AutoTokenizer
-    from vllm import LLM, SamplingParams  # type: ignore
 
     diag_profile = detect_hardware_profile(strict_arch_check=False)
     if enforce_hardware_gate:
@@ -646,6 +645,8 @@ def run_forensic_eval_on_target(
         suites = load_benchmark_suites_from_hf(names=list(benchmarks))
         tokenizer = AutoTokenizer.from_pretrained(eval_path)
         proto_hash = compute_diagnostic_protocol_hash(interfaces, benchmarks, max_tokens)
+
+        from vllm import LLM, SamplingParams  # type: ignore
 
         llm = LLM(
             model=eval_path,

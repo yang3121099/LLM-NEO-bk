@@ -4252,9 +4252,17 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     freeze_f.write_text(json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes})), encoding="utf-8")
     with pytest.raises(ValueError, match="missing mandatory `candidate_training_hashes`"):
         validate_blind_freeze_json(freeze_f, [s2_2d1])
-    # Valid complete signed freeze
+    # Missing mandatory candidate_probe_sha256 on 2D.1 freeze MUST fail!
     freeze_f.write_text(
         json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes, "candidate_probe_trace_sha256": full_probe_hashes})),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing mandatory `candidate_probe_sha256`"):
+        validate_blind_freeze_json(freeze_f, [s2_2d1])
+    full_probe_dataset_hashes = {sp.run_id: "e" * 64 for sp in real_2d1_all}
+    # Valid complete signed freeze
+    freeze_f.write_text(
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": full_weight_hashes, "candidate_training_hashes": full_train_hashes, "candidate_probe_trace_sha256": full_probe_hashes, "candidate_probe_sha256": full_probe_dataset_hashes})),
         encoding="utf-8",
     )
     run_o = tmp_path / "blind_out"
@@ -4280,32 +4288,42 @@ def test_round4_split_core6_eval_hash_blind_freeze_barrier_and_resume_hashes(
     with pytest.raises(RuntimeError, match="TRAIN_DONE.json"):
         run_orchestrator([s2_2d1], dataset_jsonl="x.jsonl", probe_jsonl=None, output_root=run_o, results_dir=tmp_path / "blind_res", eval_pending_only=True, require_blind_freeze_json=str(freeze_f), hf_sync=False)
 
-    # Positive E2E: train_only_no_eval -> valid signed 22-candidate freeze (matching live TRAIN_DONE hashes) -> eval_pending_only succeeds & writes VERIFIED.json
+    # Positive E2E: train_only_no_eval (with probe_jsonl) -> valid signed 22-candidate freeze (matching live TRAIN_DONE hashes) -> eval_pending_only succeeds & writes VERIFIED.json
     e2e_out = tmp_path / "e2e_out"
     e2e_res = tmp_path / "e2e_res"
-    phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=None, output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True, hf_sync=False)
+    tr_pr = tmp_path / "e2e_q3_probe.jsonl"
+    _write_family_asset_pair(
+        tmp_path / "e2e_q3_unused_ds.jsonl",
+        tr_pr,
+        dataset_tag="qwen3_8b_10k",
+        probe_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-8B",
+        tokenizer_family="qwen3",
+        rows=tr_rows,
+        probe_rows=[{"id": "p0", "prompt": "p0", "response": "a0"}],
+    )
+    tr_pr_sha = hashlib.sha256(tr_pr.read_bytes()).hexdigest()
+    phase1 = run_orchestrator([s2_2d1], dataset_jsonl=str(tr_ds), probe_jsonl=str(tr_pr), output_root=e2e_out, results_dir=e2e_res, train_only_no_eval=True, hf_sync=False)
     assert phase1["status"] == "completed" and (e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").exists()
     assert not (e2e_out / s2_2d1.run_id / "EVAL_DONE.json").exists()
     td_e2e = json.loads((e2e_out / s2_2d1.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
     pt_e2e_p = e2e_out / s2_2d1.run_id / "probe_trace.jsonl"
-    if not pt_e2e_p.is_file():
-        pt_e2e_p.write_text(
-            json.dumps({"run_id": s2_2d1.run_id, "step": int(td_e2e["completed_steps"]), "probe/ce": 0.5}) + "\n",
-            encoding="utf-8",
-        )
+    assert pt_e2e_p.is_file()
     pt_e2e_sha = hashlib.sha256(pt_e2e_p.read_bytes()).hexdigest()
+    assert td_e2e.get("probe_sha256") == tr_pr_sha and td_e2e.get("probe_trace_sha256") == pt_e2e_sha
     live_weight_hashes = {**full_weight_hashes, s2_2d1.run_id: td_e2e["weights_sha256"]}
     live_train_hashes = {**full_train_hashes, s2_2d1.run_id: td_e2e["training_hash"]}
     live_probe_hashes = {**full_probe_hashes, s2_2d1.run_id: pt_e2e_sha}
+    live_probe_ds_hashes = {sp.run_id: tr_pr_sha for sp in real_2d1_all}
     freeze_f.write_text(
-        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": live_weight_hashes, "candidate_training_hashes": live_train_hashes, "candidate_probe_trace_sha256": live_probe_hashes})),
+        json.dumps(_sign_freeze({"candidate_run_ids": all_ids_22, "candidates": full_cands, "rankings": full_rankings, "candidate_spec_hashes": full_spec_hashes, "candidate_weights_sha256": live_weight_hashes, "candidate_training_hashes": live_train_hashes, "candidate_probe_trace_sha256": live_probe_hashes, "candidate_probe_sha256": live_probe_ds_hashes})),
         encoding="utf-8",
     )
     monkeypatch.setattr(orch_mod, "merge_saved_bundle_to_export_dir", lambda _b, ep, **kw: [(1.0, Path(ep)) if not Path(ep).mkdir(parents=True, exist_ok=True) else (1.0, Path(ep))])
     phase2 = run_single_experiment(
         s2_2d1,
         dataset_jsonl=str(tr_ds),
-        probe_jsonl=None,
+        probe_jsonl=str(tr_pr),
         output_root=e2e_out,
         results_dir=e2e_res,
         profile=prof_1,
@@ -4842,10 +4860,13 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
     s2d1_0 = all_2d1[0]
     o_2d1 = tmp_path / "r6_2d1_out"
     r_2d1 = tmp_path / "r6_2d1_res"
+    r6_pr = tmp_path / "r6_probe.jsonl"
+    r6_pr.write_text('{"id":"p0","prompt":"hi","response":"ok"}\n', encoding="utf-8")
+    r6_pr_sha = hashlib.sha256(r6_pr.read_bytes()).hexdigest()
     res_skip = run_single_experiment(
         s2d1_0,
         dataset_jsonl=str(ds),
-        probe_jsonl=None,
+        probe_jsonl=str(r6_pr),
         output_root=o_2d1,
         results_dir=r_2d1,
         profile=prof,
@@ -4864,8 +4885,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
 
     td_2d1 = json.loads((o_2d1 / s2d1_0.run_id / "TRAIN_DONE.json").read_text(encoding="utf-8"))
     pt_2d1_p = o_2d1 / s2d1_0.run_id / "probe_trace.jsonl"
-    if not pt_2d1_p.is_file():
-        pt_2d1_p.write_text(json.dumps({"run_id": s2d1_0.run_id, "step": 1, "probe/ce": 0.5}) + "\n", encoding="utf-8")
+    assert pt_2d1_p.is_file()
     pt_2d1_sha = hashlib.sha256(pt_2d1_p.read_bytes()).hexdigest()
     sel6 = ("min_u1", "min_effective_lr", "min_func_drift_kl", "min_val_fkl", "max_cka_d25", "min_cka_d100")
     ids22 = [sp.run_id for sp in all_2d1]
@@ -4877,6 +4897,7 @@ def test_round6_astra_p0_tamper_invalidation_receipts_and_freeze_hashes(
         "candidate_weights_sha256": {sp.run_id: (td_2d1["weights_sha256"] if sp.run_id == s2d1_0.run_id else "a" * 64) for sp in all_2d1},
         "candidate_training_hashes": {sp.run_id: (td_2d1["training_hash"] if sp.run_id == s2d1_0.run_id else "b" * 16) for sp in all_2d1},
         "candidate_probe_trace_sha256": {sp.run_id: (pt_2d1_sha if sp.run_id == s2d1_0.run_id else "c" * 64) for sp in all_2d1},
+        "candidate_probe_sha256": {sp.run_id: r6_pr_sha for sp in all_2d1},
     }
     f_sha = hashlib.sha256(json.dumps(body_f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
     f_path = tmp_path / "r6_freeze.json"
@@ -6139,30 +6160,154 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     from neo_modern.tools.gpu7_g1_and_olmo_runner import _is_cross_role_wave3_predecessor_completed as _pred_ok_g7
 
     class _FakeDoneHF:
-        def __init__(self, payload):
+        def __init__(self, payload, remote_files=None, in_progress=False):
             self.payload = payload
+            self.remote_files = dict(remote_files or {})
+            self.in_progress = in_progress
             self.available = True
 
         def file_exists(self, rel):
-            return rel.endswith("PHASE_DONE_G1.json") and self.payload is not None
+            if rel.endswith("PHASE_IN_PROGRESS_G1.json"):
+                return self.in_progress
+            if rel.endswith("PHASE_DONE_G1.json"):
+                return self.payload is not None
+            return rel in self.remote_files
 
         def download_file(self, rel, dst):
             Path(dst).parent.mkdir(parents=True, exist_ok=True)
-            Path(dst).write_text(json.dumps(self.payload), encoding="utf-8")
-            return True
+            if rel.endswith("PHASE_IN_PROGRESS_G1.json"):
+                Path(dst).write_text('{"phase":"G1","status":"in_progress"}', encoding="utf-8")
+                return True
+            if rel.endswith("PHASE_DONE_G1.json"):
+                Path(dst).write_text(json.dumps(self.payload), encoding="utf-8")
+                return True
+            if rel in self.remote_files:
+                Path(dst).write_bytes(self.remote_files[rel])
+                return True
+            return False
 
     w3_tmp = tmp_path / "w3_pred_r7"
-    valid_g1_arts = {
-        "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json": "a" * 64,
-        "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json": "b" * 64,
-        "forensic_texts_g1_hist_orig_qwen3_1p7b_base_4shot_plain.jsonl.zst": "c" * 64,
-        "forensic_texts_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100_4shot_plain.jsonl.zst": "d" * 64,
+    import hashlib as _hl_r8
+
+    rem_g1_blobs = {
+        f"llm_neo_stage2_2027/forensics_wave3/{fn}": f"blob_{fn}".encode("utf-8")
+        for fn in (
+            "forensic_summary_g1_hist_orig_qwen3_1p7b_base.json",
+            "forensic_summary_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100.json",
+            "forensic_texts_g1_hist_orig_qwen3_1p7b_base_4shot_plain.jsonl.zst",
+            "forensic_texts_g1_hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100_4shot_plain.jsonl.zst",
+        )
     }
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "failed", "artifacts_sha256": valid_g1_arts}), w3_tmp) is False
-    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {}}), w3_tmp) is False
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}), w3_tmp) is False
-    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": valid_g1_arts}), w3_tmp) is True
-    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "status": "done", "artifacts_sha256": valid_g1_arts}), w3_tmp) is True
+    valid_g1_arts = {
+        Path(k).name: _hl_r8.sha256(v).hexdigest()
+        for k, v in rem_g1_blobs.items()
+    }
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "failed", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": {}}, rem_g1_blobs), w3_tmp) is False
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": {"summary.json": "a" * 64}}, rem_g1_blobs), w3_tmp) is False
+    # Unauthorized role MUST be rejected!
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "UNAUTHORIZED_NODE", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is False
+    # Stale PHASE_DONE_G1 while new attempt is PHASE_IN_PROGRESS_G1 MUST NOT release successor!
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs, in_progress=True), w3_tmp) is False
+    # Removed remote artifact MUST return False!
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, {}), w3_tmp) is False
+    # Valid complete G1 marker with reconciled remote artifact digests -> True!
+    assert _pred_ok_fleet("G1", _FakeDoneHF({"phase": "G1", "role": "H200_8X", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is True
+    assert _pred_ok_g7("G1", _FakeDoneHF({"phase": "G1", "role": "GPU7_G1_RUNNER", "status": "done", "artifacts_sha256": valid_g1_arts}, rem_g1_blobs), w3_tmp) is True
+
+    # (k) Round-8 fault-injection checks (Astra @ ultra Round-7 findings P0-1..P0-7):
+    # 1. P0-3: _load_jsonl and compute_expected_total_steps_and_training_hash import cleanly and match TrainKDConfig
+    from neo_modern.train_kd import TrainKDConfig as _TKD_R8, _load_jsonl as _lj_r8, compute_expected_total_steps_and_training_hash as _ceth_r8
+
+    ds_r8 = tmp_path / "ds_r8.jsonl"
+    ds_r8.write_text('{"id":"0","prompt":"2+2?","response":"4"}\n{"id":"1","prompt":"3+3?","response":"6"}\n', encoding="utf-8")
+    assert len(_lj_r8(ds_r8)) == 2
+    cfg_r8 = _TKD_R8(
+        student_model=specs[0].student_model,
+        teacher_model=specs[0].teacher_model,
+        dataset_jsonl=str(ds_r8),
+        output_dir=str(tmp_path / "o_r8"),
+        run_id=specs[0].run_id,
+        per_device_batch_size=1,
+        grad_accum_steps=1,
+        spec_hash=specs[0].spec_hash,
+    )
+    ds_sha_r8, tot_st_r8, th_r8 = _ceth_r8(cfg_r8, world_size=1)
+    assert len(ds_sha_r8) == 64 and tot_st_r8 == 2 and len(th_r8) == 16
+
+    # 2. P0-1: G3/H3/G4 phase marker validator rejects unrelated {} JSON artifacts
+    from neo_modern.tools.h200_fleet_runner import _is_valid_phase_done_marker_doc as _v_marker_r8
+
+    assert _v_marker_r8("G3", {"phase": "G3", "role": "JP_PRO6000_GPU_0", "status": "done", "artifacts_sha256": {"unrelated.json": "a" * 64}}) is False
+    assert _v_marker_r8("H3", {"phase": "H3", "role": "JP_PRO6000_GPU_0", "status": "done", "artifacts_sha256": {"unrelated.json": "a" * 64}}) is False
+    assert _v_marker_r8("G4", {"phase": "G4", "role": "KR_PRO6000_GPU_1", "status": "done", "artifacts_sha256": {"unrelated.json": "a" * 64}}) is False
+
+    # 3. P0-4: _decompress_and_verify_forensic_raw_archive rejects corrupt non-empty .jsonl.gz/.jsonl.zst and wrong item counts
+    import gzip as _gz_r8
+    from neo_modern.tools.wave3_decisive_verification import _decompress_and_verify_forensic_raw_archive as _dv_raw_r8
+
+    corrupt_zst = tmp_path / "corrupt_raw.jsonl.zst"
+    corrupt_zst.write_bytes(b"NOT_VALID_ZSTD_BYTES_12345")
+    assert _dv_raw_r8(corrupt_zst) is False
+    short_gz = tmp_path / "short_raw.jsonl.gz"
+    with _gz_r8.open(short_gz, "wt", encoding="utf-8") as gzf:
+        gzf.write('{"benchmark":"math500","id":"m0","raw_text":"\\\\boxed{4}"}\n')
+    assert _dv_raw_r8(short_gz) is False  # 1 != 500 math500 + 1319 gsm8k
+    assert _dv_raw_r8(short_gz, expected_counts={"math500": 1}) is True
+
+    # 4. P0-7: freeze_blind_rankings rejects sub-cohort objective prefix slicing on registered Stage-2 2D.1 candidates!
+    sub_slice_root = tmp_path / "bf_sub_slice"
+    real_2d1_rid = "s2d1_qwen3_4b_skl_lowlr_r16_lr5e-06_s42"
+    srd = sub_slice_root / real_2d1_rid
+    srd.mkdir(parents=True)
+    spt = srd / "probe_trace.jsonl"
+    spt.write_text(
+        json.dumps(
+            {
+                "run_id": real_2d1_rid,
+                "step": 625,
+                "probe/ce": 0.41,
+                "probe/val_fkl": 0.35,
+                "probe/func_drift_kl_orig": 0.12,
+                "probe/cka_d25": 0.95,
+                "probe/cka_d100": 0.82,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spt_sha = _sha256_f(spt)
+    for fn_s, extra_s in (
+        (
+            "train_manifest.json",
+            {
+                "batch_group": "2D.1",
+                "spec_hash": "abcd1234abcd1234",
+                "target_steps": 625,
+                "amplitude_metrics": {"scaling_s": 2.0, "u1": 1.6e-4, "effective_lr": 1.0e-5},
+                "config": {"parameterization": "lora", "lora_rank": 16, "learning_rate": 5e-6},
+            },
+        ),
+        ("adapter_meta.json", {"spec_hash": "abcd1234abcd1234", "weights_file": "adapter_weights.safetensors"}),
+        ("TRAIN_DONE.json", {}),
+    ):
+        (srd / fn_s).write_text(
+            json.dumps(
+                {
+                    "run_id": real_2d1_rid,
+                    "completed_steps": 625,
+                    "training_hash": "1234567890abcdef",
+                    "weights_sha256": "7" * 64,
+                    "dataset_sha256": "6" * 64,
+                    "probe_sha256": "e" * 64,
+                    "probe_trace_sha256": spt_sha,
+                    **extra_s,
+                }
+            ),
+            encoding="utf-8",
+        )
+    with pytest.raises(ValueError, match="sub-cohort prefix slicing"):
+        freeze_blind_rankings(sub_slice_root, tmp_path / "frozen_subslice_fail.json", run_prefix="s2d1_qwen3_4b_skl_", probe_step=625)
 
 
 

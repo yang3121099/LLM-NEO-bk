@@ -1299,7 +1299,15 @@ def freeze_blind_rankings(
       - Canonical JSON (`allow_nan=False`) with `candidate_run_ids` + `sha256`.
     """
     active_prefixes = _parse_blind_prefixes(run_prefix, run_prefixes)
-    manifest_candidates_by_rid: Dict[str, List[Tuple[Tuple[int, str, str, str, str], Path, Dict[str, Any], Optional[str]]]] = {}
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    reg_blind_by_id = {
+        s.run_id: s.batch_group for s in build_stage2_manifest(batch_groups=["2D.1", "2D.2"])
+    }
+    cohort_probe_shas_in_tree: Dict[str, set[str]] = {}
+    manifest_candidates_by_rid: Dict[
+        str, List[Tuple[Tuple[int, str, str, str, str], Path, Dict[str, Any], Optional[str], Optional[bytes]]]
+    ] = {}
     all_manifest_dirs_by_rid: Dict[str, List[Path]] = {}
     for mf_path in sorted(results_root.rglob("train_manifest.json")):
         try:
@@ -1307,16 +1315,24 @@ def freeze_blind_rankings(
         except Exception:
             continue
         rid = str(mf.get("run_id") or mf_path.parent.name)
+        reg_grp = reg_blind_by_id.get(rid) or (
+            str(mf.get("batch_group") or "") if str(mf.get("batch_group") or "") in ("2D.1", "2D.2") else None
+        )
+        if reg_grp:
+            _tree_psha = str(mf.get("probe_sha256") or "").strip()
+            if _tree_psha:
+                cohort_probe_shas_in_tree.setdefault(reg_grp, set()).add(_tree_psha)
         if not rid.startswith(active_prefixes):
             continue
         rdir = mf_path.parent
         all_manifest_dirs_by_rid.setdefault(rid, []).append(rdir)
         pt_file = rdir / "probe_trace.jsonl"
-        pt_sha = hashlib.sha256(pt_file.read_bytes()).hexdigest() if pt_file.is_file() else ""
+        pt_bytes: Optional[bytes] = pt_file.read_bytes() if pt_file.is_file() else None
+        pt_sha = hashlib.sha256(pt_bytes).hexdigest() if pt_bytes is not None else ""
         has_full_triple = int(
             (rdir / "TRAIN_DONE.json").is_file()
             and (rdir / "adapter_meta.json").is_file()
-            and pt_file.is_file()
+            and pt_bytes is not None
             and bool(mf.get("weights_sha256"))
             and bool(mf.get("training_hash"))
         )
@@ -1330,13 +1346,13 @@ def freeze_blind_rankings(
             pt_sha or "~",
             str(mf_path.relative_to(results_root)),
         )
-        manifest_candidates_by_rid.setdefault(rid, []).append((sort_key, mf_path, mf, pt_sha or None))
+        manifest_candidates_by_rid.setdefault(rid, []).append((sort_key, mf_path, mf, pt_sha or None, pt_bytes))
 
-    manifest_by_rid: Dict[str, Tuple[Optional[str], Path, Dict[str, Any]]] = {}
+    manifest_by_rid: Dict[str, Tuple[Optional[str], Optional[bytes], Path, Dict[str, Any]]] = {}
     for rid, cand_list in manifest_candidates_by_rid.items():
         cand_list.sort(key=lambda item: item[0])
-        _, best_mf_path, best_mf, best_pt_sha = cand_list[0]
-        manifest_by_rid[rid] = (best_pt_sha, best_mf_path, best_mf)
+        _, best_mf_path, best_mf, best_pt_sha, best_pt_bytes = cand_list[0]
+        manifest_by_rid[rid] = (best_pt_sha, best_pt_bytes, best_mf_path, best_mf)
 
     candidates: Dict[str, Dict[str, Any]] = {}
     candidate_spec_hashes: Dict[str, str] = {}
@@ -1388,7 +1404,7 @@ def freeze_blind_rankings(
             except Exception:
                 pass
 
-    for rid, (_, mf_path, mf) in sorted(manifest_by_rid.items()):
+    for rid, (_, _, mf_path, mf) in sorted(manifest_by_rid.items()):
         has_dir_marker = any(
             (d / "EVAL_DONE.json").is_file() or (d / "VERIFIED.json").is_file()
             for d in all_manifest_dirs_by_rid.get(rid, [mf_path.parent])
@@ -1401,7 +1417,19 @@ def freeze_blind_rankings(
             f"Refusing to freeze blind rankings after evaluation outputs already exist for candidate(s): {existing_eval_outputs}"
         )
 
-    for rid, (sel_pt_sha, mf_path, mf) in sorted(manifest_by_rid.items()):
+    touched_reg_groups: set[str] = set()
+    for rid, (sel_pt_sha, sel_pt_bytes, mf_path, mf) in sorted(manifest_by_rid.items()):
+        if rid in reg_blind_by_id:
+            r_grp = reg_blind_by_id[rid]
+            touched_reg_groups.add(r_grp)
+            req_full_pref = "s2d1_" if r_grp == "2D.1" else "s2d2_"
+            if req_full_pref not in active_prefixes:
+                raise ValueError(
+                    f"Refusing sub-cohort prefix slicing {active_prefixes} on registered Stage-2 {r_grp} candidate {rid!r}; "
+                    f"must freeze full cohort prefix {req_full_pref!r}!"
+                )
+        elif str(mf.get("batch_group") or "") in ("2D.1", "2D.2"):
+            touched_reg_groups.add(str(mf.get("batch_group")))
         amp_parsed = _extract_amplitude_from_manifest(mf)
         if amp_parsed is None:
             missing_amp.append(rid)
@@ -1438,7 +1466,7 @@ def freeze_blind_rankings(
                                 rec_s = json.loads(ln)
                                 if not isinstance(rec_s, dict) or rec_s.get("run_id") != rid or type(rec_s.get("step")) is not int:
                                     raise RuntimeError(
-                                        f"Contaminated, anonymous, or malformed record in {step_log} for {rid}"
+                                        f"Contaminated, anonymous, or malformed record in {local_step_log} for {rid}"
                                     )
                                 seen_max_step = max(seen_max_step, int(rec_s["step"]))
                             except RuntimeError:
@@ -1451,9 +1479,15 @@ def freeze_blind_rankings(
 
         step_rec = None
         local_probe = mf_path.parent / "probe_trace.jsonl"
-        if local_probe.is_file():
-            seen_probe_steps: set[int] = set()
-            for ln in local_probe.read_text(encoding="utf-8", errors="strict").splitlines():
+        seen_probe_steps: set[int] = set()
+        if sel_pt_bytes is not None:
+            # Parse strictly from the EXACT immutable in-memory byte snapshot hashed into sel_pt_sha (never a second disk read!),
+            # and verify the on-disk file has not mutated concurrently during discovery/parsing!
+            if not local_probe.is_file() or hashlib.sha256(local_probe.read_bytes()).hexdigest() != sel_pt_sha:
+                raise RuntimeError(
+                    f"Concurrent mutation detected on {local_probe} for {rid} during blind freeze!"
+                )
+            for ln in sel_pt_bytes.decode("utf-8", errors="strict").splitlines():
                 if not ln.strip():
                     continue
                 try:
@@ -1583,13 +1617,36 @@ def freeze_blind_rankings(
                 continue
             eff_pt_sha = sel_pt_sha
         else:
-            # Step-level freeze before TRAIN_DONE: accept weights_sha256 from manifest or TRAIN_DONE if present, else require valid hex64
+            # Step-level freeze before TRAIN_DONE: still require authenticated finalized/checkpointed probe_trace_sha256 binding!
+            if td_path.is_file() and not td_obj:
+                try:
+                    td_obj = json.loads(td_path.read_text(encoding="utf-8"))
+                except Exception:
+                    td_obj = {}
             td_w_sha = str(td_obj.get("weights_sha256") or "").strip()
+            td_pt_sha_step = str(td_obj.get("probe_trace_sha256") or "").strip()
             if not _is_hex64(td_w_sha or mf_w_sha):
                 missing_identity_hashes.append(f"{rid}(missing hex64 weights_sha256 for blind freeze)")
                 continue
-            if not local_probe.is_file() or not sel_pt_sha or not _is_hex64(sel_pt_sha):
+            if sel_pt_bytes is None or not sel_pt_sha or not _is_hex64(sel_pt_sha):
                 missing_identity_hashes.append(f"{rid}(missing co-located probe_trace.jsonl sha256)")
+                continue
+            auth_pt_sha_step = td_pt_sha_step or mf_pt_sha
+            if not _is_hex64(auth_pt_sha_step) and (mf_path.parent / "resume_state.pt").is_file():
+                try:
+                    import torch as _torch_bf
+
+                    _ck_bf = _torch_bf.load(str(mf_path.parent / "resume_state.pt"), map_location="cpu", weights_only=False)
+                    if isinstance(_ck_bf, dict) and _ck_bf.get("run_id") == rid and isinstance(_ck_bf.get("probe_trace_jsonl_text"), str):
+                        auth_pt_sha_step = hashlib.sha256(str(_ck_bf["probe_trace_jsonl_text"]).encode("utf-8")).hexdigest()
+                except Exception:
+                    auth_pt_sha_step = ""
+            if not _is_hex64(auth_pt_sha_step) or auth_pt_sha_step != sel_pt_sha or (
+                td_pt_sha_step and mf_pt_sha and td_pt_sha_step != mf_pt_sha
+            ):
+                missing_identity_hashes.append(
+                    f"{rid}(step-freeze probe_trace.jsonl sha256 {sel_pt_sha} missing or != authenticated {auth_pt_sha_step!r})"
+                )
                 continue
             td_w_sha = td_w_sha or mf_w_sha
             eff_pt_sha = sel_pt_sha
@@ -1621,11 +1678,16 @@ def freeze_blind_rankings(
         raise ValueError(f"Candidates missing or mismatched required hex64 weights_sha256 / hex>=16 training_hash: {missing_identity_hashes}")
     if not candidates:
         raise ValueError(f"No blind early-selection candidates matched prefixes={active_prefixes} under {results_root}")
-    for pref in active_prefixes:
-        pref_pshas = {psha for rid, psha in candidate_probe_sha256.items() if rid.startswith(pref)}
-        if len(pref_pshas) > 1:
+    all_pshas = set(candidate_probe_sha256.values())
+    if len(all_pshas) > 1:
+        raise ValueError(
+            f"Inconsistent probe_sha256 across blind freeze candidates (prefixes={active_prefixes}): {sorted(all_pshas)}"
+        )
+    for t_grp in sorted(touched_reg_groups):
+        tree_grp_pshas = cohort_probe_shas_in_tree.get(t_grp, set()) | all_pshas
+        if len(tree_grp_pshas) > 1:
             raise ValueError(
-                f"Inconsistent probe_sha256 across blind cohort prefix {pref!r}: {sorted(pref_pshas)}"
+                f"Inconsistent probe_sha256 across registered Stage-2 cohort {t_grp!r} under {results_root}: {sorted(tree_grp_pshas)}"
             )
     if expected_count is not None and len(candidates) != expected_count:
         raise ValueError(

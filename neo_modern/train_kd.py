@@ -753,6 +753,55 @@ def _file_sha256(path: str | Path) -> str:
     return h.hexdigest()
 
 
+def _load_jsonl(path: str | Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def compute_expected_total_steps_and_training_hash(
+    cfg: TrainKDConfig,
+    *,
+    world_size: int = 1,
+) -> Tuple[str, int, str]:
+    """Compute trainer-identical `(dataset_sha256, total_steps, training_hash)` using actual tokenized items & DataLoader geometry."""
+    from transformers import AutoTokenizer
+
+    dataset_sha256 = _file_sha256(cfg.dataset_jsonl)
+    raw_train = _load_jsonl(cfg.dataset_jsonl)
+    tokenizer = AutoTokenizer.from_pretrained(cfg.student_model)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    teacher_tokenizer = tokenizer
+    t_tok_path = cfg.teacher_tokenizer_name_or_path or cfg.teacher_model
+    if t_tok_path and t_tok_path != cfg.student_model:
+        teacher_tokenizer = AutoTokenizer.from_pretrained(t_tok_path)
+        if teacher_tokenizer.pad_token_id is None and getattr(teacher_tokenizer, "eos_token_id", None) is not None:
+            teacher_tokenizer.pad_token = teacher_tokenizer.eos_token
+    train_items, _ = tokenize_and_validate_sft_examples(
+        raw_train,
+        tokenizer,
+        cutoff_len=cfg.cutoff_len,
+        truncation_policy=cfg.truncation_policy,
+        ignore_index=cfg.ignore_index,
+        teacher_tokenizer=teacher_tokenizer,
+        teacher_chat_prefix_align=cfg.teacher_chat_prefix_align,
+    )
+    eff_ws = max(1, int(world_size))
+    per_rank_items = int(math.ceil(len(train_items) / eff_ws)) if eff_ws > 1 else len(train_items)
+    loader_len = int(math.ceil(per_rank_items / max(1, int(cfg.per_device_batch_size))))
+    steps_per_epoch = max(1, int(math.ceil(loader_len / max(1, int(cfg.grad_accum_steps)))))
+    total_steps = (
+        int(cfg.max_steps)
+        if cfg.max_steps is not None
+        else max(1, int(math.ceil(steps_per_epoch * float(cfg.num_epochs))))
+    )
+    return dataset_sha256, total_steps, _compute_training_hash(cfg, dataset_sha256, total_steps)
+
+
 def _compute_training_hash(cfg: TrainKDConfig, dataset_sha256: str, total_steps: int) -> str:
     payload = {
         "spec_hash": cfg.spec_hash,
@@ -823,12 +872,27 @@ def save_trainable_bundle(
     os.replace(str(tmp_w), str(w_path))
     weights_sha256 = compute_model_dir_weights_sha256(w_path)
 
+    sc_meta = (
+        resolve_scaling_spec(
+            cfg.parameterization,
+            cfg.scaling_rule,
+            lora_rank=cfg.lora_rank,
+            ref_rank=cfg.ref_rank,
+            ref_scaling=cfg.ref_scaling,
+            init_lora_weights=cfg.init_lora_weights,
+            target_modules=cfg.target_modules,
+        )
+        if is_lora
+        else None
+    )
     meta = {
         "run_id": cfg.run_id,
         "student_model": cfg.student_model,
         "parameterization": cfg.parameterization,
         "scaling_rule": cfg.scaling_rule,
         "lora_rank": cfg.lora_rank,
+        "lora_alpha": float(sc_meta.lora_alpha) if sc_meta is not None else None,
+        "scaling_s": float(sc_meta.expected_scaling) if sc_meta is not None else 1.0,
         "ref_rank": cfg.ref_rank,
         "ref_scaling": cfg.ref_scaling,
         "init_lora_weights": cfg.init_lora_weights,
@@ -836,17 +900,9 @@ def save_trainable_bundle(
         "wise_ft_lambdas": cfg.wise_ft_lambdas,
         "weights_file": w_name,
         "weights_sha256": weights_sha256,
-        "training_hash": _compute_training_hash(
-            cfg,
-            _file_sha256(cfg.dataset_jsonl) if Path(cfg.dataset_jsonl).is_file() else "",
-            0,
-        )
-        if False
-        else None,
         "is_lora": is_lora,
         "spec_hash": cfg.spec_hash,
     }
-    meta.pop("training_hash", None)
     meta_path = out_dir / "adapter_meta.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return w_path
@@ -1016,14 +1072,6 @@ def run_training(
     teacher_pad_id = getattr(teacher_tokenizer, "pad_token_id", tokenizer.pad_token_id)
     raw_teacher_eos_id = getattr(teacher_tokenizer, "eos_token_id", tokenizer.eos_token_id)
     eff_teacher_eos_id = raw_teacher_eos_id if cfg.remap_teacher_eos else None
-
-    def _load_jsonl(path: str) -> List[Dict[str, Any]]:
-        rows = []
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    rows.append(json.loads(line))
-        return rows
 
     raw_train = _load_jsonl(cfg.dataset_jsonl)
     dataset_sha256 = _file_sha256(cfg.dataset_jsonl)

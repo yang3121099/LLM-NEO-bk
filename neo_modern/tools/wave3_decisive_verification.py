@@ -374,6 +374,8 @@ def run_historical_forensic_phase(
             ifaces,
             "--benchmarks",
             "math500,gsm8k",
+            "--gpu_memory_utilization",
+            os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
         ]
         subprocess.run(cmd, check=True)
         scheduled.append({"label": entry["label"], "source": src_path, "status": "ok"})
@@ -510,6 +512,8 @@ def run_wave3_phase(
                 "4shot_plain,0shot_template_only,chat_template",
                 "--benchmarks",
                 "math500,gsm8k",
+                "--gpu_memory_utilization",
+                os.environ.get("NEO_FORENSIC_VLLM_UTIL", "0.34"),
             ]
             subprocess.run(f_cmd, env=env, check=True)
         executed.append({"run_id": sp.run_id, "forced_mb": f_mb, "status": "ok"})

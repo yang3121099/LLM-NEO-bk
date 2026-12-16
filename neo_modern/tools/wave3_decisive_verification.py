@@ -1416,6 +1416,9 @@ def _is_valid_g2_dual_export_record(
         train_manifest_path=tm_p_gate,
         probe_trace_path=pt_p_gate,
         expected_run_id=sp.run_id,
+        expected_exported_weights_sha256=sha_a,
+        expected_source_weights_sha256=src_w,
+        expected_training_hash=tr_h,
     ):
         return False
     if not validate_export_probe_gate_evidence(
@@ -1425,6 +1428,9 @@ def _is_valid_g2_dual_export_record(
         train_manifest_path=tm_p_gate,
         probe_trace_path=pt_p_gate,
         expected_run_id=sp.run_id,
+        expected_exported_weights_sha256=sha_b,
+        expected_source_weights_sha256=src_w,
+        expected_training_hash=tr_h,
     ):
         return False
     m_benches = m_j.get("benchmarks")

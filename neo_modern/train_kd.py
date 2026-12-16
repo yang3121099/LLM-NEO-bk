@@ -1084,7 +1084,18 @@ def validate_resume_checkpoint_payload(
                 raise ValueError(
                     f"Checkpoint optimizer_state_dict param_group[{_g_idx}] initial_lr={_pg_ilr!r} != canonical {_exp_glr}."
                 )
-        for _req_opt_k in ("weight_decay", "eps", "betas", "amsgrad", "maximize"):
+        for _req_opt_k in (
+            "weight_decay",
+            "eps",
+            "betas",
+            "amsgrad",
+            "maximize",
+            "capturable",
+            "differentiable",
+            "foreach",
+            "fused",
+            "decoupled_weight_decay",
+        ):
             if _req_opt_k in _canon_pg and _req_opt_k not in pg:
                 raise ValueError(
                     f"Checkpoint optimizer_state_dict param_group[{_g_idx}] missing mandatory AdamW field {_req_opt_k!r}."
@@ -1139,7 +1150,13 @@ def validate_resume_checkpoint_payload(
                 raise ValueError(
                     f"Checkpoint optimizer_state_dict param_group[{_g_idx}] {_opt_flag}={pg[_opt_flag]!r} must be bool or None."
                 )
-            if _opt_flag == "decoupled_weight_decay" and _opt_flag in pg and pg[_opt_flag] is not True:
+            if _opt_flag in _canon_pg:
+                _exp_of = _canon_pg[_opt_flag]
+                if pg.get(_opt_flag) is not _exp_of:
+                    raise ValueError(
+                        f"Checkpoint optimizer_state_dict param_group[{_g_idx}] {_opt_flag}={pg.get(_opt_flag)!r} != canonical {_exp_of!r}."
+                    )
+            elif _opt_flag == "decoupled_weight_decay" and _opt_flag in pg and pg[_opt_flag] is not True:
                 raise ValueError(
                     f"Checkpoint optimizer_state_dict param_group[{_g_idx}] decoupled_weight_decay={pg[_opt_flag]!r} != True."
                 )
@@ -1646,13 +1663,12 @@ def merge_saved_bundle_to_export_dir(
         "bundle_dir_name": bdir.name,
     }
     for _lam_e, _targ_e in exported:
-        try:
-            (_targ_e / ".neo_export_provenance.json").write_text(
-                json.dumps({**_exp_prov_doc, "wise_ft_lambda": _lam_e}, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+        _prov_tmp = _targ_e / f".neo_export_provenance.json.{os.getpid()}.tmp"
+        _prov_tmp.write_text(
+            json.dumps({**_exp_prov_doc, "wise_ft_lambda": _lam_e}, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(str(_prov_tmp), str(_targ_e / ".neo_export_provenance.json"))
     return exported
 
 
@@ -2673,6 +2689,13 @@ def run_training(
         base_stu = student.module if hasattr(student, "module") else student
         lambdas = [float(x.strip()) for x in cfg.wise_ft_lambdas.split(",") if x.strip()]
         clean_base = AutoModelForCausalLM.from_pretrained(cfg.student_model, torch_dtype=torch.float32)
+        _inproc_prov_doc = {
+            "run_id": cfg.run_id,
+            "spec_hash": cfg.spec_hash or "",
+            "source_weights_sha256": saved_weights_sha256 or "",
+            "training_hash": training_hash,
+            "bundle_dir_name": out_dir.name,
+        }
         if cfg.parameterization in ("lora", "rslora", "fixed_alpha", "dora"):
             deltas, extra_tuned = extract_lora_deltas_fp32(base_stu, base_state_dict=clean_base.state_dict())
             for lam in lambdas:
@@ -2686,6 +2709,9 @@ def run_training(
                     out_dtype=export_dtype,
                     tokenizer=tokenizer,
                 )
+                _ip_tmp = target / f".neo_export_provenance.json.{os.getpid()}.tmp"
+                _ip_tmp.write_text(json.dumps({**_inproc_prov_doc, "wise_ft_lambda": lam}, indent=2), encoding="utf-8")
+                os.replace(str(_ip_tmp), str(target / ".neo_export_provenance.json"))
         else:
             tuned_sd = {k: v.detach().cpu() for k, v in base_stu.state_dict().items()}
             for lam in lambdas:
@@ -2698,6 +2724,9 @@ def run_training(
                     out_dtype=export_dtype,
                     tokenizer=tokenizer,
                 )
+                _ip_tmp = target / f".neo_export_provenance.json.{os.getpid()}.tmp"
+                _ip_tmp.write_text(json.dumps({**_inproc_prov_doc, "wise_ft_lambda": lam}, indent=2), encoding="utf-8")
+                os.replace(str(_ip_tmp), str(target / ".neo_export_provenance.json"))
 
     final_probe_trace_sha256: Optional[str] = None
     if is_main and probe_log_path.is_file():

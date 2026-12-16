@@ -86,6 +86,14 @@ if __name__ == "__main__":
         WORK = Path("/var/tmp/neo_pl")
         REPO = WORK / "LLM-Neo"
         MERGED_ROOT = Path("/dev/shm/neo_pl_merged")
+    elif ROLE == "AU2_PRO6000_GPU_0":
+        WORK = Path("/var/tmp/neo_au2")
+        REPO = WORK / "LLM-Neo"
+        MERGED_ROOT = Path("/dev/shm/neo_au2_merged")
+    elif ROLE == "FR2_A100_GPU_0":
+        WORK = Path("/var/tmp/neo_fr2")
+        REPO = WORK / "LLM-Neo"
+        MERGED_ROOT = Path("/dev/shm/neo_fr2_merged")
     else:
         WORK = Path("/var/tmp/neo_h200")
         REPO = WORK / "LLM-Neo"
@@ -125,7 +133,12 @@ if __name__ == "__main__":
         os.environ["HF_TOKEN"] = HF_TOKEN
     ENC_PASSPHRASE = hashlib.sha256((HF_TOKEN + "::neo_wave3_aes256_ctr_hmac_v1").encode("utf-8")).hexdigest()
 
-    _is_pro6000 = ROLE.startswith("KR_PRO6000") or ROLE.startswith("JP_PRO6000") or ROLE.startswith("FR_PRO6000")
+    _is_pro6000 = (
+        ROLE.startswith("KR_PRO6000")
+        or ROLE.startswith("JP_PRO6000")
+        or ROLE.startswith("FR_PRO6000")
+        or ROLE.startswith("AU2_PRO6000")
+    )
     BASE_ENV = dict(os.environ)
     BASE_ENV.update({
         "PYTHONPATH": str(REPO),
@@ -172,7 +185,7 @@ if __name__ == "__main__":
             else "qwen3_8b_10k,qwen35_9b_10k"
             if ROLE == "KR_PRO6000_GPU_0"
             else "qwen3_8b_10k,olmo2_7b_10k"
-            if ROLE in ("FR_PRO6000_GPU_0", "KR_PRO6000_GPU_1")
+            if ROLE in ("FR_PRO6000_GPU_0", "FR2_A100_GPU_0", "KR_PRO6000_GPU_1")
             else "qwen3_8b_10k,self_kd_orig_1p7b_10k"
             if ROLE == "JP_PRO6000_GPU_0"
             else "qwen3_8b_10k"
@@ -224,7 +237,7 @@ if __name__ == "__main__":
                 "allenai/OLMo-2-0425-1B",
                 "allenai/OLMo-2-1124-7B-Instruct",
             ]
-            if ROLE == "FR_PRO6000_GPU_0"
+            if ROLE in ("FR_PRO6000_GPU_0", "FR2_A100_GPU_0")
             else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B"]
             if ROLE == "KR_PRO6000_GPU_1"
             else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-4B-Base"]
@@ -2097,18 +2110,19 @@ elif ROLE == "KR_PRO6000_GPU_0":
                 "s2b_qwen3_1p7b_skl_lowlr_r16_lr2p5e-06_s42",
                 "s2d1_qwen3_4b_skl_lowlr_r16_lr1e-05_s42",
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
+            ],
+            [
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s44",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s43",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s44",
                 "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s44",
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s44",
             ],
-            [],
         )
     }
 elif ROLE == "JP_PRO6000_GPU_0":
-    # Card A (96GB RTX PRO 6000): Strictly disjoint shard 1/4:
-    # Wave-3 G3 (gamma05 @ step 200) -> Wave-3 H3 + Dense-KD/Full-KD + 4B Full-KD + PA-KD r=64 (@ step 500) + 2D.1
+    # Card 1 (France 96GB RTX PRO 6000): Strictly disjoint shard 1/6:
+    # Wave-3 G3 (gamma05 @ step 200) -> Wave-3 H3 + Dense-KD (1e-6/2.5e-6/5e-6) + PA-KD r=64 (@ step 500) + skl_lowlr_r16_lr5e-6
     GPU_PLAN = {
         0: (
             [
@@ -2117,11 +2131,6 @@ elif ROLE == "JP_PRO6000_GPU_0":
                 "s2b_qwen3_1p7b_densekd_lr1e-06_s42",
                 "s2b_qwen3_1p7b_densekd_lr2p5e-06_s42",
                 "s2b_qwen3_1p7b_densekd_lr5e-06_s42",
-                "s2b_qwen3_1p7b_densekd_lr1e-05_s42",
-                "s2b_qwen3_1p7b_fullkd_lr5e-06_s43",
-                "s2b_qwen3_1p7b_fullkd_lr5e-06_s44",
-                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
-                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
             ],
             [
                 "s2a_qwen3_1p7b_selfkd_origtraj_r8_lr2e-05_s42",
@@ -2129,20 +2138,14 @@ elif ROLE == "JP_PRO6000_GPU_0":
                 "s2a_qwen3_1p7b_pakd_align1_standard_r64_lr0p0002_s42",
                 "s2a_qwen3_1p7b_pakd_align0_ce_only_r64_lr0p0002_s42",
                 "s2a_qwen3_1p7b_skl_r64_lr0p0002_s42",
-                "s2b_qwen3_1p7b_u05_r512_lr2p5e-06_s42",
-                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s43",
-                "s2b_qwen3_1p7b_u05_r64_lr7p07107e-06_s42",
                 "s2d1_qwen3_4b_skl_lowlr_r16_lr5e-06_s42",
-                "s2d1_qwen3_4b_skl_r16_lr2e-05_s43",
-                "s2d1_qwen3_4b_skl_u1_r64_lr5e-06_s42",
-                "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",
             ],
             [],
         )
     }
 elif ROLE == "FR_PRO6000_GPU_0":
-    # Card B (96GB PRO 6000 or 80GB A100): Strictly disjoint shard 2/4:
-    # Batch 2C SRKL + U-law r=64/128/512 + all 15 Batch 2D.2 OLMo-2-1B blind runs + 2D.1 r=64 4B LoRA
+    # Card 2 (Australia #1 96GB PRO 6000): Strictly disjoint shard 2/6:
+    # Batch 2C SRKL (5 runs) + first 9 Batch 2D.2 OLMo-2-1B blind runs
     GPU_PLAN = {
         0: (
             [
@@ -2151,11 +2154,6 @@ elif ROLE == "FR_PRO6000_GPU_0":
                 "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr0p0002_s42",
                 "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s43",
                 "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s44",
-                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s42",
-                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s43",
-                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s44",
-                "s2b_qwen3_1p7b_u1_r128_lr1p25e-06_s42",
-                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s42",
             ],
             [
                 "s2d2_olmo2_fkl_r64_lr2e-05_s42",
@@ -2167,22 +2165,13 @@ elif ROLE == "FR_PRO6000_GPU_0":
                 "s2d2_olmo2_rkl_r64_lr2e-05_s44",
                 "s2d2_olmo2_rkl_r64_lr7e-05_s42",
                 "s2d2_olmo2_rkl_r8_lr2e-05_s42",
-                "s2d2_olmo2_rkl_r8_lr2e-05_s43",
-                "s2d2_olmo2_rkl_r8_lr2e-05_s44",
-                "s2d2_olmo2_rkl_r256_lr2e-05_s42",
-                "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
-                "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
-                "s2d2_olmo2_skl_r64_lr2e-05_s42",
-                "s2d1_qwen3_4b_skl_r64_lr2e-05_s42",
-                "s2d1_qwen3_4b_fkl_r64_lr2e-05_s42",
-                "s2d1_qwen3_4b_seqkd_r64_lr2e-05_s42",
             ],
             [],
         )
     }
 elif ROLE == "PL_A100_GPU_0":
-    # Card C (80GB A100 or 96GB PRO 6000): Strictly disjoint shard 3/4:
-    # Wave-3 G2 -> Wave-3 G4 + PA-KD r=8 + low-LR r=4/full623/u1_r32 + 6 Batch 2D.1 4B LoRA blind runs
+    # Card 4 (Poland 80GB A100 SXM4): Strictly disjoint shard 4/6:
+    # Wave-3 G2 -> Wave-3 G4 + full623/u1_r32 + PA-KD r=8 + low-LR r=4 + 3 Batch 2D.1 r=16 blind runs
     GPU_PLAN = {
         0: (
             [
@@ -2204,9 +2193,56 @@ elif ROLE == "PL_A100_GPU_0":
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s42",
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s43",
                 "s2d1_qwen3_4b_rkl_r16_lr2e-05_s42",
-                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s42",
-                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s43",
+            ],
+            [],
+        )
+    }
+elif ROLE == "AU2_PRO6000_GPU_0":
+    # Card 5 (Australia #2 96GB RTX PRO 6000, $0.61/h): Strictly disjoint shard 5/6 (reverse-stealing JP's 4B Full-KD/Dense-KD tail + PL's 2D.1 tail!):
+    GPU_PLAN = {
+        0: (
+            [
+                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
+                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
+                "s2b_qwen3_1p7b_fullkd_lr5e-06_s44",
+                "s2b_qwen3_1p7b_fullkd_lr5e-06_s43",
+                "s2b_qwen3_1p7b_densekd_lr1e-05_s42",
+            ],
+            [
+                "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",
+                "s2d1_qwen3_4b_skl_u1_r64_lr5e-06_s42",
+                "s2d1_qwen3_4b_skl_r16_lr2e-05_s43",
+                "s2b_qwen3_1p7b_u05_r64_lr7p07107e-06_s42",
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s43",
+                "s2b_qwen3_1p7b_u05_r512_lr2p5e-06_s42",
                 "s2d1_qwen3_4b_skl_std_r8_lr2e-05_s42",
+                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s43",
+                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s42",
+            ],
+            [],
+        )
+    }
+elif ROLE == "FR2_A100_GPU_0":
+    # Card 6 (France #2 80GB A100 SXM4, $0.48/h): Strictly disjoint shard 6/6 (reverse-stealing FR's U-law tail + remaining 6 OLMo-2 & 3 4B r=64 runs!):
+    GPU_PLAN = {
+        0: (
+            [
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s42",
+                "s2b_qwen3_1p7b_u1_r128_lr1p25e-06_s42",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s44",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s43",
+                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s42",
+            ],
+            [
+                "s2d1_qwen3_4b_seqkd_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_fkl_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_skl_r64_lr2e-05_s42",
+                "s2d2_olmo2_skl_r64_lr2e-05_s42",
+                "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
+                "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
+                "s2d2_olmo2_rkl_r256_lr2e-05_s42",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s44",
+                "s2d2_olmo2_rkl_r8_lr2e-05_s43",
             ],
             [],
         )

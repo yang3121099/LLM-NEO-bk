@@ -963,7 +963,7 @@ def capture_base_weight_snapshot(
                 wa0 = la[adapter_name].weight.detach().to(torch.float32)
                 wb0 = lb[adapter_name].weight.detach().to(torch.float32)
                 s_val = float(sc[adapter_name])
-                lora_a0_init[name] = wa0.to(torch.bfloat16).cpu().clone()
+                lora_a0_init[name] = la[adapter_name].weight.detach().cpu().clone()
                 if float(wb0.abs().max().item()) > 0.0 and float(wa0.abs().max().item()) > 0.0:
                     # PiSSA / non-zero LoRA init: effective W_0 = W_res + s * B_0 A_0
                     lora_a0[name] = wa0.cpu().clone()

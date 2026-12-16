@@ -1177,6 +1177,14 @@ def validate_export_probe_gate_evidence(
                 return False
             if expected_run_id and tm_rid != str(expected_run_id).strip():
                 return False
+            if expected_source_weights_sha256:
+                tm_w_sha = str(tm_obj.get("weights_sha256") or "").strip()
+                if tm_w_sha != str(expected_source_weights_sha256).strip():
+                    return False
+            if expected_training_hash:
+                tm_tr_h = str(tm_obj.get("training_hash") or "").strip()
+                if tm_tr_h != str(expected_training_hash).strip():
+                    return False
             comp_s = tm_obj.get("completed_steps")
             targ_s = tm_obj.get("target_steps")
             if type(comp_s) is not int or type(targ_s) is not int:
@@ -3052,8 +3060,19 @@ def compute_canonical_registered_blind_target_and_hash(
 def _atomic_write_tombstone(marker_path: Path, text: str = "pending\n") -> None:
     marker_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = marker_path.parent / f".{marker_path.name}.{os.getpid()}.tmp"
-    tmp_p.write_text(text, encoding="utf-8")
+    with open(tmp_p, "w", encoding="utf-8") as _tf:
+        _tf.write(text)
+        _tf.flush()
+        os.fsync(_tf.fileno())
     os.replace(str(tmp_p), str(marker_path))
+    try:
+        _dir_fd = os.open(str(marker_path.parent), os.O_RDONLY)
+        try:
+            os.fsync(_dir_fd)
+        finally:
+            os.close(_dir_fd)
+    except OSError:
+        pass
 
 
 def _delete_remote_file_strict(hf_client: PrivateHFSyncClient, remote_path: str, commit_message: str) -> None:
@@ -3089,13 +3108,18 @@ def resolve_registered_blind_cohort_specs(
     reg_by_id: Dict[str, ExperimentSpec] = {s.run_id: s for s in reg_all}
     reg_by_spec_hash: Dict[str, ExperimentSpec] = {s.spec_hash: s for s in reg_all if s.spec_hash}
     reg_by_canon_th: Dict[str, ExperimentSpec] = {}
+    _CANON_BLIND_DS_SHAS: Dict[str, Tuple[str, ...]] = {
+        "qwen3_8b_10k": (
+            "61bf48ffb9dc3cca725b786a5b3631ac681f6da0f61c2866504dcf8ea1ef1bd5",
+            "05686d4fe01144c6d79c81cb978c1f11f9c210fb2b2f4111feeb13187f532458",
+        ),
+        "olmo2_7b_10k": (
+            "38ab8381377fef66a5d5891e859353d8c6111b8977766023b7e04406d27874dc",
+            "e682502083739c7761e5e355f06109e7a54558cd9d06b5b3bbca1a6b063ec8c5",
+        ),
+    }
     for _rs in reg_all:
-        _ds_sha_tag = (
-            "61bf48ffb9dc3cca725b786a5b3631ac681f6da0f61c2866504dcf8ea1ef1bd5"
-            if (_rs.dataset_tag or "qwen3_8b_10k") == "qwen3_8b_10k"
-            else ""
-        )
-        if _ds_sha_tag:
+        for _ds_sha_tag in _CANON_BLIND_DS_SHAS.get(_rs.dataset_tag or "qwen3_8b_10k", ()):
             try:
                 _, _cth = compute_canonical_registered_blind_target_and_hash(_rs, _ds_sha_tag)
                 reg_by_canon_th[_cth] = _rs
@@ -3197,21 +3221,31 @@ def resolve_registered_blind_cohort_specs(
                 if mp.is_file():
                     try:
                         mobj = json.loads(mp.read_text(encoding="utf-8"))
-                        if isinstance(mobj, dict):
-                            _try_match_token(str(mobj.get("run_id") or ""))
-                            _try_match_token(str(mobj.get("bundle_dir_name") or ""))
-                            m_prov_d = mobj.get("provenance") if isinstance(mobj.get("provenance"), dict) else {}
-                            m_sh = str(mobj.get("spec_hash") or m_prov_d.get("spec_hash") or "").strip()
-                            m_th = str(mobj.get("training_hash") or m_prov_d.get("training_hash") or "").strip()
-                            _try_match_spec_or_train_hash(m_sh, m_th)
-                            for w_key in ("weights_sha256", "source_weights_sha256"):
-                                mw = str(mobj.get(w_key) or m_prov_d.get(w_key) or "").strip()
-                                if len(mw) == 64:
-                                    observed_w_shas.add(mw)
-                            if dp.name in reg_by_id and (inferred_root is None or not (inferred_root / dp.name).is_dir()):
-                                inferred_root = dp.parent
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        if meta_fn == ".neo_export_provenance.json":
+                            raise ValueError(f"Corrupt or malformed export provenance sidecar {mp}: {exc}") from exc
+                        continue
+                    if not isinstance(mobj, dict):
+                        if meta_fn == ".neo_export_provenance.json":
+                            raise ValueError(f"Export provenance sidecar {mp} must be a JSON object!")
+                        continue
+                    _pre_ids = set(matched_by_id.keys())
+                    _try_match_token(str(mobj.get("run_id") or ""))
+                    _try_match_token(str(mobj.get("bundle_dir_name") or ""))
+                    m_prov_d = mobj.get("provenance") if isinstance(mobj.get("provenance"), dict) else {}
+                    m_sh = str(mobj.get("spec_hash") or m_prov_d.get("spec_hash") or "").strip()
+                    m_th = str(mobj.get("training_hash") or m_prov_d.get("training_hash") or "").strip()
+                    _try_match_spec_or_train_hash(m_sh, m_th)
+                    if meta_fn == ".neo_export_provenance.json" and len(matched_by_id) > 1 and len(matched_by_id) > len(_pre_ids):
+                        raise ValueError(
+                            f"Conflicting blind cohort identities in export provenance sidecar {mp}: {sorted(matched_by_id)}"
+                        )
+                    for w_key in ("weights_sha256", "source_weights_sha256"):
+                        mw = str(mobj.get(w_key) or m_prov_d.get(w_key) or "").strip()
+                        if len(mw) == 64:
+                            observed_w_shas.add(mw)
+                    if dp.name in reg_by_id and (inferred_root is None or not (inferred_root / dp.name).is_dir()):
+                        inferred_root = dp.parent
             for wf in ("adapter_weights.safetensors", "tuned_weights.safetensors"):
                 if (dp / wf).is_file():
                     try:
@@ -3882,9 +3916,17 @@ def _run_eval_only_spec(
     alt_partial.unlink(missing_ok=True)
     alt_partial_auth.unlink(missing_ok=True)
     if eo_cache_invalidated:
+        if not eo_inval_tombstone.is_file():
+            _atomic_write_tombstone(eo_inval_tombstone)
+        local_partial.unlink(missing_ok=True)
+        local_partial_auth.unlink(missing_ok=True)
+        for _rem_bad_eo in (remote_partial_eo, remote_partial_eo_auth):
+            _delete_remote_file_strict(
+                hf_client,
+                _rem_bad_eo,
+                commit_message=f"neo_modern: purge invalidated eval_only partial {spec.run_id}",
+            )
         for _bad_eo in (
-            local_partial,
-            local_partial_auth,
             out_dir / "EVAL_DONE.json",
             out_dir / "VERIFIED.json",
             res_dir / f"paired_{spec.run_id}.jsonl.zst",
@@ -3893,12 +3935,6 @@ def _run_eval_only_spec(
             res_dir / f"metrics_{spec.run_id}.json",
         ):
             _bad_eo.unlink(missing_ok=True)
-        for _rem_bad_eo in (remote_partial_eo, remote_partial_eo_auth):
-            _delete_remote_file_strict(
-                hf_client,
-                _rem_bad_eo,
-                commit_message=f"neo_modern: purge invalidated eval_only partial {spec.run_id}",
-            )
         eo_inval_tombstone.unlink(missing_ok=True)
     else:
         if local_partial.exists() and not validate_authenticated_partial_metrics_files(
@@ -5461,8 +5497,8 @@ def _run_single_experiment_locked(
                 variant_cache_invalidated = True
                 if not inval_tombstone_p.is_file():
                     _atomic_write_tombstone(inval_tombstone_p)
-                # Delete partials and auth sidecars FIRST before metrics/paired archives!
-                for _bad_p in (
+                # Delete local & remote partials and auth sidecars FIRST before deleting local final metrics/paired archives!
+                for _bad_part_p in (
                     local_partial_p,
                     local_partial_auth_p,
                     res_dir / f"partial_metrics_{sub_id}.json",
@@ -5471,18 +5507,21 @@ def _run_single_experiment_locked(
                     res_dir / f"{sub_id}_partial_metrics.json.auth.json",
                     res_dir / f"{sub_id}_partial_metrics_{sub_id}.json",
                     res_dir / f"{sub_id}_partial_metrics_{sub_id}.json.auth.json",
-                    local_metrics_p,
-                    res_dir / f"paired_{sub_id}.jsonl.zst",
-                    res_dir / f"paired_{sub_id}.jsonl.gz",
-                    res_dir / f"paired_{sub_id}.jsonl",
                 ):
-                    _bad_p.unlink(missing_ok=True)
+                    _bad_part_p.unlink(missing_ok=True)
                 for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
                     _delete_remote_file_strict(
                         hf_client,
                         _rem_bad_part,
                         commit_message=f"neo_modern: purge invalidated partial {sub_id}",
                     )
+                for _bad_final_p in (
+                    local_metrics_p,
+                    res_dir / f"paired_{sub_id}.jsonl.zst",
+                    res_dir / f"paired_{sub_id}.jsonl.gz",
+                    res_dir / f"paired_{sub_id}.jsonl",
+                ):
+                    _bad_final_p.unlink(missing_ok=True)
 
             skip_variant = False
             if local_metrics_p.exists() and not (keep_merged_export and not tpath.exists()):
@@ -5579,6 +5618,7 @@ def _run_single_experiment_locked(
                 and mcq_evaluator is None
                 and vllm_evaluator is None
             )
+            cur_export_w_sha = compute_model_dir_weights_sha256(tpath)
             if variant_requires_ce_gate or has_opt_probe_inputs:
                 if not probe_jsonl or not Path(probe_jsonl).is_file():
                     raise RuntimeError(
@@ -5615,12 +5655,13 @@ def _run_single_experiment_locked(
                     train_manifest_path=cur_man_p,
                     probe_trace_path=cur_pt_p,
                     expected_run_id=spec.run_id,
+                    expected_exported_weights_sha256=cur_export_w_sha,
+                    expected_source_weights_sha256=cur_src_w_sha,
+                    expected_training_hash=cur_train_hash,
                 ):
                     raise RuntimeError(
                         f"Fresh export_probe_consistency_gate for {sub_id} failed strict canonical validation: {export_probe_gate_meta}"
                     )
-
-            cur_export_w_sha = compute_model_dir_weights_sha256(tpath)
             exp_bench_item_ids = _expected_benchmark_item_ids_for_suites(benchmark_suites, spec.eval_limit)
             (res_dir / f"partial_metrics_{sub_id}.json").unlink(missing_ok=True)
             (res_dir / f"partial_metrics_{sub_id}.json.auth.json").unlink(missing_ok=True)
@@ -5646,20 +5687,20 @@ def _run_single_experiment_locked(
             if variant_cache_invalidated:
                 if not inval_tombstone_p.is_file():
                     _atomic_write_tombstone(inval_tombstone_p)
-                for _bad_vp in (
-                    local_partial_p,
-                    local_partial_auth_p,
-                    res_dir / f"paired_{sub_id}.jsonl.zst",
-                    res_dir / f"paired_{sub_id}.jsonl.gz",
-                    res_dir / f"paired_{sub_id}.jsonl",
-                ):
-                    _bad_vp.unlink(missing_ok=True)
+                local_partial_p.unlink(missing_ok=True)
+                local_partial_auth_p.unlink(missing_ok=True)
                 for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
                     _delete_remote_file_strict(
                         hf_client,
                         _rem_bad_part,
                         commit_message=f"neo_modern: purge invalidated partial {sub_id}",
                     )
+                for _bad_vp in (
+                    res_dir / f"paired_{sub_id}.jsonl.zst",
+                    res_dir / f"paired_{sub_id}.jsonl.gz",
+                    res_dir / f"paired_{sub_id}.jsonl",
+                ):
+                    _bad_vp.unlink(missing_ok=True)
                 inval_tombstone_p.unlink(missing_ok=True)
             else:
                 if local_partial_p.exists() and not _validate_authenticated_partial_files(local_partial_p, local_partial_auth_p):
@@ -6491,21 +6532,21 @@ if __name__ == "__main__":
         if _cli_inval:
             if not _cli_tombstone.is_file():
                 _atomic_write_tombstone(_cli_tombstone)
-            for _bad_cli_f in (
-                local_partial,
-                local_partial_auth,
-                _cli_res_p / f"metrics_{rid}.json",
-                _cli_res_p / f"paired_{rid}.jsonl.zst",
-                _cli_res_p / f"paired_{rid}.jsonl.gz",
-                _cli_res_p / f"paired_{rid}.jsonl",
-            ):
-                _bad_cli_f.unlink(missing_ok=True)
+            local_partial.unlink(missing_ok=True)
+            local_partial_auth.unlink(missing_ok=True)
             for _rem_bad_cli in (remote_partial, remote_partial_auth):
                 _delete_remote_file_strict(
                     hf_client,
                     _rem_bad_cli,
                     commit_message=f"neo_modern: purge invalidated cli partial {rid}",
                 )
+            for _bad_cli_f in (
+                _cli_res_p / f"metrics_{rid}.json",
+                _cli_res_p / f"paired_{rid}.jsonl.zst",
+                _cli_res_p / f"paired_{rid}.jsonl.gz",
+                _cli_res_p / f"paired_{rid}.jsonl",
+            ):
+                _bad_cli_f.unlink(missing_ok=True)
             _cli_tombstone.unlink(missing_ok=True)
         else:
             if local_partial.exists() and not _validate_cli_partial(local_partial, local_partial_auth):

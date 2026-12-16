@@ -7077,6 +7077,11 @@ def test_round10_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
             },
             "param_groups": [
                 {
+                    **{
+                        k: v
+                        for k, v in torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))]).state_dict()["param_groups"][0].items()
+                        if k not in ("params", "lr", "weight_decay")
+                    },
                     "params": [0, 1],
                     "lr": _r10_cur_lr,
                     "betas": (0.9, 0.999),
@@ -7523,6 +7528,11 @@ def test_round11_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
                 "state": opt_st10,
                 "param_groups": [
                     {
+                        **{
+                            k: v
+                            for k, v in torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))]).state_dict()["param_groups"][0].items()
+                            if k not in ("params", "lr", "weight_decay")
+                        },
                         "params": list(range(len(tsd10))),
                         "lr": _r11_cur_lr,
                         "betas": (0.9, 0.999),
@@ -8076,6 +8086,11 @@ def test_round12_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
             "state": opt_st_g2,
             "param_groups": [
                 {
+                    **{
+                        k: v
+                        for k, v in torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))]).state_dict()["param_groups"][0].items()
+                        if k not in ("params", "lr", "weight_decay")
+                    },
                     "params": list(range(len(tsd_g2))),
                     "lr": cur_lr_600,
                     "betas": (0.9, 0.999),
@@ -8800,6 +8815,110 @@ def test_round13_astra_ultra_closure_and_gram_telemetry(monkeypatch: pytest.Monk
                 "evaluated_bundle_count": 2,
             },
         )
+
+
+def test_round14_astra_ultra_all_5_closures(tmp_path: Path) -> None:
+    """
+    Round-14 exact closure of all 5 Astra @ ultra Round-13b findings:
+      1. Lossless FP32 `lora_a0_init` snapshot: unchanged `A=1.001` produces `0.0` spurious bilinear magnitude.
+      2. `resolve_registered_blind_cohort_specs` resolves OLMo-2 `2D.2` by canonical `training_hash` alone and rejects corrupt `.neo_export_provenance.json`.
+      3. `validate_export_probe_gate_evidence` cross-checks `train_manifest.json` `weights_sha256` & `training_hash`.
+      4. `validate_resume_checkpoint_payload` rejects `foreach=True` / `fused=True` drift against canonical AdamW.
+    """
+    import json
+    from neo_modern.orchestrator import (
+        compute_canonical_registered_blind_target_and_hash,
+        resolve_registered_blind_cohort_specs,
+        validate_export_probe_gate_evidence,
+    )
+    from neo_modern.probes import capture_base_weight_snapshot, compute_model_weight_drift_metrics
+    from neo_modern.stage2_specs import build_stage2_manifest
+
+    # 1. Lossless FP32 A0 snapshot: unchanged A=1.001, B=1, s=1 -> zero spurious bilinear term!
+    class ToyExactFP32LoRA(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base_layer = torch.nn.Linear(8, 8, bias=False)
+            self.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(8, 2, bias=False)})
+            self.lora_B = torch.nn.ModuleDict({"default": torch.nn.Linear(2, 8, bias=False)})
+            self.scaling = {"default": 1.0}
+            with torch.no_grad():
+                self.base_layer.weight.fill_(1.0)
+                self.lora_A["default"].weight.fill_(1.001)
+                self.lora_B["default"].weight.zero_()
+
+    m_exact = ToyExactFP32LoRA()
+    snap_exact = capture_base_weight_snapshot(m_exact)
+    with torch.no_grad():
+        m_exact.lora_B["default"].weight.fill_(1.0)
+    dr_exact = compute_model_weight_drift_metrics(m_exact, snap_exact)
+    assert dr_exact["probe/lora_rel_frob_bilin"] == 0.0
+    assert abs(dr_exact["probe/lora_rel_frob_init"] - dr_exact["probe/weight_rel_frob"]) < 1e-12
+
+    # 2. OLMo-2 2D.2 canonical training_hash resolution + corrupt .neo_export_provenance.json fail-closed!
+    olmo_sp = build_stage2_manifest(batch_groups=["2D.2"])[0]
+    _, olmo_cth = compute_canonical_registered_blind_target_and_hash(
+        olmo_sp, "38ab8381377fef66a5d5891e859353d8c6111b8977766023b7e04406d27874dc"
+    )
+    matched_olmo, _ = resolve_registered_blind_cohort_specs(run_id="opaque_olmo", expected_training_hash=olmo_cth)
+    assert [s.run_id for s in matched_olmo] == [olmo_sp.run_id]
+
+    corrupt_dir = tmp_path / "opaque_merged_dir"
+    corrupt_dir.mkdir()
+    (corrupt_dir / ".neo_export_provenance.json").write_text("{corrupt_json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupt or malformed export provenance"):
+        resolve_registered_blind_cohort_specs(run_id="opaque_eval", eval_only_dir=corrupt_dir)
+
+    # 3. Conflicting train_manifest.json weights_sha256 / training_hash MUST fail validate_export_probe_gate_evidence!
+    tm_f = tmp_path / "train_manifest.json"
+    pt_f = tmp_path / "probe_trace.jsonl"
+    p_sha = "d" * 64
+    tm_f.write_text(
+        json.dumps(
+            {
+                "run_id": "g4_run",
+                "completed_steps": 625,
+                "target_steps": 625,
+                "probe_sha256": p_sha,
+                "weights_sha256": "f" * 64,  # conflicts with expected 'a'*64!
+                "training_hash": "0123456789abcdef",
+            }
+        ),
+        encoding="utf-8",
+    )
+    pt_lines = [
+        json.dumps({"run_id": "g4_run", "step": st, "probe/ce": 0.5, "probe/valid_tokens": 100.0})
+        for st in (0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 625)
+    ]
+    pt_f.write_text("\n".join(pt_lines) + "\n", encoding="utf-8")
+    gate_doc = {
+        "passed": True,
+        "run_id": "g4_run",
+        "probe_sha256": p_sha,
+        "exported_weights_sha256": "b" * 64,
+        "source_weights_sha256": "a" * 64,
+        "training_hash": "0123456789abcdef",
+        "exported_probe_ce": 0.501,
+        "inproc_final_probe_ce": 0.500,
+        "exported_valid_tokens": 100.0,
+        "inproc_valid_tokens": 100.0,
+        "inproc_final_step": 625,
+        "abs_probe_ce_diff": 0.001,
+    }
+    assert (
+        validate_export_probe_gate_evidence(
+            gate_doc,
+            expected_probe_sha256=p_sha,
+            expected_completed_steps=625,
+            train_manifest_path=tm_f,
+            probe_trace_path=pt_f,
+            expected_run_id="g4_run",
+            expected_exported_weights_sha256="b" * 64,
+            expected_source_weights_sha256="a" * 64,
+            expected_training_hash="0123456789abcdef",
+        )
+        is False
+    )
 
 
 

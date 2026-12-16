@@ -1886,6 +1886,10 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
 
 
 def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue: list[str], comp2_queue: list[str] | None = None) -> None:
+    solo_heavy_active = threading.Event()
+    comp_lock = threading.Lock()
+    active_companions = [0]
+
     def companion_worker(q: list[str], tag: str, min_free_gib: float, delay_sec: float):
         try:
             time.sleep(delay_sec)
@@ -1894,9 +1898,14 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
                     if rid.startswith("WAVE3_PHASE:"):
                         record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after fleet WAVE3 failure")
                     break
-                while gpu_free_gib(phys_gpu) < min_free_gib:
+                while True:
                     if GLOBAL_WAVE3_ABORT.is_set():
                         break
+                    if not solo_heavy_active.is_set() and gpu_free_gib(phys_gpu) >= min_free_gib:
+                        with comp_lock:
+                            if not solo_heavy_active.is_set():
+                                active_companions[0] += 1
+                                break
                     time.sleep(12)
                 if GLOBAL_WAVE3_ABORT.is_set():
                     break
@@ -1909,6 +1918,9 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
                     if rid.startswith("WAVE3_PHASE:"):
                         GLOBAL_WAVE3_ABORT.set()
                         break
+                finally:
+                    with comp_lock:
+                        active_companions[0] = max(0, active_companions[0] - 1)
                 time.sleep(3)
         except BaseException as outer_exc:
             err_outer = f"[GPU{phys_gpu}-{tag}] FATAL WORKER EXCEPTION: {outer_exc}"
@@ -1933,6 +1945,14 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
                 print(err_ab, flush=True)
                 record_worker_error(err_ab)
                 break
+            needs_solo = ("4b_fullkd" in rid) or ("4b_densekd" in rid)
+            if needs_solo:
+                solo_heavy_active.set()
+                while True:
+                    with comp_lock:
+                        if active_companions[0] == 0:
+                            break
+                    time.sleep(5)
             try:
                 run_one_item(phys_gpu, rid, stream_tag="PRI", is_companion=False)
             except BaseException as exc:
@@ -1942,6 +1962,9 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
                 if rid.startswith("WAVE3_PHASE:"):
                     GLOBAL_WAVE3_ABORT.set()
                     break
+            finally:
+                if needs_solo:
+                    solo_heavy_active.clear()
     except BaseException as pri_outer_exc:
         err_p = f"[GPU{phys_gpu}-PRI] FATAL STREAM EXCEPTION: {pri_outer_exc}"
         print(err_p, flush=True)
@@ -2209,15 +2232,16 @@ elif ROLE == "PL_A100_GPU_0":
         )
     }
 elif ROLE == "AU2_PRO6000_GPU_0":
-    # Card 5 (Australia #2 96GB RTX PRO 6000, $0.61/h): Strictly disjoint shard 5/6 (reverse-stealing JP's 4B Full-KD/Dense-KD tail + PL's 2D.1 tail!):
+    # Card 5 (Australia #2 96GB RTX PRO 6000, $0.61/h): Strictly disjoint shard 5/6:
+    # Runs 1.7B Full/Dense-KD dual-stream alongside COMP1 first, then runs 4B Full-KD solo (~76 GiB / 95 GiB, zero OOM!)
     GPU_PLAN = {
         0: (
             [
-                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
-                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
                 "s2b_qwen3_1p7b_fullkd_lr5e-06_s44",
                 "s2b_qwen3_1p7b_fullkd_lr5e-06_s43",
                 "s2b_qwen3_1p7b_densekd_lr1e-05_s42",
+                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
+                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
             ],
             [
                 "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",

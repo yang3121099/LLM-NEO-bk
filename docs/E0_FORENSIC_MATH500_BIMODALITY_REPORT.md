@@ -40,3 +40,24 @@ Separating strict 4-literal wrong-answer matches (`/ 500`) from the earlier oper
 | `s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42` | `vast_65875732` `(1,16)` | `10.0%` | **`235 / 500` (`47.0%`)** | `292 / 500` (`58.4%`) |
 
 *(Note: Mixed mirror copies of `s2a_qwen3_1p7b_skl_r8_lr2e-05_s42..44` inside `results_stage2/vast_65875732/` where `VERIFIED.json` and `metrics_*.json` had mismatched `source_weights_sha256` have been identified; `compile_master_results.py` and `Wave-3` bind strictly by matching `(source_weights_sha256, weights_sha256, training_hash, paired_sha256)`).*
+
+---
+
+## 3. Clean Datacenter `Wave-3 G2` Dual-Export Verdict & Smooth Low-LR `SKL r=8` Dose–Response Curve (2026-12-16)
+1. **`Wave-3 G2` (`SKL r=8, lr=1e-5`, forced `mb=1` vs `mb=4` × `in_process_export` vs `saved_bundle_remerge` on ECC `RTX PRO 6000 96GB`)**:
+   - Forced `mb=1, ga=16` (`w3_g2_qwen3_1p7b_skl_r8_lr1e-05_mb1_s42`): **`MATH-500 = 52.20%`**, **`Core-6 Macro = 59.02%`** (`+33.60 pp` vs `vast_65875732`'s `18.60%`).
+   - Forced `mb=4, ga=4` (`w3_g2_qwen3_1p7b_skl_r8_lr1e-05_mb4_s42`): **`MATH-500 = 50.80%`**, **`Core-6 Macro = 58.99%`** (paired McNemar `p = 0.360` vs `mb=1`), refuting `mb=1`-induced optimization collapse.
+   - Across all `311` exported tensors, `max_abs_diff` between `in_process_export` and `saved_bundle_remerge` is $2^{-11}$ (`mb=1`) and $2^{-10}$ (`mb=4`, ~2 BF16 ULPs), with held-out `probe/ce` discrepancies of `0.000112` and `0.000344` nats (`<= 0.01` gate). Under greedy long-chain `vLLM` decoding, those 2-ULP perturbations induce `43/500`–`46/500` item-level trajectory flips (~`1–2 pp` generative noise floor, never a `-30 pp` collapse). Accordingly, `vast_65875732` is framed strictly as a **quarantined execution-regime anomaly** without claiming unproven physical silicon damage.
+2. **Smooth Monotone Low-LR `SKL r=8` Datacenter Trajectory (Zero Bimodality)**:
+   - `Orig` (`lr = 0`): `MATH-500 = 40.60%` | `Macro = 56.95%`
+   - `lr = 2.5e-6`: **`41.00%`** (`Macro = 56.45%`; vs `24.00%` on `vast_65875732`, `+17.00 pp`)
+   - `lr = 5.0e-6`: **`43.60%`** (`Macro = 57.65%`; vs `22.60%` on `vast_65875732`, `+21.00 pp`)
+   - `lr = 1.0e-5`: **`50.80%` (`mb=4`) / `52.20%` (`mb=1`)** (`Macro = 58.99% / 59.02%`; vs `18.60%` on `vast_65875732`)
+   - `lr = 2.0e-5` (3-seed): **`52.87 ± 0.42%`** (`Macro = 58.67 ± 0.24%`)
+
+---
+
+## 4. Auxiliary Forensic Prompt–Parser Sensitivity Note (`chat_template` GSM8K `#### <answer>` Literal)
+- In the auxiliary diagnostic harness `neo_modern/tools/diag_math_forensics.py` (`chat_template` interface only — **not** used in frozen `Core-6` `eval_harness.py`, which uses `4shot_plain` `Question: ... Answer:`), the GSM8K diagnostic prompt states `"end your response with #### <answer>"`.
+- Base and distilled `Qwen3-1.7B` checkpoints literally echo the `<answer>` token before the number (`#### <answer> $18` on `1,250–1,258 / 1,319` items). Because frozen `extract_gsm8k_answer` extracts text following `####` and strips `$`/commas without stripping a literal `<answer>` prefix, raw `chat_template` GSM8K diagnostic scores read `1.06%–1.74%`, whereas stripping literal `<answer>` in memory restores **`59.74%–60.58%`**.
+- Per frozen-evaluator discipline, `neo_modern/eval_harness.py` (`ef9aefaf...`) remains 100% untouched; both raw and placeholder-stripped `chat_template` GSM8K diagnostic rates are reported side-by-side in our evaluation-interface sensitivity analysis.

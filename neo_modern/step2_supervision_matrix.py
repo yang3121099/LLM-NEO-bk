@@ -1564,7 +1564,7 @@ def hierarchical_seed_item_bootstrap_diff(
     ta = torch.tensor(per_seed_a, dtype=torch.float64)
     tb = torch.tensor(per_seed_b, dtype=torch.float64)
     diff_mat = ta - tb  # shape: [S, N]
-    obs_diff = float(diff_mat.mean().item())
+    obs_diff = float(diff_mat.sum().item()) / float(s_cnt * n_items)
 
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
@@ -1671,15 +1671,9 @@ def evaluate_step2_outcome_tree(
     avg_kc_gsm = _avg_across_seeds(gsm8k_self_term_Kchat_per_seed, expected_gsm_count)
     avg_kb_gsm = _avg_across_seeds(gsm8k_self_term_Kbare_per_seed, expected_gsm_count)
 
-    t_seed_means = [sum(s) / len(s) for s in heldout_math_T_per_seed]
-    r_seed_means = [sum(s) / len(s) for s in heldout_math_R_per_seed]
-    n_seed_means = [sum(s) / len(s) for s in heldout_math_N_per_seed]
-    kc_seed_means = [sum(s) / len(s) for s in gsm8k_self_term_Kchat_per_seed]
-    kb_seed_means = [sum(s) / len(s) for s in gsm8k_self_term_Kbare_per_seed]
-
-    tr_seed_diffs = [t - r for t, r in zip(t_seed_means, r_seed_means)]
-    tn_seed_diffs = [t - n for t, n in zip(t_seed_means, n_seed_means)]
-    stop_seed_diffs = [kc - kb for kc, kb in zip(kc_seed_means, kb_seed_means)]
+    tr_seed_diffs = [(sum(t) - sum(r)) / float(len(t)) for t, r in zip(heldout_math_T_per_seed, heldout_math_R_per_seed)]
+    tn_seed_diffs = [(sum(t) - sum(n)) / float(len(t)) for t, n in zip(heldout_math_T_per_seed, heldout_math_N_per_seed)]
+    stop_seed_diffs = [(sum(kc) - sum(kb)) / float(len(kc)) for kc, kb in zip(gsm8k_self_term_Kchat_per_seed, gsm8k_self_term_Kbare_per_seed)]
 
     boot_tr_pooled = paired_bootstrap_diff(avg_t_math, avg_r_math, ids_a=item_ids_math, ids_b=item_ids_math)
     boot_tn_pooled = paired_bootstrap_diff(avg_t_math, avg_n_math, ids_a=item_ids_math, ids_b=item_ids_math)

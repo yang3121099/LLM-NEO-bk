@@ -1370,11 +1370,16 @@ def validate_w_lambda_report_strict(
     aligned_kbare_selfterm_vec: Optional[Sequence[float]] = None,
     aligned_wlam_selfterm_vec: Optional[Sequence[float]] = None,
     aligned_wlam_nateos_vec: Optional[Sequence[float]] = None,
+    sidecar_audit_metrics: Optional[Dict[str, Any]] = None,
+    aligned_kchat_selfterm_vec: Optional[Sequence[float]] = None,
+    aligned_kchat_nateos_vec: Optional[Sequence[float]] = None,
+    aligned_wlam_heldout_vec: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """
     Strictly validate seed/source-run identity, disjoint 32/32 probe split, calibration solver convergence,
-    disjoint verification tolerance, 64-hex digest, 7-point dose grid & finite endpoints, AND recompute
-    scientific pass directly from aligned paired GSM8K records (`Astra Round-5 P0-12/14` fix).
+    disjoint verification tolerance, 64-hex digest, sidecar `audit_metrics` identity/weights/endpoints,
+    multiplicity-preserving 7-point sorted dose grid, AND recompute scientific pass directly from aligned
+    paired GSM8K records (`Astra Round-5 & Round-6 P0-12/14` fix).
     """
     ctx = f"W_lambda report (expected seed={expected_seed})"
     if not isinstance(w_doc, dict):
@@ -1467,13 +1472,49 @@ def validate_w_lambda_report_strict(
     else:
         recomp_w_nat = w_nat
 
-    recomp_w_adv = recomp_w_st - recomp_kb_st
+    if aligned_wlam_selfterm_vec is not None and aligned_kbare_selfterm_vec is not None:
+        if len(aligned_wlam_selfterm_vec) != len(aligned_kbare_selfterm_vec) or len(aligned_wlam_selfterm_vec) == 0:
+            raise RuntimeError(f"{ctx}: mismatched paired vector lengths between W_lambda and K_bare!")
+        recomp_w_adv = (sum(aligned_wlam_selfterm_vec) - sum(aligned_kbare_selfterm_vec)) / float(len(aligned_wlam_selfterm_vec))
+    else:
+        recomp_w_adv = recomp_w_st - recomp_kb_st
     if abs(recomp_w_adv - w_adv) > 1e-6:
         raise RuntimeError(
             f"{ctx}: stale self_terminated_advantage_over_kbare={w_adv:.6f} != recomputed paired advantage={recomp_w_adv:.6f}!"
         )
 
-    _require_hex64_sha256(w_doc.get("exported_weights_sha256"), f"{ctx} exported_weights_sha256")
+    exp_w_sha = _require_hex64_sha256(w_doc.get("exported_weights_sha256"), f"{ctx} exported_weights_sha256")
+
+    if sidecar_audit_metrics is not None:
+        if not isinstance(sidecar_audit_metrics, dict):
+            raise RuntimeError(f"{ctx}: sidecar_audit_metrics is not a JSON object!")
+        if str(sidecar_audit_metrics.get("run_id") or "") != exp_run_id:
+            raise RuntimeError(
+                f"{ctx}: sidecar audit_metrics run_id={sidecar_audit_metrics.get('run_id')!r} != expected {exp_run_id!r}"
+            )
+        sc_w_sha = _require_hex64_sha256(sidecar_audit_metrics.get("weights_sha256"), f"{ctx} sidecar weights_sha256")
+        if sc_w_sha != exp_w_sha:
+            raise RuntimeError(
+                f"{ctx}: sidecar weights_sha256={sc_w_sha} contradicts W_lambda exported_weights_sha256={exp_w_sha}!"
+            )
+        sc_ts = sidecar_audit_metrics.get("three_scores_summary")
+        if not isinstance(sc_ts, dict):
+            raise RuntimeError(f"{ctx}: sidecar audit_metrics missing three_scores_summary!")
+        sc_st = _require_finite_float_in(sc_ts, "gsm8k_self_terminated_acc", 0.0, 1.0, f"{ctx} sidecar summary")
+        sc_nat = _require_finite_float_in(sc_ts, "gsm8k_natural_eos_before_delim", 0.0, 1.0, f"{ctx} sidecar summary")
+        if abs(sc_st - recomp_w_st) > 1e-6 or abs(sc_nat - recomp_w_nat) > 1e-6:
+            raise RuntimeError(
+                f"{ctx}: sidecar three_scores_summary (self_term={sc_st:.6f}, nat_eos={sc_nat:.6f}) contradicts "
+                f"W_lambda report/paired GSM8K (self_term={recomp_w_st:.6f}, nat_eos={recomp_w_nat:.6f})!"
+            )
+        if "three_scores_summary" in w_doc:
+            rep_ts = w_doc.get("three_scores_summary")
+            if not isinstance(rep_ts, dict):
+                raise RuntimeError(f"{ctx}: embedded three_scores_summary is not a dict!")
+            rep_ts_st = _require_finite_float_in(rep_ts, "gsm8k_self_terminated_acc", 0.0, 1.0, f"{ctx} embedded summary")
+            rep_ts_nat = _require_finite_float_in(rep_ts, "gsm8k_natural_eos_before_delim", 0.0, 1.0, f"{ctx} embedded summary")
+            if abs(rep_ts_st - sc_st) > 1e-6 or abs(rep_ts_nat - sc_nat) > 1e-6:
+                raise RuntimeError(f"{ctx}: embedded three_scores_summary contradicts sidecar audit_metrics!")
 
     if int(expected_seed) == 31001:
         dc = w_doc.get("dose_response_curve")
@@ -1481,6 +1522,7 @@ def validate_w_lambda_report_strict(
             raise RuntimeError(f"{ctx}: expected exact 7-point dose_response_curve for seed 31001, got {type(dc).__name__} (len={len(dc) if isinstance(dc, list) else 'N/A'})!")
         lams_seen: List[float] = []
         run_ids_seen: List[str] = []
+        pt_by_rid: Dict[str, Dict[str, Any]] = {}
         for d_idx, d_pt in enumerate(dc):
             if not isinstance(d_pt, dict):
                 raise RuntimeError(f"{ctx}: dose_response_curve[{d_idx}] is not a dict!")
@@ -1494,13 +1536,39 @@ def validate_w_lambda_report_strict(
                 raise RuntimeError(f"{ctx}: dose_response_curve[{d_idx}] missing non-empty run_id!")
             lams_seen.append(d_l)
             run_ids_seen.append(d_rid)
+            pt_by_rid[d_rid] = d_pt
         if any(lams_seen[i] > lams_seen[i + 1] + 1e-9 for i in range(len(lams_seen) - 1)):
             raise RuntimeError(f"{ctx}: dose_response_curve lambdas are not sorted non-decreasingly: {lams_seen}")
         if len(set(run_ids_seen)) != 7:
             raise RuntimeError(f"{ctx}: duplicate run_id entries in 7-point dose_response_curve: {run_ids_seen}")
-        for req_grid_lam in (0.0, 0.25, 0.50, 0.75, 1.0, 1.25, lam_star):
-            if not any(abs(lv - req_grid_lam) <= 1e-4 for lv in lams_seen):
-                raise RuntimeError(f"{ctx}: mandatory dose lambda={req_grid_lam} missing from dose_response_curve {lams_seen}!")
+        # Element-by-element multiplicity-preserving comparison against the exact sorted 7-element registered grid (`Astra Round-6 P0-12/14` fix)!
+        expected_sorted_doses = sorted([0.0, 0.25, 0.50, 0.75, 1.0, 1.25, float(lam_star)])
+        if any(abs(obs_l - exp_l) > 1e-4 for obs_l, exp_l in zip(lams_seen, expected_sorted_doses)):
+            raise RuntimeError(
+                f"{ctx}: sorted dose_response_curve grid {lams_seen} != expected registered multiset {expected_sorted_doses}!"
+            )
+        if exp_run_id in pt_by_rid:
+            w_pt = pt_by_rid[exp_run_id]
+            if (
+                abs(float(w_pt["lambda"]) - lam_star) > 1e-4
+                or abs(float(w_pt["gsm8k_self_terminated_acc"]) - recomp_w_st) > 1e-6
+                or abs(float(w_pt["gsm8k_natural_eos_before_delim"]) - recomp_w_nat) > 1e-6
+            ):
+                raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_run_id} contradicts W_lambda endpoints!")
+            if aligned_wlam_heldout_vec is not None:
+                recomp_w_held = sum(aligned_wlam_heldout_vec) / float(len(aligned_wlam_heldout_vec))
+                if abs(float(w_pt["heldout1600_fair_first_acc"]) - recomp_w_held) > 1e-6:
+                    raise RuntimeError(f"{ctx}: dose_response_curve Heldout accuracy contradicts W_lambda paired Heldout!")
+        if exp_kc_id in pt_by_rid and aligned_kchat_selfterm_vec is not None and aligned_kchat_nateos_vec is not None:
+            kc_pt = pt_by_rid[exp_kc_id]
+            kc_st_m = sum(aligned_kchat_selfterm_vec) / float(len(aligned_kchat_selfterm_vec))
+            kc_nat_m = sum(aligned_kchat_nateos_vec) / float(len(aligned_kchat_nateos_vec))
+            if (
+                abs(float(kc_pt["lambda"]) - 1.0) > 1e-4
+                or abs(float(kc_pt["gsm8k_self_terminated_acc"]) - kc_st_m) > 1e-6
+                or abs(float(kc_pt["gsm8k_natural_eos_before_delim"]) - kc_nat_m) > 1e-6
+            ):
+                raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_kc_id} contradicts K_chat paired GSM8K!")
 
     w_pass = (recomp_cal_rel <= 0.05) and (recomp_ver_rel <= 0.05) and (recomp_w_nat >= 0.80) and (recomp_w_adv >= 0.25)
     return {
@@ -1529,19 +1597,15 @@ def verify_frozen_p0_code_sandbox_preflight() -> None:
         raise RuntimeError(f"Frozen P0 code evaluation sandbox preflight failed closed: ok={ok_pf}, status={st_pf!r}")
 
 
-def verify_p0_paired_no_sandbox_infra_errors(res_p0_dir: Path, run_id: str) -> None:
+def verify_p0_paired_archive_file_strict(paired_archive_path: Path, expected_run_id: Optional[str] = None) -> None:
     """
-    Inspect persisted frozen-P0 `paired_<run_id>.jsonl.zst`/`.jsonl.gz`/`.jsonl` and fail closed (`RuntimeError`)
-    if ANY code evaluation record encountered `exec_status='sandbox_error:*'` (`Astra P0-10` fix without modifying frozen files).
+    Validate a single exact frozen-P0 paired archive file (`.jsonl.zst`, `.jsonl.gz`, or `.jsonl`) directly
+    by `Path` (never searching a shared directory where a stale `.zst` could conceal a remote `.gz` error!),
+    failing closed if ANY record has `exec_status='sandbox_error:*'` or zero code records exist (`Astra Round-6 P0-10`).
     """
-    candidates = [
-        res_p0_dir / f"paired_{run_id}.jsonl.zst",
-        res_p0_dir / f"paired_{run_id}.jsonl.gz",
-        res_p0_dir / f"paired_{run_id}.jsonl",
-    ]
-    found_p = next((p for p in candidates if p.is_file()), None)
-    if found_p is None:
-        raise FileNotFoundError(f"Missing frozen-P0 paired records file for {run_id!r} in {res_p0_dir}")
+    found_p = Path(paired_archive_path)
+    if not found_p.is_file():
+        raise FileNotFoundError(f"Missing frozen-P0 paired records archive {found_p} (run_id={expected_run_id!r})")
     if found_p.name.endswith(".zst"):
         try:
             import zstandard as zstd  # type: ignore
@@ -1571,6 +1635,38 @@ def verify_p0_paired_no_sandbox_infra_errors(res_p0_dir: Path, run_id: str) -> N
             code_items_seen += 1
     if code_items_seen <= 0:
         raise RuntimeError(f"Zero code benchmark records found in frozen-P0 paired archive {found_p}!")
+
+
+def verify_p0_paired_no_sandbox_infra_errors(res_p0_dir: Path, run_id: str) -> None:
+    """
+    Inspect the exact frozen-P0 paired archive referenced by `metrics_<run_id>.json` (when present, otherwise
+    falling back strictly when unambiguous) and fail closed on any `sandbox_error:*` (`Astra P0-10` fix).
+    """
+    mp = res_p0_dir / f"metrics_{run_id}.json"
+    if mp.is_file():
+        m_obj = json.loads(mp.read_text(encoding="utf-8"))
+        pf_ref = str(m_obj.get("paired_file") or "").strip()
+        if pf_ref:
+            pf_name = Path(pf_ref).name
+            if not pf_name.startswith(f"paired_{run_id}."):
+                raise RuntimeError(f"metrics_{run_id}.json paired_file={pf_ref!r} does not match expected run_id {run_id!r}!")
+            target_p = res_p0_dir / pf_name
+            verify_p0_paired_archive_file_strict(target_p, expected_run_id=run_id)
+            return
+    candidates = [
+        p
+        for p in (
+            res_p0_dir / f"paired_{run_id}.jsonl.zst",
+            res_p0_dir / f"paired_{run_id}.jsonl.gz",
+            res_p0_dir / f"paired_{run_id}.jsonl",
+        )
+        if p.is_file()
+    ]
+    if not candidates:
+        raise FileNotFoundError(f"Missing frozen-P0 paired records file for {run_id!r} in {res_p0_dir}")
+    if len(candidates) > 1:
+        raise RuntimeError(f"Ambiguous multiple paired archives in {res_p0_dir} for {run_id!r}: {[c.name for c in candidates]}")
+    verify_p0_paired_archive_file_strict(candidates[0], expected_run_id=run_id)
 
 
 def verify_heldout_manifest_and_corpus_digests(held_dir: Path, data_dir: Path) -> Dict[str, Any]:
@@ -2684,13 +2780,21 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
     """Reconstruct all paired recovery ratios, 2x2 factorial effects, and Outcome I/II/III from Private HF."""
     from huggingface_hub import CommitOperationAdd, hf_hub_download
 
+    # P0-10 Fix (`Astra Round-6 #4`): Immediately invalidate any prior completion/synthesis markers and wipe
+    # local analysis pull cache BEFORE reanalysis so failed reanalysis NEVER leaves a stale `ALL_H200_DONE.json`
+    # or stale cached `.zst`/`.gz` archive behind!
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "ALL_H200_DONE.json").unlink(missing_ok=True)
+    (work_dir / "final_post_review_statistical_synthesis.json").unlink(missing_ok=True)
+    dl_dir = work_dir / "analysis_pull"
+    shutil.rmtree(dl_dir, ignore_errors=True)
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
     verify_frozen_stage2_files_untouched(log_banner=True)
     api, tok = _get_private_hf_api()
-    dl_dir = work_dir / "analysis_pull"
-    dl_dir.mkdir(parents=True, exist_ok=True)
     remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
 
-    def _pull_json(rel_hf_path: str) -> Dict[str, Any]:
+    def _pull_json(rel_hf_path: str) -> Any:
         dl = hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=rel_hf_path, token=tok)
         return json.loads(Path(dl).read_text(encoding="utf-8"))
 
@@ -2729,9 +2833,32 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         expected_count=164,
         label="Orig_he_fair",
     )
+    orig_am_rel = f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_qwen3_1p7b_base.json"
+    if orig_am_rel in remote_files:
+        orig_am = _pull_json(orig_am_rel)
+        if str(orig_am.get("run_id") or "") != "orig_qwen3_1p7b_base":
+            raise RuntimeError(f"Orig audit_metrics run_id mismatch: {orig_am.get('run_id')!r}")
+        o_ts = orig_am.get("three_scores_summary") or {}
+        if o_ts.get("mmlu_raw_r0_acc") is not None and abs((sum(orig_mmlu_raw) / 2000.0) - float(o_ts["mmlu_raw_r0_acc"])) > 1e-6:
+            raise RuntimeError("Orig MMLU raw paired records contradict Orig audit_metrics summary!")
+        if o_ts.get("mmlu_contract_fair_semantic_acc") is not None and abs((sum(orig_mmlu_fair) / 2000.0) - float(o_ts["mmlu_contract_fair_semantic_acc"])) > 1e-6:
+            raise RuntimeError("Orig MMLU fair paired records contradict Orig audit_metrics summary!")
+
+    am_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _pull_and_verify_audit_metrics(run_id_check: str) -> Dict[str, Any]:
+        if run_id_check in am_cache:
+            return am_cache[run_id_check]
+        am_chk = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{run_id_check}.json")
+        if not isinstance(am_chk, dict) or str(am_chk.get("run_id") or "") != run_id_check:
+            raise RuntimeError(
+                f"Embedded run_id mismatch in audit_metrics_{run_id_check}.json: got {am_chk.get('run_id') if isinstance(am_chk, dict) else am_chk!r} != {run_id_check!r}!"
+            )
+        am_cache[run_id_check] = am_chk
+        return am_chk
 
     def _extract_verified_gpu_identity(run_id_check: str) -> Tuple[str, str]:
-        am_chk = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{run_id_check}.json")
+        am_chk = _pull_and_verify_audit_metrics(run_id_check)
         hw_chk = am_chk.get("hardware_and_stack") or {}
         agpu_chk = hw_chk.get("assigned_physical_gpu")
         if not isinstance(agpu_chk, dict):
@@ -2741,9 +2868,121 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             raise RuntimeError(f"Missing assigned physical GPU provenance on {run_id_check} (`P0-13` fail-closed)!")
         return (str(agpu_chk.get("name")).strip(), str(agpu_chk.get("uuid") or "").strip())
 
+    def _pull_and_verify_heldout1600_paired(
+        expected_rid: str,
+        ref_ids: Optional[Sequence[str]],
+        label: str,
+    ) -> Tuple[List[str], List[float]]:
+        """Require exact embedded `run_id == expected_rid` and cross-check Heldout summary (`Astra Round-6 #2` fix)."""
+        h_doc = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{expected_rid}.json")
+        if not isinstance(h_doc, dict) or str(h_doc.get("run_id") or "") != expected_rid:
+            raise RuntimeError(
+                f"{label}: embedded run_id mismatch in audit_heldout1600_paired_{expected_rid}.json "
+                f"(got {h_doc.get('run_id') if isinstance(h_doc, dict) else type(h_doc).__name__!r} != {expected_rid!r})!"
+            )
+        aligned_ids, vec = _align_and_validate_paired_vector_by_id(
+            h_doc.get("ids") or (),
+            h_doc.get("fair_first_answer_correct") or (),
+            reference_ids=ref_ids,
+            expected_count=1600,
+            label=label,
+        )
+        am_doc = _pull_and_verify_audit_metrics(expected_rid)
+        h_gate_acc = (
+            (am_doc.get("gates") or {})
+            .get("math_heldout_1600", {})
+            .get("contract_fair_concise_boxed_eos_only", {})
+            .get("first_answer_accuracy")
+        )
+        if h_gate_acc is not None:
+            if isinstance(h_gate_acc, bool) or not isinstance(h_gate_acc, (int, float)) or not math.isfinite(float(h_gate_acc)):
+                raise RuntimeError(f"{label}: non-finite Heldout summary accuracy in audit_metrics_{expected_rid}.json!")
+            if abs((sum(vec) / 1600.0) - float(h_gate_acc)) > 1e-6:
+                raise RuntimeError(
+                    f"{label}: Heldout paired mean ({sum(vec)/1600.0:.6f}) contradicts audit_metrics_{expected_rid}.json ({float(h_gate_acc):.6f})!"
+                )
+        return aligned_ids, vec
+
+    def _pull_and_verify_gsm8k_paired(
+        expected_rid: str,
+        ref_ids: Optional[Sequence[str]],
+        label: str,
+    ) -> Tuple[List[str], List[float], List[float], List[float]]:
+        """
+        Enforce the registered conjunction `self_terminated_correct == (first_answer_correct == 1.0 AND natural_eos_before_next_question)`
+        across ALL participating GSM8K records AND cross-check `audit_metrics` summaries (`Astra Round-6 #3` fix).
+        """
+        g_rows = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{expected_rid}.json")
+        if not isinstance(g_rows, list) or len(g_rows) != 1319:
+            raise ValueError(f"{label}: expected 1319-element list in audit_gsm8k_paired_{expected_rid}.json!")
+        raw_ids: List[Any] = []
+        raw_st: List[Any] = []
+        raw_fa: List[Any] = []
+        raw_nat: List[Any] = []
+        for idx_r, r in enumerate(g_rows):
+            if not isinstance(r, dict):
+                raise ValueError(f"{label}: row {idx_r} is not a dict!")
+            if "first_answer_correct" not in r or "natural_eos_before_next_question" not in r or "self_terminated_correct" not in r:
+                raise ValueError(
+                    f"{label}: row {r.get('id', idx_r)!r} missing mandatory `first_answer_correct`, "
+                    "`natural_eos_before_next_question`, or `self_terminated_correct` field!"
+                )
+            ne_raw = r["natural_eos_before_next_question"]
+            if isinstance(ne_raw, bool):
+                nat_val = 1.0 if ne_raw else 0.0
+                nat_bool = ne_raw
+            elif isinstance(ne_raw, (int, float)) and math.isfinite(float(ne_raw)) and float(ne_raw) in (0.0, 1.0):
+                nat_val = float(ne_raw)
+                nat_bool = float(ne_raw) == 1.0
+            else:
+                raise ValueError(f"{label}: invalid natural_eos_before_next_question={ne_raw!r} on item {r.get('id')!r}")
+            if "final_natural_eos" in r and "continued_into_new_question" in r:
+                exp_nat_bool = bool(r["final_natural_eos"]) and (not bool(r["continued_into_new_question"]))
+                if nat_bool != exp_nat_bool:
+                    raise ValueError(f"{label}: contradictory natural_eos_before_next_question vs final_natural_eos/continued on item {r.get('id')!r}!")
+            fa_raw = r["first_answer_correct"]
+            st_raw = r["self_terminated_correct"]
+            if isinstance(fa_raw, bool) or not isinstance(fa_raw, (int, float)) or not math.isfinite(float(fa_raw)) or float(fa_raw) not in (0.0, 1.0):
+                raise ValueError(f"{label}: non-binary first_answer_correct={fa_raw!r} on item {r.get('id')!r}")
+            if isinstance(st_raw, bool) or not isinstance(st_raw, (int, float)) or not math.isfinite(float(st_raw)) or float(st_raw) not in (0.0, 1.0):
+                raise ValueError(f"{label}: non-binary self_terminated_correct={st_raw!r} on item {r.get('id')!r}")
+            exp_st_val = 1.0 if (float(fa_raw) == 1.0 and nat_bool) else 0.0
+            if float(st_raw) != exp_st_val:
+                raise ValueError(
+                    f"{label}: contradictory GSM8K termination score on item {r.get('id')!r}: "
+                    f"self_terminated_correct={st_raw!r} != (first_answer_correct={fa_raw!r} AND natural_eos={nat_bool})!"
+                )
+            raw_ids.append(r.get("id"))
+            raw_st.append(float(st_raw))
+            raw_fa.append(float(fa_raw))
+            raw_nat.append(nat_val)
+
+        aligned_ids, st_vec = _align_and_validate_paired_vector_by_id(
+            raw_ids, raw_st, reference_ids=ref_ids, expected_count=1319, label=label
+        )
+        _, nat_vec = _align_and_validate_paired_vector_by_id(
+            raw_ids, raw_nat, reference_ids=aligned_ids, expected_count=1319, label=f"{label}_nateos"
+        )
+        _, fa_vec = _align_and_validate_paired_vector_by_id(
+            raw_ids, raw_fa, reference_ids=aligned_ids, expected_count=1319, label=f"{label}_firstans"
+        )
+        am_doc = _pull_and_verify_audit_metrics(expected_rid)
+        ts_chk = am_doc.get("three_scores_summary") or {}
+        if ts_chk.get("gsm8k_self_terminated_acc") is not None:
+            if abs((sum(st_vec) / 1319.0) - float(ts_chk["gsm8k_self_terminated_acc"])) > 1e-6:
+                raise RuntimeError(f"{label}: paired self_terminated_correct mean contradicts audit_metrics_{expected_rid}.json!")
+        if ts_chk.get("gsm8k_natural_eos_before_delim") is not None:
+            if abs((sum(nat_vec) / 1319.0) - float(ts_chk["gsm8k_natural_eos_before_delim"])) > 1e-6:
+                raise RuntimeError(f"{label}: paired natural_eos mean contradicts audit_metrics_{expected_rid}.json!")
+        if ts_chk.get("gsm8k_first_answer_acc") is not None:
+            if abs((sum(fa_vec) / 1319.0) - float(ts_chk["gsm8k_first_answer_acc"])) > 1e-6:
+                raise RuntimeError(f"{label}: paired first_answer_correct mean contradicts audit_metrics_{expected_rid}.json!")
+        return aligned_ids, st_vec, nat_vec, fa_vec
+
     lr_s = "2e-05"
     t_math_seeds, r_math_seeds, n_math_seeds, kc_math_seeds = [], [], [], []
     kc_gsm_seeds, kb_gsm_seeds, t_gsm_seeds = [], [], []
+    kc_gsm_nateos_by_sd: Dict[int, List[float]] = {}
     math_ids: Optional[List[str]] = None
     gsm_ids: Optional[List[str]] = None
     recovery_ratios: List[float] = []
@@ -2764,44 +3003,26 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             raise RuntimeError(f"Cross-GPU hardware confounding detected within seed {sd}: {seed_gpu_identities}!")
         seed_gpu_by_sd[sd] = next(iter(seed_gpu_identities))
 
-        # P0-11 Fix: Canonical ID validation & explicit reordering across every arm and every seed!
-        h_t = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{ids_map['T']}.json")
-        h_r = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{ids_map['R']}.json")
-        h_n = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{ids_map['N']}.json")
-        h_kc = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{ids_map['K_chat']}.json")
-        math_ids, t_m_vec = _align_and_validate_paired_vector_by_id(
-            h_t["ids"], h_t["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label=f"T_math_s{sd}"
-        )
-        _, r_m_vec = _align_and_validate_paired_vector_by_id(
-            h_r["ids"], h_r["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label=f"R_math_s{sd}"
-        )
-        _, n_m_vec = _align_and_validate_paired_vector_by_id(
-            h_n["ids"], h_n["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label=f"N_math_s{sd}"
-        )
-        _, kc_m_vec = _align_and_validate_paired_vector_by_id(
-            h_kc["ids"], h_kc["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label=f"Kchat_math_s{sd}"
-        )
+        # P0-11 Fix: Canonical ID + embedded `run_id` validation & explicit reordering across every arm and every seed!
+        math_ids, t_m_vec = _pull_and_verify_heldout1600_paired(ids_map["T"], math_ids, f"T_math_s{sd}")
+        _, r_m_vec = _pull_and_verify_heldout1600_paired(ids_map["R"], math_ids, f"R_math_s{sd}")
+        _, n_m_vec = _pull_and_verify_heldout1600_paired(ids_map["N"], math_ids, f"N_math_s{sd}")
+        _, kc_m_vec = _pull_and_verify_heldout1600_paired(ids_map["K_chat"], math_ids, f"Kchat_math_s{sd}")
         t_math_seeds.append(t_m_vec)
         r_math_seeds.append(r_m_vec)
         n_math_seeds.append(n_m_vec)
         kc_math_seeds.append(kc_m_vec)
 
-        g_kc = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{ids_map['K_chat']}.json")
-        g_kb = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{ids_map['K_bare']}.json")
-        g_t = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{ids_map['T']}.json")
-        gsm_ids, kc_g_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in g_kc], [r["self_terminated_correct"] for r in g_kc], reference_ids=gsm_ids, expected_count=1319, label=f"Kchat_gsm_s{sd}"
-        )
-        _, kb_g_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in g_kb], [r["self_terminated_correct"] for r in g_kb], reference_ids=gsm_ids, expected_count=1319, label=f"Kbare_gsm_s{sd}"
-        )
-        _, t_g_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in g_t], [r["self_terminated_correct"] for r in g_t], reference_ids=gsm_ids, expected_count=1319, label=f"T_gsm_s{sd}"
-        )
+        gsm_ids, kc_g_vec, kc_nat_vec, _ = _pull_and_verify_gsm8k_paired(ids_map["K_chat"], gsm_ids, f"Kchat_gsm_s{sd}")
+        _, kb_g_vec, _, _ = _pull_and_verify_gsm8k_paired(ids_map["K_bare"], gsm_ids, f"Kbare_gsm_s{sd}")
+        _, t_g_vec, _, _ = _pull_and_verify_gsm8k_paired(ids_map["T"], gsm_ids, f"T_gsm_s{sd}")
         kc_gsm_seeds.append(kc_g_vec)
         kb_gsm_seeds.append(kb_g_vec)
         t_gsm_seeds.append(t_g_vec)
+        kc_gsm_nateos_by_sd[sd] = kc_nat_vec
 
+        kc_am = _pull_and_verify_audit_metrics(ids_map["K_chat"])
+        kc_ts = kc_am.get("three_scores_summary") or {}
         kc_mcq = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{ids_map['K_chat']}.json")["mmlu_strat2000"]
         _, kc_m_raw = _align_and_validate_paired_vector_by_id(
             [r.get("id") for r in kc_mcq], [r["raw_r0_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=2000, label=f"Kchat_mmlu_raw_s{sd}"
@@ -2809,6 +3030,10 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         _, kc_m_fair = _align_and_validate_paired_vector_by_id(
             [r.get("id") for r in kc_mcq], [r["semantic_agg_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=2000, label=f"Kchat_mmlu_fair_s{sd}"
         )
+        if kc_ts.get("mmlu_raw_r0_acc") is not None and abs((sum(kc_m_raw) / 2000.0) - float(kc_ts["mmlu_raw_r0_acc"])) > 1e-6:
+            raise RuntimeError(f"K_chat s{sd} MMLU raw paired records contradict audit_metrics summary!")
+        if kc_ts.get("mmlu_contract_fair_semantic_acc") is not None and abs((sum(kc_m_fair) / 2000.0) - float(kc_ts["mmlu_contract_fair_semantic_acc"])) > 1e-6:
+            raise RuntimeError(f"K_chat s{sd} MMLU fair paired records contradict audit_metrics summary!")
         rec_m = compute_interface_recovery_ratio(
             orig_mmlu_raw,
             kc_m_raw,
@@ -2829,6 +3054,15 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         _, kc_c_fair = _align_and_validate_paired_vector_by_id(
             fair_cell["item_ids"], fair_cell["per_item_scores"], reference_ids=orig_he_ids, expected_count=len(orig_he_ids), label=f"Kchat_he_fair_s{sd}"
         )
+        kc_cg_he = ((kc_am.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus") or {}
+        if "plain_fewshot__offline_default_stops__literal_strict" in kc_cg_he:
+            exp_he_r = float(kc_cg_he["plain_fewshot__offline_default_stops__literal_strict"]["accuracy"])
+            if abs((sum(kc_c_raw) / 164.0) - exp_he_r) > 1e-6:
+                raise RuntimeError(f"K_chat s{sd} HumanEval+ raw paired records contradict audit_metrics summary!")
+        if "plain_fewshot__no_early_stops__fence_ast_fair" in kc_cg_he:
+            exp_he_f = float(kc_cg_he["plain_fewshot__no_early_stops__fence_ast_fair"]["accuracy"])
+            if abs((sum(kc_c_fair) / 164.0) - exp_he_f) > 1e-6:
+                raise RuntimeError(f"K_chat s{sd} HumanEval+ fair paired records contradict audit_metrics summary!")
         rec_c = compute_interface_recovery_ratio(
             orig_he_raw,
             kc_c_raw,
@@ -2855,50 +3089,39 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
     for idx_s, sd in enumerate(STEP2_FACTORIAL_SEEDS):
         p_id = f"p2_qwen3_1p7b_armP_prefixonly_align1_std_r8_lr{lr_s}_s{sd}"
         e_id = f"p2_qwen3_1p7b_armE_eosonly_align0_ceonly_r8_lr{lr_s}_s{sd}"
-        # P0-13 Fix: Factorial arms P and E MUST share the exact same physical GPU `(name, uuid)` as their seed's core arms!
-        fact_gpus = {seed_gpu_by_sd[sd], _extract_verified_gpu_identity(p_id), _extract_verified_gpu_identity(e_id)}
+        w_rid = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
+        # P0-13 Fix: Factorial arms P, E, AND W_lambda MUST share the exact same physical GPU `(name, uuid)` as their seed's core arms!
+        w_am_rel = f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w_rid}.json"
+        if w_am_rel not in remote_files:
+            raise RuntimeError(f"Missing mandatory W_lambda sidecar audit_metrics {w_am_rel} on Private HF (`P0-12`)!")
+        fact_gpus = {
+            seed_gpu_by_sd[sd],
+            _extract_verified_gpu_identity(p_id),
+            _extract_verified_gpu_identity(e_id),
+            _extract_verified_gpu_identity(w_rid),
+        }
         if len(fact_gpus) > 1:
-            raise RuntimeError(f"Cross-GPU hardware confounding between factorial P/E and core arms on seed {sd}: {fact_gpus}!")
-        gp = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{p_id}.json")
-        ge = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{e_id}.json")
-        _, gp_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in gp], [r["self_terminated_correct"] for r in gp], reference_ids=gsm_ids, expected_count=1319, label=f"P_gsm_s{sd}"
-        )
-        _, ge_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in ge], [r["self_terminated_correct"] for r in ge], reference_ids=gsm_ids, expected_count=1319, label=f"E_gsm_s{sd}"
-        )
+            raise RuntimeError(f"Cross-GPU hardware confounding between factorial/W_lambda and core arms on seed {sd}: {fact_gpus}!")
+        _, gp_vec, _, _ = _pull_and_verify_gsm8k_paired(p_id, gsm_ids, f"P_gsm_s{sd}")
+        _, ge_vec, _, _ = _pull_and_verify_gsm8k_paired(e_id, gsm_ids, f"E_gsm_s{sd}")
         kb_f.append(sum(kb_gsm_seeds[idx_s]) / len(kb_gsm_seeds[idx_s]))
         kc_f.append(sum(kc_gsm_seeds[idx_s]) / len(kc_gsm_seeds[idx_s]))
         p_f.append(sum(gp_vec) / len(gp_vec))
         e_f.append(sum(ge_vec) / len(ge_vec))
 
         w_rel = f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"
-        w_gsm_rel = f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}.json"
+        w_gsm_rel = f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{w_rid}.json"
         if w_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory KL-matched W_lambda report {w_rel} on Private HF (`P0-12`)!")
         if w_gsm_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory KL-matched W_lambda paired GSM8K file {w_gsm_rel} on Private HF (`P0-12`)!")
         w_doc = _pull_json(w_rel)
-        w_gsm_rows = _pull_json(w_gsm_rel)
-        _, w_gsm_self_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in w_gsm_rows],
-            [r.get("self_terminated_correct") for r in w_gsm_rows],
-            reference_ids=gsm_ids,
-            expected_count=1319,
-            label=f"Wlam_gsm_self_s{sd}",
-        )
-        _, w_gsm_eos_vec = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in w_gsm_rows],
-            [
-                (1.0 if r["natural_eos_before_next_question"] else 0.0)
-                if isinstance(r.get("natural_eos_before_next_question"), bool)
-                else r.get("natural_eos_before_next_question")
-                for r in w_gsm_rows
-            ],
-            reference_ids=gsm_ids,
-            expected_count=1319,
-            label=f"Wlam_gsm_nateos_s{sd}",
-        )
+        w_am_doc = _pull_and_verify_audit_metrics(w_rid)
+        _, w_gsm_self_vec, w_gsm_eos_vec, _ = _pull_and_verify_gsm8k_paired(w_rid, gsm_ids, f"Wlam_gsm_s{sd}")
+        w_held_rel = f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{w_rid}.json"
+        w_held_vec: Optional[List[float]] = None
+        if w_held_rel in remote_files:
+            _, w_held_vec = _pull_and_verify_heldout1600_paired(w_rid, math_ids, f"Wlam_math_s{sd}")
         w_lambda_adjudications[f"s{sd}"] = validate_w_lambda_report_strict(
             w_doc,
             expected_seed=int(sd),
@@ -2906,6 +3129,10 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             aligned_kbare_selfterm_vec=kb_gsm_seeds[idx_s],
             aligned_wlam_selfterm_vec=w_gsm_self_vec,
             aligned_wlam_nateos_vec=w_gsm_eos_vec,
+            sidecar_audit_metrics=w_am_doc,
+            aligned_kchat_selfterm_vec=kc_gsm_seeds[idx_s],
+            aligned_kchat_nateos_vec=kc_gsm_nateos_by_sd.get(int(sd)),
+            aligned_wlam_heldout_vec=w_held_vec,
         )
 
     factorial_res = compute_two_by_two_prefix_eos_factorial(kb_f, p_f, e_f, kc_f)
@@ -2924,18 +3151,34 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         item_ids_gsm=gsm_ids,
     )
 
-    def _verify_remote_p0_paired_if_present(run_id_chk: str) -> None:
-        for p0_ext in (".jsonl.zst", ".jsonl.gz", ".jsonl"):
-            p0_paired_rel = f"{STEP2_AUDIT_HF_DIR}/p0/paired_{run_id_chk}{p0_ext}"
-            if p0_paired_rel in remote_files:
-                dl_p0 = Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=p0_paired_rel, token=tok))
-                p0_chk_dir = dl_dir / "p0_paired_chk"
-                p0_chk_dir.mkdir(parents=True, exist_ok=True)
-                target_chk = p0_chk_dir / f"paired_{run_id_chk}{p0_ext}"
-                if target_chk != dl_p0:
-                    shutil.copyfile(dl_p0, target_chk)
-                verify_p0_paired_no_sandbox_infra_errors(p0_chk_dir, run_id_chk)
-                break
+    def _verify_remote_p0_metrics_and_paired_strict(run_id_chk: str) -> None:
+        """
+        Require `p0/metrics_<run_id>.json` AND the exact remote paired archive referenced by `paired_file`,
+        and validate that exact downloaded archive directly by `Path` (`Astra Round-6 #4` fix).
+        """
+        p0_m_rel = f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{run_id_chk}.json"
+        if p0_m_rel not in remote_files:
+            raise RuntimeError(f"Missing mandatory remote P0 metrics {p0_m_rel}!")
+        p0_m = _pull_json(p0_m_rel)
+        if not isinstance(p0_m, dict) or str(p0_m.get("run_id") or "") != run_id_chk:
+            raise RuntimeError(f"Embedded run_id mismatch in {p0_m_rel}: {p0_m.get('run_id') if isinstance(p0_m, dict) else p0_m!r} != {run_id_chk!r}")
+        _require_finite_float_in(p0_m, "macro_avg", 0.0, 1.0, p0_m_rel)
+        pf_ref = str(p0_m.get("paired_file") or "").strip()
+        if not pf_ref:
+            raise RuntimeError(f"P0 metrics {p0_m_rel} lacks mandatory `paired_file` archive reference!")
+        pf_base = Path(pf_ref).name
+        allowed_names = {
+            f"paired_{run_id_chk}.jsonl.zst",
+            f"paired_{run_id_chk}.jsonl.gz",
+            f"paired_{run_id_chk}.jsonl",
+        }
+        if pf_base not in allowed_names:
+            raise RuntimeError(f"P0 metrics {p0_m_rel} paired_file={pf_ref!r} basename {pf_base!r} not in {sorted(allowed_names)}!")
+        p0_paired_rel = f"{STEP2_AUDIT_HF_DIR}/p0/{pf_base}"
+        if p0_paired_rel not in remote_files:
+            raise RuntimeError(f"Missing mandatory remote P0 paired archive {p0_paired_rel} referenced by {p0_m_rel}!")
+        dl_p0 = Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=p0_paired_rel, token=tok))
+        verify_p0_paired_archive_file_strict(dl_p0, expected_run_id=run_id_chk)
 
     # Co-reporting of 4-seed (`31001..31004`) table ONLY when 3-seed `outcome_res` is strictly eligible AND bound (`Addendum 3 §2.3`)
     outcome_res_4seed: Optional[Dict[str, Any]] = None
@@ -2982,7 +3225,7 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         if missing_ext_arts:
             raise RuntimeError(f"Missing mandatory s31004 extension artifacts: {missing_ext_arts[:6]}")
         for sp_e in ext_specs_expected:
-            _verify_remote_p0_paired_if_present(sp_e.run_id)
+            _verify_remote_p0_metrics_and_paired_strict(sp_e.run_id)
         _collect_seed_arms(STEP2_EXTENSION_SEED)
         ext_recs = [
             float(r_obj["recovery_ratio_R"])
@@ -3045,11 +3288,12 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         ):
             if req_rel not in remote_files:
                 missing_artifacts.append(req_rel)
-        _verify_remote_p0_paired_if_present(sp.run_id)
     if missing_artifacts:
         raise RuntimeError(
             f"Refusing global synthesis/completion: missing {len(missing_artifacts)} required P0/paired Step-2 artifacts: {missing_artifacts[:8]}"
         )
+    for sp in expected_all_specs:
+        _verify_remote_p0_metrics_and_paired_strict(sp.run_id)
 
     shard_marker_files = sorted(rf for rf in remote_files if re.search(r"STEP2_SHARD_\d+_DONE\.json$", rf))
     if not shard_marker_files:
@@ -3080,23 +3324,14 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             o_kc_id = f"p2_olmo2_1b_armKchat_pakd_align1_ceonly_r8_lr{lr_s}_s{o_sd}"
             o_t_id = f"p2_olmo2_1b_armT_teacher_seqkd_r8_lr{lr_s}_s{o_sd}"
             for oid in (o_kb_id, o_kc_id, o_t_id):
-                oh = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{oid}.json")
-                _align_and_validate_paired_vector_by_id(
-                    oh["ids"], oh["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label=f"{oid}_math"
-                )
-            og_kb = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{o_kb_id}.json")
-            og_kc = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{o_kc_id}.json")
-            _, okb_v = _align_and_validate_paired_vector_by_id(
-                [r.get("id") for r in og_kb], [r["self_terminated_correct"] for r in og_kb], reference_ids=gsm_ids, expected_count=1319, label=f"{o_kb_id}_gsm"
-            )
-            _, okc_v = _align_and_validate_paired_vector_by_id(
-                [r.get("id") for r in og_kc], [r["self_terminated_correct"] for r in og_kc], reference_ids=gsm_ids, expected_count=1319, label=f"{o_kc_id}_gsm"
-            )
+                _pull_and_verify_heldout1600_paired(oid, math_ids, f"{oid}_math")
+            _, okb_v, _, _ = _pull_and_verify_gsm8k_paired(o_kb_id, gsm_ids, f"{o_kb_id}_gsm")
+            _, okc_v, _, _ = _pull_and_verify_gsm8k_paired(o_kc_id, gsm_ids, f"{o_kc_id}_gsm")
             olmo_stop_diffs.append((sum(okc_v) - sum(okb_v)) / 1319.0)
-        o_r_h = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_p2_olmo2_1b_armR_source_sft_r8_lr{lr_s}_s31001.json")
-        o_t_h = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_p2_olmo2_1b_armT_teacher_seqkd_r8_lr{lr_s}_s31001.json")
-        _, or_mv = _align_and_validate_paired_vector_by_id(o_r_h["ids"], o_r_h["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label="olmo_R_math")
-        _, ot_mv = _align_and_validate_paired_vector_by_id(o_t_h["ids"], o_t_h["fair_first_answer_correct"], reference_ids=math_ids, expected_count=1600, label="olmo_T_math")
+        o_r_id_s1 = f"p2_olmo2_1b_armR_source_sft_r8_lr{lr_s}_s31001"
+        o_t_id_s1 = f"p2_olmo2_1b_armT_teacher_seqkd_r8_lr{lr_s}_s31001"
+        _, or_mv = _pull_and_verify_heldout1600_paired(o_r_id_s1, math_ids, "olmo_R_math")
+        _, ot_mv = _pull_and_verify_heldout1600_paired(o_t_id_s1, math_ids, "olmo_T_math")
         olmo_summary = {
             "kchat_minus_kbare_selfterm_gsm8k_per_seed": olmo_stop_diffs,
             "t_minus_r_math1600_s31001": (sum(ot_mv) - sum(or_mv)) / 1600.0,

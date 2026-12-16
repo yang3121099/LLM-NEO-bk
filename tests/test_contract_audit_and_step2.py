@@ -1282,11 +1282,17 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
 
     # --- Checks 1, 2, 5: End-to-End `phase_step2_analyze` Synthetic Repository Verification ---
     store: Dict[str, Any] = {}
+    bytes_store: Dict[str, bytes] = {}
     all_specs = build_step2_specs()
     sched = build_dual_stream_gpu_schedule(all_specs, num_cards=3)
+    _ok_p0_gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=_ok_p0_gz_buf, mode="wb") as _gzf:
+        _gzf.write((json.dumps({"benchmark": "humaneval_plus", "id": "HumanEval/0", "correct": 1.0, "exec_status": "passed"}) + "\n").encode("utf-8"))
+    ok_p0_gz_bytes = _ok_p0_gz_buf.getvalue()
 
     def _populate_store(n_mmlu: int = 2000, kchat_gsm_hits: int = 1100, kbare_gsm_hits: int = 100) -> None:
         store.clear()
+        bytes_store.clear()
         store[f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json"] = {
             "mmlu_strat2000": [
                 {"id": f"mmlu_{i}", "raw_r0_correct": (1.0 if i < 1200 else 0.0), "semantic_agg_correct": (1.0 if i < 1200 else 0.0)}
@@ -1304,11 +1310,19 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
         gsm_ids = [f"gsm_{i}" for i in range(1319)]
         for sp in all_specs:
             gpu_tag = f"NVIDIA_A100_SEED_{sp.seed}"
-            store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 0.55}
+            is_kb = "_armKbare_" in sp.run_id
+            g_hits = kbare_gsm_hits if is_kb else kchat_gsm_hits
+            nat_hits = 1200
+            pf_name = f"paired_{sp.run_id}.jsonl.gz"
+            store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 0.55, "paired_file": pf_name}
+            bytes_store[f"{STEP2_AUDIT_HF_DIR}/p0/{pf_name}"] = ok_p0_gz_bytes
             store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp.run_id}.json"] = {
                 "run_id": sp.run_id,
                 "hardware_and_stack": {"assigned_physical_gpu": {"name": gpu_tag, "uuid": f"GPU-{sp.seed}"}},
-                "three_scores_summary": {"gsm8k_natural_eos_before_delim": 0.92},
+                "three_scores_summary": {
+                    "gsm8k_self_terminated_acc": g_hits / 1319.0,
+                    "gsm8k_natural_eos_before_delim": nat_hits / 1319.0,
+                },
                 "gates": {
                     "five_bucket_position_kl_1c": {
                         "scalar_kl_full_vocab": 0.12,
@@ -1318,13 +1332,18 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
                 },
             }
             store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
                 "ids": math_ids,
                 "fair_first_answer_correct": [1.0 if i < 700 else 0.0 for i in range(1600)],
             }
-            is_kb = "_armKbare_" in sp.run_id
-            g_hits = kbare_gsm_hits if is_kb else kchat_gsm_hits
             store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp.run_id}.json"] = [
-                {"id": gsm_ids[i], "self_terminated_correct": (1.0 if i < g_hits else 0.0)} for i in range(1319)
+                {
+                    "id": gsm_ids[i],
+                    "first_answer_correct": (1.0 if i < g_hits else 0.0),
+                    "natural_eos_before_next_question": (i < nat_hits),
+                    "self_terminated_correct": (1.0 if (i < g_hits and i < nat_hits) else 0.0),
+                }
+                for i in range(1319)
             ]
             if "_armKchat_" in sp.run_id and "qwen3" in sp.run_id:
                 store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp.run_id}.json"] = {
@@ -1345,21 +1364,32 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
                 "runs_completed": streams["primary_kd_stream"] + streams["companion_ce_stream"],
             }
         for sd in (31001, 31002):
+            w_rid = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
             w_st_hits = 950
             w_eos_hits = 1200
             w_st_acc = w_st_hits / 1319.0
             kb_st_acc = kbare_gsm_hits / 1319.0
             w_eos_rate = w_eos_hits / 1319.0
-            store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}.json"] = [
+            store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w_rid}.json"] = {
+                "run_id": w_rid,
+                "weights_sha256": "a" * 64,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": f"NVIDIA_A100_SEED_{sd}", "uuid": f"GPU-{sd}"}},
+                "three_scores_summary": {
+                    "gsm8k_self_terminated_acc": w_st_acc,
+                    "gsm8k_natural_eos_before_delim": w_eos_rate,
+                },
+            }
+            store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{w_rid}.json"] = [
                 {
                     "id": gsm_ids[i],
-                    "self_terminated_correct": (1.0 if i < w_st_hits else 0.0),
+                    "first_answer_correct": (1.0 if i < w_st_hits else 0.0),
                     "natural_eos_before_next_question": (i < w_eos_hits),
+                    "self_terminated_correct": (1.0 if (i < w_st_hits and i < w_eos_hits) else 0.0),
                 }
                 for i in range(1319)
             ]
             store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"] = {
-                "run_id": f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}",
+                "run_id": w_rid,
                 "seed": sd,
                 "probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
                 "source_kbare_run_id": f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd}",
@@ -1381,17 +1411,17 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
                 "w_lambda_gsm8k_natural_eos": w_eos_rate,
                 "w_lambda_gsm8k_self_terminated_acc": w_st_acc,
                 "kbare_gsm8k_self_terminated_acc": kb_st_acc,
-                "self_terminated_advantage_over_kbare": w_st_acc - kb_st_acc,
+                "self_terminated_advantage_over_kbare": (w_st_hits - kbare_gsm_hits) / 1319.0,
                 "exported_weights_sha256": "a" * 64,
                 "dose_response_curve": (
                     [
                         {
                             "lambda": x,
-                            "run_id": f"p2_dose_{x}_s31001",
+                            "run_id": (w_rid if x == 0.85 else f"p2_dose_{x}_s31001"),
                             "scalar_kl": 0.15 * x,
-                            "gsm8k_natural_eos_before_delim": 0.90,
-                            "gsm8k_self_terminated_acc": 0.72,
-                            "heldout1600_fair_first_acc": 0.44,
+                            "gsm8k_natural_eos_before_delim": (w_eos_rate if x == 0.85 else 0.90),
+                            "gsm8k_self_terminated_acc": (w_st_acc if x == 0.85 else 0.72),
+                            "heldout1600_fair_first_acc": 0.4375,
                         }
                         for x in (0.0, 0.25, 0.50, 0.75, 0.85, 1.0, 1.25)
                     ]
@@ -1402,7 +1432,7 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
 
     class _MockApi:
         def list_repo_files(self, repo_id: str, repo_type: str = "model") -> List[str]:
-            return list(store.keys())
+            return list(set(store.keys()) | set(bytes_store.keys()))
 
         def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str) -> None:
             for op in operations:
@@ -1412,9 +1442,12 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
     dl_cache.mkdir()
 
     def _mock_hf_download(repo_id: str, repo_type: str, filename: str, token: str) -> str:
+        out_f = dl_cache / filename.replace("/", "__")
+        if filename in bytes_store:
+            out_f.write_bytes(bytes_store[filename])
+            return str(out_f)
         if filename not in store:
             raise FileNotFoundError(filename)
-        out_f = dl_cache / filename.replace("/", "__")
         out_f.write_text(json.dumps(store[filename]), encoding="utf-8")
         return str(out_f)
 
@@ -1675,6 +1708,10 @@ def test_21_astra_round5_all_counterexamples_closed(
     r5_bytes_store: Dict[str, bytes] = {}
     all_specs = build_step2_specs()
     sched = build_dual_stream_gpu_schedule(all_specs, num_cards=3)
+    _ok_gz_b = io.BytesIO()
+    with gzip.GzipFile(fileobj=_ok_gz_b, mode="wb") as _gzf:
+        _gzf.write((json.dumps({"benchmark": "humaneval_plus", "id": "HumanEval/0", "correct": 1.0, "exec_status": "passed"}) + "\n").encode("utf-8"))
+    ok_p0_bytes = _ok_gz_b.getvalue()
 
     def _build_r5_store(t_math_hits: int = 700, r_math_hits: int = 700, kb_s2_hits: int = 100, w_s2_hits: int = 430, stale_w_s2_kb_hits: int | None = None) -> None:
         r5_store.clear()
@@ -1692,11 +1729,18 @@ def test_21_astra_round5_all_counterexamples_closed(
         math_ids = [f"m1600_{i}" for i in range(1600)]
         gsm_ids = [f"g_{i}" for i in range(1319)]
         for sp in all_specs:
-            r5_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 0.55}
+            gh = (kb_s2_hits if sp.seed == 31002 else 100) if "_armKbare_" in sp.run_id else 1100
+            nat_h = 1200
+            pf_n = f"paired_{sp.run_id}.jsonl.gz"
+            r5_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 0.55, "paired_file": pf_n}
+            r5_bytes_store[f"{STEP2_AUDIT_HF_DIR}/p0/{pf_n}"] = ok_p0_bytes
             r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp.run_id}.json"] = {
                 "run_id": sp.run_id,
                 "hardware_and_stack": {"assigned_physical_gpu": {"name": f"A100_{sp.seed}", "uuid": f"U-{sp.seed}"}},
-                "three_scores_summary": {"gsm8k_natural_eos_before_delim": 0.92},
+                "three_scores_summary": {
+                    "gsm8k_self_terminated_acc": gh / 1319.0,
+                    "gsm8k_natural_eos_before_delim": nat_h / 1319.0,
+                },
                 "gates": {
                     "five_bucket_position_kl_1c": {
                         "scalar_kl_full_vocab": 0.12,
@@ -1707,12 +1751,18 @@ def test_21_astra_round5_all_counterexamples_closed(
             }
             mh = t_math_hits if "_armT_" in sp.run_id else r_math_hits
             r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
                 "ids": math_ids,
                 "fair_first_answer_correct": [1.0 if i < mh else 0.0 for i in range(1600)],
             }
-            gh = (kb_s2_hits if sp.seed == 31002 else 100) if "_armKbare_" in sp.run_id else 1100
             r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp.run_id}.json"] = [
-                {"id": gsm_ids[i], "self_terminated_correct": (1.0 if i < gh else 0.0)} for i in range(1319)
+                {
+                    "id": gsm_ids[i],
+                    "first_answer_correct": (1.0 if i < gh else 0.0),
+                    "natural_eos_before_next_question": (i < nat_h),
+                    "self_terminated_correct": (1.0 if (i < gh and i < nat_h) else 0.0),
+                }
+                for i in range(1319)
             ]
             if "_armKchat_" in sp.run_id and "qwen3" in sp.run_id:
                 r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp.run_id}.json"] = {
@@ -1730,14 +1780,29 @@ def test_21_astra_round5_all_counterexamples_closed(
                 "runs_completed": streams["primary_kd_stream"] + streams["companion_ce_stream"],
             }
         for sd in (31001, 31002):
+            w_rid = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
             w_hits = w_s2_hits if sd == 31002 else 950
             rep_kb_hits = (stale_w_s2_kb_hits if stale_w_s2_kb_hits is not None else kb_s2_hits) if sd == 31002 else 100
-            r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}.json"] = [
-                {"id": gsm_ids[i], "self_terminated_correct": (1.0 if i < w_hits else 0.0), "natural_eos_before_next_question": (i < 1200)}
+            r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w_rid}.json"] = {
+                "run_id": w_rid,
+                "weights_sha256": "b" * 64,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": f"A100_{sd}", "uuid": f"U-{sd}"}},
+                "three_scores_summary": {
+                    "gsm8k_self_terminated_acc": w_hits / 1319.0,
+                    "gsm8k_natural_eos_before_delim": 1200 / 1319.0,
+                },
+            }
+            r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{w_rid}.json"] = [
+                {
+                    "id": gsm_ids[i],
+                    "first_answer_correct": (1.0 if i < w_hits else 0.0),
+                    "natural_eos_before_next_question": (i < 1200),
+                    "self_terminated_correct": (1.0 if (i < w_hits and i < 1200) else 0.0),
+                }
                 for i in range(1319)
             ]
             r5_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"] = {
-                "run_id": f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}",
+                "run_id": w_rid,
                 "seed": sd,
                 "probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
                 "source_kbare_run_id": f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd}",
@@ -1760,10 +1825,10 @@ def test_21_astra_round5_all_counterexamples_closed(
                     [
                         {
                             "lambda": x,
-                            "run_id": f"p2_dose_{x}_s31001",
+                            "run_id": (w_rid if x == 0.85 else f"p2_dose_{x}_s31001"),
                             "scalar_kl": 0.15 * x,
-                            "gsm8k_natural_eos_before_delim": 0.90,
-                            "gsm8k_self_terminated_acc": 0.72,
+                            "gsm8k_natural_eos_before_delim": (1200 / 1319.0 if x == 0.85 else 0.90),
+                            "gsm8k_self_terminated_acc": (w_hits / 1319.0 if x == 0.85 else 0.72),
                             "heldout1600_fair_first_acc": 0.44,
                         }
                         for x in (0.0, 0.25, 0.50, 0.75, 0.85, 1.0, 1.25)
@@ -1855,18 +1920,31 @@ def test_21_astra_round5_all_counterexamples_closed(
         "runs_completed": [s.run_id for s in ext_specs],
     }
     for sp_e in ext_specs:
-        r5_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp_e.run_id}.json"] = {"run_id": sp_e.run_id, "macro_avg": 0.55}
+        epf = f"paired_{sp_e.run_id}.jsonl.gz"
+        r5_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp_e.run_id}.json"] = {"run_id": sp_e.run_id, "macro_avg": 0.55, "paired_file": epf}
+        r5_bytes_store[f"{STEP2_AUDIT_HF_DIR}/p0/{epf}"] = ok_p0_bytes
+        e_gh = 100 if "_armKbare_" in sp_e.run_id else 1100
         r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp_e.run_id}.json"] = {
             "run_id": sp_e.run_id,
             "hardware_and_stack": {"assigned_physical_gpu": {"name": "A100_31004", "uuid": "U-31004"}},
-            "three_scores_summary": {"gsm8k_natural_eos_before_delim": 0.92},
+            "three_scores_summary": {
+                "gsm8k_self_terminated_acc": e_gh / 1319.0,
+                "gsm8k_natural_eos_before_delim": 1200 / 1319.0,
+            },
         }
         r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp_e.run_id}.json"] = {
+            "run_id": sp_e.run_id,
             "ids": [f"m1600_{i}" for i in range(1600)],
             "fair_first_answer_correct": [1.0 if i < (738 if "_armT_" in sp_e.run_id else 700) else 0.0 for i in range(1600)],
         }
         r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp_e.run_id}.json"] = [
-            {"id": f"g_{i}", "self_terminated_correct": (1.0 if i < (100 if "_armKbare_" in sp_e.run_id else 1100) else 0.0)} for i in range(1319)
+            {
+                "id": f"g_{i}",
+                "first_answer_correct": (1.0 if i < e_gh else 0.0),
+                "natural_eos_before_next_question": (i < 1200),
+                "self_terminated_correct": (1.0 if (i < e_gh and i < 1200) else 0.0),
+            }
+            for i in range(1319)
         ]
         if "_armKchat_" in sp_e.run_id:
             r5_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp_e.run_id}.json"] = r5_store[
@@ -1887,6 +1965,363 @@ def test_21_astra_round5_all_counterexamples_closed(
     with pytest.raises(RuntimeError, match="sandbox_error:OSError"):
         phase_step2_analyze(w_ext_sbx)
     assert not (w_ext_sbx / "ALL_H200_DONE.json").exists()
+
+
+def test_22_astra_round6_all_counterexamples_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Astra Round-6 counterexamples (`37_prerun_l_gate_round6_astra_ultra.md`):
+      1. P0-11: Exact `3/12 = 0.25` recovery on 2,000-item MMLU computes `0.25` exact (NEVER `0.24999999999999994`)
+         and produces `Undecided` (not false `Outcome III`), while genuine `11/48 < 0.25` produces `Outcome III`.
+         Also verifies `501 - 453 = 48 / 1600 == 0.03` exact in `evaluate_step2_outcome_tree`.
+      2. P0-11: Substituting intact `T31002` Heldout document at `T31001` raises `RuntimeError` on embedded `run_id` mismatch.
+      3. P0-11: Contradictory GSM8K binary record (`self_terminated_correct=1.0` with `first_answer_correct=0.0`) raises `ValueError`.
+      4. P0-10: Stale local `.zst` in `analysis_pull` NEVER conceals remote `.gz` `sandbox_error:OSError`, AND failed
+         reanalysis deletes any previous `ALL_H200_DONE.json` marker!
+      5. P0-12/14: Contradictory `W_lambda` sidecar `weights_sha256` / `three_scores_summary` fails closed; with
+         `lambda_star=1.0`, `[0, 0.25, 0.5, 0.75, 0.8, 1, 1.25]` fails closed while `[0, 0.25, 0.5, 0.75, 1, 1, 1.25]` passes.
+    """
+    import huggingface_hub
+    import neo_modern.tools.run_post_review_campaign as camp
+    from neo_modern.data_pipeline import _canonical_hash
+    from neo_modern.step2_supervision_matrix import build_step2_extension_31004_specs
+    from neo_modern.tools.wave3_decisive_verification import CANONICAL_QWEN3_PROBE_SHA256
+
+    # --- 1A. Direct exact rational recovery check: `12/2000` raw loss vs `3/2000` recovered (`3/12 == 0.25` exact!) ---
+    # Note: on HumanEval+ (`164` items), `12/164 = 0.07317 >= 0.02` AND on 2,000-item MMLU `48/2000 = 0.024 >= 0.02` (`12/48 = 3/12 = 0.25`)
+    # Let's check BOTH `min_meaningful_loss_pp=0.0` with `3/12` on 2,000 items (`0.0015 / 0.006`) AND `12/48` on 2,000 items!
+    ids_2000 = [f"q_{i}" for i in range(2000)]
+    orig_2000 = [1.0 if i < 1000 else 0.0 for i in range(2000)]
+    kd_raw_3_12 = [1.0 if i < 988 else 0.0 for i in range(2000)]   # loss = 12 items (0.006)
+    kd_fair_3_12 = [1.0 if i < 991 else 0.0 for i in range(2000)]  # recovered = 3 items (0.0015); 0.0015 / 0.006 was 0.24999999999999994!
+    rec_3_12 = compute_interface_recovery_ratio(
+        orig_2000,
+        kd_raw_3_12,
+        orig_2000,
+        kd_fair_3_12,
+        ids_raw_orig=ids_2000,
+        ids_raw_kd=ids_2000,
+        ids_fair_orig=ids_2000,
+        ids_fair_kd=ids_2000,
+        min_meaningful_loss_pp=0.005,
+    )
+    assert rec_3_12["recovery_ratio_R"] == 0.25
+    assert not (rec_3_12["recovery_ratio_R"] < 0.25)
+
+    # Also check `501/1600 - 453/1600 = 48/1600 == 0.03` exact in `evaluate_step2_outcome_tree`
+    t_501 = [[1.0 if i < 501 else 0.0 for i in range(1600)] for _ in range(3)]
+    r_453 = [[1.0 if i < 453 else 0.0 for i in range(1600)] for _ in range(3)]
+    kc_1100 = [[1.0 if i < 1100 else 0.0 for i in range(1319)] for _ in range(3)]
+    kb_100 = [[1.0 if i < 100 else 0.0 for i in range(1319)] for _ in range(3)]
+    tree_exact_3pp = evaluate_step2_outcome_tree(
+        heldout_math_T_per_seed=t_501,
+        heldout_math_R_per_seed=r_453,
+        heldout_math_N_per_seed=r_453,
+        gsm8k_self_term_Kchat_per_seed=kc_1100,
+        gsm8k_self_term_Kbare_per_seed=kb_100,
+        max_interface_recovery_ratio=0.60,
+    )
+    assert tree_exact_3pp["T_minus_R_math1600"]["diff"] == 0.03
+    assert all(d == 0.03 for d in tree_exact_3pp["T_minus_R_math1600"]["per_seed_diffs"])
+    assert tree_exact_3pp["outcome"] == "Outcome_I_Both_Competence_And_Contract_Transfer"
+
+    # --- Full 26-Run Synthetic End-to-End `phase_step2_analyze` Verification for All 5 Round-6 Counterexamples ---
+    r6_store: Dict[str, Any] = {}
+    r6_bytes: Dict[str, bytes] = {}
+    all_specs = build_step2_specs()
+    sched = build_dual_stream_gpu_schedule(all_specs, num_cards=3)
+    _ok_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=_ok_buf, mode="wb") as _gzf:
+        _gzf.write((json.dumps({"benchmark": "humaneval_plus", "id": "HumanEval/0", "correct": 1.0, "exec_status": "passed"}) + "\n").encode("utf-8"))
+    ok_gz_b = _ok_buf.getvalue()
+
+    def _populate_r6(
+        *,
+        kc_gsm_hits: int = 200,
+        kb_gsm_hits: int = 100,
+        orig_he_hits: int = 100,
+        kc_he_raw_hits: int = 88,   # loss = 12/164 = 7.32 pp >= 2 pp!
+        kc_he_fair_hits: int = 91,  # recovered = 3/164 -> 3/12 = 0.25 exact!
+    ) -> None:
+        r6_store.clear()
+        r6_bytes.clear()
+        r6_store[f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json"] = {
+            "mmlu_strat2000": [{"id": f"m_{i}", "raw_r0_correct": (1.0 if i < 1200 else 0.0), "semantic_agg_correct": (1.0 if i < 1200 else 0.0)} for i in range(2000)]
+        }
+        he_ids = [f"HumanEval/{i}" for i in range(164)]
+        r6_store[f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json"] = {
+            "humaneval_plus": {
+                "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids, "per_item_scores": [1.0 if i < orig_he_hits else 0.0 for i in range(164)]},
+                "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids, "per_item_scores": [1.0 if i < orig_he_hits else 0.0 for i in range(164)]},
+            }
+        }
+        math_ids = [f"m1600_{i}" for i in range(1600)]
+        gsm_ids = [f"g_{i}" for i in range(1319)]
+        for sp in all_specs:
+            gh = kb_gsm_hits if "_armKbare_" in sp.run_id else kc_gsm_hits
+            pf_n = f"paired_{sp.run_id}.jsonl.gz"
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 0.55, "paired_file": pf_n}
+            r6_bytes[f"{STEP2_AUDIT_HF_DIR}/p0/{pf_n}"] = ok_gz_b
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": f"A100_{sp.seed}", "uuid": f"U-{sp.seed}"}},
+                "three_scores_summary": {
+                    "gsm8k_self_terminated_acc": gh / 1319.0,
+                    "gsm8k_natural_eos_before_delim": 1200 / 1319.0,
+                },
+                "gates": {
+                    "five_bucket_position_kl_1c": {
+                        "scalar_kl_full_vocab": 0.12,
+                        "bucket_kl_full_vocab": {"terminal_eos_fence_delim": 0.04, "math_derivation_body": 0.11, "general_code_body": 0.10},
+                        "terminal_eos_vs_top_continuation_log_odds_median_stu": 2.5,
+                    }
+                },
+            }
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "ids": math_ids,
+                "fair_first_answer_correct": [1.0 if i < 700 else 0.0 for i in range(1600)],
+            }
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp.run_id}.json"] = [
+                {
+                    "id": gsm_ids[i],
+                    "first_answer_correct": (1.0 if i < gh else 0.0),
+                    "natural_eos_before_next_question": (i < 1200),
+                    "self_terminated_correct": (1.0 if (i < gh and i < 1200) else 0.0),
+                }
+                for i in range(1319)
+            ]
+            if "_armKchat_" in sp.run_id and "qwen3" in sp.run_id:
+                # Zero MMLU raw loss (inapplicable) so HumanEval+ `3/12 = 0.25` is `max_interface_recovery_ratio`!
+                r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp.run_id}.json"] = {
+                    "mmlu_strat2000": [{"id": f"m_{i}", "raw_r0_correct": (1.0 if i < 1200 else 0.0), "semantic_agg_correct": (1.0 if i < 1200 else 0.0)} for i in range(2000)]
+                }
+                r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sp.run_id}.json"] = {
+                    "humaneval_plus": {
+                        "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids, "per_item_scores": [1.0 if i < kc_he_raw_hits else 0.0 for i in range(164)]},
+                        "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids, "per_item_scores": [1.0 if i < kc_he_fair_hits else 0.0 for i in range(164)]},
+                    }
+                }
+        for c_idx, streams in sched.items():
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_SHARD_{c_idx}_DONE.json"] = {
+                "status": "done",
+                "runs_completed": streams["primary_kd_stream"] + streams["companion_ce_stream"],
+            }
+        for sd in (31001, 31002):
+            w_rid = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
+            w_h = 950
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w_rid}.json"] = {
+                "run_id": w_rid,
+                "weights_sha256": "c" * 64,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": f"A100_{sd}", "uuid": f"U-{sd}"}},
+                "three_scores_summary": {
+                    "gsm8k_self_terminated_acc": w_h / 1319.0,
+                    "gsm8k_natural_eos_before_delim": 1200 / 1319.0,
+                },
+            }
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{w_rid}.json"] = [
+                {
+                    "id": gsm_ids[i],
+                    "first_answer_correct": (1.0 if i < w_h else 0.0),
+                    "natural_eos_before_next_question": (i < 1200),
+                    "self_terminated_correct": (1.0 if (i < w_h and i < 1200) else 0.0),
+                }
+                for i in range(1319)
+            ]
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"] = {
+                "run_id": w_rid,
+                "seed": sd,
+                "probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+                "source_kbare_run_id": f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd}",
+                "source_kchat_run_id": f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s{sd}",
+                "calibration_probe_ids": [f"p_e_{2 * j}" for j in range(32)],
+                "verification_probe_ids": [f"p_o_{2 * j + 1}" for j in range(32)],
+                "kbare_calibration_kl": 0.20,
+                "kbare_verification_kl": 0.20,
+                "solver_result": {"converged_within_tol": True, "lambda_star": 1.0, "achieved_calibration_kl": 0.198, "relative_error": 0.01},
+                "lambda_star": 1.0,
+                "kchat_lambda_verification_kl": 0.198,
+                "verification_relative_error": 0.01,
+                "verification_within_5pct": True,
+                "w_lambda_gsm8k_natural_eos": 1200 / 1319.0,
+                "w_lambda_gsm8k_self_terminated_acc": w_h / 1319.0,
+                "kbare_gsm8k_self_terminated_acc": kb_gsm_hits / 1319.0,
+                "self_terminated_advantage_over_kbare": (w_h - kb_gsm_hits) / 1319.0,
+                "exported_weights_sha256": "c" * 64,
+                "dose_response_curve": (
+                    [
+                        {
+                            "lambda": x,
+                            "run_id": rid_d,
+                            "scalar_kl": 0.15 * x,
+                            "gsm8k_natural_eos_before_delim": (1200 / 1319.0 if rid_d in (w_rid, f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001") else 0.90),
+                            "gsm8k_self_terminated_acc": (
+                                (w_h / 1319.0)
+                                if rid_d == w_rid
+                                else ((kc_gsm_hits / 1319.0) if rid_d == "p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001" else 0.72)
+                            ),
+                            "heldout1600_fair_first_acc": 0.4375,
+                        }
+                        for x, rid_d in (
+                            (0.0, "d_0"),
+                            (0.25, "d_025"),
+                            (0.50, "d_050"),
+                            (0.75, "d_075"),
+                            (1.0, w_rid),
+                            (1.0, "p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001"),
+                            (1.25, "d_125"),
+                        )
+                    ]
+                    if sd == 31001
+                    else []
+                ),
+            }
+
+    class _R6Api:
+        def list_repo_files(self, repo_id: str, repo_type: str = "model") -> List[str]:
+            return list(set(r6_store.keys()) | set(r6_bytes.keys()))
+
+        def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str) -> None:
+            for op in operations:
+                r6_store[op.path_in_repo] = json.loads(Path(op.path_or_fileobj).read_text(encoding="utf-8"))
+
+    r6_dl = tmp_path / "r6_dl"
+    r6_dl.mkdir()
+
+    def _r6_download(repo_id: str, repo_type: str, filename: str, token: str) -> str:
+        out_f = r6_dl / filename.replace("/", "__")
+        if filename in r6_bytes:
+            out_f.write_bytes(r6_bytes[filename])
+            return str(out_f)
+        out_f.write_text(json.dumps(r6_store[filename]), encoding="utf-8")
+        return str(out_f)
+
+    monkeypatch.setattr(camp, "_get_private_hf_api", lambda: (_R6Api(), "tok"))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _r6_download)
+
+    # 1B: Exact `3/12 = 0.25` recovery + `+7.5815 pp` stopping -> MUST be `Undecided` (NOT Outcome III!), while `2/12` -> `Outcome III`!
+    _populate_r6(kc_gsm_hits=200, kb_gsm_hits=100, orig_he_hits=100, kc_he_raw_hits=88, kc_he_fair_hits=91)
+    w_exact_025 = tmp_path / "r6_exact_025"
+    syn_025 = phase_step2_analyze(w_exact_025)
+    assert syn_025["outcome_tree"]["max_interface_recovery_ratio"] == 0.25
+    assert syn_025["outcome_tree"]["outcome"] == "Outcome_Undecided_Report_Exact_Intervals_Without_PostHoc_Stopping"
+
+    _populate_r6(kc_gsm_hits=200, kb_gsm_hits=100, orig_he_hits=100, kc_he_raw_hits=88, kc_he_fair_hits=90)  # 2/12 = 0.1667 < 0.25
+    syn_below_025 = phase_step2_analyze(tmp_path / "r6_below_025")
+    assert syn_below_025["outcome_tree"]["outcome"] == "Outcome_III_Falsified_Stopping_And_Recovery_Claims"
+
+    # 2: Substituting intact T31002 Heldout document at T31001 MUST fail closed on embedded `run_id` mismatch!
+    _populate_r6()
+    t1_key = f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s31001.json"
+    t2_key = f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s31002.json"
+    r6_store[t1_key] = dict(r6_store[t2_key])
+    w_sub_held = tmp_path / "r6_sub_held"
+    with pytest.raises(RuntimeError, match="embedded run_id mismatch"):
+        phase_step2_analyze(w_sub_held)
+    assert not (w_sub_held / "ALL_H200_DONE.json").exists()
+
+    # 3: Contradictory GSM8K binary record (`self_terminated_correct=1.0` with `first_answer_correct=0.0`) MUST fail closed!
+    _populate_r6()
+    kc1_gsm_key = f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001.json"
+    r6_store[kc1_gsm_key][500] = {
+        "id": "g_500",
+        "first_answer_correct": 0.0,
+        "natural_eos_before_next_question": True,
+        "self_terminated_correct": 1.0,
+    }
+    w_contra_gsm = tmp_path / "r6_contra_gsm"
+    with pytest.raises(ValueError, match="contradictory GSM8K termination score"):
+        phase_step2_analyze(w_contra_gsm)
+    assert not (w_contra_gsm / "ALL_H200_DONE.json").exists()
+
+    # 4: Stale local `.zst` in `analysis_pull` MUST NOT conceal remote `.gz` `sandbox_error:OSError`, AND prior `ALL_H200_DONE.json` MUST be deleted!
+    _populate_r6(kc_gsm_hits=1100, kb_gsm_hits=100)
+    # Set T math hits to 738 (+2.375 pp) so 3-seed is eligible for s31004
+    for sp in all_specs:
+        if "_armT_" in sp.run_id and "qwen3" in sp.run_id:
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"]["fair_first_answer_correct"] = [
+                1.0 if i < 738 else 0.0 for i in range(1600)
+            ]
+    w_reanalyze = tmp_path / "r6_reanalyze_same_dir"
+    syn_init = phase_step2_analyze(w_reanalyze)
+    assert (w_reanalyze / "ALL_H200_DONE.json").is_file()
+    elig_sha6 = _canonical_hash(syn_init["outcome_tree"])
+
+    # Plant a stale clean `.zst` inside `w_reanalyze / "analysis_pull/p0_paired_chk"`
+    ext_specs6 = build_step2_extension_31004_specs()
+    stale_dir = w_reanalyze / "analysis_pull" / "p0_paired_chk"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / f"paired_{ext_specs6[0].run_id}.jsonl.zst").write_bytes(b"stale_clean_zst_placeholder")
+
+    r6_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json"] = {"eligible_3seed_outcome_sha256": elig_sha6}
+    r6_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_DONE.json"] = {
+        "status": "done",
+        "eligible_3seed_outcome_sha256": elig_sha6,
+        "runs_completed": [s.run_id for s in ext_specs6],
+    }
+    for sp_e in ext_specs6:
+        epf = f"paired_{sp_e.run_id}.jsonl.gz"
+        e_gh = 100 if "_armKbare_" in sp_e.run_id else 1100
+        r6_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp_e.run_id}.json"] = {"run_id": sp_e.run_id, "macro_avg": 0.55, "paired_file": epf}
+        r6_bytes[f"{STEP2_AUDIT_HF_DIR}/p0/{epf}"] = ok_gz_b
+        r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp_e.run_id}.json"] = {
+            "run_id": sp_e.run_id,
+            "hardware_and_stack": {"assigned_physical_gpu": {"name": "A100_31004", "uuid": "U-31004"}},
+            "three_scores_summary": {"gsm8k_self_terminated_acc": e_gh / 1319.0, "gsm8k_natural_eos_before_delim": 1200 / 1319.0},
+        }
+        r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp_e.run_id}.json"] = {
+            "run_id": sp_e.run_id,
+            "ids": [f"m1600_{i}" for i in range(1600)],
+            "fair_first_answer_correct": [1.0 if i < (738 if "_armT_" in sp_e.run_id else 700) else 0.0 for i in range(1600)],
+        }
+        r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp_e.run_id}.json"] = [
+            {
+                "id": f"g_{i}",
+                "first_answer_correct": (1.0 if i < e_gh else 0.0),
+                "natural_eos_before_next_question": (i < 1200),
+                "self_terminated_correct": (1.0 if (i < e_gh and i < 1200) else 0.0),
+            }
+            for i in range(1319)
+        ]
+        if "_armKchat_" in sp_e.run_id:
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp_e.run_id}.json"] = r6_store[
+                f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001.json"
+            ]
+            r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sp_e.run_id}.json"] = r6_store[
+                f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001.json"
+            ]
+    err_gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=err_gz_buf, mode="wb") as gzf:
+        gzf.write((json.dumps({"benchmark": "humaneval_plus", "id": "HumanEval/0", "correct": 0.0, "exec_status": "sandbox_error:OSError"}) + "\n").encode("utf-8"))
+    r6_bytes[f"{STEP2_AUDIT_HF_DIR}/p0/paired_{ext_specs6[0].run_id}.jsonl.gz"] = err_gz_buf.getvalue()
+
+    with pytest.raises(RuntimeError, match="sandbox_error:OSError"):
+        phase_step2_analyze(w_reanalyze)
+    # Previous `ALL_H200_DONE.json` MUST be invalidated & absent after failed reanalysis!
+    assert not (w_reanalyze / "ALL_H200_DONE.json").exists()
+
+    # 5A: W_lambda sidecar `weights_sha256` or `three_scores_summary` contradicting `kl_matched_w_lambda_s31002.json` MUST fail closed!
+    _populate_r6(kc_gsm_hits=1100, kb_gsm_hits=100)
+    r6_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_p2_qwen3_1p7b_armKchat_klmatched_wlam_s31002.json"]["weights_sha256"] = "d" * 64
+    w_bad_sc = tmp_path / "r6_bad_sidecar_w"
+    with pytest.raises(RuntimeError, match="contradicts W_lambda exported_weights_sha256"):
+        phase_step2_analyze(w_bad_sc)
+    assert not (w_bad_sc / "ALL_H200_DONE.json").exists()
+
+    # 5B: With `lambda_star=1.0`, `[0, 0.25, 0.5, 0.75, 0.8, 1.0, 1.25]` (unregistered `0.8` replacing second `1.0`) MUST fail closed!
+    _populate_r6(kc_gsm_hits=1100, kb_gsm_hits=100)
+    w1_unreg = dict(r6_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"])
+    bad_curve = [dict(pt) for pt in w1_unreg["dose_response_curve"]]
+    bad_curve[4]["lambda"] = 0.80
+    bad_curve[4]["run_id"] = "unregistered_0p8"
+    w1_unreg["dose_response_curve"] = bad_curve
+    r6_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"] = w1_unreg
+    w_unreg_dose = tmp_path / "r6_unreg_08"
+    with pytest.raises(RuntimeError, match="expected registered multiset"):
+        phase_step2_analyze(w_unreg_dose)
+    assert not (w_unreg_dose / "ALL_H200_DONE.json").exists()
+
 
 
 

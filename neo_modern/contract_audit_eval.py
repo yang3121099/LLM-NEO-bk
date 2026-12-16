@@ -2142,13 +2142,15 @@ def compute_interface_recovery_ratio(
     if not (torch.isfinite(ro).all() and torch.isfinite(rk).all() and torch.isfinite(fo).all() and torch.isfinite(fk).all()):
         raise ValueError("Non-finite scores passed to compute_interface_recovery_ratio.")
 
-    raw_loss = float((ro - rk).mean().item())
-    fair_gap_kd_minus_orig = float((fk - fo).mean().item())
-    raw_gap_kd_minus_orig = float((rk - ro).mean().item())
-    recovered_pp = fair_gap_kd_minus_orig - raw_gap_kd_minus_orig
-
     delta_vec = (fk - fo) - (rk - ro)
     loss_vec = ro - rk
+    delta_sum = float(delta_vec.sum().item())
+    loss_sum = float(loss_vec.sum().item())
+    raw_loss = loss_sum / float(n)
+    fair_gap_kd_minus_orig = float((fk - fo).sum().item()) / float(n)
+    raw_gap_kd_minus_orig = -raw_loss
+    recovered_pp = delta_sum / float(n)
+
     boot_num = paired_bootstrap_diff(
         delta_vec.tolist(),
         [0.0] * n,
@@ -2159,7 +2161,7 @@ def compute_interface_recovery_ratio(
         ids_b=canonical_ids,
     )
 
-    if raw_loss <= 1e-12 or (raw_loss + 1e-12 < float(min_meaningful_loss_pp)):
+    if loss_sum <= 1e-12 or (loss_sum + 1e-12 < float(min_meaningful_loss_pp) * float(n)):
         return {
             "applicable": False,
             "reason": f"raw_loss ({raw_loss:.4f}) <= 0 or < min_meaningful_loss_pp ({min_meaningful_loss_pp:.4f})",
@@ -2176,13 +2178,14 @@ def compute_interface_recovery_ratio(
             "numerator_bootstrap": boot_num,
         }
 
-    ratio_r = recovered_pp / raw_loss
+    # Divide paired score sums directly (`Astra Round-6 P0-11` fix: prevents `3/12 -> 0.24999999999999994` float64 mean-division drift)
+    ratio_r = delta_sum / loss_sum
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
     idx = torch.randint(0, n, (num_resamples, n), generator=gen)
-    b_num = delta_vec[idx].mean(dim=1)
-    b_den = loss_vec[idx].mean(dim=1)
-    valid_b = b_den > 1e-6
+    b_num = delta_vec[idx].sum(dim=1)
+    b_den = loss_vec[idx].sum(dim=1)
+    valid_b = b_den > (1e-6 * float(n))
     if int(valid_b.sum().item()) >= max(20, num_resamples // 4):
         b_ratios = b_num[valid_b] / b_den[valid_b]
         r_ci_low: Optional[float] = float(torch.quantile(b_ratios, alpha / 2.0).item())
@@ -2191,7 +2194,7 @@ def compute_interface_recovery_ratio(
         r_ci_low, r_ci_high = None, None
 
     lower_pos = float(boot_num["ci_low"]) > 0.0
-    fair_residual_loss = float((fo - fk).mean().item())
+    fair_residual_loss = float((fo - fk).sum().item()) / float(n)
 
     if ratio_r >= 0.50 and lower_pos:
         if is_code_domain and recovered_pp >= 0.15 and fair_residual_loss <= 0.03:

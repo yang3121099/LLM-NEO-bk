@@ -75,8 +75,11 @@ from neo_modern.step2_supervision_matrix import (
 )
 from neo_modern.tools.run_post_review_campaign import (
     _align_and_validate_paired_vector_by_id,
+    _pull_vaulted_bundle,
     _safe_extract_archive,
+    _verify_625_step_train_manifest,
     _wait_for_primary_steady_state,
+    is_eligible_for_one_time_31004_extension,
     validate_gate1a_report_strict,
     verify_addendum3_preregistration_binding,
     verify_heldout_manifest_and_corpus_digests,
@@ -915,4 +918,222 @@ def test_18_strict_gate1a_embedded_response_leak_empty_box_and_addendum3_binding
     assert len(bound) == 7
     assert bound["neo_modern/eval_harness.py"] == FROZEN_EVAL_HARNESS_SHA256
     assert bound["neo_modern/data_pipeline.py"] == FROZEN_DATA_PIPELINE_SHA256
+
+
+def test_19_astra_round3_all_counterexamples_closed(tmp_path: Path) -> None:
+    """Astra Round-3 counterexamples: raw file SHA-256 parity, 15-char embedded response leak, non-native stop EOS, empty Gate-1A dicts, arbitrary spec_hash, and s31004 I/II boundary."""
+    from safetensors.torch import save_file
+
+    # 1. P0-08: 15-char normalized question `Simplify $(4a^2)^3$.` embedded inside a probe response MUST be excluded!
+    short_15char_q = "Simplify $(4a^2)^3$."
+    pool = [
+        {
+            "problem": f"Distinct synthetic geometry configuration index {i} with radius rho_{i}.",
+            "level": "Level 2",
+            "solution": f"Area equals \\boxed{{{i + 3}}}.",
+            "type": "Geometry",
+        }
+        for i in range(6)
+    ] + [
+        {
+            "problem": short_15char_q,
+            "level": "Level 1",
+            "solution": "We compute \\boxed{64a^6}.",
+            "type": "Algebra",
+        }
+    ]
+    h_dir = tmp_path / "held_15c"
+    man = build_math_heldout_1600(
+        pool,
+        math500_items=[],
+        gsm8k_test_items=[],
+        audited_training_corpora=[],
+        probe_items=[{"prompt": "Show an algebra warmup.", "response": f"Try this first: {short_15char_q} Answer is 64a^6."}],
+        out_dir=h_dir,
+        target_count=5,
+        require_exact_500_math500_exclusions=False,
+    )
+    selected_qs = [
+        json.loads(ln)["question"]
+        for ln in (h_dir / "math_heldout_1600_questions.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert short_15char_q not in selected_qs
+    assert man["excluded_counts"]["ngram13_or_exact_overlap"] >= 1
+
+    # 2. P0-07: Non-native `teacher_stop_reason="\nQuestion:"` must be recognized as 0% native EOS (matching train_kd.py!) and rejected against 100% native-EOS targets!
+    tok = _DummyByteUTF8Tokenizer()
+    t_native = [
+        {"id": "gsm8k_train_0", "domain": "math", "prompt": "What is 2+2?", "response": "4", "teacher_finish_reason": "stop", "teacher_stop_reason": None}
+    ]
+    n_non_native = [
+        {
+            "id": "openhermes_2_5_10",
+            "domain": "general",
+            "source": "openhermes_2_5",
+            "prompt": "Say hi",
+            "response": "4",
+            "teacher_finish_reason": "stop",
+            "teacher_stop_reason": "\nQuestion:",
+        }
+    ]
+    with pytest.raises(ValueError, match="natural-EOS rate mismatch"):
+        build_non_math_replacement_corpus(
+            t_native, n_non_native, student_tokenizer=tok, max_token_exposure_rel_diff=0.50, max_eos_rate_abs_diff=0.02
+        )
+
+    # 3. P0-02/P0-05: Mandatory Gate-1A LoRA anchors with empty `{}` PyTorch/vLLM evidence dicts MUST be rejected!
+    valid_aa = {"gate_1a_passed": True, "n_items": 500, "abs_acc_diff": 0.0, "correctness_flip_rate": 0.0}
+    empty_lora_g1a = {
+        "all_same_card_aa_passed": True,
+        "frozen_hashes": {
+            "eval_harness_sha256": FROZEN_EVAL_HARNESS_SHA256,
+            "data_pipeline_sha256": FROZEN_DATA_PIPELINE_SHA256,
+        },
+        "anchors": {
+            "orig_qwen3_1p7b_base": {"same_card_aa_math500": valid_aa},
+            "w3_g3_qwen3_1p7b_skl_r64_fixedalpha16_lr2e-05_mb4_s42": {
+                "same_card_aa_math500": valid_aa,
+                "pytorch_fp32_lora_vs_bf16_merged_probe": {},
+                "vllm_merged_vs_runtime_lora_math500": {},
+            },
+            "w3_g3_qwen3_1p7b_skl_r64_gamma1_lr2p5e-06_mb4_s42": {
+                "same_card_aa_math500": valid_aa,
+                "pytorch_fp32_lora_vs_bf16_merged_probe": {},
+                "vllm_merged_vs_runtime_lora_math500": {},
+            },
+            "w3_g3_qwen3_1p7b_skl_r64_gamma05_lr7p07e-06_mb4_s42": {
+                "same_card_aa_math500": valid_aa,
+                "pytorch_fp32_lora_vs_bf16_merged_probe": {},
+                "vllm_merged_vs_runtime_lora_math500": {},
+            },
+        },
+    }
+    with pytest.raises(RuntimeError, match="empty PyTorch probe evidence"):
+        validate_gate1a_report_strict(empty_lora_g1a)
+
+    # Cached bundle with arbitrary wrong `spec_hash` for a registered run MUST be rejected!
+    b_root = tmp_path / "bundles"
+    rid_reg = "w3_g3_qwen3_1p7b_skl_r64_fixedalpha16_lr2e-05_mb4_s42"
+    b_dir = b_root / rid_reg
+    b_dir.mkdir(parents=True)
+    w_p = b_dir / "adapter_weights.safetensors"
+    save_file({"q_proj.lora_A.weight": torch.ones(4, 4)}, str(w_p))
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+
+    (b_dir / "adapter_meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": rid_reg,
+                "weights_sha256": compute_model_dir_weights_sha256(w_p),
+                "spec_hash": "arbitrary_forged_nonempty_hash",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="registered wave3 spec_hash"):
+        _pull_vaulted_bundle(rid_reg, b_root, api=None, tok="dummy", remote_files=set())
+
+    # 4. P0-06: `_verify_625_step_train_manifest` accepts raw JSONL file SHA-256 (matching `train_kd.py:1787`) and rejects canonical parsed-array SHA!
+    sp_t = build_step2_specs()[0]
+    runs_d = tmp_path / "runs_p006"
+    r_d = runs_d / sp_t.run_id
+    r_d.mkdir(parents=True)
+    ds_file = tmp_path / "raw_ds.jsonl"
+    ds_file.write_text('{"id":"1","prompt":"p","response":"r"}\n', encoding="utf-8")
+    raw_file_sha = hashlib.sha256(ds_file.read_bytes()).hexdigest()
+    from neo_modern.data_pipeline import _canonical_hash
+
+    wrong_canon_sha = _canonical_hash([json.loads(ln) for ln in ds_file.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    assert raw_file_sha != wrong_canon_sha
+
+    probe_sha = hashlib.sha256(b"probe").hexdigest()
+    w_f = r_d / "adapter_weights.safetensors"
+    save_file({"q_proj.lora_A.weight": torch.ones(4, 4)}, str(w_f))
+    w_sha = compute_model_dir_weights_sha256(w_f)
+    pt_f = r_d / "probe_trace.jsonl"
+    pt_f.write_text(
+        "\n".join(json.dumps({"run_id": sp_t.run_id, "step": st, "probe/ce": 1.2}) for st in (0, 100, 200, 300, 400, 500, 600, 625)) + "\n",
+        encoding="utf-8",
+    )
+    pt_sha = hashlib.sha256(pt_f.read_bytes()).hexdigest()
+    th_dummy = "0123456789abcdef"
+    (r_d / "adapter_meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": sp_t.run_id,
+                "is_lora": True,
+                "weights_file": "adapter_weights.safetensors",
+                "weights_sha256": w_sha,
+                "spec_hash": sp_t.spec_hash,
+                "training_hash": th_dummy,
+                "dataset_sha256": raw_file_sha,
+                "probe_sha256": probe_sha,
+                "probe_trace_sha256": pt_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    man_doc = {
+        "run_id": sp_t.run_id,
+        "spec_hash": sp_t.spec_hash,
+        "training_hash": th_dummy,
+        "target_steps": 625,
+        "completed_steps": 625,
+        "world_size": 1,
+        "samples_consumed": 10000,
+        "effective_supervised_tokens": 512000,
+        "dataset_sha256": raw_file_sha,
+        "probe_sha256": probe_sha,
+        "probe_trace_sha256": pt_sha,
+        "weights_sha256": w_sha,
+        "config": {"per_device_batch_size": 4, "grad_accum_steps": 4, "eval_probe_every": 100},
+    }
+    (r_d / "train_manifest.json").write_text(json.dumps(man_doc), encoding="utf-8")
+    (r_d / "TRAIN_DONE.json").write_text(
+        json.dumps(
+            {
+                "status": "train_completed",
+                "run_id": sp_t.run_id,
+                "spec_hash": sp_t.spec_hash,
+                "training_hash": th_dummy,
+                "dataset_sha256": raw_file_sha,
+                "probe_sha256": probe_sha,
+                "probe_trace_sha256": pt_sha,
+                "target_steps": 625,
+                "completed_steps": 625,
+                "weights_sha256": w_sha,
+                "provenance": {
+                    "spec_hash": sp_t.spec_hash,
+                    "training_hash": th_dummy,
+                    "dataset_sha256": raw_file_sha,
+                    "probe_sha256": probe_sha,
+                    "probe_trace_sha256": pt_sha,
+                    "target_steps": 625,
+                    "weights_sha256": w_sha,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _verify_625_step_train_manifest(r_d, sp_t.spec_hash, probe_sha, expected_dataset_sha=raw_file_sha)
+    with pytest.raises(RuntimeError, match="dataset_sha256 mismatch"):
+        _verify_625_step_train_manifest(r_d, sp_t.spec_hash, probe_sha, expected_dataset_sha=wrong_canon_sha)
+
+    # 5. Addendum 3 §2.3: Extreme negative `T - R = -56.19 pp` is strictly ineligible for s31004, while `+2.4 pp` I/II boundary IS eligible!
+    bad_undecided = {
+        "outcome": "Outcome_Undecided_Report_Exact_Intervals_Without_PostHoc_Stopping",
+        "seed_ids": [31001, 31002, 31003],
+        "Kchat_minus_Kbare_selfterm_gsm8k": {"diff": 0.65, "per_seed_diffs": [0.64, 0.65, 0.66], "holm_p_value": 0.001},
+        "T_minus_R_math1600": {"diff": -0.5619, "per_seed_diffs": [-0.55, -0.56, -0.57], "holm_p_value": 0.001},
+    }
+    good_boundary_undecided = {
+        "outcome": "Outcome_Undecided_Report_Exact_Intervals_Without_PostHoc_Stopping",
+        "seed_ids": [31001, 31002, 31003],
+        "Kchat_minus_Kbare_selfterm_gsm8k": {"diff": 0.65, "per_seed_diffs": [0.64, 0.65, 0.66], "holm_p_value": 0.001},
+        "T_minus_R_math1600": {"diff": 0.024, "per_seed_diffs": [0.02, 0.025, 0.027], "holm_p_value": 0.08},
+    }
+    assert is_eligible_for_one_time_31004_extension(bad_undecided) is False
+    assert is_eligible_for_one_time_31004_extension(good_boundary_undecided) is True
+
 

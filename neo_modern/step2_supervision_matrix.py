@@ -547,8 +547,15 @@ def build_non_math_replacement_corpus(
         )
 
     def _is_stop_row(r: Dict[str, Any]) -> bool:
-        fin = r.get("teacher_finish_reason")
-        return True if fin is None else (str(fin) == "stop")
+        """Match exact `train_kd.py` native-EOS semantics (`teacher_finish_reason == 'stop' and teacher_stop_reason is None` or trailing EOS token)."""
+        if student_tokenizer is not None:
+            _p_chk, _rep_chk = tokenize_and_validate_sft_examples(
+                [r], student_tokenizer, cutoff_len=cutoff_len, truncation_policy="drop", teacher_chat_prefix_align=False
+            )
+            return bool(len(_p_chk) == 1 and int(_rep_chk.native_eos_examples) == 1)
+        if "teacher_finish_reason" not in r and "teacher_stop_reason" not in r:
+            return True
+        return (r.get("teacher_finish_reason") == "stop") and (r.get("teacher_stop_reason") is None)
 
     # Separate screened pool into natural-stop vs length-truncated sub-pools when finish_reason metadata exists
     # so replacement rows match BOTH supervised token exposure (`<= 2%`) AND natural-EOS rate (`P1-2`)!
@@ -724,8 +731,8 @@ def build_math_heldout_1600(
         norm, ng8 = _canonical_math_problem_fingerprint(s)
         if norm:
             forbidden_norms.add(norm)
-            if include_substring_blob and len(norm) >= 16:
-                forbidden_text_blobs.append(norm)
+            if include_substring_blob and len(norm) >= 4:
+                forbidden_text_blobs.append(f" {norm} ")
         if include_ng8 and ng8:
             forbidden_math_ng8.update(ng8)
 
@@ -800,7 +807,7 @@ def build_math_heldout_1600(
         if not norm or norm in seen_cand_norms or cand_id in seen_cand_ids:
             excluded_counts["duplicate_within_pool"] += 1
             continue
-        if norm in forbidden_norms or (len(norm) >= 16 and norm in combined_forbidden_blob):
+        if norm in forbidden_norms or (len(norm) >= 4 and f" {norm} " in combined_forbidden_blob):
             excluded_counts["ngram13_or_exact_overlap"] += 1
             continue
         toks13 = _normalize_text_tokens(prob)

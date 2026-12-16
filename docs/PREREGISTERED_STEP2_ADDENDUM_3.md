@@ -100,13 +100,13 @@ Prior to launching any `p2_*` Step-2 run (`--phase step2_shard` or `--phase step
 
 ```json
 {
-  "addendum_version": "addendum_3_v1.2_locked",
+  "addendum_version": "addendum_3_v1.3_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
-    "neo_modern/contract_audit_eval.py": "f23268540653d124b538b434ca9e3de57fbb554fcffc98157b8bf87a6639b653",
-    "neo_modern/step2_supervision_matrix.py": "d129822a35400a8e4d9d6ae11cbe8d484f4661c6a0d8ed74dae5507fedde7d18",
-    "neo_modern/tools/run_post_review_campaign.py": "fc77a248072b84534c7c811f6b7ef1236a36b29e0c744f06bb2a9a7b365854b5",
+    "neo_modern/contract_audit_eval.py": "b695c7b9a1d3a363f4052cefdb43abc256928294caa17a1310d3efe2cade96ff",
+    "neo_modern/step2_supervision_matrix.py": "f20843394e9373a53a27c3f9f6d55b3635863273dcb31f8d745d7bbf7def3dde",
+    "neo_modern/tools/run_post_review_campaign.py": "47aea7218e631a371ac975a9c0624de0f24eba0c348bf9b853b0c456a3137b98",
     "neo_modern/train_kd.py": "f9b20725a4a8f93dbe0afd65d5f292887a5dfc77a51ee54b784f547739458173",
     "neo_modern/orchestrator.py": "0bf64b0687fcd4c52a6fa6dd9b9c12732a384d19d137f71de857303333e13b76"
   }

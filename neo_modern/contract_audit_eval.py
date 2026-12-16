@@ -1607,14 +1607,16 @@ def _execute_isolated_untrusted_python(
     with tempfile.TemporaryDirectory(prefix="neo_iso_sbx_", dir=sys_tmp) as tmpdir:
         os.chmod(tmpdir, 0o700)
         work_sub = Path(tmpdir) / "work"
-        work_sub.mkdir(mode=0o700)
+        scratch_sub = Path(tmpdir) / "scratch"
+        work_sub.mkdir(mode=0o500)
+        scratch_sub.mkdir(mode=0o700)
         script_p = Path(tmpdir) / "eval_item.py"
         script_p.write_text(harness, encoding="utf-8")
         os.chmod(script_p, 0o400)
         clean_env = {
             "PATH": "/usr/bin:/bin",
-            "HOME": str(work_sub),
-            "TMPDIR": str(work_sub),
+            "HOME": str(scratch_sub),
+            "TMPDIR": str(scratch_sub),
             "CUDA_VISIBLE_DEVICES": "",
             "PYTHONNOUSERSITE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -1628,15 +1630,30 @@ def _execute_isolated_untrusted_python(
                 resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim + 1))
                 resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))
                 resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-                if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
-                    mem_bytes = 1024 * 1024 * 1024  # 1 GiB virtual address space cap
-                    resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+                if sys.platform.startswith("linux"):
+                    if hasattr(resource, "RLIMIT_AS"):
+                        mem_bytes = 1024 * 1024 * 1024  # 1 GiB virtual address space cap
+                        resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+                    try:
+                        import ctypes
+
+                        libc = ctypes.CDLL("libc.so.6")
+                        # PR_SET_NO_NEW_PRIVS = 38
+                        if libc.prctl(38, 1, 0, 0, 0) != 0:
+                            os._exit(125)
+                    except SystemExit:
+                        raise
+                    except BaseException:
+                        os._exit(125)
             except BaseException:
                 # Fail closed immediately rather than running untrusted code without enforced limits!
                 os._exit(125)
 
         py_cmd = [sys.executable, "-I", str(script_p)]
-        if _probe_linux_unshare_support():
+        use_unshare = _probe_linux_unshare_support()
+        if os.environ.get("NEO_REQUIRE_UNSHARE_SANDBOX", "").strip() == "1" and not use_unshare:
+            raise RuntimeError("NEO_REQUIRE_UNSHARE_SANDBOX=1 set, but Linux unshare user/net/PID namespaces are unavailable!")
+        if use_unshare:
             full_cmd = ["unshare", "-U", "-r", "-n", "-p", "-f", "--mount-proc"] + py_cmd
         else:
             full_cmd = py_cmd
@@ -1659,7 +1676,8 @@ def _execute_isolated_untrusted_python(
                 except Exception:
                     pass
             if proc.returncode == 125:
-                return False, "sandbox_rlimit_init_failed"
+                # Infrastructure sandbox initialization failure MUST raise rather than masquerading as 0.0 model accuracy (`Astra P0-10`)!
+                raise RuntimeError("Code evaluation sandbox failed closed during resource/privilege limit initialization (exit 125)!")
             out_s = out_b.decode("utf-8", "replace")
             err_s = err_b.decode("utf-8", "replace")
             if proc.returncode == 0 and sentinel in out_s:
@@ -1681,13 +1699,15 @@ def _execute_isolated_untrusted_python(
             except Exception:
                 pass
             return False, f"timeout_{timeout_sec}s"
+        except RuntimeError:
+            raise
         except Exception as exc:
             if os.name == "posix":
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
                     pass
-            return False, f"sandbox_error:{type(exc).__name__}"
+            raise RuntimeError(f"Code evaluation sandbox infrastructure error: {type(exc).__name__}: {exc}") from exc
 
 
 def apply_offline_stop_truncation(text: str, stop_sequences: Optional[Sequence[str]]) -> Tuple[str, Optional[str]]:

@@ -1551,7 +1551,7 @@ def _communicate_bounded(
         while sel.get_map():
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                raise subprocess.TimeoutExpired(proc.args, timeout_sec)
+                raise subprocess.TimeoutExpired(proc.args, timeout_sec, output=bytes(out_buf), stderr=bytes(err_buf))
             events = sel.select(timeout=min(rem, 0.2))
             if not events and proc.poll() is not None and not sel.get_map():
                 break
@@ -1565,7 +1565,12 @@ def _communicate_bounded(
                     take = min(len(chunk), max_output_bytes - len(target))
                     target.extend(chunk[:take])
         rem_wait = max(0.0, deadline - time.monotonic())
-        proc.wait(timeout=rem_wait)
+        try:
+            proc.wait(timeout=rem_wait)
+        except subprocess.TimeoutExpired as exc_wait:
+            exc_wait.output = bytes(out_buf)
+            exc_wait.stderr = bytes(err_buf)
+            raise
         return bytes(out_buf), bytes(err_buf)
     finally:
         sel.close()
@@ -1595,9 +1600,9 @@ def _execute_isolated_untrusted_python(
     (wrapped in Linux `unshare -U -r -n -p -f --mount-proc` namespaces when supported) with
     bounded streaming pipe capture and whole-process-group `SIGKILL` cleanup.
     """
+    boot_sentinel = "__NEO_SANDBOX_BOOT_OK__"
     sentinel = "__NEO_ISOLATED_SANDBOX_PASS__"
-    harness = (
-        f"{_NETWORK_BLOCK_PREAMBLE}\n"
+    payload_src = (
         f"{candidate_code}\n\n"
         f"{test_code}\n\n"
         + (f"check({entry_point})\n" if ("def check(" in test_code and entry_point) else "")
@@ -1610,8 +1615,19 @@ def _execute_isolated_untrusted_python(
         scratch_sub = Path(tmpdir) / "scratch"
         work_sub.mkdir(mode=0o500)
         scratch_sub.mkdir(mode=0o700)
-        script_p = Path(tmpdir) / "eval_item.py"
-        script_p.write_text(harness, encoding="utf-8")
+        payload_p = Path(tmpdir) / "payload_item.py"
+        payload_p.write_text(payload_src, encoding="utf-8")
+        os.chmod(payload_p, 0o400)
+        boot_harness = (
+            f"{_NETWORK_BLOCK_PREAMBLE}\n"
+            f"print({boot_sentinel!r}, flush=True)\n"
+            f"with open({str(payload_p)!r}, 'r', encoding='utf-8') as _neo_pf:\n"
+            f"    _neo_src = _neo_pf.read()\n"
+            f"_neo_globals = {{'__name__': '__main__'}}\n"
+            f"exec(compile(_neo_src, '<candidate>', 'exec'), _neo_globals)\n"
+        )
+        script_p = Path(tmpdir) / "eval_boot.py"
+        script_p.write_text(boot_harness, encoding="utf-8")
         os.chmod(script_p, 0o400)
         clean_env = {
             "PATH": "/usr/bin:/bin",
@@ -1680,13 +1696,20 @@ def _execute_isolated_untrusted_python(
                 raise RuntimeError("Code evaluation sandbox failed closed during resource/privilege limit initialization (exit 125)!")
             out_s = out_b.decode("utf-8", "replace")
             err_s = err_b.decode("utf-8", "replace")
+            if boot_sentinel not in out_s:
+                # Launcher (`unshare`) or Python interpreter failed before positive sandbox startup acknowledgement!
+                raise RuntimeError(
+                    f"Code evaluation sandbox launcher/interpreter failed before boot acknowledgement "
+                    f"(rc={proc.returncode}, stderr={err_s.strip()[:180]!r})!"
+                )
             if proc.returncode == 0 and sentinel in out_s:
                 return True, "passed"
             if proc.returncode == 0:
                 return False, "missing_pass_sentinel"
-            lines = (err_s or out_s).strip().splitlines()
+            out_clean = out_s.replace(f"{boot_sentinel}\n", "").replace(boot_sentinel, "")
+            lines = (err_s or out_clean).strip().splitlines()
             return False, (lines[-1][:180] if lines else f"returncode_{proc.returncode}")
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc_to:
             if os.name == "posix":
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -1698,6 +1721,11 @@ def _execute_isolated_untrusted_python(
                 proc.wait(timeout=1.0)
             except Exception:
                 pass
+            part_out = (exc_to.output.decode("utf-8", "replace") if isinstance(exc_to.output, (bytes, bytearray)) else str(exc_to.output or ""))
+            if boot_sentinel not in part_out:
+                raise RuntimeError(
+                    f"Code evaluation sandbox launcher/interpreter timed out ({timeout_sec}s) before boot acknowledgement!"
+                ) from exc_to
             return False, f"timeout_{timeout_sec}s"
         except RuntimeError:
             raise

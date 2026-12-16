@@ -1432,6 +1432,8 @@ def validate_authenticated_partial_metrics_files(
                     return False
             _hits = 0.0
             for _r in _brows:
+                if str(_r.get("exec_status") or "").startswith("sandbox_error:"):
+                    return False
                 _cv = _r.get("correct")
                 if isinstance(_cv, bool) or not isinstance(_cv, (int, float)) or not math.isfinite(float(_cv)) or not (0.0 <= float(_cv) <= 1.0):
                     return False
@@ -1517,6 +1519,12 @@ def _strict_verify_metrics_and_paired(
     for prow in p_rows:
         if not isinstance(prow, dict):
             raise ValueError(f"Non-object paired record in {pf}")
+        exec_st = str(prow.get("exec_status") or "")
+        if exec_st.startswith("sandbox_error:"):
+            raise RuntimeError(
+                f"Frozen P0 code evaluation sandbox infrastructure error ({exec_st!r}) detected on item {prow.get('id')!r} in {pf}; "
+                "refusing to record infrastructure failure as 0.0 model accuracy!"
+            )
         cv = prow.get("correct")
         if isinstance(cv, bool) or not isinstance(cv, (int, float)) or not math.isfinite(float(cv)) or not (0.0 <= float(cv) <= 1.0):
             raise ValueError(f"Invalid non-finite or non-numeric paired `correct`={cv!r} in {pf}")
@@ -5850,6 +5858,14 @@ def _run_single_experiment_locked(
                         local_partial_auth_p.unlink(missing_ok=True)
 
             def _on_bench(_bname: str, _payload: Dict[str, Any], pf: Path) -> None:
+                for _b_rows in (_payload.get("paired_by_benchmark") or {}).values():
+                    if isinstance(_b_rows, list):
+                        for _pr in _b_rows:
+                            if isinstance(_pr, dict) and str(_pr.get("exec_status") or "").startswith("sandbox_error:"):
+                                raise RuntimeError(
+                                    f"Frozen P0 code evaluation sandbox infrastructure error ({_pr.get('exec_status')!r}) "
+                                    f"detected on {_bname}:{_pr.get('id')!r} for {sub_id}!"
+                                )
                 auth_doc = {
                     "run_id": sub_id,
                     "eval_limit": spec.eval_limit,
@@ -6734,6 +6750,14 @@ if __name__ == "__main__":
         ev_cfg = EvalConfig(protocol="plain_fewshot", max_tokens=2048, gpu_memory_utilization=args.eval_vllm_mem_util)
 
         def _on_subproc_bench(b: str, _pl: Dict[str, Any], pf: Path) -> None:
+            for _b_rows in (_pl.get("paired_by_benchmark") or {}).values():
+                if isinstance(_b_rows, list):
+                    for _pr in _b_rows:
+                        if isinstance(_pr, dict) and str(_pr.get("exec_status") or "").startswith("sandbox_error:"):
+                            raise RuntimeError(
+                                f"Frozen P0 code evaluation sandbox infrastructure error ({_pr.get('exec_status')!r}) "
+                                f"detected on {b}:{_pr.get('id')!r} for {rid}!"
+                            )
             _auth_doc = {
                 "run_id": rid,
                 "eval_limit": args.eval_limit,

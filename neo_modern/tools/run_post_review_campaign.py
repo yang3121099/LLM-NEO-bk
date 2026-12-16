@@ -14,6 +14,7 @@ import gc
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -440,18 +441,40 @@ def _pull_vaulted_bundle(
                 )
             if fam in ("stage2", "wave3") and reg_sp.probe_tag == "qwen3_probe":
                 p_sha = str(meta_obj.get("probe_sha256") or "").strip()
-                if p_sha and p_sha != CANONICAL_QWEN3_PROBE_SHA256:
-                    raise ValueError(f"Bundle {bdir_check} probe_sha256={p_sha} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!")
+                if (not p_sha) or p_sha != CANONICAL_QWEN3_PROBE_SHA256:
+                    raise ValueError(
+                        f"Bundle {bdir_check} missing or mismatched probe_sha256={p_sha!r} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!"
+                    )
             if fam == "wave3" and reg_sp.dataset_tag == "qwen3_8b_10k":
                 th_act = str(meta_obj.get("training_hash") or "").strip()
                 th_exp = expected_training_hash_for_wave3_spec(reg_sp, dataset_sha256=CANONICAL_QWEN3_DATASET_SHA256)
-                if th_act and th_act != th_exp:
-                    raise ValueError(f"Wave-3 bundle {bdir_check} training_hash={th_act} != expected {th_exp}!")
+                if (not th_act) or th_act != th_exp:
+                    raise ValueError(f"Wave-3 bundle {bdir_check} missing or mismatched training_hash={th_act!r} != expected {th_exp}!")
+                ds_act = str(meta_obj.get("dataset_sha256") or "").strip()
+                if (not ds_act) or ds_act != CANONICAL_QWEN3_DATASET_SHA256:
+                    raise ValueError(
+                        f"Wave-3 bundle {bdir_check} missing or mismatched dataset_sha256={ds_act!r} != canonical {CANONICAL_QWEN3_DATASET_SHA256}!"
+                    )
 
         if (bdir_check / "train_manifest.json").is_file():
             tman = json.loads((bdir_check / "train_manifest.json").read_text(encoding="utf-8"))
-            if tman.get("weights_sha256") and str(tman["weights_sha256"]) != w_sha_expected:
-                raise ValueError(f"Bundle train_manifest weights_sha256 != adapter_meta weights_sha256 in {bdir_check}")
+            for xk in ("run_id", "spec_hash", "weights_sha256", "probe_sha256", "training_hash", "dataset_sha256"):
+                tm_v = str(tman.get(xk) or "").strip()
+                am_v = str(meta_obj.get(xk) or "").strip()
+                if (xk in tman or am_v) and tm_v != am_v:
+                    raise ValueError(
+                        f"Bundle train_manifest.json {xk}={tm_v!r} contradicts adapter_meta.json {xk}={am_v!r} in {bdir_check}!"
+                    )
+        if (bdir_check / "TRAIN_DONE.json").is_file():
+            td_doc = json.loads((bdir_check / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+            td_prov = td_doc.get("provenance") if isinstance(td_doc.get("provenance"), dict) else {}
+            for xk in ("run_id", "spec_hash", "weights_sha256", "probe_sha256", "training_hash", "dataset_sha256"):
+                td_v = str(td_doc.get(xk) or td_prov.get(xk) or "").strip()
+                am_v = str(meta_obj.get(xk) or "").strip()
+                if td_v and td_v != am_v:
+                    raise ValueError(
+                        f"Bundle TRAIN_DONE.json {xk}={td_v!r} contradicts adapter_meta.json {xk}={am_v!r} in {bdir_check}!"
+                    )
 
         actual_w_sha = compute_model_dir_weights_sha256(bdir_check / "adapter_weights.safetensors")
         if actual_w_sha != w_sha_expected:
@@ -1241,10 +1264,27 @@ def verify_addendum3_preregistration_binding(addendum3_path: Path, repo_root: Pa
     return verified
 
 
+def _require_finite_float_in(mapping: Dict[str, Any], key: str, lo: float, hi: float, ctx: str) -> float:
+    val = mapping.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise RuntimeError(f"{ctx}: {key!r} must be a finite numeric value, got {val!r}")
+    fval = float(val)
+    if (not math.isfinite(fval)) or (not (lo <= fval <= hi)):
+        raise RuntimeError(f"{ctx}: {key!r}={fval!r} is non-finite or outside [{lo}, {hi}]")
+    return fval
+
+
+def _require_exact_int(mapping: Dict[str, Any], key: str, expected: int, ctx: str) -> int:
+    val = mapping.get(key)
+    if type(val) is not int or val != expected:
+        raise RuntimeError(f"{ctx}: expected exact integer {key!r}=={expected}, got {val!r}")
+    return val
+
+
 def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
     """
-    Fail closed on incomplete, empty, or hash-mismatched Gate-1A evidence (`Astra P0-05` fix):
-    never accepts `{'orig_qwen3_1p7b_base': {}}` or missing mandatory vaulted anchors!
+    Fail closed on incomplete, empty, NaN/Inf, or hash-mismatched Gate-1A evidence (`Astra P0-05` fix):
+    never accepts `{'orig_qwen3_1p7b_base': {}}`, missing mandatory vaulted anchors, or IEEE-754 `NaN`!
     """
     if not isinstance(g1a_rep, dict) or g1a_rep.get("all_same_card_aa_passed") is not True:
         raise RuntimeError("Refusing Step-2 training: Gate 1A `all_same_card_aa_passed` is not True!")
@@ -1263,21 +1303,166 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
         aa = a_rec.get("same_card_aa_math500")
         if not isinstance(aa, dict):
             raise RuntimeError(f"Gate 1A anchor {aid!r} missing `same_card_aa_math500` repeatability evidence!")
-        if aa.get("gate_1a_passed") is not True or int(aa.get("n_items") or 0) != 500:
-            raise RuntimeError(f"Gate 1A anchor {aid!r} failed n_items==500 or gate_1a_passed==True: {aa}")
-        if float(aa.get("abs_acc_diff", 1.0)) > 0.01 + 1e-12 or float(aa.get("correctness_flip_rate", 1.0)) > 0.03 + 1e-12:
-            raise RuntimeError(f"Gate 1A anchor {aid!r} exceeded accuracy/flip tolerance: {aa}")
+        if aa.get("gate_1a_passed") is not True:
+            raise RuntimeError(f"Gate 1A anchor {aid!r} failed gate_1a_passed==True: {aa}")
+        _require_exact_int(aa, "n_items", 500, f"Gate 1A {aid} same_card_aa_math500")
+        _require_finite_float_in(aa, "abs_acc_diff", 0.0, 0.01 + 1e-12, f"Gate 1A {aid} same_card_aa_math500")
+        _require_finite_float_in(aa, "correctness_flip_rate", 0.0, 0.03 + 1e-12, f"Gate 1A {aid} same_card_aa_math500")
         if aid != "orig_qwen3_1p7b_base":
             pt_ev = a_rec.get("pytorch_fp32_lora_vs_bf16_merged_probe")
             mr_ev = a_rec.get("vllm_merged_vs_runtime_lora_math500")
             if not isinstance(pt_ev, dict) or not isinstance(mr_ev, dict):
                 raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} missing PyTorch/vLLM merged-vs-runtime evidence!")
-            if int(pt_ev.get("total_valid_tokens") or 0) <= 0:
+            tvt = pt_ev.get("total_valid_tokens")
+            if type(tvt) is not int or tvt <= 0:
                 raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} has empty PyTorch probe evidence: {pt_ev}")
-            if float(pt_ev.get("abs_probe_ce_diff", 1.0)) > 0.05 or float(pt_ev.get("next_token_argmax_agreement_rate", 0.0)) < 0.90:
-                raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} failed PyTorch FP32-vs-BF16 equivalence tolerances: {pt_ev}")
-            if int(mr_ev.get("n_items") or 0) != 500 or float(mr_ev.get("abs_acc_diff", 1.0)) > 0.02 + 1e-12:
-                raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} failed vLLM merged-vs-runtime MATH-500 evidence check: {mr_ev}")
+            _require_finite_float_in(pt_ev, "abs_probe_ce_diff", 0.0, 0.05, f"Gate 1A {aid} pytorch_probe")
+            _require_finite_float_in(pt_ev, "next_token_argmax_agreement_rate", 0.90, 1.0, f"Gate 1A {aid} pytorch_probe")
+            for opt_pt_k in ("merged_bf16_probe_ce", "runtime_fp32_lora_probe_ce", "kl_runtime_fp32_to_merged_bf16", "terminal_eos_prob_abs_diff_median"):
+                if opt_pt_k in pt_ev:
+                    _require_finite_float_in(pt_ev, opt_pt_k, 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
+            _require_exact_int(mr_ev, "n_items", 500, f"Gate 1A {aid} vllm_merged_vs_runtime")
+            _require_finite_float_in(mr_ev, "abs_acc_diff", 0.0, 0.02 + 1e-12, f"Gate 1A {aid} vllm_merged_vs_runtime")
+
+
+def validate_w_lambda_report_strict(w_doc: Any, expected_seed: int, lr_s: str = "2e-05") -> Dict[str, Any]:
+    """
+    Strictly validate seed/source-run identity, calibration solver convergence, disjoint verification tolerance,
+    and finite numerical fields (`math.isfinite`) on `kl_matched_w_lambda_s<seed>.json` (`Astra P0-12/14` fix).
+    """
+    ctx = f"W_lambda report (expected seed={expected_seed})"
+    if not isinstance(w_doc, dict):
+        raise RuntimeError(f"{ctx}: report is not a JSON object!")
+    _require_exact_int(w_doc, "seed", int(expected_seed), ctx)
+    exp_run_id = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{expected_seed}"
+    exp_kb_id = f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr{lr_s}_s{expected_seed}"
+    exp_kc_id = f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr{lr_s}_s{expected_seed}"
+    if str(w_doc.get("run_id") or "") != exp_run_id:
+        raise RuntimeError(f"{ctx}: run_id={w_doc.get('run_id')!r} != expected {exp_run_id!r}")
+    if str(w_doc.get("source_kbare_run_id") or "") != exp_kb_id:
+        raise RuntimeError(f"{ctx}: source_kbare_run_id={w_doc.get('source_kbare_run_id')!r} != expected {exp_kb_id!r}")
+    if str(w_doc.get("source_kchat_run_id") or "") != exp_kc_id:
+        raise RuntimeError(f"{ctx}: source_kchat_run_id={w_doc.get('source_kchat_run_id')!r} != expected {exp_kc_id!r}")
+
+    sol = w_doc.get("solver_result")
+    if not isinstance(sol, dict) or sol.get("converged_within_tol") is not True:
+        raise RuntimeError(f"{ctx}: calibration solver did not converge within 5% tolerance: {sol!r}")
+    lam_star = _require_finite_float_in(w_doc, "lambda_star", 0.0, 1.25, ctx)
+    sol_lam = _require_finite_float_in(sol, "lambda_star", 0.0, 1.25, f"{ctx} solver_result")
+    if abs(lam_star - sol_lam) > 1e-9:
+        raise RuntimeError(f"{ctx}: lambda_star={lam_star} != solver_result.lambda_star={sol_lam}")
+
+    kb_cal = _require_finite_float_in(w_doc, "kbare_calibration_kl", 1e-12, 1e6, ctx)
+    kb_ver = _require_finite_float_in(w_doc, "kbare_verification_kl", 1e-12, 1e6, ctx)
+    ach_cal = _require_finite_float_in(sol, "achieved_calibration_kl", 0.0, 1e6, f"{ctx} solver_result")
+    sol_rel = _require_finite_float_in(sol, "relative_error", 0.0, 0.05, f"{ctx} solver_result")
+    recomp_cal_rel = abs(ach_cal - kb_cal) / kb_cal
+    if recomp_cal_rel > 0.05 or abs(recomp_cal_rel - sol_rel) > 1e-5:
+        raise RuntimeError(
+            f"{ctx}: calibration KL relative error={recomp_cal_rel:.6f} (recorded={sol_rel:.6f}) exceeds 0.05 or is inconsistent!"
+        )
+
+    if w_doc.get("verification_within_5pct") is not True:
+        raise RuntimeError(f"{ctx}: verification_within_5pct is not True!")
+    kc_ver = _require_finite_float_in(w_doc, "kchat_lambda_verification_kl", 0.0, 1e6, ctx)
+    ver_rel = _require_finite_float_in(w_doc, "verification_relative_error", 0.0, 0.05, ctx)
+    recomp_ver_rel = abs(kc_ver - kb_ver) / kb_ver
+    if recomp_ver_rel > 0.05 or abs(recomp_ver_rel - ver_rel) > 1e-5:
+        raise RuntimeError(
+            f"{ctx}: disjoint verification KL relative error={recomp_ver_rel:.6f} (recorded={ver_rel:.6f}) exceeds 0.05 or is inconsistent!"
+        )
+
+    w_nat = _require_finite_float_in(w_doc, "w_lambda_gsm8k_natural_eos", 0.0, 1.0, ctx)
+    w_adv = _require_finite_float_in(w_doc, "self_terminated_advantage_over_kbare", -1.0, 1.0, ctx)
+    if "w_lambda_gsm8k_self_terminated_acc" in w_doc or "kbare_gsm8k_self_terminated_acc" in w_doc:
+        w_st = _require_finite_float_in(w_doc, "w_lambda_gsm8k_self_terminated_acc", 0.0, 1.0, ctx)
+        kb_st = _require_finite_float_in(w_doc, "kbare_gsm8k_self_terminated_acc", 0.0, 1.0, ctx)
+        if abs((w_st - kb_st) - w_adv) > 1e-6:
+            raise RuntimeError(f"{ctx}: self_terminated_advantage_over_kbare={w_adv} != {w_st} - {kb_st}")
+
+    exp_w_sha = str(w_doc.get("exported_weights_sha256") or "").strip()
+    if len(exp_w_sha) != 64:
+        raise RuntimeError(f"{ctx}: missing mandatory 64-hex exported_weights_sha256!")
+
+    if int(expected_seed) == 31001:
+        dc = w_doc.get("dose_response_curve")
+        if not isinstance(dc, list) or len(dc) < 6:
+            raise RuntimeError(f"{ctx}: missing mandatory >=6-point dose_response_curve for seed 31001!")
+        for d_idx, d_pt in enumerate(dc):
+            if not isinstance(d_pt, dict):
+                raise RuntimeError(f"{ctx}: dose_response_curve[{d_idx}] is not a dict!")
+            _require_finite_float_in(d_pt, "lambda", 0.0, 1.25, f"{ctx} dose[{d_idx}]")
+            _require_finite_float_in(d_pt, "gsm8k_natural_eos_before_delim", 0.0, 1.0, f"{ctx} dose[{d_idx}]")
+
+    w_pass = (recomp_cal_rel <= 0.05) and (recomp_ver_rel <= 0.05) and (w_nat >= 0.80) and (w_adv >= 0.25)
+    return {
+        "lambda_star": lam_star,
+        "calibration_relative_error": recomp_cal_rel,
+        "verification_relative_error": recomp_ver_rel,
+        "verification_within_5pct": True,
+        "w_lambda_gsm8k_natural_eos": w_nat,
+        "self_terminated_advantage_over_kbare": w_adv,
+        "preregistered_w_lambda_hypothesis_passed": w_pass,
+    }
+
+
+def verify_frozen_p0_code_sandbox_preflight() -> None:
+    """Preflight frozen `data_pipeline.execute_python_code_sandbox` so interpreter `OSError` fails closed upfront (`P0-10`)."""
+    from neo_modern.data_pipeline import execute_python_code_sandbox
+
+    ok_pf, st_pf = execute_python_code_sandbox(
+        "def _neo_p0_preflight(x):\n",
+        "    return x + 1\n",
+        "assert _neo_p0_preflight(1) == 2\n",
+        entry_point="_neo_p0_preflight",
+        timeout_sec=5.0,
+    )
+    if (not ok_pf) or st_pf != "passed":
+        raise RuntimeError(f"Frozen P0 code evaluation sandbox preflight failed closed: ok={ok_pf}, status={st_pf!r}")
+
+
+def verify_p0_paired_no_sandbox_infra_errors(res_p0_dir: Path, run_id: str) -> None:
+    """
+    Inspect persisted frozen-P0 `paired_<run_id>.jsonl.zst`/`.jsonl.gz`/`.jsonl` and fail closed (`RuntimeError`)
+    if ANY code evaluation record encountered `exec_status='sandbox_error:*'` (`Astra P0-10` fix without modifying frozen files).
+    """
+    candidates = [
+        res_p0_dir / f"paired_{run_id}.jsonl.zst",
+        res_p0_dir / f"paired_{run_id}.jsonl.gz",
+        res_p0_dir / f"paired_{run_id}.jsonl",
+    ]
+    found_p = next((p for p in candidates if p.is_file()), None)
+    if found_p is None:
+        raise FileNotFoundError(f"Missing frozen-P0 paired records file for {run_id!r} in {res_p0_dir}")
+    if found_p.name.endswith(".zst"):
+        try:
+            import zstandard as zstd  # type: ignore
+
+            raw_txt = zstd.ZstdDecompressor().decompress(found_p.read_bytes()).decode("utf-8")
+        except ImportError:
+            raw_txt = subprocess.run(["zstd", "-d", "-c", str(found_p)], check=True, capture_output=True, text=True).stdout
+    elif found_p.name.endswith(".gz"):
+        with gzip.open(found_p, "rt", encoding="utf-8") as gzf:
+            raw_txt = gzf.read()
+    else:
+        raw_txt = found_p.read_text(encoding="utf-8")
+
+    code_items_seen = 0
+    for ln in raw_txt.splitlines():
+        if not ln.strip():
+            continue
+        rec = json.loads(ln)
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid non-object paired record in {found_p}")
+        exec_st = str(rec.get("exec_status") or "")
+        if exec_st.startswith("sandbox_error:"):
+            raise RuntimeError(
+                f"Frozen-P0 code sandbox infrastructure failure ({exec_st!r}) detected on {rec.get('benchmark')}:{rec.get('id')!r} in {found_p}!"
+            )
+        if rec.get("benchmark") in ("humaneval_plus", "mbpp_plus"):
+            code_items_seen += 1
+    if code_items_seen <= 0:
+        raise RuntimeError(f"Zero code benchmark records found in frozen-P0 paired archive {found_p}!")
 
 
 def verify_heldout_manifest_and_corpus_digests(held_dir: Path, data_dir: Path) -> Dict[str, Any]:
@@ -1870,6 +2055,7 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
     eval_failures: List[str] = []
     w_lambda_docs: List[Dict[str, Any]] = []
     with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
+        verify_frozen_p0_code_sandbox_preflight()
         for rid in assigned_ids:
             sp = specs_by_id[rid]
             rdir = runs_dir / rid
@@ -1923,6 +2109,7 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
                 ):
                     raise RuntimeError(f"Frozen P0 completion or export_probe_consistency_gate failed for {rid}!")
 
+            verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, rid)
             p0_metrics = json.loads((res_p0_dir / f"metrics_{rid}.json").read_text(encoding="utf-8"))
             p0_exported_sha = str(
                 (p0_metrics.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
@@ -2067,9 +2254,11 @@ def _align_and_validate_paired_vector_by_id(
         raise ValueError(f"{label}: missing or duplicate item IDs detected!")
     id_to_score: Dict[str, float] = {}
     for k, v in zip(str_ids, scores_seq):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"{label}: non-numeric score {v!r} on item {k!r}")
         fv = float(v)
-        if not (fv == fv):  # NaN check
-            raise ValueError(f"{label}: non-finite score on item {k!r}")
+        if not math.isfinite(fv):
+            raise ValueError(f"{label}: non-finite score {fv!r} on item {k!r}")
         id_to_score[k] = fv
     if reference_ids is None:
         return str_ids, [id_to_score[k] for k in str_ids]
@@ -2103,9 +2292,17 @@ def is_eligible_for_one_time_31004_extension(outcome_tree_3seed: Dict[str, Any])
     stop_diff = float(stop_obj.get("diff", -1.0))
     stop_seeds = [float(x) for x in (stop_obj.get("per_seed_diffs") or ())]
     stop_holm = float(stop_obj.get("holm_p_value", 1.0))
-    if len(stop_seeds) != 3 or stop_diff < 0.30 or (not all(d > 0.0 for d in stop_seeds)) or stop_holm >= 0.05:
-        return False
     tr_diff = float(tr_obj.get("diff", -1.0))
+    if not (
+        math.isfinite(stop_diff)
+        and math.isfinite(stop_holm)
+        and math.isfinite(tr_diff)
+        and len(stop_seeds) == 3
+        and all(math.isfinite(d) and d > 0.0 for d in stop_seeds)
+    ):
+        return False
+    if stop_diff < 0.30 or stop_holm >= 0.05:
+        return False
     return -0.02 <= tr_diff < 0.04
 
 
@@ -2113,7 +2310,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     """
     Executable one-time pre-registered `seed=31004` extension (`Addendum 3 §2.3`):
     Permitted ONLY when the verified 3-seed synthesis (`31001..31003`) returned `Outcome_Undecided...`
-    and `31004` has not yet been executed. Runs all 5 Qwen core arms (`R, N, T, K_bare, K_chat`) on a single card.
+    inside the I/II boundary zone and `31004` has never been locked or executed.
     """
     from huggingface_hub import CommitOperationAdd, hf_hub_download
 
@@ -2124,18 +2321,42 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     api, tok = _get_private_hf_api()
     remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
 
+    existing_ext_hits = sorted(
+        rf for rf in remote_files if (f"_s{STEP2_EXTENSION_SEED}" in rf or "STEP2_EXTENSION_31004_" in rf)
+    )
+    if existing_ext_hits:
+        raise RuntimeError(
+            f"Refusing repeated s31004 execution: one-time extension lock or s31004 artifacts already exist on Private HF: {existing_ext_hits[:6]}"
+        )
+
     syn_rel = f"{STEP2_AUDIT_HF_DIR}/final_post_review_statistical_synthesis.json"
     if syn_rel not in remote_files:
         raise RuntimeError("Refusing s31004 extension: 3-seed synthesis does not exist yet on Private HF!")
     syn_3 = json.loads(Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=syn_rel, token=tok)).read_text(encoding="utf-8"))
-    if not is_eligible_for_one_time_31004_extension(syn_3.get("outcome_tree") or {}):
+    out_3 = syn_3.get("outcome_tree") or {}
+    if not is_eligible_for_one_time_31004_extension(out_3):
         raise RuntimeError(
-            f"Refusing s31004 extension: 3-seed outcome_tree does not satisfy Addendum 3 §2.3 I/II boundary criteria: {syn_3.get('outcome_tree')}"
+            f"Refusing s31004 extension: 3-seed outcome_tree does not satisfy Addendum 3 §2.3 I/II boundary criteria: {out_3}"
         )
     if syn_3.get("outcome_tree_4seed_extension_31004") is not None:
         raise RuntimeError("Refusing s31004 extension: one-time extension was already adjudicated!")
 
     ext_specs = build_step2_extension_31004_specs(max_steps=STEP2_TARGET_STEPS)
+    eligible_out_sha = _canonical_hash(out_3)
+    lock_doc = {
+        "seed": STEP2_EXTENSION_SEED,
+        "eligible_3seed_outcome_sha256": eligible_out_sha,
+        "runs": [s.run_id for s in ext_specs],
+        "locked_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    lock_p = work_dir / "STEP2_EXTENSION_31004_LOCK.json"
+    lock_p.write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
+    api.create_commit(
+        repo_id=PRIVATE_HF_REPO,
+        repo_type="model",
+        operations=[CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{lock_p.name}", path_or_fileobj=str(lock_p))],
+        commit_message=f"[neo-step2-ext31004] Lock one-time s31004 extension to eligible 3-seed synthesis {eligible_out_sha[:12]}",
+    )
     phys_gpu = int(gpu_index) if gpu_index is not None else _resolve_assigned_physical_gpu_index()
     data_dir = work_dir / "data_cache"
     held_dir = work_dir / "heldout_math_1600"
@@ -2193,6 +2414,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
         _verify_625_step_train_manifest(runs_dir / sp.run_id, sp.spec_hash, probe_sha, expected_dataset_sha=ds_sha)
 
     with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
+        verify_frozen_p0_code_sandbox_preflight()
         p0_env = dict(base_env)
         p0_env["HF_TOKEN"] = ""
         p0_env.pop("HUGGING_FACE_HUB_TOKEN", None)
@@ -2206,6 +2428,21 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
             ]
             with open(log_dir / f"eval_p0_ext31004_{sp.run_id}.log", "w") as lf:
                 subprocess.run(cmd_p0, cwd=str(REPO_ROOT), env=p0_env, stdout=lf, stderr=subprocess.STDOUT, check=True)
+            if not is_run_completed(
+                sp.run_id,
+                res_p0_dir,
+                runs_dir,
+                require_eval=True,
+                expected_spec_hash=sp.spec_hash,
+                expected_eval_hash=_expected_eval_hash_for_spec(sp),
+                expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
+                wise_ft_lambdas=sp.wise_ft_lambdas,
+                expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
+                require_export_probe_gate=True,
+                expected_probe_sha256=probe_sha,
+            ):
+                raise RuntimeError(f"Frozen P0 completion or export_probe_consistency_gate failed for extension run {sp.run_id}!")
+            verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, sp.run_id)
             needs_cm = any(t in sp.run_id for t in ("_armT_", "_armKbare_", "_armKchat_"))
             m_path = str(merge_saved_bundle_to_export_dir(runs_dir / sp.run_id, merged_dir / sp.run_id, wise_ft_lambdas="1.0", bf16=True)[0][1])
             try:
@@ -2217,12 +2454,30 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                 )
             finally:
                 shutil.rmtree(m_path, ignore_errors=True)
-            ops = [
-                CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{af.name}", path_or_fileobj=str(af))
-                for af in sorted(res_audit_dir.glob(f"*{sp.run_id}*.json"))
-            ]
+            ops = []
+            for p0_f in sorted(res_p0_dir.glob(f"*{sp.run_id}*")):
+                if p0_f.is_file() and not p0_f.name.endswith(".tmp"):
+                    ops.append(CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/p0/{p0_f.name}", path_or_fileobj=str(p0_f)))
+            for af in sorted(res_audit_dir.glob(f"*{sp.run_id}*.json")):
+                ops.append(CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{af.name}", path_or_fileobj=str(af)))
             api.create_commit(repo_id=PRIVATE_HF_REPO, repo_type="model", operations=ops, commit_message=f"[neo-step2-ext31004] Upload {sp.run_id}")
-    return {"status": "step2_extension_31004_completed", "runs": [s.run_id for s in ext_specs]}
+
+    ext_done_doc = {
+        "seed": STEP2_EXTENSION_SEED,
+        "status": "done",
+        "eligible_3seed_outcome_sha256": eligible_out_sha,
+        "runs_completed": [s.run_id for s in ext_specs],
+        "completed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    ext_done_p = work_dir / "STEP2_EXTENSION_31004_DONE.json"
+    ext_done_p.write_text(json.dumps(ext_done_doc, indent=2), encoding="utf-8")
+    api.create_commit(
+        repo_id=PRIVATE_HF_REPO,
+        repo_type="model",
+        operations=[CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{ext_done_p.name}", path_or_fileobj=str(ext_done_p))],
+        commit_message="[neo-step2-ext31004] Mark one-time s31004 extension done",
+    )
+    return {"status": "step2_extension_31004_completed", "runs": [s.run_id for s in ext_specs], "eligible_3seed_outcome_sha256": eligible_out_sha}
 
 
 # ==============================================================================
@@ -2253,14 +2508,14 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         [r.get("id") for r in orig_mcq],
         [r["raw_r0_correct"] for r in orig_mcq],
         reference_ids=None,
-        expected_count=len(orig_mcq),
+        expected_count=2000,
         label="Orig_mmlu_raw",
     )
     _, orig_mmlu_fair = _align_and_validate_paired_vector_by_id(
         [r.get("id") for r in orig_mcq],
         [r["semantic_agg_correct"] for r in orig_mcq],
         reference_ids=orig_mmlu_ids,
-        expected_count=len(orig_mmlu_ids),
+        expected_count=2000,
         label="Orig_mmlu_fair",
     )
     orig_raw_he_cell = orig_code["plain_fewshot__offline_default_stops__literal_strict"]
@@ -2354,10 +2609,10 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
 
         kc_mcq = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{ids_map['K_chat']}.json")["mmlu_strat2000"]
         _, kc_m_raw = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in kc_mcq], [r["raw_r0_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=len(orig_mmlu_ids), label=f"Kchat_mmlu_raw_s{sd}"
+            [r.get("id") for r in kc_mcq], [r["raw_r0_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=2000, label=f"Kchat_mmlu_raw_s{sd}"
         )
         _, kc_m_fair = _align_and_validate_paired_vector_by_id(
-            [r.get("id") for r in kc_mcq], [r["semantic_agg_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=len(orig_mmlu_ids), label=f"Kchat_mmlu_fair_s{sd}"
+            [r.get("id") for r in kc_mcq], [r["semantic_agg_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=2000, label=f"Kchat_mmlu_fair_s{sd}"
         )
         rec_m = compute_interface_recovery_ratio(
             orig_mmlu_raw,
@@ -2426,28 +2681,7 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         if w_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory KL-matched W_lambda report {w_rel} on Private HF (`P0-12`)!")
         w_doc = _pull_json(w_rel)
-        # P0-12 Fix: Reject empty `{}` or non-converged KL reports!
-        if (
-            not isinstance(w_doc, dict)
-            or not isinstance(w_doc.get("lambda_star"), (int, float))
-            or w_doc.get("verification_within_5pct") is not True
-            or float(w_doc.get("verification_relative_error", 1.0)) > 0.05
-            or not isinstance(w_doc.get("w_lambda_gsm8k_natural_eos"), (int, float))
-            or not isinstance(w_doc.get("self_terminated_advantage_over_kbare"), (int, float))
-        ):
-            raise RuntimeError(f"Incomplete or non-converged W_lambda report for seed {sd}: {w_doc}")
-        if int(sd) == 31001 and len(w_doc.get("dose_response_curve") or ()) < 6:
-            raise RuntimeError(f"Missing mandatory >=6-point dose_response_curve in W_lambda report for seed 31001!")
-        w_nat = float(w_doc["w_lambda_gsm8k_natural_eos"])
-        w_adv = float(w_doc["self_terminated_advantage_over_kbare"])
-        w_pass = (float(w_doc["verification_relative_error"]) <= 0.05) and (w_nat >= 0.80) and (w_adv >= 0.25)
-        w_lambda_adjudications[f"s{sd}"] = {
-            "lambda_star": float(w_doc["lambda_star"]),
-            "verification_within_5pct": True,
-            "w_lambda_gsm8k_natural_eos": w_nat,
-            "self_terminated_advantage_over_kbare": w_adv,
-            "preregistered_w_lambda_hypothesis_passed": w_pass,
-        }
+        w_lambda_adjudications[f"s{sd}"] = validate_w_lambda_report_strict(w_doc, expected_seed=int(sd), lr_s=lr_s)
 
     factorial_res = compute_two_by_two_prefix_eos_factorial(kb_f, p_f, e_f, kc_f)
     # P0-11 Fix: Preserve undefined recovery as `None` (NEVER `0.0`) so inapplicable cells never infer Outcome III!
@@ -2465,10 +2699,50 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         item_ids_gsm=gsm_ids,
     )
 
-    # Optional co-reporting of 4-seed (`31001..31004`) table if one-time undecided extension was executed (`Addendum 3 §2.3`)
+    # Co-reporting of 4-seed (`31001..31004`) table ONLY when 3-seed `outcome_res` is strictly eligible AND bound (`Addendum 3 §2.3`)
     outcome_res_4seed: Optional[Dict[str, Any]] = None
-    ext_t_rel = f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr{lr_s}_s{STEP2_EXTENSION_SEED}.json"
-    if ext_t_rel in remote_files:
+    ext_remote_hits = sorted(
+        rf for rf in remote_files if (f"_s{STEP2_EXTENSION_SEED}" in rf or "STEP2_EXTENSION_31004_" in rf)
+    )
+    if ext_remote_hits:
+        if not is_eligible_for_one_time_31004_extension(outcome_res):
+            raise RuntimeError(
+                f"Ineligible s31004 extension artifacts detected on Private HF ({ext_remote_hits[:6]}) while freshly computed "
+                f"3-seed outcome_tree is ineligible ({outcome_res.get('outcome')})! Refusing 4-seed adjudication and global completion!"
+            )
+        lock_rel = f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json"
+        done_rel = f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_DONE.json"
+        if lock_rel not in remote_files or done_rel not in remote_files:
+            raise RuntimeError(
+                f"Incomplete s31004 extension state: missing {lock_rel} or {done_rel} alongside {ext_remote_hits[:4]}!"
+            )
+        exp_out3_sha = _canonical_hash(outcome_res)
+        lock_doc = _pull_json(lock_rel)
+        done_doc = _pull_json(done_rel)
+        ext_specs_expected = build_step2_extension_31004_specs(max_steps=STEP2_TARGET_STEPS)
+        ext_ids_expected = {sp.run_id for sp in ext_specs_expected}
+        if (
+            lock_doc.get("eligible_3seed_outcome_sha256") != exp_out3_sha
+            or done_doc.get("eligible_3seed_outcome_sha256") != exp_out3_sha
+            or done_doc.get("status") != "done"
+            or set(done_doc.get("runs_completed") or ()) != ext_ids_expected
+        ):
+            raise RuntimeError(
+                f"s31004 extension binding mismatch against freshly computed 3-seed outcome_tree ({exp_out3_sha})!"
+            )
+        missing_ext_arts = [
+            req_ext
+            for sp_e in ext_specs_expected
+            for req_ext in (
+                f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp_e.run_id}.json",
+                f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp_e.run_id}.json",
+                f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp_e.run_id}.json",
+                f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp_e.run_id}.json",
+            )
+            if req_ext not in remote_files
+        ]
+        if missing_ext_arts:
+            raise RuntimeError(f"Missing mandatory s31004 extension artifacts: {missing_ext_arts[:6]}")
         _collect_seed_arms(STEP2_EXTENSION_SEED)
         ext_recs = [
             float(r_obj["recovery_ratio_R"])
@@ -2531,6 +2805,17 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         ):
             if req_rel not in remote_files:
                 missing_artifacts.append(req_rel)
+        for p0_ext in (".jsonl.zst", ".jsonl.gz", ".jsonl"):
+            p0_paired_rel = f"{STEP2_AUDIT_HF_DIR}/p0/paired_{sp.run_id}{p0_ext}"
+            if p0_paired_rel in remote_files:
+                dl_p0 = Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=p0_paired_rel, token=tok))
+                p0_chk_dir = dl_dir / "p0_paired_chk"
+                p0_chk_dir.mkdir(parents=True, exist_ok=True)
+                target_chk = p0_chk_dir / f"paired_{sp.run_id}{p0_ext}"
+                if target_chk != dl_p0:
+                    shutil.copyfile(dl_p0, target_chk)
+                verify_p0_paired_no_sandbox_infra_errors(p0_chk_dir, sp.run_id)
+                break
     if missing_artifacts:
         raise RuntimeError(
             f"Refusing global synthesis/completion: missing {len(missing_artifacts)} required P0/paired Step-2 artifacts: {missing_artifacts[:8]}"

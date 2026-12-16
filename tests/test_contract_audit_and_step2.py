@@ -74,15 +74,20 @@ from neo_modern.step2_supervision_matrix import (
     write_verified_step2_corpus_with_meta,
 )
 from neo_modern.tools.run_post_review_campaign import (
+    STEP1_AUDIT_HF_DIR,
+    STEP2_AUDIT_HF_DIR,
     _align_and_validate_paired_vector_by_id,
     _pull_vaulted_bundle,
     _safe_extract_archive,
     _verify_625_step_train_manifest,
     _wait_for_primary_steady_state,
     is_eligible_for_one_time_31004_extension,
+    phase_step2_analyze,
     validate_gate1a_report_strict,
+    validate_w_lambda_report_strict,
     verify_addendum3_preregistration_binding,
     verify_heldout_manifest_and_corpus_digests,
+    verify_p0_paired_no_sandbox_infra_errors,
 )
 
 
@@ -1135,5 +1140,311 @@ def test_19_astra_round3_all_counterexamples_closed(tmp_path: Path) -> None:
     }
     assert is_eligible_for_one_time_31004_extension(bad_undecided) is False
     assert is_eligible_for_one_time_31004_extension(good_boundary_undecided) is True
+
+
+def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Astra Round-4 counterexamples (`35_prerun_l_gate_round4_astra_ultra.md`):
+      1. P0-11: End-to-end `phase_step2_analyze` requires exact 2,000-item MMLU (1,999 fails closed without writing ALL_H200_DONE.json).
+      2. Addendum 3 §2.3: Ineligible fourth-seed `s31004` artifacts in `phase_step2_analyze` fail closed; repeated execution fails closed.
+      3. P0-10: Positive sandbox boot sentinel distinguishes `unshare` launcher exit 1 (`RuntimeError`) from user `SyntaxError` (`ok=False`);
+         frozen-P0 `exec_status="sandbox_error:OSError"` fails closed in both `orchestrator` and `verify_p0_paired_no_sandbox_infra_errors`.
+      4. P0-02/05: Registered G3 bundle with missing probe/training hashes or contradictory manifest fails closed; `NaN` probe CE fails Gate 1A.
+      5. P0-12/14: Seed-31001 report reused as seed-31002, `converged_within_tol=False`, and `lambda_star=NaN` all fail closed in `phase_step2_analyze`.
+    """
+    import subprocess
+    import sys
+    import huggingface_hub
+    from safetensors.torch import save_file
+    import neo_modern.contract_audit_eval as cae
+    import neo_modern.tools.run_post_review_campaign as camp
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+    from neo_modern.step2_supervision_matrix import build_step2_extension_31004_specs
+    from neo_modern.tools.wave3_decisive_verification import (
+        CANONICAL_QWEN3_DATASET_SHA256,
+        CANONICAL_QWEN3_PROBE_SHA256,
+        build_wave3_specs,
+        expected_training_hash_for_wave3_spec,
+    )
+
+    # --- Check 3A: Sandbox launcher exit 1 before boot sentinel raises RuntimeError, user SyntaxError stays (False, ...) ---
+    monkeypatch.setattr(cae, "_probe_linux_unshare_support", lambda: True)
+    real_popen = subprocess.Popen
+
+    def _failing_launcher_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and cmd and cmd[0] == "unshare":
+            return real_popen([sys.executable, "-c", "import sys; sys.stderr.write('unshare failed\\n'); sys.exit(1)"], *args, **kwargs)
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cae.subprocess, "Popen", _failing_launcher_popen)
+    with pytest.raises(RuntimeError, match="before boot acknowledgement"):
+        cae._execute_isolated_untrusted_python("def f(x):\n    return x + 1\n", "assert f(1) == 2\n", "f")
+
+    monkeypatch.setattr(cae.subprocess, "Popen", real_popen)
+    monkeypatch.setattr(cae, "_probe_linux_unshare_support", lambda: False)
+    ok_syn, st_syn = cae._execute_isolated_untrusted_python("return x + 1\n", "pass\n", "f")
+    assert ok_syn is False and "SyntaxError" in st_syn
+
+    # --- Check 3B: Frozen-P0 `sandbox_error:OSError` in paired JSONL.gz fails closed ---
+    p0_dir = tmp_path / "p0_sbx_err"
+    p0_dir.mkdir()
+    with gzip.open(p0_dir / "paired_bad_run.jsonl.gz", "wt", encoding="utf-8") as gzf:
+        gzf.write(
+            json.dumps(
+                {
+                    "benchmark": "humaneval_plus",
+                    "id": "HumanEval/0",
+                    "correct": 0.0,
+                    "exec_status": "sandbox_error:OSError",
+                }
+            )
+            + "\n"
+        )
+    with pytest.raises(RuntimeError, match="sandbox_error:OSError"):
+        verify_p0_paired_no_sandbox_infra_errors(p0_dir, "bad_run")
+
+    # --- Check 4A: Registered mandatory G3 bundle with missing probe/training hashes or contradictory manifest fails closed ---
+    g3_sp = next(s for s in build_wave3_specs() if s.run_id == "w3_g3_qwen3_1p7b_skl_r64_fixedalpha16_lr2e-05_mb4_s42")
+    g3_th = expected_training_hash_for_wave3_spec(g3_sp, dataset_sha256=CANONICAL_QWEN3_DATASET_SHA256)
+    b_root = tmp_path / "g3_bundles"
+    b_dir = b_root / g3_sp.run_id
+    b_dir.mkdir(parents=True)
+    w_p = b_dir / "adapter_weights.safetensors"
+    save_file({"q_proj.lora_A.weight": torch.ones(4, 4)}, str(w_p))
+    w_sha = compute_model_dir_weights_sha256(w_p)
+
+    # Missing probe_sha256 & training_hash -> ValueError!
+    (b_dir / "adapter_meta.json").write_text(
+        json.dumps({"run_id": g3_sp.run_id, "weights_sha256": w_sha, "spec_hash": g3_sp.spec_hash}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="probe_sha256"):
+        _pull_vaulted_bundle(g3_sp.run_id, b_root, api=None, tok="dummy", remote_files=set())
+
+    # Complete meta, but contradictory train_manifest.json training_hash -> ValueError!
+    good_meta = {
+        "run_id": g3_sp.run_id,
+        "weights_sha256": w_sha,
+        "spec_hash": g3_sp.spec_hash,
+        "probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+        "training_hash": g3_th,
+        "dataset_sha256": CANONICAL_QWEN3_DATASET_SHA256,
+    }
+    (b_dir / "adapter_meta.json").write_text(json.dumps(good_meta), encoding="utf-8")
+    (b_dir / "train_manifest.json").write_text(
+        json.dumps({**good_meta, "training_hash": "contradictory_manifest_hash"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="contradicts adapter_meta.json"):
+        _pull_vaulted_bundle(g3_sp.run_id, b_root, api=None, tok="dummy", remote_files=set())
+
+    (b_dir / "train_manifest.json").write_text(json.dumps(good_meta), encoding="utf-8")
+    assert _pull_vaulted_bundle(g3_sp.run_id, b_root, api=None, tok="dummy", remote_files=set()) == b_dir
+
+    # --- Check 4B: Gate 1A `abs_probe_ce_diff = NaN` MUST fail closed (`math.isfinite`) ---
+    valid_aa = {"gate_1a_passed": True, "n_items": 500, "abs_acc_diff": 0.0, "correctness_flip_rate": 0.0}
+    valid_mr = {"n_items": 500, "abs_acc_diff": 0.004}
+    nan_pt = {"total_valid_tokens": 2048, "abs_probe_ce_diff": float("nan"), "next_token_argmax_agreement_rate": 0.984375}
+    nan_g1a = {
+        "all_same_card_aa_passed": True,
+        "frozen_hashes": {
+            "eval_harness_sha256": FROZEN_EVAL_HARNESS_SHA256,
+            "data_pipeline_sha256": FROZEN_DATA_PIPELINE_SHA256,
+        },
+        "anchors": {
+            "orig_qwen3_1p7b_base": {"same_card_aa_math500": valid_aa},
+            **{
+                aid: {
+                    "same_card_aa_math500": valid_aa,
+                    "pytorch_fp32_lora_vs_bf16_merged_probe": nan_pt,
+                    "vllm_merged_vs_runtime_lora_math500": valid_mr,
+                }
+                for aid in camp.MANDATORY_GATE1A_VAULTED_IDS
+            },
+        },
+    }
+    with pytest.raises(RuntimeError, match="non-finite"):
+        validate_gate1a_report_strict(nan_g1a)
+
+    # --- Checks 1, 2, 5: End-to-End `phase_step2_analyze` Synthetic Repository Verification ---
+    store: Dict[str, Any] = {}
+    all_specs = build_step2_specs()
+    sched = build_dual_stream_gpu_schedule(all_specs, num_cards=3)
+
+    def _populate_store(n_mmlu: int = 2000, kchat_gsm_hits: int = 1100, kbare_gsm_hits: int = 100) -> None:
+        store.clear()
+        store[f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json"] = {
+            "mmlu_strat2000": [
+                {"id": f"mmlu_{i}", "raw_r0_correct": (1.0 if i < 1200 else 0.0), "semantic_agg_correct": (1.0 if i < 1200 else 0.0)}
+                for i in range(n_mmlu)
+            ]
+        }
+        he_ids = [f"HumanEval/{i}" for i in range(164)]
+        store[f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json"] = {
+            "humaneval_plus": {
+                "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids, "per_item_scores": [1.0 if i < 100 else 0.0 for i in range(164)]},
+                "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids, "per_item_scores": [1.0 if i < 100 else 0.0 for i in range(164)]},
+            }
+        }
+        math_ids = [f"math1600_{i}" for i in range(1600)]
+        gsm_ids = [f"gsm_{i}" for i in range(1319)]
+        for sp in all_specs:
+            gpu_tag = f"NVIDIA_A100_SEED_{sp.seed}"
+            store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 0.55}
+            store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": gpu_tag, "uuid": f"GPU-{sp.seed}"}},
+                "three_scores_summary": {"gsm8k_natural_eos_before_delim": 0.92},
+                "gates": {
+                    "five_bucket_position_kl_1c": {
+                        "scalar_kl_full_vocab": 0.12,
+                        "bucket_kl_full_vocab": {"terminal_eos_fence_delim": 0.04, "math_derivation_body": 0.11, "general_code_body": 0.10},
+                        "terminal_eos_vs_top_continuation_log_odds_median_stu": 2.5,
+                    }
+                },
+            }
+            store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"] = {
+                "ids": math_ids,
+                "fair_first_answer_correct": [1.0 if i < 700 else 0.0 for i in range(1600)],
+            }
+            is_kb = "_armKbare_" in sp.run_id
+            g_hits = kbare_gsm_hits if is_kb else kchat_gsm_hits
+            store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp.run_id}.json"] = [
+                {"id": gsm_ids[i], "self_terminated_correct": (1.0 if i < g_hits else 0.0)} for i in range(1319)
+            ]
+            if "_armKchat_" in sp.run_id and "qwen3" in sp.run_id:
+                store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp.run_id}.json"] = {
+                    "mmlu_strat2000": [
+                        {"id": f"mmlu_{i}", "raw_r0_correct": (1.0 if i < 1000 else 0.0), "semantic_agg_correct": (1.0 if i < 1150 else 0.0)}
+                        for i in range(n_mmlu)
+                    ]
+                }
+                store[f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sp.run_id}.json"] = {
+                    "humaneval_plus": {
+                        "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids, "per_item_scores": [1.0 if i < 60 else 0.0 for i in range(164)]},
+                        "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids, "per_item_scores": [1.0 if i < 92 else 0.0 for i in range(164)]},
+                    }
+                }
+        for c_idx, streams in sched.items():
+            store[f"{STEP2_AUDIT_HF_DIR}/STEP2_SHARD_{c_idx}_DONE.json"] = {
+                "status": "done",
+                "runs_completed": streams["primary_kd_stream"] + streams["companion_ce_stream"],
+            }
+        for sd in (31001, 31002):
+            store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"] = {
+                "run_id": f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}",
+                "seed": sd,
+                "source_kbare_run_id": f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd}",
+                "source_kchat_run_id": f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s{sd}",
+                "kbare_calibration_kl": 0.20,
+                "kbare_verification_kl": 0.20,
+                "solver_result": {
+                    "converged_within_tol": True,
+                    "lambda_star": 0.85,
+                    "achieved_calibration_kl": 0.196,
+                    "relative_error": 0.02,
+                },
+                "lambda_star": 0.85,
+                "kchat_lambda_verification_kl": 0.198,
+                "verification_relative_error": 0.01,
+                "verification_within_5pct": True,
+                "w_lambda_gsm8k_natural_eos": 0.91,
+                "w_lambda_gsm8k_self_terminated_acc": 0.72,
+                "kbare_gsm8k_self_terminated_acc": 0.08,
+                "self_terminated_advantage_over_kbare": 0.64,
+                "exported_weights_sha256": "a" * 64,
+                "dose_response_curve": (
+                    [{"lambda": x, "gsm8k_natural_eos_before_delim": 0.90} for x in (0.0, 0.25, 0.50, 0.75, 0.85, 1.0, 1.25)]
+                    if sd == 31001
+                    else []
+                ),
+            }
+
+    class _MockApi:
+        def list_repo_files(self, repo_id: str, repo_type: str = "model") -> List[str]:
+            return list(store.keys())
+
+        def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str) -> None:
+            for op in operations:
+                store[op.path_in_repo] = json.loads(Path(op.path_or_fileobj).read_text(encoding="utf-8"))
+
+    dl_cache = tmp_path / "hf_mock_dl"
+    dl_cache.mkdir()
+
+    def _mock_hf_download(repo_id: str, repo_type: str, filename: str, token: str) -> str:
+        if filename not in store:
+            raise FileNotFoundError(filename)
+        out_f = dl_cache / filename.replace("/", "__")
+        out_f.write_text(json.dumps(store[filename]), encoding="utf-8")
+        return str(out_f)
+
+    monkeypatch.setattr(camp, "_get_private_hf_api", lambda: (_MockApi(), "mock_tok"))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _mock_hf_download)
+
+    # Valid 26-run baseline -> succeeds and writes ALL_H200_DONE.json!
+    _populate_store(n_mmlu=2000)
+    w_ok = tmp_path / "syn_ok"
+    w_ok.mkdir()
+    syn_ok = phase_step2_analyze(w_ok)
+    assert syn_ok["outcome_tree"]["outcome"] == "Outcome_II_Primarily_Contract_And_Source_Data_Transfer"
+    assert (w_ok / "ALL_H200_DONE.json").is_file()
+
+    # Counterexample 1 (P0-11): 1,999 MMLU items MUST fail closed (`expected 2000 paired items`)!
+    _populate_store(n_mmlu=1999)
+    w_1999 = tmp_path / "syn_1999"
+    w_1999.mkdir()
+    with pytest.raises(ValueError, match="expected 2000 paired items"):
+        phase_step2_analyze(w_1999)
+    assert not (w_1999 / "ALL_H200_DONE.json").exists()
+
+    # Counterexample 2 (Addendum 3 §2.3): Ineligible 3-seed stopping gain (+20.09 pp < +30.0 pp) with pre-existing s31004 files MUST fail closed!
+    _populate_store(n_mmlu=2000, kchat_gsm_hits=365, kbare_gsm_hits=100)  # (365-100)/1319 = +20.09 pp -> ineligible!
+    for sp_e in build_step2_extension_31004_specs():
+        store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp_e.run_id}.json"] = {
+            "ids": [f"math1600_{i}" for i in range(1600)],
+            "fair_first_answer_correct": [1.0] * 700 + [0.0] * 900,
+        }
+    w_inelig = tmp_path / "syn_inelig_31004"
+    w_inelig.mkdir()
+    with pytest.raises(RuntimeError, match="Ineligible s31004 extension artifacts detected"):
+        phase_step2_analyze(w_inelig)
+    assert not (w_inelig / "ALL_H200_DONE.json").exists()
+
+    # Counterexample 5A (P0-12/14): Seed 31001 report reused as seed 31002 MUST fail closed!
+    _populate_store(n_mmlu=2000)
+    store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31002.json"] = dict(store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"])
+    w_dup_sd = tmp_path / "syn_dup_seed"
+    w_dup_sd.mkdir()
+    with pytest.raises(RuntimeError, match="'seed'==31002"):
+        phase_step2_analyze(w_dup_sd)
+    assert not (w_dup_sd / "ALL_H200_DONE.json").exists()
+
+    # Counterexample 5B (P0-12/14): `converged_within_tol=False` with calibration error 0.15 & verification error 0.02 MUST fail closed!
+    _populate_store(n_mmlu=2000)
+    bad_cal = dict(store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31002.json"])
+    bad_cal["solver_result"] = {
+        "converged_within_tol": False,
+        "lambda_star": 1.25,
+        "achieved_calibration_kl": 0.17,
+        "relative_error": 0.15,
+    }
+    bad_cal["lambda_star"] = 1.25
+    store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31002.json"] = bad_cal
+    w_bad_cal = tmp_path / "syn_bad_cal"
+    w_bad_cal.mkdir()
+    with pytest.raises(RuntimeError, match="did not converge"):
+        phase_step2_analyze(w_bad_cal)
+    assert not (w_bad_cal / "ALL_H200_DONE.json").exists()
+
+    # Counterexample 5C (P0-12/14): `lambda_star=NaN` MUST fail closed!
+    _populate_store(n_mmlu=2000)
+    bad_nan = dict(store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31002.json"])
+    bad_nan["lambda_star"] = float("nan")
+    store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31002.json"] = bad_nan
+    with pytest.raises(RuntimeError, match="non-finite"):
+        validate_w_lambda_report_strict(bad_nan, expected_seed=31002)
+
 
 

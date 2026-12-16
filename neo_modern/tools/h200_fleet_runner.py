@@ -86,11 +86,11 @@ if __name__ == "__main__":
     elif ROLE == "PL_A100_GPU_0":
         WORK = Path("/var/tmp/neo_pl")
         REPO = WORK / "LLM-Neo"
-        MERGED_ROOT = Path("/dev/shm/neo_pl_merged")
+        MERGED_ROOT = WORK / "merged_scratch"
     elif ROLE == "AU2_PRO6000_GPU_0":
         WORK = Path("/var/tmp/neo_au2")
         REPO = WORK / "LLM-Neo"
-        MERGED_ROOT = Path("/dev/shm/neo_au2_merged")
+        MERGED_ROOT = WORK / "merged_scratch"
     elif ROLE == "FR2_A100_GPU_0":
         WORK = Path("/var/tmp/neo_fr2")
         REPO = WORK / "LLM-Neo"
@@ -141,6 +141,7 @@ if __name__ == "__main__":
         or ROLE.startswith("FR_PRO6000")
         or ROLE.startswith("AU2_PRO6000")
         or ROLE == "FR2_A100_GPU_0"
+        or ROLE == "PL_A100_GPU_0"
     )
     BASE_ENV = dict(os.environ)
     BASE_ENV.update({

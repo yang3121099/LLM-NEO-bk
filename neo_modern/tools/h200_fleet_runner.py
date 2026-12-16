@@ -113,12 +113,13 @@ if __name__ == "__main__":
         w3_res_link.symlink_to(RES_DIR)
 
     shm_total_gb = shutil.disk_usage("/dev/shm").total / (1024 ** 3)
-    if ROLE == "JP_PRO6000_GPU_0" and shm_total_gb >= 80.0:
+    if ROLE == "H200_8X_GPUS_2_7" and shm_total_gb >= 250.0:
         HF_CACHE = Path("/dev/shm/neo_hf_cache")
+        SHM_TMP = Path("/dev/shm/neo_tmp")
     else:
-        HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
+        HF_CACHE = WORK / "hf_cache"
+        SHM_TMP = WORK / "tmp"
     HF_CACHE.mkdir(parents=True, exist_ok=True)
-    SHM_TMP = (WORK / "tmp") if shm_total_gb < 250.0 else Path("/dev/shm/neo_tmp")
     SHM_TMP.mkdir(parents=True, exist_ok=True)
 
     if ROLE == "H200_8X_GPUS_2_7":

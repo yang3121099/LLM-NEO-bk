@@ -13,6 +13,7 @@ import fcntl
 import gc
 import gzip
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import threading
 import time
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
@@ -45,6 +47,7 @@ from neo_modern.contract_audit_eval import (
     compute_interface_recovery_ratio,
     evaluate_leave_recipe_out_kl_predictors,
     export_peft_adapter_dir_from_bundle,
+    install_hardened_p0_code_sandbox_wrapper,
     load_runtime_unmerged_bundle_model,
     resolve_model_eos_id_set,
     run_three_score_model_audit,
@@ -112,6 +115,11 @@ PRIVATE_HF_REPO = "yang31210999/gemini-icml2027-ops"
 PRIVATE_HF_SUBDIR = "llm_neo_stage2_2027"
 STEP1_AUDIT_HF_DIR = f"{PRIVATE_HF_SUBDIR}/step1_contract_audit_v1_1"
 STEP2_AUDIT_HF_DIR = f"{PRIVATE_HF_SUBDIR}/step2_audit_v1_1"
+
+install_hardened_p0_code_sandbox_wrapper()
+
+_INPROC_EXT31004_CAS_LOCK = threading.Lock()
+_INPROC_EXT31004_CLAIMED_REVS: Set[Tuple[int, str]] = set()
 
 # Complete Step-1 Anchor Registry (distinguishing mandatory vaulted bundles from pre-vault historical optional IDs)
 STEP1_GATE1A_ANCHOR_IDS: Tuple[str, ...] = (
@@ -426,8 +434,8 @@ def _pull_vaulted_bundle(
         if str(meta_obj.get("run_id") or "") != str(run_id):
             raise ValueError(f"Bundle run_id mismatch in {bdir_check}: {meta_obj.get('run_id')!r} != {run_id!r}")
         w_sha_expected = str(meta_obj.get("weights_sha256") or "").strip()
-        if len(w_sha_expected) != 64:
-            raise ValueError(f"Bundle {bdir_check} lacks mandatory 64-hex weights_sha256 in adapter_meta.json!")
+        if re.fullmatch(r"[0-9a-f]{64}", w_sha_expected) is None:
+            raise ValueError(f"Bundle {bdir_check} lacks mandatory lowercase 64-hex weights_sha256 in adapter_meta.json!")
         sh_actual = str(meta_obj.get("spec_hash") or "").strip()
         if not sh_actual:
             raise ValueError(f"Bundle {bdir_check} lacks mandatory pinned spec_hash in adapter_meta.json!")
@@ -951,7 +959,14 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
         probe_p.parent.mkdir(parents=True, exist_ok=True)
         dl = hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=f"{PRIVATE_HF_SUBDIR}/data_cache/qwen3_probe.jsonl", token=tok)
         probe_p.write_bytes(Path(dl).read_bytes())
+    actual_probe_sha256 = hashlib.sha256(probe_p.read_bytes()).hexdigest()
+    if actual_probe_sha256 != CANONICAL_QWEN3_PROBE_SHA256:
+        raise RuntimeError(
+            f"Step-1 Gate 1A qwen3_probe.jsonl SHA-256 mismatch: actual={actual_probe_sha256} != canonical={CANONICAL_QWEN3_PROBE_SHA256}!"
+        )
     probe_items = [json.loads(ln) for ln in probe_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(probe_items) != 64:
+        raise RuntimeError(f"Step-1 Gate 1A qwen3_probe.jsonl expected 64 probe items, got {len(probe_items)}!")
 
     held_q = work_dir / "heldout_math_1600" / "math_heldout_1600_questions.jsonl"
     held_a = work_dir / "heldout_math_1600" / "math_heldout_1600_answers.jsonl"
@@ -989,6 +1004,8 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             "audit_version": CONTRACT_AUDIT_VERSION,
             "hardware_and_stack": preflight["hardware"],
             "frozen_hashes": preflight["frozen_hashes"],
+            "probe_sha256": actual_probe_sha256,
+            "probe_item_count": len(probe_items),
             "missing_historical_bundles": missing_historical_bundles,
             "anchors": {},
             "all_same_card_aa_passed": True,
@@ -1032,6 +1049,8 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             pt_merged = AutoModelForCausalLM.from_pretrained(m_path, torch_dtype=torch.bfloat16).to(dev)
             pt_runtime, _, _ = load_runtime_unmerged_bundle_model(bdir, base_dtype=torch.bfloat16, device=dev)
             pt_equiv = compare_pytorch_merged_vs_fp32_runtime_probe(pt_merged, pt_runtime, probe_items, q_tok)
+            pt_equiv["probe_sha256"] = actual_probe_sha256
+            pt_equiv["probe_item_count"] = len(probe_items)
             del pt_merged, pt_runtime
             gc.collect()
             if torch.cuda.is_available():
@@ -1091,6 +1110,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             shutil.rmtree(m_path, ignore_errors=True)
 
         g1a_file = out_dir / "audit_gate1a_execution_and_bf16_report.json"
+        validate_gate1a_report_strict(gate1a_report)
         g1a_file.write_text(json.dumps(gate1a_report, indent=2), encoding="utf-8")
         api.create_commit(
             repo_id=PRIVATE_HF_REPO,
@@ -1098,8 +1118,6 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             operations=[CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/{g1a_file.name}", path_or_fileobj=str(g1a_file))],
             commit_message="[neo-step1-gate1a] Upload Gate 1A repeatability & BF16/runtime-LoRA report",
         )
-        if not gate1a_report["all_same_card_aa_passed"]:
-            raise RuntimeError(f"Gate 1A same-card A/A repeatability FAILED! See {g1a_file}")
 
         hq_arg = str(held_q) if held_q.is_file() else None
         ha_arg = str(held_a) if held_a.is_file() else None
@@ -1264,6 +1282,15 @@ def verify_addendum3_preregistration_binding(addendum3_path: Path, repo_root: Pa
     return verified
 
 
+def _require_hex64_sha256(val: Any, ctx: str) -> str:
+    if not isinstance(val, str):
+        raise RuntimeError(f"{ctx}: expected 64-char lowercase hexadecimal SHA-256 string, got {val!r}")
+    s = val.strip()
+    if re.fullmatch(r"[0-9a-f]{64}", s) is None:
+        raise RuntimeError(f"{ctx}: invalid non-hexadecimal or wrong-length SHA-256 digest {val!r}")
+    return s
+
+
 def _require_finite_float_in(mapping: Dict[str, Any], key: str, lo: float, hi: float, ctx: str) -> float:
     val = mapping.get(key)
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -1283,14 +1310,20 @@ def _require_exact_int(mapping: Dict[str, Any], key: str, expected: int, ctx: st
 
 def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
     """
-    Fail closed on incomplete, empty, NaN/Inf, or hash-mismatched Gate-1A evidence (`Astra P0-05` fix):
-    never accepts `{'orig_qwen3_1p7b_base': {}}`, missing mandatory vaulted anchors, or IEEE-754 `NaN`!
+    Fail closed on incomplete, empty, NaN/Inf, or hash-mismatched Gate-1A evidence (`Astra P0-02/P0-05` fix):
+    verifies frozen Stage-2 hashes, canonical `qwen3_probe.jsonl` SHA-256 (`64` items), and all mandatory anchors!
     """
     if not isinstance(g1a_rep, dict) or g1a_rep.get("all_same_card_aa_passed") is not True:
         raise RuntimeError("Refusing Step-2 training: Gate 1A `all_same_card_aa_passed` is not True!")
     fh = g1a_rep.get("frozen_hashes")
     if not isinstance(fh, dict) or fh.get("eval_harness_sha256") != FROZEN_EVAL_HARNESS_SHA256 or fh.get("data_pipeline_sha256") != FROZEN_DATA_PIPELINE_SHA256:
         raise RuntimeError("Gate 1A report lacks matching frozen Stage-2 SHA-256 hashes!")
+    rep_probe_sha = _require_hex64_sha256(g1a_rep.get("probe_sha256"), "Gate 1A report probe_sha256")
+    if rep_probe_sha != CANONICAL_QWEN3_PROBE_SHA256:
+        raise RuntimeError(
+            f"Gate 1A report probe_sha256={rep_probe_sha} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!"
+        )
+    _require_exact_int(g1a_rep, "probe_item_count", 64, "Gate 1A report")
     anchors = g1a_rep.get("anchors")
     if not isinstance(anchors, dict):
         raise RuntimeError("Gate 1A report lacks `anchors` dictionary!")
@@ -1314,8 +1347,12 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
             if not isinstance(pt_ev, dict) or not isinstance(mr_ev, dict):
                 raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} missing PyTorch/vLLM merged-vs-runtime evidence!")
             tvt = pt_ev.get("total_valid_tokens")
-            if type(tvt) is not int or tvt <= 0:
-                raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} has empty PyTorch probe evidence: {pt_ev}")
+            if type(tvt) is not int or tvt < 64:
+                raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} has empty or truncated PyTorch probe evidence: {pt_ev}")
+            pt_p_sha = _require_hex64_sha256(pt_ev.get("probe_sha256"), f"Gate 1A {aid} pytorch_probe probe_sha256")
+            if pt_p_sha != CANONICAL_QWEN3_PROBE_SHA256:
+                raise RuntimeError(f"Gate 1A LoRA anchor {aid!r} probe_sha256={pt_p_sha} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!")
+            _require_exact_int(pt_ev, "probe_item_count", 64, f"Gate 1A {aid} pytorch_probe")
             _require_finite_float_in(pt_ev, "abs_probe_ce_diff", 0.0, 0.05, f"Gate 1A {aid} pytorch_probe")
             _require_finite_float_in(pt_ev, "next_token_argmax_agreement_rate", 0.90, 1.0, f"Gate 1A {aid} pytorch_probe")
             for opt_pt_k in ("merged_bf16_probe_ce", "runtime_fp32_lora_probe_ce", "kl_runtime_fp32_to_merged_bf16", "terminal_eos_prob_abs_diff_median"):
@@ -1325,10 +1362,19 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
             _require_finite_float_in(mr_ev, "abs_acc_diff", 0.0, 0.02 + 1e-12, f"Gate 1A {aid} vllm_merged_vs_runtime")
 
 
-def validate_w_lambda_report_strict(w_doc: Any, expected_seed: int, lr_s: str = "2e-05") -> Dict[str, Any]:
+def validate_w_lambda_report_strict(
+    w_doc: Any,
+    expected_seed: int,
+    lr_s: str = "2e-05",
+    *,
+    aligned_kbare_selfterm_vec: Optional[Sequence[float]] = None,
+    aligned_wlam_selfterm_vec: Optional[Sequence[float]] = None,
+    aligned_wlam_nateos_vec: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
     """
-    Strictly validate seed/source-run identity, calibration solver convergence, disjoint verification tolerance,
-    and finite numerical fields (`math.isfinite`) on `kl_matched_w_lambda_s<seed>.json` (`Astra P0-12/14` fix).
+    Strictly validate seed/source-run identity, disjoint 32/32 probe split, calibration solver convergence,
+    disjoint verification tolerance, 64-hex digest, 7-point dose grid & finite endpoints, AND recompute
+    scientific pass directly from aligned paired GSM8K records (`Astra Round-5 P0-12/14` fix).
     """
     ctx = f"W_lambda report (expected seed={expected_seed})"
     if not isinstance(w_doc, dict):
@@ -1343,6 +1389,21 @@ def validate_w_lambda_report_strict(w_doc: Any, expected_seed: int, lr_s: str = 
         raise RuntimeError(f"{ctx}: source_kbare_run_id={w_doc.get('source_kbare_run_id')!r} != expected {exp_kb_id!r}")
     if str(w_doc.get("source_kchat_run_id") or "") != exp_kc_id:
         raise RuntimeError(f"{ctx}: source_kchat_run_id={w_doc.get('source_kchat_run_id')!r} != expected {exp_kc_id!r}")
+
+    cal_ids_raw = w_doc.get("calibration_probe_ids")
+    ver_ids_raw = w_doc.get("verification_probe_ids")
+    if not isinstance(cal_ids_raw, list) or not isinstance(ver_ids_raw, list) or len(cal_ids_raw) != 32 or len(ver_ids_raw) != 32:
+        raise RuntimeError(f"{ctx}: expected 32 calibration_probe_ids and 32 verification_probe_ids!")
+    if any(x is None or isinstance(x, bool) or not str(x).strip() for x in cal_ids_raw + ver_ids_raw):
+        raise RuntimeError(f"{ctx}: calibration/verification probe IDs must be non-empty non-null strings!")
+    cal_ids = [str(x).strip() for x in cal_ids_raw]
+    ver_ids = [str(x).strip() for x in ver_ids_raw]
+    if len(set(cal_ids)) != 32 or len(set(ver_ids)) != 32 or not set(cal_ids).isdisjoint(set(ver_ids)):
+        raise RuntimeError(f"{ctx}: calibration_probe_ids and verification_probe_ids must be unique and strictly disjoint (32 + 32 = 64)!")
+    if "probe_sha256" in w_doc:
+        p_sha_w = _require_hex64_sha256(w_doc.get("probe_sha256"), f"{ctx} probe_sha256")
+        if p_sha_w != CANONICAL_QWEN3_PROBE_SHA256:
+            raise RuntimeError(f"{ctx}: probe_sha256={p_sha_w} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!")
 
     sol = w_doc.get("solver_result")
     if not isinstance(sol, dict) or sol.get("converged_within_tol") is not True:
@@ -1374,34 +1435,81 @@ def validate_w_lambda_report_strict(w_doc: Any, expected_seed: int, lr_s: str = 
 
     w_nat = _require_finite_float_in(w_doc, "w_lambda_gsm8k_natural_eos", 0.0, 1.0, ctx)
     w_adv = _require_finite_float_in(w_doc, "self_terminated_advantage_over_kbare", -1.0, 1.0, ctx)
-    if "w_lambda_gsm8k_self_terminated_acc" in w_doc or "kbare_gsm8k_self_terminated_acc" in w_doc:
-        w_st = _require_finite_float_in(w_doc, "w_lambda_gsm8k_self_terminated_acc", 0.0, 1.0, ctx)
-        kb_st = _require_finite_float_in(w_doc, "kbare_gsm8k_self_terminated_acc", 0.0, 1.0, ctx)
-        if abs((w_st - kb_st) - w_adv) > 1e-6:
-            raise RuntimeError(f"{ctx}: self_terminated_advantage_over_kbare={w_adv} != {w_st} - {kb_st}")
+    w_st = _require_finite_float_in(w_doc, "w_lambda_gsm8k_self_terminated_acc", 0.0, 1.0, ctx)
+    kb_st = _require_finite_float_in(w_doc, "kbare_gsm8k_self_terminated_acc", 0.0, 1.0, ctx)
+    if abs((w_st - kb_st) - w_adv) > 1e-6:
+        raise RuntimeError(f"{ctx}: self_terminated_advantage_over_kbare={w_adv} != {w_st} - {kb_st}")
 
-    exp_w_sha = str(w_doc.get("exported_weights_sha256") or "").strip()
-    if len(exp_w_sha) != 64:
-        raise RuntimeError(f"{ctx}: missing mandatory 64-hex exported_weights_sha256!")
+    if aligned_kbare_selfterm_vec is not None:
+        recomp_kb_st = sum(aligned_kbare_selfterm_vec) / len(aligned_kbare_selfterm_vec)
+        if abs(recomp_kb_st - kb_st) > 1e-6:
+            raise RuntimeError(
+                f"{ctx}: stale kbare_gsm8k_self_terminated_acc={kb_st:.6f} != paired K_bare GSM8K mean={recomp_kb_st:.6f}!"
+            )
+    else:
+        recomp_kb_st = kb_st
+
+    if aligned_wlam_selfterm_vec is not None:
+        recomp_w_st = sum(aligned_wlam_selfterm_vec) / len(aligned_wlam_selfterm_vec)
+        if abs(recomp_w_st - w_st) > 1e-6:
+            raise RuntimeError(
+                f"{ctx}: stale w_lambda_gsm8k_self_terminated_acc={w_st:.6f} != paired W_lambda GSM8K mean={recomp_w_st:.6f}!"
+            )
+    else:
+        recomp_w_st = w_st
+
+    if aligned_wlam_nateos_vec is not None:
+        recomp_w_nat = sum(aligned_wlam_nateos_vec) / len(aligned_wlam_nateos_vec)
+        if abs(recomp_w_nat - w_nat) > 1e-6:
+            raise RuntimeError(
+                f"{ctx}: stale w_lambda_gsm8k_natural_eos={w_nat:.6f} != paired W_lambda natural-EOS mean={recomp_w_nat:.6f}!"
+            )
+    else:
+        recomp_w_nat = w_nat
+
+    recomp_w_adv = recomp_w_st - recomp_kb_st
+    if abs(recomp_w_adv - w_adv) > 1e-6:
+        raise RuntimeError(
+            f"{ctx}: stale self_terminated_advantage_over_kbare={w_adv:.6f} != recomputed paired advantage={recomp_w_adv:.6f}!"
+        )
+
+    _require_hex64_sha256(w_doc.get("exported_weights_sha256"), f"{ctx} exported_weights_sha256")
 
     if int(expected_seed) == 31001:
         dc = w_doc.get("dose_response_curve")
-        if not isinstance(dc, list) or len(dc) < 6:
-            raise RuntimeError(f"{ctx}: missing mandatory >=6-point dose_response_curve for seed 31001!")
+        if not isinstance(dc, list) or len(dc) != 7:
+            raise RuntimeError(f"{ctx}: expected exact 7-point dose_response_curve for seed 31001, got {type(dc).__name__} (len={len(dc) if isinstance(dc, list) else 'N/A'})!")
+        lams_seen: List[float] = []
+        run_ids_seen: List[str] = []
         for d_idx, d_pt in enumerate(dc):
             if not isinstance(d_pt, dict):
                 raise RuntimeError(f"{ctx}: dose_response_curve[{d_idx}] is not a dict!")
-            _require_finite_float_in(d_pt, "lambda", 0.0, 1.25, f"{ctx} dose[{d_idx}]")
+            d_l = _require_finite_float_in(d_pt, "lambda", 0.0, 1.25, f"{ctx} dose[{d_idx}]")
+            _require_finite_float_in(d_pt, "scalar_kl", 0.0, 1e6, f"{ctx} dose[{d_idx}]")
             _require_finite_float_in(d_pt, "gsm8k_natural_eos_before_delim", 0.0, 1.0, f"{ctx} dose[{d_idx}]")
+            _require_finite_float_in(d_pt, "gsm8k_self_terminated_acc", 0.0, 1.0, f"{ctx} dose[{d_idx}]")
+            _require_finite_float_in(d_pt, "heldout1600_fair_first_acc", 0.0, 1.0, f"{ctx} dose[{d_idx}]")
+            d_rid = str(d_pt.get("run_id") or "").strip()
+            if not d_rid:
+                raise RuntimeError(f"{ctx}: dose_response_curve[{d_idx}] missing non-empty run_id!")
+            lams_seen.append(d_l)
+            run_ids_seen.append(d_rid)
+        if any(lams_seen[i] > lams_seen[i + 1] + 1e-9 for i in range(len(lams_seen) - 1)):
+            raise RuntimeError(f"{ctx}: dose_response_curve lambdas are not sorted non-decreasingly: {lams_seen}")
+        if len(set(run_ids_seen)) != 7:
+            raise RuntimeError(f"{ctx}: duplicate run_id entries in 7-point dose_response_curve: {run_ids_seen}")
+        for req_grid_lam in (0.0, 0.25, 0.50, 0.75, 1.0, 1.25, lam_star):
+            if not any(abs(lv - req_grid_lam) <= 1e-4 for lv in lams_seen):
+                raise RuntimeError(f"{ctx}: mandatory dose lambda={req_grid_lam} missing from dose_response_curve {lams_seen}!")
 
-    w_pass = (recomp_cal_rel <= 0.05) and (recomp_ver_rel <= 0.05) and (w_nat >= 0.80) and (w_adv >= 0.25)
+    w_pass = (recomp_cal_rel <= 0.05) and (recomp_ver_rel <= 0.05) and (recomp_w_nat >= 0.80) and (recomp_w_adv >= 0.25)
     return {
         "lambda_star": lam_star,
         "calibration_relative_error": recomp_cal_rel,
         "verification_relative_error": recomp_ver_rel,
         "verification_within_5pct": True,
-        "w_lambda_gsm8k_natural_eos": w_nat,
-        "self_terminated_advantage_over_kbare": w_adv,
+        "w_lambda_gsm8k_natural_eos": recomp_w_nat,
+        "self_terminated_advantage_over_kbare": recomp_w_adv,
         "preregistered_w_lambda_hypothesis_passed": w_pass,
     }
 
@@ -1618,11 +1726,26 @@ def _run_kl_matched_w_lambda_evaluation(
     """
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    probe_sha_w = hashlib.sha256(probe_jsonl.read_bytes()).hexdigest()
+    if probe_sha_w != CANONICAL_QWEN3_PROBE_SHA256:
+        raise RuntimeError(f"W_lambda probe_jsonl SHA-256 mismatch: {probe_sha_w} != {CANONICAL_QWEN3_PROBE_SHA256}")
     p_rows = [json.loads(ln) for ln in probe_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(p_rows) != 64:
+        raise ValueError(f"Expected 64 items in qwen3_probe.jsonl, got {len(p_rows)}.")
     calib_items = [r for idx, r in enumerate(p_rows) if (idx % 2) == 0]
     verif_items = [r for idx, r in enumerate(p_rows) if (idx % 2) == 1]
-    if not calib_items or not verif_items:
-        raise ValueError("Probe corpus too small for disjoint calibration/verification split.")
+    calib_probe_ids = [
+        str(r["id"] if (r.get("id") is not None and not isinstance(r.get("id"), bool) and str(r.get("id")).strip()) else f"qwen3_probe_even_{idx}").strip()
+        for idx, r in enumerate(p_rows)
+        if (idx % 2) == 0
+    ]
+    verif_probe_ids = [
+        str(r["id"] if (r.get("id") is not None and not isinstance(r.get("id"), bool) and str(r.get("id")).strip()) else f"qwen3_probe_odd_{idx}").strip()
+        for idx, r in enumerate(p_rows)
+        if (idx % 2) == 1
+    ]
+    if len(set(calib_probe_ids)) != 32 or len(set(verif_probe_ids)) != 32 or not set(calib_probe_ids).isdisjoint(set(verif_probe_ids)):
+        raise ValueError("Probe corpus failed disjoint 32/32 calibration/verification ID split.")
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B-Base")
@@ -1763,10 +1886,11 @@ def _run_kl_matched_w_lambda_evaluation(
     doc = {
         "run_id": w_run_id,
         "seed": seed,
+        "probe_sha256": probe_sha_w,
         "source_kbare_run_id": kb_bundle_dir.name,
         "source_kchat_run_id": kc_bundle_dir.name,
-        "calibration_probe_ids": [r.get("id") for r in calib_items],
-        "verification_probe_ids": [r.get("id") for r in verif_items],
+        "calibration_probe_ids": calib_probe_ids,
+        "verification_probe_ids": verif_probe_ids,
         "kbare_calibration_kl": kb_calib_kl,
         "kbare_verification_kl": kb_verif_kl,
         "solver_result": sol,
@@ -2241,17 +2365,24 @@ def _align_and_validate_paired_vector_by_id(
     reference_ids: Optional[Sequence[str]],
     expected_count: int,
     label: str,
+    require_binary: bool = True,
 ) -> Tuple[List[str], List[float]]:
     """
-    Validate non-empty unique item IDs, verify exact ID-set equality with `reference_ids`, and
-    deterministically reorder `scores_seq` to match `reference_ids` so file/record ordering can NEVER
-    corrupt paired bootstrap differences or TOST CIs (`Astra P0-11` fix).
+    Validate non-null non-empty unique item IDs, enforce binary `{0.0, 1.0}` correctness scores (`Astra Round-5 P0-11`),
+    verify exact ID-set equality with `reference_ids`, and deterministically reorder `scores_seq` to match `reference_ids`.
     """
     if len(ids_seq) != expected_count or len(scores_seq) != expected_count:
         raise ValueError(f"{label}: expected {expected_count} paired items, got ids={len(ids_seq)}, scores={len(scores_seq)}")
-    str_ids = [str(x).strip() for x in ids_seq]
-    if any(not x for x in str_ids) or len(set(str_ids)) != expected_count:
-        raise ValueError(f"{label}: missing or duplicate item IDs detected!")
+    str_ids: List[str] = []
+    for raw_id in ids_seq:
+        if raw_id is None or isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+            raise ValueError(f"{label}: missing or non-string/int item ID {raw_id!r} detected!")
+        s_id = str(raw_id).strip()
+        if not s_id:
+            raise ValueError(f"{label}: empty item ID detected!")
+        str_ids.append(s_id)
+    if len(set(str_ids)) != expected_count:
+        raise ValueError(f"{label}: duplicate item IDs detected!")
     id_to_score: Dict[str, float] = {}
     for k, v in zip(str_ids, scores_seq):
         if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -2259,6 +2390,8 @@ def _align_and_validate_paired_vector_by_id(
         fv = float(v)
         if not math.isfinite(fv):
             raise ValueError(f"{label}: non-finite score {fv!r} on item {k!r}")
+        if require_binary and fv not in (0.0, 1.0):
+            raise ValueError(f"{label}: expected binary correctness score in {{0.0, 1.0}}, got {fv!r} on item {k!r}")
         id_to_score[k] = fv
     if reference_ids is None:
         return str_ids, [id_to_score[k] for k in str_ids]
@@ -2272,12 +2405,16 @@ def _align_and_validate_paired_vector_by_id(
 
 def is_eligible_for_one_time_31004_extension(outcome_tree_3seed: Dict[str, Any]) -> bool:
     """
-    Enforce the exact `Addendum 3 §2.3` Outcome I / Outcome II boundary-zone rule for the one-time `s31004` extension:
-      1. 3-seed outcome must be `Outcome_Undecided...` (and `seed_ids == [31001, 31002, 31003]`);
-      2. Co-primary stopping endpoint (`K_chat - K_bare >= +30.0 pp`, all 3 seeds `> 0`, Holm `p < 0.05`) MUST already hold;
-      3. `T - R` on `MATH-Heldout-1600` MUST lie inside the Outcome I / Outcome II boundary zone (`-0.02 <= diff < 0.04`,
-         e.g., `+1.5 pp < diff < +3.0 pp`, or `|diff| <= 2.0 pp` with `tost_equivalent_90ci == False`, or `diff >= +3.0 pp`
-         with `ci_low <= 0` / `holm_p_value >= 0.05`). Extreme negative values like `-56.19 pp` are strictly ineligible!
+    Enforce the exact `Addendum 3 §2.3` Outcome I / Outcome II mathematical boundary-zone rule for `s31004`:
+      1. 3-seed outcome must be `Outcome_Undecided...` (`seed_ids == [31001, 31002, 31003]`);
+      2. Co-primary stopping (`K_chat - K_bare >= +30.0 pp`, all 3 seeds `> 0`, Holm `p < 0.05`) MUST already hold;
+      3. `T - R` on `MATH-Heldout-1600` MUST be genuinely unresolved between Outcome I and Outcome II:
+         - `-0.02 <= diff < 0.04`;
+         - Excludes extreme negatives (`diff < -0.02`, e.g., `-56.19 pp`);
+         - Excludes recovery-only misses where mathematical equivalence is ALREADY conclusively established
+           (`|diff| <= 0.02` AND `tost_equivalent_90ci is True`) (`Astra Round-5 Addendum 3 §2.3` fix);
+         - Excludes cases where `T - R` already conclusively passed Outcome I (`diff >= 0.03`, all 3 seeds `> 0`,
+           `ci_low > 0`, `holm_p_value < 0.05`).
     """
     if not isinstance(outcome_tree_3seed, dict):
         return False
@@ -2303,14 +2440,32 @@ def is_eligible_for_one_time_31004_extension(outcome_tree_3seed: Dict[str, Any])
         return False
     if stop_diff < 0.30 or stop_holm >= 0.05:
         return False
-    return -0.02 <= tr_diff < 0.04
+    if not (-0.02 <= tr_diff < 0.04):
+        return False
+    # Exclude recovery-only misses when mathematical equivalence (`|T-R| <= 2 pp` & 90% TOST CI inside +-2 pp) is already established!
+    if abs(tr_diff) <= 0.02 and tr_obj.get("tost_equivalent_90ci") is True:
+        return False
+    tr_seeds = [float(x) for x in (tr_obj.get("per_seed_diffs") or ())]
+    tr_ci_low = float(tr_obj.get("ci_low", 0.0))
+    tr_holm = float(tr_obj.get("holm_p_value", 1.0))
+    if (
+        tr_diff >= 0.03
+        and len(tr_seeds) == 3
+        and all(math.isfinite(s) and s > 0.0 for s in tr_seeds)
+        and math.isfinite(tr_ci_low)
+        and tr_ci_low > 0.0
+        and math.isfinite(tr_holm)
+        and tr_holm < 0.05
+    ):
+        return False
+    return True
 
 
 def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None) -> Dict[str, Any]:
     """
     Executable one-time pre-registered `seed=31004` extension (`Addendum 3 §2.3`):
-    Permitted ONLY when the verified 3-seed synthesis (`31001..31003`) returned `Outcome_Undecided...`
-    inside the I/II boundary zone and `31004` has never been locked or executed.
+    Acquires `STEP2_EXTENSION_31004_LOCK.json` atomically against the inspected repository commit revision
+    (`parent_commit` CAS + launcher nonce verification) so concurrent launchers can never both proceed.
     """
     from huggingface_hub import CommitOperationAdd, hf_hub_download
 
@@ -2319,7 +2474,19 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
     _startup_preflight_banner(require_datacenter_gpu=True)
     api, tok = _get_private_hf_api()
-    remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
+
+    if not hasattr(api, "repo_info"):
+        raise RuntimeError("Refusing s31004 extension: HF API client lacks repo_info() needed for atomic CAS locking!")
+    rinfo = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model")
+    inspected_rev = str(getattr(rinfo, "sha", "") or "").strip()
+    if not inspected_rev:
+        raise RuntimeError("Refusing s31004 extension: api.repo_info() returned empty revision SHA; cannot enforce atomic CAS lock!")
+
+    lrf_sig = inspect.signature(api.list_repo_files)
+    if "revision" in lrf_sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in lrf_sig.parameters.values()):
+        remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev))
+    else:
+        remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
 
     existing_ext_hits = sorted(
         rf for rf in remote_files if (f"_s{STEP2_EXTENSION_SEED}" in rf or "STEP2_EXTENSION_31004_" in rf)
@@ -2332,7 +2499,11 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     syn_rel = f"{STEP2_AUDIT_HF_DIR}/final_post_review_statistical_synthesis.json"
     if syn_rel not in remote_files:
         raise RuntimeError("Refusing s31004 extension: 3-seed synthesis does not exist yet on Private HF!")
-    syn_3 = json.loads(Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=syn_rel, token=tok)).read_text(encoding="utf-8"))
+    dl_sig = inspect.signature(hf_hub_download)
+    dl_kwargs: Dict[str, Any] = {"repo_id": PRIVATE_HF_REPO, "repo_type": "model", "filename": syn_rel, "token": tok}
+    if "revision" in dl_sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in dl_sig.parameters.values()):
+        dl_kwargs["revision"] = inspected_rev
+    syn_3 = json.loads(Path(hf_hub_download(**dl_kwargs)).read_text(encoding="utf-8"))
     out_3 = syn_3.get("outcome_tree") or {}
     if not is_eligible_for_one_time_31004_extension(out_3):
         raise RuntimeError(
@@ -2341,22 +2512,46 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     if syn_3.get("outcome_tree_4seed_extension_31004") is not None:
         raise RuntimeError("Refusing s31004 extension: one-time extension was already adjudicated!")
 
+    cc_sig = inspect.signature(api.create_commit)
+    supports_parent_commit = ("parent_commit" in cc_sig.parameters) or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in cc_sig.parameters.values()
+    )
+    if not supports_parent_commit:
+        raise RuntimeError("Refusing s31004 extension: api.create_commit does not support `parent_commit` atomic CAS!")
+
+    with _INPROC_EXT31004_CAS_LOCK:
+        cas_key = (id(api), inspected_rev)
+        if cas_key in _INPROC_EXT31004_CLAIMED_REVS:
+            raise RuntimeError(f"Concurrent s31004 extension launcher conflict on inspected parent_commit={inspected_rev}!")
+        _INPROC_EXT31004_CLAIMED_REVS.add(cas_key)
+
     ext_specs = build_step2_extension_31004_specs(max_steps=STEP2_TARGET_STEPS)
     eligible_out_sha = _canonical_hash(out_3)
+    launcher_nonce = uuid.uuid4().hex
+    lock_rel = f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json"
     lock_doc = {
         "seed": STEP2_EXTENSION_SEED,
+        "parent_commit": inspected_rev,
+        "launcher_nonce": launcher_nonce,
         "eligible_3seed_outcome_sha256": eligible_out_sha,
         "runs": [s.run_id for s in ext_specs],
         "locked_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    lock_p = work_dir / "STEP2_EXTENSION_31004_LOCK.json"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    lock_p = work_dir / f"STEP2_EXTENSION_31004_LOCK_{launcher_nonce[:8]}.json"
     lock_p.write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
     api.create_commit(
         repo_id=PRIVATE_HF_REPO,
         repo_type="model",
-        operations=[CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{lock_p.name}", path_or_fileobj=str(lock_p))],
-        commit_message=f"[neo-step2-ext31004] Lock one-time s31004 extension to eligible 3-seed synthesis {eligible_out_sha[:12]}",
+        operations=[CommitOperationAdd(path_in_repo=lock_rel, path_or_fileobj=str(lock_p))],
+        commit_message=f"[neo-step2-ext31004] CAS-lock one-time s31004 extension to {eligible_out_sha[:12]} @ {inspected_rev[:12]}",
+        parent_commit=inspected_rev,
     )
+    verified_lock = json.loads(
+        Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=lock_rel, token=tok)).read_text(encoding="utf-8")
+    )
+    if verified_lock.get("launcher_nonce") != launcher_nonce:
+        raise RuntimeError("Concurrent s31004 lock acquisition race detected: remote launcher_nonce mismatch!")
     phys_gpu = int(gpu_index) if gpu_index is not None else _resolve_assigned_physical_gpu_index()
     data_dir = work_dir / "data_cache"
     held_dir = work_dir / "heldout_math_1600"
@@ -2678,10 +2873,40 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         e_f.append(sum(ge_vec) / len(ge_vec))
 
         w_rel = f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"
+        w_gsm_rel = f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}.json"
         if w_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory KL-matched W_lambda report {w_rel} on Private HF (`P0-12`)!")
+        if w_gsm_rel not in remote_files:
+            raise RuntimeError(f"Missing mandatory KL-matched W_lambda paired GSM8K file {w_gsm_rel} on Private HF (`P0-12`)!")
         w_doc = _pull_json(w_rel)
-        w_lambda_adjudications[f"s{sd}"] = validate_w_lambda_report_strict(w_doc, expected_seed=int(sd), lr_s=lr_s)
+        w_gsm_rows = _pull_json(w_gsm_rel)
+        _, w_gsm_self_vec = _align_and_validate_paired_vector_by_id(
+            [r.get("id") for r in w_gsm_rows],
+            [r.get("self_terminated_correct") for r in w_gsm_rows],
+            reference_ids=gsm_ids,
+            expected_count=1319,
+            label=f"Wlam_gsm_self_s{sd}",
+        )
+        _, w_gsm_eos_vec = _align_and_validate_paired_vector_by_id(
+            [r.get("id") for r in w_gsm_rows],
+            [
+                (1.0 if r["natural_eos_before_next_question"] else 0.0)
+                if isinstance(r.get("natural_eos_before_next_question"), bool)
+                else r.get("natural_eos_before_next_question")
+                for r in w_gsm_rows
+            ],
+            reference_ids=gsm_ids,
+            expected_count=1319,
+            label=f"Wlam_gsm_nateos_s{sd}",
+        )
+        w_lambda_adjudications[f"s{sd}"] = validate_w_lambda_report_strict(
+            w_doc,
+            expected_seed=int(sd),
+            lr_s=lr_s,
+            aligned_kbare_selfterm_vec=kb_gsm_seeds[idx_s],
+            aligned_wlam_selfterm_vec=w_gsm_self_vec,
+            aligned_wlam_nateos_vec=w_gsm_eos_vec,
+        )
 
     factorial_res = compute_two_by_two_prefix_eos_factorial(kb_f, p_f, e_f, kc_f)
     # P0-11 Fix: Preserve undefined recovery as `None` (NEVER `0.0`) so inapplicable cells never infer Outcome III!
@@ -2698,6 +2923,19 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         item_ids_math=math_ids,
         item_ids_gsm=gsm_ids,
     )
+
+    def _verify_remote_p0_paired_if_present(run_id_chk: str) -> None:
+        for p0_ext in (".jsonl.zst", ".jsonl.gz", ".jsonl"):
+            p0_paired_rel = f"{STEP2_AUDIT_HF_DIR}/p0/paired_{run_id_chk}{p0_ext}"
+            if p0_paired_rel in remote_files:
+                dl_p0 = Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=p0_paired_rel, token=tok))
+                p0_chk_dir = dl_dir / "p0_paired_chk"
+                p0_chk_dir.mkdir(parents=True, exist_ok=True)
+                target_chk = p0_chk_dir / f"paired_{run_id_chk}{p0_ext}"
+                if target_chk != dl_p0:
+                    shutil.copyfile(dl_p0, target_chk)
+                verify_p0_paired_no_sandbox_infra_errors(p0_chk_dir, run_id_chk)
+                break
 
     # Co-reporting of 4-seed (`31001..31004`) table ONLY when 3-seed `outcome_res` is strictly eligible AND bound (`Addendum 3 §2.3`)
     outcome_res_4seed: Optional[Dict[str, Any]] = None
@@ -2743,6 +2981,8 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         ]
         if missing_ext_arts:
             raise RuntimeError(f"Missing mandatory s31004 extension artifacts: {missing_ext_arts[:6]}")
+        for sp_e in ext_specs_expected:
+            _verify_remote_p0_paired_if_present(sp_e.run_id)
         _collect_seed_arms(STEP2_EXTENSION_SEED)
         ext_recs = [
             float(r_obj["recovery_ratio_R"])
@@ -2805,17 +3045,7 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         ):
             if req_rel not in remote_files:
                 missing_artifacts.append(req_rel)
-        for p0_ext in (".jsonl.zst", ".jsonl.gz", ".jsonl"):
-            p0_paired_rel = f"{STEP2_AUDIT_HF_DIR}/p0/paired_{sp.run_id}{p0_ext}"
-            if p0_paired_rel in remote_files:
-                dl_p0 = Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=p0_paired_rel, token=tok))
-                p0_chk_dir = dl_dir / "p0_paired_chk"
-                p0_chk_dir.mkdir(parents=True, exist_ok=True)
-                target_chk = p0_chk_dir / f"paired_{sp.run_id}{p0_ext}"
-                if target_chk != dl_p0:
-                    shutil.copyfile(dl_p0, target_chk)
-                verify_p0_paired_no_sandbox_infra_errors(p0_chk_dir, sp.run_id)
-                break
+        _verify_remote_p0_paired_if_present(sp.run_id)
     if missing_artifacts:
         raise RuntimeError(
             f"Refusing global synthesis/completion: missing {len(missing_artifacts)} required P0/paired Step-2 artifacts: {missing_artifacts[:8]}"

@@ -24,6 +24,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Set, Tuple
@@ -1620,9 +1621,9 @@ def _execute_isolated_untrusted_python(
         os.chmod(payload_p, 0o400)
         boot_harness = (
             f"{_NETWORK_BLOCK_PREAMBLE}\n"
-            f"print({boot_sentinel!r}, flush=True)\n"
             f"with open({str(payload_p)!r}, 'r', encoding='utf-8') as _neo_pf:\n"
             f"    _neo_src = _neo_pf.read()\n"
+            f"print({boot_sentinel!r}, flush=True)\n"
             f"_neo_globals = {{'__name__': '__main__'}}\n"
             f"exec(compile(_neo_src, '<candidate>', 'exec'), _neo_globals)\n"
         )
@@ -1736,6 +1737,93 @@ def _execute_isolated_untrusted_python(
                 except Exception:
                     pass
             raise RuntimeError(f"Code evaluation sandbox infrastructure error: {type(exc).__name__}: {exc}") from exc
+
+
+_P0_SANDBOX_PATCH_LOCK = threading.Lock()
+
+
+def install_hardened_p0_code_sandbox_wrapper() -> None:
+    """
+    Externally wrap `neo_modern.data_pipeline.execute_python_code_sandbox` in memory (keeping frozen
+    `neo_modern/data_pipeline.py` 100% byte-identical on disk!) so:
+      1. Every subprocess launch loads `payload_test.py` first and emits `__NEO_P0_SANDBOX_BOOT_OK__`
+         BEFORE user code compilation/execution, catching interpreter script-open failures (`rc=2`)
+         and pre-boot timeouts;
+      2. ANY `sandbox_error:*` infrastructure failure (including on the second `extract_strategy='last_def'`
+         call whose status tuple is discarded at `data_pipeline.py:2044`!) raises `RuntimeError` immediately
+         instead of turning infrastructure failures into `0.0` model accuracy (`Astra Round-5 P0-10`).
+    """
+    import neo_modern.data_pipeline as dp
+
+    if getattr(dp.execute_python_code_sandbox, "_neo_hardened_wrapper", False):
+        return
+    orig_fn = dp.execute_python_code_sandbox
+    p0_boot_sentinel = "__NEO_P0_SANDBOX_BOOT_OK__"
+
+    def _hardened_execute_python_code_sandbox(*args: Any, **kwargs: Any) -> Tuple[bool, str]:
+        with _P0_SANDBOX_PATCH_LOCK:
+            cur_run = dp.subprocess.run
+
+            def _boot_checked_run(cmd: Any, *r_args: Any, **r_kwargs: Any) -> Any:
+                injected_boot = False
+                if isinstance(cmd, (list, tuple)) and len(cmd) >= 3:
+                    cand_script = Path(str(cmd[-1]))
+                    if cand_script.name == "run_test.py" and cand_script.is_file():
+                        raw_payload = cand_script.read_text(encoding="utf-8")
+                        payload_file = cand_script.parent / "payload_test.py"
+                        payload_file.write_text(raw_payload, encoding="utf-8")
+                        boot_loader = (
+                            f"with open({str(payload_file)!r}, 'r', encoding='utf-8') as _pf:\n"
+                            f"    _src = _pf.read()\n"
+                            f"print({p0_boot_sentinel!r}, flush=True)\n"
+                            f"_g = {{'__name__': '__main__'}}\n"
+                            f"exec(compile(_src, {str(cand_script)!r}, 'exec'), _g)\n"
+                        )
+                        cand_script.write_text(boot_loader, encoding="utf-8")
+                        injected_boot = True
+                try:
+                    proc = cur_run(cmd, *r_args, **r_kwargs)
+                except subprocess.TimeoutExpired as exc_to:
+                    raw_part = exc_to.stdout if exc_to.stdout is not None else exc_to.output
+                    part_s = raw_part.decode("utf-8", "replace") if isinstance(raw_part, (bytes, bytearray)) else str(raw_part or "")
+                    if injected_boot and p0_boot_sentinel not in part_s:
+                        raise RuntimeError(
+                            "Frozen P0 code sandbox interpreter timed out before boot acknowledgement!"
+                        ) from exc_to
+                    raise
+
+                out_txt = str(getattr(proc, "stdout", "") or "")
+                err_txt = str(getattr(proc, "stderr", "") or "")
+                rc_val = getattr(proc, "returncode", None)
+                if injected_boot:
+                    if p0_boot_sentinel not in out_txt:
+                        raise RuntimeError(
+                            f"Frozen P0 code sandbox interpreter failed before boot acknowledgement "
+                            f"(rc={rc_val}, stderr={err_txt.strip()[:180]!r})"
+                        )
+                    clean_out = out_txt.replace(f"{p0_boot_sentinel}\n", "").replace(p0_boot_sentinel, "")
+                    return subprocess.CompletedProcess(getattr(proc, "args", cmd), rc_val, clean_out, getattr(proc, "stderr", ""))
+                if rc_val not in (0, None) and ("can't open file" in err_txt.lower() or "no such file" in err_txt.lower()):
+                    raise RuntimeError(
+                        f"Frozen P0 code sandbox interpreter could not open script (rc={rc_val}, stderr={err_txt.strip()[:180]!r})"
+                    )
+                return proc
+
+            dp.subprocess.run = _boot_checked_run  # type: ignore[assignment]
+            try:
+                ok, reason = orig_fn(*args, **kwargs)
+            finally:
+                dp.subprocess.run = cur_run  # type: ignore[assignment]
+
+        if str(reason or "").startswith("sandbox_error:"):
+            raise RuntimeError(f"Frozen P0 code evaluation sandbox infrastructure error ({reason!r})!")
+        return ok, reason
+
+    _hardened_execute_python_code_sandbox._neo_hardened_wrapper = True  # type: ignore[attr-defined]
+    dp.execute_python_code_sandbox = _hardened_execute_python_code_sandbox  # type: ignore[assignment]
+
+
+install_hardened_p0_code_sandbox_wrapper()
 
 
 def apply_offline_stop_truncation(text: str, stop_sequences: Optional[Sequence[str]]) -> Tuple[str, Optional[str]]:

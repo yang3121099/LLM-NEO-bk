@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, 
 
 import torch
 
+from .contract_audit_eval import install_hardened_p0_code_sandbox_wrapper
 from .data_pipeline import (
     CodeEvalProtocol,
     _read_paired_records_compressed,
@@ -36,6 +37,8 @@ from .data_pipeline import (
     verify_eval_outputs,
     write_eval_and_verified_markers,
 )
+
+install_hardened_p0_code_sandbox_wrapper()
 from .eval_harness import (
     EvalConfig,
     compute_core6_eval_protocol_hash,

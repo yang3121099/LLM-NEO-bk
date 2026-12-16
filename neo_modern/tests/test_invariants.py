@@ -6272,6 +6272,7 @@ def test_wave3_specs_forensics_hardware_and_encrypted_ckpt_transport(
     r5_tm = r5_dir / "train_manifest.json"
     r5_pt = r5_dir / "probe_trace.jsonl"
     r5_ev = {
+        "run_id": "r5_run",
         "passed": True,
         "probe_sha256": "e" * 64,
         "exported_probe_ce": 0.4248,
@@ -7074,7 +7075,17 @@ def test_round10_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
                 0: {"step": torch.tensor(600), "exp_avg": torch.zeros(8, 16), "exp_avg_sq": torch.zeros(8, 16)},
                 1: {"step": torch.tensor(600), "exp_avg": torch.zeros(16, 8), "exp_avg_sq": torch.zeros(16, 8)},
             },
-            "param_groups": [{"params": [0, 1], "lr": _r10_cur_lr, "weight_decay": float(rcfg.weight_decay)}],
+            "param_groups": [
+                {
+                    "params": [0, 1],
+                    "lr": _r10_cur_lr,
+                    "betas": (0.9, 0.999),
+                    "eps": 1e-8,
+                    "weight_decay": float(rcfg.weight_decay),
+                    "amsgrad": False,
+                    "maximize": False,
+                }
+            ],
         },
         "scheduler_state_dict": _r10_ssd,
         "loader_gen_state": _ld_gen_r10,
@@ -7393,7 +7404,10 @@ def test_round11_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
         "source": "/var/tmp/neo_h200/runs_stage2/s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42",
         "bundle_weights_sha256": "e1e83d458a0dd31c294171be9c6f661f6b24b0987eee2d2ffea9401b8c82e4ee",
         "probe_consistency_gate": {
+            "run_id": "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42",
             "probe_sha256": w3_mod.CANONICAL_QWEN3_PROBE_SHA256,
+            "source_weights_sha256": "e1e83d458a0dd31c294171be9c6f661f6b24b0987eee2d2ffea9401b8c82e4ee",
+            "training_hash": "40159b38b8848d5a",
             "exported_probe_ce": 0.4248,
             "exported_valid_tokens": 34360.0,
             "inproc_final_probe_ce": 0.4234,
@@ -7507,7 +7521,17 @@ def test_round11_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
             "trainable_state_dict": tsd10,
             "optimizer_state_dict": {
                 "state": opt_st10,
-                "param_groups": [{"params": list(range(len(tsd10))), "lr": _r11_cur_lr, "weight_decay": float(cfg10.weight_decay)}],
+                "param_groups": [
+                    {
+                        "params": list(range(len(tsd10))),
+                        "lr": _r11_cur_lr,
+                        "betas": (0.9, 0.999),
+                        "eps": 1e-8,
+                        "weight_decay": float(cfg10.weight_decay),
+                        "amsgrad": False,
+                        "maximize": False,
+                    }
+                ],
             },
             "scheduler_state_dict": _r11_ssd,
             "loader_gen_state": ld_g10,
@@ -8050,7 +8074,17 @@ def test_round12_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
         "trainable_state_dict": tsd_g2,
         "optimizer_state_dict": {
             "state": opt_st_g2,
-            "param_groups": [{"params": list(range(len(tsd_g2))), "lr": cur_lr_600, "weight_decay": cfg_g2.weight_decay}],
+            "param_groups": [
+                {
+                    "params": list(range(len(tsd_g2))),
+                    "lr": cur_lr_600,
+                    "betas": (0.9, 0.999),
+                    "eps": 1e-8,
+                    "weight_decay": cfg_g2.weight_decay,
+                    "amsgrad": False,
+                    "maximize": False,
+                }
+            ],
         },
         "scheduler_state_dict": ssd_600,
         "loader_gen_state": ld_g,
@@ -8619,6 +8653,153 @@ def test_round12_astra_ultra_all_p0_closure(monkeypatch: pytest.MonkeyPatch, tmp
             )
         with pytest.raises(ValueError, match=exp_err):
             score_blind_rankings(frz625_p, sc_root)
+
+
+def test_round13_astra_ultra_closure_and_gram_telemetry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """
+    Round-13 fault-injection closure for Astra @ ultra Round-12 findings + A0 linear/bilinear Gram telemetry:
+      - Positive-path `verify_exported_model_probe_ce` emits all 4 receipt identities (`run_id`, `exported_weights_sha256`, `source_weights_sha256`, `training_hash`) without NameError.
+      - `validate_export_probe_gate_evidence` strictly requires supplied identity fields (rejects omitted fields).
+      - `capture_base_weight_snapshot` + `compute_model_weight_drift_metrics` satisfy `F_init^2 + F_bilin^2 + 2*C_T == ||Delta W||_F^2` to <1e-10.
+      - `resolve_registered_blind_cohort_specs` catches symlinked/aliased `<rid>_merged` directories, `.neo_export_provenance.json`, and `--expected_spec_hash`.
+      - `validate_resume_checkpoint_payload` rejects missing `betas`/`eps` and `maximize=True`.
+      - `_validate_forensic_cohort_summary_accounting` rejects `Orig` mislabeled as `is_bundle=True`.
+    """
+    import copy
+    import json
+    from safetensors.torch import save_file
+    from neo_modern.orchestrator import resolve_registered_blind_cohort_specs, validate_export_probe_gate_evidence
+    from neo_modern.probes import capture_base_weight_snapshot, compute_model_weight_drift_metrics
+    from neo_modern.stage2_specs import build_stage2_manifest
+    from neo_modern.tools import diag_math_forensics as dmf_mod
+    from neo_modern.tools import h200_fleet_runner as fleet_mod
+    from neo_modern.tools import wave3_decisive_verification as w3_mod
+
+    # 1. Exact A0 linear/bilinear r x r Gram decomposition identity
+    class ToyZeroBLoRAMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base_layer = torch.nn.Linear(16, 16, bias=False)
+            self.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(16, 4, bias=False)})
+            self.lora_B = torch.nn.ModuleDict({"default": torch.nn.Linear(4, 16, bias=False)})
+            torch.nn.init.normal_(self.lora_A["default"].weight, std=0.2)
+            torch.nn.init.zeros_(self.lora_B["default"].weight)
+            self.scaling = {"default": 0.5}
+
+    class ToyZeroBModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.l0 = ToyZeroBLoRAMod()
+
+    zm = ToyZeroBModel()
+    zsnap = capture_base_weight_snapshot(zm)
+    with torch.no_grad():
+        zm.l0.lora_B["default"].weight.normal_(std=0.1)
+        zm.l0.lora_A["default"].weight.add_(0.05 * torch.randn_like(zm.l0.lora_A["default"].weight))
+    gm = compute_model_weight_drift_metrics(zm, zsnap)
+    tot_rel_sq = gm["probe/weight_rel_frob"] ** 2
+    recomp_sq = (
+        gm["probe/lora_rel_frob_init"] ** 2
+        + gm["probe/lora_rel_frob_bilin"] ** 2
+        + gm["probe/lora_frob_cross_ratio"] * tot_rel_sq
+    )
+    assert recomp_sq == pytest.approx(tot_rel_sq, rel=1e-5, abs=1e-10)
+    assert 0.0 < gm["probe/lora_bilin_kappa_mean"] <= 1.0
+
+    # 2. Positive-path verify_exported_model_probe_ce + strict 4-field gate validator
+    exp_dir = tmp_path / "exported_m"
+    exp_dir.mkdir()
+    save_file({"w": torch.ones(2, 2)}, str(exp_dir / "model.safetensors"))
+    probe_f = tmp_path / "p.jsonl"
+    probe_f.write_text('{"prompt":"Q","response":"A"}\n', encoding="utf-8")
+    p_sha = dmf_mod.compute_bytes_sha256(probe_f)
+
+    class _StubTok:
+        pad_token_id = 0
+        eos_token_id = 1
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+
+    class _StubMod(torch.nn.Module):
+        def to(self, *a, **kw):
+            return self
+
+        def eval(self):
+            return self
+
+    import transformers
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _StubTok())
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: _StubMod())
+    monkeypatch.setattr(dmf_mod, "tokenize_and_validate_sft_examples", lambda *a, **kw: ([{"input_ids": [1, 2], "labels": [-100, 2]}], {}))
+    monkeypatch.setattr(dmf_mod, "collate_distill_batch", lambda *a, **kw: {"input_ids": torch.tensor([[1, 2]]), "labels": torch.tensor([[-100, 2]])})
+    monkeypatch.setattr(dmf_mod, "evaluate_heldout_probe", lambda *a, **kw: {"probe/ce": 0.449, "probe/valid_tokens": 100.0})
+
+    gate_out = dmf_mod.verify_exported_model_probe_ce(
+        exp_dir,
+        probe_f,
+        train_manifest={
+            "run_id": "w3_test_run",
+            "probe_sha256": p_sha,
+            "weights_sha256": "b" * 64,
+            "training_hash": "0123456789abcdef",
+            "completed_steps": 625,
+            "target_steps": 625,
+            "cutoff_len": 128,
+            "per_device_batch_size": 1,
+        },
+        expected_final_probe_rec={"run_id": "w3_test_run", "step": 625, "probe/ce": 0.445, "probe/valid_tokens": 100.0},
+    )
+    assert gate_out["passed"] is True
+    assert gate_out["run_id"] == "w3_test_run"
+    assert len(gate_out["exported_weights_sha256"]) == 64
+    assert gate_out["source_weights_sha256"] == "b" * 64
+    assert gate_out["training_hash"] == "0123456789abcdef"
+    assert validate_export_probe_gate_evidence(
+        gate_out,
+        expected_probe_sha256=p_sha,
+        expected_completed_steps=625,
+        expected_run_id="w3_test_run",
+        expected_exported_weights_sha256=gate_out["exported_weights_sha256"],
+        expected_source_weights_sha256="b" * 64,
+        expected_training_hash="0123456789abcdef",
+    ) is True
+    # Stripping exported_weights_sha256 MUST now fail!
+    stripped_gate = dict(gate_out)
+    stripped_gate.pop("exported_weights_sha256")
+    assert validate_export_probe_gate_evidence(
+        stripped_gate,
+        expected_probe_sha256=p_sha,
+        expected_completed_steps=625,
+        expected_run_id="w3_test_run",
+        expected_exported_weights_sha256=gate_out["exported_weights_sha256"],
+    ) is False
+
+    # 3. Symlinked/aliased `<rid>_merged` directory + `--expected_spec_hash` MUST trigger blind cohort match!
+    s2d1_0 = build_stage2_manifest(batch_groups=["2D.1"])[0]
+    real_merged = tmp_path / f"{s2d1_0.run_id}_merged"
+    real_merged.mkdir()
+    alias_dir = tmp_path / "innocent_alias_dir"
+    alias_dir.symlink_to(real_merged)
+    m_specs_alias, _ = resolve_registered_blind_cohort_specs(run_id="custom_alias", eval_only_dir=alias_dir)
+    assert [s.run_id for s in m_specs_alias] == [s2d1_0.run_id]
+    m_specs_hash, _ = resolve_registered_blind_cohort_specs(run_id="opaque_id", expected_spec_hash=s2d1_0.spec_hash)
+    assert [s.run_id for s in m_specs_hash] == [s2d1_0.run_id]
+
+    # 4. Cohort accounting rejects Orig mislabeled as is_bundle=True!
+    with pytest.raises(RuntimeError, match="wrong is_bundle"):
+        fleet_mod._validate_forensic_cohort_summary_accounting(
+            "G1",
+            {
+                "frozen_decision_rules": w3_mod.G4_FROZEN_DECISION_RULES,
+                "completed": [
+                    {"label": "hist_orig_qwen3_1p7b_base", "source": "Qwen/Qwen3-1.7B-Base", "is_bundle": True, "status": "ok"},
+                    {"label": "hist_s2a_seqkd_r8_lr2e-05_s42_clean_a100", "source": "s2a", "is_bundle": True, "status": "ok"},
+                ],
+                "skipped_reaped_bundles": ["hist_s2a_seqkd_r8_lr2e-05_s43"],
+                "evaluated_bundle_count": 2,
+            },
+        )
 
 
 

@@ -876,7 +876,7 @@ def _decompress_and_verify_forensic_raw_archive(
                 return False
             if _canonical_forensic_gold_sha256(seen_gold) != CANONICAL_FORENSIC_MATH_GSM_GOLD_SHA256:
                 return False
-        if require_bench_summary and not isinstance(expected_bench_summary, dict):
+        if (is_full_canonical_forensic or require_bench_summary) and not isinstance(expected_bench_summary, dict):
             return False
         if expected_bench_summary is not None:
             if not isinstance(expected_bench_summary, dict):
@@ -1459,6 +1459,9 @@ def _is_valid_g2_dual_export_record(
         train_manifest_path=tm_p_gate,
         probe_trace_path=pt_p_gate,
         expected_run_id=sp.run_id,
+        expected_exported_weights_sha256=sha_a,
+        expected_source_weights_sha256=src_w,
+        expected_training_hash=tr_h,
     ):
         return False
     if require_local_summaries:
@@ -1527,6 +1530,9 @@ def _is_valid_g2_dual_export_record(
             train_manifest_path=tm_p_gate,
             probe_trace_path=pt_p_gate,
             expected_run_id=sp.run_id,
+            expected_exported_weights_sha256=sha_a,
+            expected_source_weights_sha256=src_w,
+            expected_training_hash=tr_h,
         ):
             return False
         if not validate_export_probe_gate_evidence(
@@ -1536,6 +1542,9 @@ def _is_valid_g2_dual_export_record(
             train_manifest_path=tm_p_gate,
             probe_trace_path=pt_p_gate,
             expected_run_id=sp.run_id,
+            expected_exported_weights_sha256=sha_b,
+            expected_source_weights_sha256=src_w,
+            expected_training_hash=tr_h,
         ):
             return False
         if cmp_j.get("obs1_probe_gate") != s1_j.get("probe_consistency_gate") or cmp_j.get("obs2_probe_gate") != s2_j.get("probe_consistency_gate"):

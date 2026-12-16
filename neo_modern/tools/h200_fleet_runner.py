@@ -167,8 +167,12 @@ if __name__ == "__main__":
 
     try:
         corpora_csv = (
-            "qwen3_8b_10k,self_kd_orig_1p7b_10k,olmo2_7b_10k"
-            if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0", "FR_PRO6000_GPU_0")
+            "qwen3_8b_10k,self_kd_orig_1p7b_10k,olmo2_7b_10k,qwen35_9b_10k"
+            if ROLE == "H200_8X_GPUS_2_7"
+            else "qwen3_8b_10k,qwen35_9b_10k"
+            if ROLE == "KR_PRO6000_GPU_0"
+            else "qwen3_8b_10k,olmo2_7b_10k"
+            if ROLE in ("FR_PRO6000_GPU_0", "KR_PRO6000_GPU_1")
             else "qwen3_8b_10k,self_kd_orig_1p7b_10k"
             if ROLE == "JP_PRO6000_GPU_0"
             else "qwen3_8b_10k"
@@ -201,8 +205,26 @@ if __name__ == "__main__":
                 "Qwen/Qwen3-4B-Base",
                 "allenai/OLMo-2-0425-1B",
                 "allenai/OLMo-2-1124-7B-Instruct",
+                "Qwen/Qwen3.5-2B",
+                "Qwen/Qwen3.5-9B",
             ]
-            if ROLE in ("H200_8X_GPUS_2_7", "KR_PRO6000_GPU_0", "FR_PRO6000_GPU_0")
+            if ROLE == "H200_8X_GPUS_2_7"
+            else [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+                "Qwen/Qwen3-4B-Base",
+                "Qwen/Qwen3.5-2B",
+                "Qwen/Qwen3.5-9B",
+            ]
+            if ROLE == "KR_PRO6000_GPU_0"
+            else [
+                "Qwen/Qwen3-1.7B-Base",
+                "Qwen/Qwen3-8B",
+                "Qwen/Qwen3-4B-Base",
+                "allenai/OLMo-2-0425-1B",
+                "allenai/OLMo-2-1124-7B-Instruct",
+            ]
+            if ROLE == "FR_PRO6000_GPU_0"
             else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B"]
             if ROLE == "KR_PRO6000_GPU_1"
             else ["Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-4B-Base"]
@@ -251,6 +273,7 @@ CORPUS_MAP = {
     "qwen3_8b_10k": (str(DATA_DIR / "qwen3_8b_10k.jsonl"), str(DATA_DIR / "qwen3_probe.jsonl")),
     "self_kd_orig_1p7b_10k": (str(DATA_DIR / "self_kd_orig_1p7b_10k.jsonl"), str(DATA_DIR / "qwen3_probe.jsonl")),
     "olmo2_7b_10k": (str(DATA_DIR / "olmo2_7b_10k.jsonl"), str(DATA_DIR / "olmo2_probe.jsonl")),
+    "qwen35_9b_10k": (str(DATA_DIR / "qwen35_9b_10k.jsonl"), str(DATA_DIR / "qwen35_probe.jsonl")),
 }
 
 
@@ -521,6 +544,11 @@ def _validate_forensic_target_summary_identity(
             if (cand_r / "train_manifest.json").is_file() and (cand_r / "probe_trace.jsonl").is_file():
                 hist_bdir = cand_r
                 break
+        if phase == "G4" and hist_bdir is None:
+            raise RuntimeError(
+                f"Wave-3 G4 historical bundle summary {target_label!r} requires co-located authenticated training bundle "
+                f"(train_manifest.json + probe_trace.jsonl) for {exp_rid!r}!"
+            )
         if not validate_export_probe_gate_evidence(
             obj.get("probe_consistency_gate"),
             expected_probe_sha256=exp_pr_sha,
@@ -531,6 +559,7 @@ def _validate_forensic_target_summary_identity(
             expected_exported_weights_sha256=(str(eval_exp_w_hist) if isinstance(eval_exp_w_hist, str) and len(eval_exp_w_hist) == 64 else None),
             expected_source_weights_sha256=exp_w_sha,
             expected_training_hash=exp_tr_h,
+            require_identity_fields=True,
         ):
             raise RuntimeError(
                 f"Wave-3 {phase} historical bundle summary {target_label!r} missing or failed probe_consistency_gate receipt!"
@@ -1768,6 +1797,8 @@ def run_one_item(phys_gpu: int, rid: str, stream_tag: str, is_companion: bool = 
     is_2d1 = (sp.batch_group == "2D.1") and is_train
     is_2d2 = (sp.batch_group == "2D.2") and is_train
     ds_tag = getattr(sp, "dataset_tag", "qwen3_8b_10k") or "qwen3_8b_10k"
+    if is_train and ds_tag not in CORPUS_MAP:
+        raise RuntimeError(f"[GPU{phys_gpu}-{stream_tag}] Unmapped dataset_tag {ds_tag!r} for {rid}!")
     ds_p, pr_p = CORPUS_MAP.get(ds_tag, CORPUS_MAP["qwen3_8b_10k"])
 
     stream_runs_dir = WORK / f"runs_gpu{phys_gpu}_{stream_tag}"
@@ -2044,100 +2075,87 @@ elif ROLE == "KR_PRO6000_GPU_1":
         )
     }
 elif ROLE == "KR_PRO6000_GPU_0":
-    # Ready for GPU 0 handover once Shadow-FT finishes on vast-66051943:
-    # Absorbs preempted AU node's banked encrypted 100-step checkpoints (Batch 2C + 2D.1 4B LoRA) + remaining 2A/2D.3!
+    # Card D (80GB A100 or 96GB PRO 6000): Strictly disjoint shard 4/4:
+    # Remaining Batch 2C mid-ckpts + Batch 2D.3 Qwen3.5 Gated DeltaNet + remaining 2B r=16 low-LR & 2D.1 4B LoRA
     GPU_PLAN = {
         0: (
             [
                 "s2c_qwen3_1p7b_gkd_skl_ce05_r8_lr2e-05_s42",
                 "s2c_qwen3_1p7b_gkd_skl_ce05_r64_lr0p0002_s42",
                 "s2c_qwen3_1p7b_offline_mixed_srkl_r8_lr2e-05_s42",
-                "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s42",
-                "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
-                "s2a_qwen3_1p7b_pakd_align1_standard_r64_lr0p0002_s42",
-                "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
-                "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
-                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s43",
-                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s44",
+                "s2d3_qwen35_seqkd_r64_lr2e-05_s42",
+                "s2d3_qwen35_fkl_r64_lr2e-05_s42",
+                "s2d3_qwen35_skl_r8_lr2e-05_s42",
+                "s2d3_qwen35_skl_r64_lr2e-05_s42",
+                "s2d3_qwen35_skl_r256_lr2e-05_s42",
+                "s2d3_qwen35_pakd_r16_lr2e-05_s42",
+                "s2d3_qwen35_skl_r64_lr0p0002_s42",
             ],
             [
+                "s2b_qwen3_1p7b_skl_lowlr_r16_lr1e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r16_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r16_lr2p5e-06_s42",
                 "s2d1_qwen3_4b_skl_lowlr_r16_lr1e-05_s42",
-                "s2d1_qwen3_4b_skl_std_r8_lr2e-05_s42",
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s44",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s43",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s44",
-                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s42",
                 "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s44",
-                "s2d1_qwen3_4b_fkl_r16_lr2e-05_s42",
-                "s2d1_qwen3_4b_fkl_r16_lr2e-05_s43",
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s44",
-                "s2d1_qwen3_4b_rkl_r16_lr2e-05_s42",
-                "s2d1_qwen3_4b_skl_lowlr_r16_lr5e-06_s42",
-                "s2d1_qwen3_4b_skl_r16_lr2e-05_s43",
-                "s2d1_qwen3_4b_skl_u1_r64_lr5e-06_s42",
-                "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",
-                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s43",
             ],
             [],
         )
     }
 elif ROLE == "JP_PRO6000_GPU_0":
-    # Japan RTX PRO 6000 Server 95.6GB ($0.65/h): Wave-3 G3 + H3 + clean Batch 2A/2B replacements + remaining 2D.1
+    # Card A (96GB RTX PRO 6000): Strictly disjoint shard 1/4:
+    # Wave-3 G3 (gamma05 @ step 200) -> Wave-3 H3 + Dense-KD/Full-KD + 4B Full-KD + PA-KD r=64 (@ step 500) + 2D.1
     GPU_PLAN = {
         0: (
             [
                 "WAVE3_PHASE:G3",
                 "WAVE3_PHASE:H3",
+                "s2b_qwen3_1p7b_densekd_lr1e-06_s42",
                 "s2b_qwen3_1p7b_densekd_lr2p5e-06_s42",
                 "s2b_qwen3_1p7b_densekd_lr5e-06_s42",
                 "s2b_qwen3_1p7b_densekd_lr1e-05_s42",
                 "s2b_qwen3_1p7b_fullkd_lr5e-06_s43",
                 "s2b_qwen3_1p7b_fullkd_lr5e-06_s44",
-                "s2b_qwen3_1p7b_u05_r512_lr2p5e-06_s42",
-                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s43",
-                "s2b_qwen3_1p7b_u05_r64_lr7p07107e-06_s42",
-                "s2b_qwen3_1p7b_u1_r128_lr1p25e-06_s42",
-                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s43",
-                "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s44",
                 "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
                 "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
             ],
             [
                 "s2a_qwen3_1p7b_selfkd_origtraj_r8_lr2e-05_s42",
-                "s2a_qwen3_1p7b_selfkd_origtraj_r64_lr0p0002_s42",
-                "s2a_qwen3_1p7b_seqkd_r64_lr0p0002_s42",
                 "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
                 "s2a_qwen3_1p7b_pakd_align1_standard_r64_lr0p0002_s42",
-                "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
-                "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
-                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s43",
-                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s44",
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r64_lr0p0002_s42",
+                "s2a_qwen3_1p7b_skl_r64_lr0p0002_s42",
+                "s2b_qwen3_1p7b_u05_r512_lr2p5e-06_s42",
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s43",
+                "s2b_qwen3_1p7b_u05_r64_lr7p07107e-06_s42",
                 "s2d1_qwen3_4b_skl_lowlr_r16_lr5e-06_s42",
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s43",
                 "s2d1_qwen3_4b_skl_u1_r64_lr5e-06_s42",
                 "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",
-                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s43",
             ],
             [],
         )
     }
 elif ROLE == "FR_PRO6000_GPU_0":
-    # France RTX PRO 6000 Blackwell Max-Q 95.6GB ($0.66/h): Absorbs preempted H200's Batch 2C + 2D.1 4B LoRA + all 15 Batch 2D.2 OLMo-2 runs!
+    # Card B (96GB PRO 6000 or 80GB A100): Strictly disjoint shard 2/4:
+    # Batch 2C SRKL + U-law r=64/128/512 + all 15 Batch 2D.2 OLMo-2-1B blind runs + 2D.1 r=64 4B LoRA
     GPU_PLAN = {
         0: (
             [
-                "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr0p0002_s42",
                 "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr0p0002_s42",
                 "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr2e-05_s42",
-                "s2d1_qwen3_4b_skl_r64_lr2e-05_s42",
-                "s2d1_qwen3_4b_fkl_r64_lr2e-05_s42",
-                "s2d1_qwen3_4b_seqkd_r64_lr2e-05_s42",
-                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s42",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r64_lr0p0002_s42",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s43",
+                "s2c_qwen3_1p7b_gkd_srkl_ce0_r8_lr2e-05_s44",
                 "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s42",
                 "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s43",
                 "s2b_qwen3_1p7b_u1_r64_lr2p5e-06_s44",
                 "s2b_qwen3_1p7b_u1_r128_lr1p25e-06_s42",
+                "s2b_qwen3_1p7b_u1_r512_lr3p125e-07_s42",
             ],
             [
                 "s2d2_olmo2_fkl_r64_lr2e-05_s42",
@@ -2155,19 +2173,34 @@ elif ROLE == "FR_PRO6000_GPU_0":
                 "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
                 "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
                 "s2d2_olmo2_skl_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_skl_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_fkl_r64_lr2e-05_s42",
+                "s2d1_qwen3_4b_seqkd_r64_lr2e-05_s42",
             ],
             [],
         )
     }
 elif ROLE == "PL_A100_GPU_0":
-    # Poland 1x A100-SXM4-80GB ($0.48/h, vast-66109225): Takes over Wave-3 G2 -> G4 from retired Korea node + non-overlapping 2A/2D.1!
+    # Card C (80GB A100 or 96GB PRO 6000): Strictly disjoint shard 3/4:
+    # Wave-3 G2 -> Wave-3 G4 + PA-KD r=8 + low-LR r=4/full623/u1_r32 + 6 Batch 2D.1 4B LoRA blind runs
     GPU_PLAN = {
         0: (
-            ["WAVE3_PHASE:G2", "WAVE3_PHASE:G4"],
+            [
+                "WAVE3_PHASE:G2",
+                "WAVE3_PHASE:G4",
+                "s2b_qwen3_1p7b_skl_full623_r8_lr0p0002_s42",
+                "s2b_qwen3_1p7b_u1_r32_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r8_lr2p5e-06_s42",
+            ],
             [
                 "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s43",
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s44",
                 "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
                 "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr1e-05_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr5e-06_s42",
+                "s2b_qwen3_1p7b_skl_lowlr_r4_lr2p5e-06_s42",
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s42",
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s43",
                 "s2d1_qwen3_4b_rkl_r16_lr2e-05_s42",

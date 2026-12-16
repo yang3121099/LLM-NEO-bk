@@ -1113,23 +1113,22 @@ def validate_export_probe_gate_evidence(
     expected_exported_weights_sha256: Optional[str] = None,
     expected_source_weights_sha256: Optional[str] = None,
     expected_training_hash: Optional[str] = None,
+    require_identity_fields: bool = True,
     max_allowed_ce_diff: float = 0.01,
 ) -> bool:
     """Strict shared validator for live, cached, and completed `export_probe_consistency_gate` evidence."""
     if not isinstance(gate_dict, dict) or gate_dict.get("passed") is not True:
         return False
-    if expected_run_id and gate_dict.get("run_id") is not None:
-        if str(gate_dict.get("run_id") or "").strip() != str(expected_run_id).strip():
-            return False
-    if expected_exported_weights_sha256 and gate_dict.get("exported_weights_sha256") is not None:
-        if str(gate_dict.get("exported_weights_sha256") or "").strip() != str(expected_exported_weights_sha256).strip():
-            return False
-    if expected_source_weights_sha256 and gate_dict.get("source_weights_sha256") is not None:
-        if str(gate_dict.get("source_weights_sha256") or "").strip() != str(expected_source_weights_sha256).strip():
-            return False
-    if expected_training_hash and gate_dict.get("training_hash") is not None:
-        if str(gate_dict.get("training_hash") or "").strip() != str(expected_training_hash).strip():
-            return False
+    for _key, _exp in (
+        ("run_id", expected_run_id),
+        ("exported_weights_sha256", expected_exported_weights_sha256),
+        ("source_weights_sha256", expected_source_weights_sha256),
+        ("training_hash", expected_training_hash),
+    ):
+        if _exp:
+            _got = str(gate_dict.get(_key) or "").strip()
+            if (require_identity_fields or _got) and _got != str(_exp).strip():
+                return False
     p_sha = str(gate_dict.get("probe_sha256") or "").strip()
     if len(p_sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in p_sha):
         return False
@@ -1749,6 +1748,9 @@ def is_eval_completed(
                             train_manifest_path=man_check_p,
                             probe_trace_path=pt_check_p,
                             expected_run_id=run_id,
+                            expected_exported_weights_sha256=v_w,
+                            expected_source_weights_sha256=vf_sw,
+                            expected_training_hash=vf_th,
                         ):
                             return False
                 variant_w_by_id[vid] = v_w
@@ -3047,6 +3049,22 @@ def compute_canonical_registered_blind_target_and_hash(
     return exp_steps, _compute_training_hash(cfg, str(dataset_sha256).strip(), exp_steps)
 
 
+def _atomic_write_tombstone(marker_path: Path, text: str = "pending\n") -> None:
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = marker_path.parent / f".{marker_path.name}.{os.getpid()}.tmp"
+    tmp_p.write_text(text, encoding="utf-8")
+    os.replace(str(tmp_p), str(marker_path))
+
+
+def _delete_remote_file_strict(hf_client: PrivateHFSyncClient, remote_path: str, commit_message: str) -> None:
+    if not hf_client.available:
+        return
+    if hf_client.file_exists(remote_path):
+        ok = hf_client.delete_file(remote_path, commit_message=commit_message)
+        if not ok and hf_client.file_exists(remote_path):
+            raise RuntimeError(f"Failed durable remote cache invalidation delete for {remote_path}!")
+
+
 def resolve_registered_blind_cohort_specs(
     *,
     run_id: Optional[str] = None,
@@ -3055,10 +3073,14 @@ def resolve_registered_blind_cohort_specs(
     eval_only_dir: Optional[str | Path] = None,
     provenance_dir: Optional[str | Path] = None,
     output_root: Optional[str | Path] = None,
+    expected_spec_hash: Optional[str] = None,
+    expected_source_weights_sha256: Optional[str] = None,
+    expected_training_hash: Optional[str] = None,
 ) -> Tuple[List[ExperimentSpec], Optional[Path]]:
     """
     Resolve all registered Stage-2 blind cohort (`2D.1` / `2D.2`) member `ExperimentSpec`s referenced by any
-    evaluation entry point (by `run_id`, `parent_run_id`, `eval_only_model_source`, metadata files, or on-disk weight digests),
+    evaluation entry point (by `run_id`, `parent_run_id`, `eval_only_model_source`, `student_model`, symlink/canonical paths,
+    `.neo_export_provenance.json`, metadata files, explicit expected hashes, or on-disk weight digests),
     along with the inferred cohort `output_root` directory.
     """
     from .stage2_specs import build_stage2_manifest as _build_reg_blind
@@ -3066,6 +3088,19 @@ def resolve_registered_blind_cohort_specs(
     reg_all = _build_reg_blind(batch_groups=["2D.1", "2D.2"])
     reg_by_id: Dict[str, ExperimentSpec] = {s.run_id: s for s in reg_all}
     reg_by_spec_hash: Dict[str, ExperimentSpec] = {s.spec_hash: s for s in reg_all if s.spec_hash}
+    reg_by_canon_th: Dict[str, ExperimentSpec] = {}
+    for _rs in reg_all:
+        _ds_sha_tag = (
+            "61bf48ffb9dc3cca725b786a5b3631ac681f6da0f61c2866504dcf8ea1ef1bd5"
+            if (_rs.dataset_tag or "qwen3_8b_10k") == "qwen3_8b_10k"
+            else ""
+        )
+        if _ds_sha_tag:
+            try:
+                _, _cth = compute_canonical_registered_blind_target_and_hash(_rs, _ds_sha_tag)
+                reg_by_canon_th[_cth] = _rs
+            except Exception:
+                pass
     matched_by_id: Dict[str, ExperimentSpec] = {}
     inferred_root: Optional[Path] = Path(output_root) if output_root is not None else None
 
@@ -3082,52 +3117,97 @@ def resolve_registered_blind_cohort_specs(
     def _try_match_token(raw_tok: Optional[str]) -> None:
         if not raw_tok:
             return
-        for piece in (str(raw_tok), Path(str(raw_tok).rstrip("/")).name):
+        raw_str = str(raw_tok).strip()
+        if not raw_str:
+            return
+        pieces = [raw_str, Path(raw_str.rstrip("/")).name]
+        p_obj = Path(raw_str)
+        for p_part in p_obj.parts:
+            if p_part and p_part not in ("/", "."):
+                pieces.append(p_part)
+        if p_obj.exists():
+            try:
+                rp_obj = p_obj.resolve()
+                pieces.append(rp_obj.name)
+                for rp_part in rp_obj.parts:
+                    if rp_part and rp_part not in ("/", "."):
+                        pieces.append(rp_part)
+            except Exception:
+                pass
+        for piece in pieces:
             for cand_id in _strip_variant_suffix(piece):
                 if cand_id in reg_by_id:
                     matched_by_id[cand_id] = reg_by_id[cand_id]
 
+    def _try_match_spec_or_train_hash(sh_val: Optional[str], th_val: Optional[str]) -> None:
+        if sh_val:
+            sh_clean = str(sh_val).strip()
+            if sh_clean in reg_by_spec_hash:
+                sp_m = reg_by_spec_hash[sh_clean]
+                matched_by_id[sp_m.run_id] = sp_m
+        if th_val:
+            th_clean = str(th_val).strip()
+            if th_clean in reg_by_canon_th:
+                sp_t = reg_by_canon_th[th_clean]
+                matched_by_id[sp_t.run_id] = sp_t
+
     _try_match_token(run_id)
     _try_match_token(parent_run_id)
+    _try_match_spec_or_train_hash(expected_spec_hash, expected_training_hash)
     if spec is not None:
         _try_match_token(spec.run_id)
         _try_match_token(spec.eval_only_model_source)
-        if spec.spec_hash in reg_by_spec_hash:
-            sp_m = reg_by_spec_hash[spec.spec_hash]
-            matched_by_id[sp_m.run_id] = sp_m
+        _try_match_token(spec.student_model)
+        _try_match_spec_or_train_hash(spec.spec_hash, None)
 
     candidate_dirs: List[Path] = []
+    seen_cdirs: set[str] = set()
+
+    def _add_cand_dir(raw_d: Optional[str | Path]) -> None:
+        if raw_d is None:
+            return
+        dp = Path(raw_d)
+        _try_match_token(str(dp))
+        for cand_dp in (dp, (dp.resolve() if dp.exists() else dp)):
+            _try_match_token(cand_dp.name)
+            if cand_dp.exists():
+                k_dp = str(cand_dp)
+                if k_dp not in seen_cdirs:
+                    seen_cdirs.add(k_dp)
+                    candidate_dirs.append(cand_dp)
+
+    eff_spec_src = (spec.eval_only_model_source or spec.student_model) if spec is not None else None
     for raw_d in (
         provenance_dir,
         eval_only_dir,
-        (Path(spec.eval_only_model_source) if (spec is not None and spec.eval_only_model_source) else None),
-        (Path(output_root) / str(spec.eval_only_model_source) if (output_root is not None and spec is not None and spec.eval_only_model_source) else None),
+        (Path(eff_spec_src) if eff_spec_src else None),
+        (Path(output_root) / str(eff_spec_src) if (output_root is not None and eff_spec_src) else None),
         (Path(output_root) / str(run_id) if (output_root is not None and run_id) else None),
         (Path(output_root) / str(parent_run_id) if (output_root is not None and parent_run_id) else None),
     ):
-        if raw_d is not None:
-            dp = Path(raw_d)
-            _try_match_token(dp.name)
-            if dp.exists():
-                candidate_dirs.append(dp)
+        _add_cand_dir(raw_d)
 
     observed_w_shas: set[str] = set()
+    if expected_source_weights_sha256 and len(str(expected_source_weights_sha256).strip()) == 64:
+        observed_w_shas.add(str(expected_source_weights_sha256).strip())
     for dp in candidate_dirs:
         if dp.is_dir():
-            for meta_fn in ("train_manifest.json", "adapter_meta.json", "TRAIN_DONE.json"):
+            for meta_fn in (".neo_export_provenance.json", "train_manifest.json", "adapter_meta.json", "TRAIN_DONE.json"):
                 mp = dp / meta_fn
                 if mp.is_file():
                     try:
                         mobj = json.loads(mp.read_text(encoding="utf-8"))
                         if isinstance(mobj, dict):
                             _try_match_token(str(mobj.get("run_id") or ""))
-                            m_sh = str(mobj.get("spec_hash") or ((mobj.get("provenance") or {}) if isinstance(mobj.get("provenance"), dict) else {}).get("spec_hash") or "").strip()
-                            if m_sh in reg_by_spec_hash:
-                                sp_m = reg_by_spec_hash[m_sh]
-                                matched_by_id[sp_m.run_id] = sp_m
-                            mw = str(mobj.get("weights_sha256") or "").strip()
-                            if len(mw) == 64:
-                                observed_w_shas.add(mw)
+                            _try_match_token(str(mobj.get("bundle_dir_name") or ""))
+                            m_prov_d = mobj.get("provenance") if isinstance(mobj.get("provenance"), dict) else {}
+                            m_sh = str(mobj.get("spec_hash") or m_prov_d.get("spec_hash") or "").strip()
+                            m_th = str(mobj.get("training_hash") or m_prov_d.get("training_hash") or "").strip()
+                            _try_match_spec_or_train_hash(m_sh, m_th)
+                            for w_key in ("weights_sha256", "source_weights_sha256"):
+                                mw = str(mobj.get(w_key) or m_prov_d.get(w_key) or "").strip()
+                                if len(mw) == 64:
+                                    observed_w_shas.add(mw)
                             if dp.name in reg_by_id and (inferred_root is None or not (inferred_root / dp.name).is_dir()):
                                 inferred_root = dp.parent
                     except Exception:
@@ -3797,7 +3877,7 @@ def _run_eval_only_spec(
         or any((res_dir / f"paired_{spec.run_id}{_ext}").exists() for _ext in (".jsonl.zst", ".jsonl.gz", ".jsonl"))
     )
     if eo_cache_invalidated and not eo_inval_tombstone.is_file():
-        eo_inval_tombstone.write_text("pending\n", encoding="utf-8")
+        _atomic_write_tombstone(eo_inval_tombstone)
     # Default frozen-pipeline filename `partial_metrics_<rid>.json` is never used by authenticated eval-only runs; purge it unconditionally.
     alt_partial.unlink(missing_ok=True)
     alt_partial_auth.unlink(missing_ok=True)
@@ -3805,18 +3885,20 @@ def _run_eval_only_spec(
         for _bad_eo in (
             local_partial,
             local_partial_auth,
+            out_dir / "EVAL_DONE.json",
+            out_dir / "VERIFIED.json",
             res_dir / f"paired_{spec.run_id}.jsonl.zst",
             res_dir / f"paired_{spec.run_id}.jsonl.gz",
             res_dir / f"paired_{spec.run_id}.jsonl",
             res_dir / f"metrics_{spec.run_id}.json",
-            out_dir / "EVAL_DONE.json",
-            out_dir / "VERIFIED.json",
         ):
             _bad_eo.unlink(missing_ok=True)
-        if hf_client.available:
-            for _rem_bad_eo in (remote_partial_eo, remote_partial_eo_auth):
-                if hf_client.file_exists(_rem_bad_eo):
-                    hf_client.delete_file(_rem_bad_eo, commit_message=f"neo_modern: purge invalidated eval_only partial {spec.run_id}")
+        for _rem_bad_eo in (remote_partial_eo, remote_partial_eo_auth):
+            _delete_remote_file_strict(
+                hf_client,
+                _rem_bad_eo,
+                commit_message=f"neo_modern: purge invalidated eval_only partial {spec.run_id}",
+            )
         eo_inval_tombstone.unlink(missing_ok=True)
     else:
         if local_partial.exists() and not validate_authenticated_partial_metrics_files(
@@ -4254,15 +4336,24 @@ def _run_single_experiment_locked(
     prior_verified_variants: Dict[str, Dict[str, str]] = {}
     inval_tombstone_p = out_dir / ".eval_cache_invalidation_pending.marker"
     prior_vf_path = out_dir / "VERIFIED.json"
+    _variant_ids_pre = [
+        (spec.run_id if len(_export_targets_for_spec(Path("m"), spec.wise_ft_lambdas)) == 1 else f"{spec.run_id}_lam{lam_v:g}")
+        for lam_v, _ in _export_targets_for_spec(Path("m"), spec.wise_ft_lambdas)
+    ]
+    _has_any_local_orphan_eval = any(
+        (res_dir / f"metrics_{_vid_p}.json").exists()
+        or any((res_dir / f"paired_{_vid_p}{_ext_p}").exists() for _ext_p in (".jsonl.zst", ".jsonl.gz", ".jsonl"))
+        for _vid_p in _variant_ids_pre
+    )
     had_prior_eval_evidence = (
         prior_vf_path.is_file()
         or (out_dir / "EVAL_DONE.json").is_file()
         or inval_tombstone_p.is_file()
+        or _has_any_local_orphan_eval
     )
     if had_prior_eval_evidence and not inval_tombstone_p.is_file():
-        # Persist crash-safe invalidation tombstone BEFORE unlinking EVAL_DONE / VERIFIED receipts so an interruption
-        # between receipt deletion and partial-cache deletion can NEVER allow a subsequent retry to reuse stale partials!
-        inval_tombstone_p.write_text("pending\n", encoding="utf-8")
+        # Persist crash-safe invalidation tombstone BEFORE unlinking any EVAL_DONE / VERIFIED / metrics / paired files!
+        _atomic_write_tombstone(inval_tombstone_p)
     if prior_vf_path.is_file():
         try:
             _pvf = json.loads(prior_vf_path.read_text(encoding="utf-8"))
@@ -5315,6 +5406,9 @@ def _run_single_experiment_locked(
                     train_manifest_path=cur_man_p,
                     probe_trace_path=cur_pt_p,
                     expected_run_id=spec.run_id,
+                    expected_exported_weights_sha256=got_w,
+                    expected_source_weights_sha256=got_sw,
+                    expected_training_hash=got_th,
                 ):
                     return False
                 v_res = _strict_verify_metrics_and_paired(
@@ -5365,26 +5459,30 @@ def _run_single_experiment_locked(
             def _purge_invalidated_local_variant_cache() -> None:
                 nonlocal variant_cache_invalidated
                 variant_cache_invalidated = True
+                if not inval_tombstone_p.is_file():
+                    _atomic_write_tombstone(inval_tombstone_p)
+                # Delete partials and auth sidecars FIRST before metrics/paired archives!
                 for _bad_p in (
+                    local_partial_p,
+                    local_partial_auth_p,
+                    res_dir / f"partial_metrics_{sub_id}.json",
+                    res_dir / f"partial_metrics_{sub_id}.json.auth.json",
+                    res_dir / f"{sub_id}_partial_metrics.json",
+                    res_dir / f"{sub_id}_partial_metrics.json.auth.json",
+                    res_dir / f"{sub_id}_partial_metrics_{sub_id}.json",
+                    res_dir / f"{sub_id}_partial_metrics_{sub_id}.json.auth.json",
                     local_metrics_p,
                     res_dir / f"paired_{sub_id}.jsonl.zst",
                     res_dir / f"paired_{sub_id}.jsonl.gz",
                     res_dir / f"paired_{sub_id}.jsonl",
-                    res_dir / f"partial_metrics_{sub_id}.json",
-                    res_dir / f"partial_metrics_{sub_id}.json.auth.json",
-                    res_dir / f"{sub_id}_partial_metrics.json",
-                    res_dir / f"{sub_id}_partial_metrics_{sub_id}.json",
-                    local_partial_p,
-                    local_partial_auth_p,
                 ):
                     _bad_p.unlink(missing_ok=True)
-                if hf_client.available:
-                    for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
-                        if hf_client.file_exists(_rem_bad_part):
-                            hf_client.delete_file(
-                                _rem_bad_part,
-                                commit_message=f"neo_modern: purge invalidated partial {sub_id}",
-                            )
+                for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
+                    _delete_remote_file_strict(
+                        hf_client,
+                        _rem_bad_part,
+                        commit_message=f"neo_modern: purge invalidated partial {sub_id}",
+                    )
 
             skip_variant = False
             if local_metrics_p.exists() and not (keep_merged_export and not tpath.exists()):
@@ -5546,6 +5644,8 @@ def _run_single_experiment_locked(
                 )
 
             if variant_cache_invalidated:
+                if not inval_tombstone_p.is_file():
+                    _atomic_write_tombstone(inval_tombstone_p)
                 for _bad_vp in (
                     local_partial_p,
                     local_partial_auth_p,
@@ -5554,13 +5654,13 @@ def _run_single_experiment_locked(
                     res_dir / f"paired_{sub_id}.jsonl",
                 ):
                     _bad_vp.unlink(missing_ok=True)
-                if hf_client.available:
-                    for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
-                        if hf_client.file_exists(_rem_bad_part):
-                            hf_client.delete_file(
-                                _rem_bad_part,
-                                commit_message=f"neo_modern: purge invalidated partial {sub_id}",
-                            )
+                for _rem_bad_part in (remote_partial_p, remote_partial_auth_p):
+                    _delete_remote_file_strict(
+                        hf_client,
+                        _rem_bad_part,
+                        commit_message=f"neo_modern: purge invalidated partial {sub_id}",
+                    )
+                inval_tombstone_p.unlink(missing_ok=True)
             else:
                 if local_partial_p.exists() and not _validate_authenticated_partial_files(local_partial_p, local_partial_auth_p):
                     local_partial_p.unlink(missing_ok=True)
@@ -6294,6 +6394,9 @@ if __name__ == "__main__":
             eval_only_dir=args.eval_only_dir,
             provenance_dir=args.provenance_dir,
             output_root=args.output_root,
+            expected_spec_hash=args.expected_spec_hash,
+            expected_source_weights_sha256=args.expected_source_weights_sha256,
+            expected_training_hash=args.expected_training_hash,
         )
         if cli_blind_specs:
             if args.skip_blind_freeze_barrier:
@@ -6357,10 +6460,13 @@ if __name__ == "__main__":
             or args.expected_training_hash
         )
         _cli_res_p = Path(args.results_dir)
+        _cli_res_p.mkdir(parents=True, exist_ok=True)
+        _cli_tombstone = _cli_res_p / f".eval_cache_invalidation_pending_{rid}.marker"
         (_cli_res_p / f"partial_metrics_{rid}.json").unlink(missing_ok=True)
         (_cli_res_p / f"partial_metrics_{rid}.json.auth.json").unlink(missing_ok=True)
         _cli_inval = bool(
             args.no_remote_partial_recovery
+            or _cli_tombstone.is_file()
             or (_cli_res_p / f"metrics_{rid}.json").exists()
             or any((_cli_res_p / f"paired_{rid}{_ext_c}").exists() for _ext_c in (".jsonl.zst", ".jsonl.gz", ".jsonl"))
         )
@@ -6383,6 +6489,8 @@ if __name__ == "__main__":
             )
 
         if _cli_inval:
+            if not _cli_tombstone.is_file():
+                _atomic_write_tombstone(_cli_tombstone)
             for _bad_cli_f in (
                 local_partial,
                 local_partial_auth,
@@ -6392,6 +6500,13 @@ if __name__ == "__main__":
                 _cli_res_p / f"paired_{rid}.jsonl",
             ):
                 _bad_cli_f.unlink(missing_ok=True)
+            for _rem_bad_cli in (remote_partial, remote_partial_auth):
+                _delete_remote_file_strict(
+                    hf_client,
+                    _rem_bad_cli,
+                    commit_message=f"neo_modern: purge invalidated cli partial {rid}",
+                )
+            _cli_tombstone.unlink(missing_ok=True)
         else:
             if local_partial.exists() and not _validate_cli_partial(local_partial, local_partial_auth):
                 local_partial.unlink(missing_ok=True)

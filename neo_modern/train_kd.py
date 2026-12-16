@@ -1048,9 +1048,16 @@ def validate_resume_checkpoint_payload(
             f"Checkpoint optimizer_state_dict group count {len(osd['param_groups'])} != expected {len(_expected_group_specs)} "
             "(parameter group splitting/merging is forbidden)."
         )
+    _canon_opt_probe = torch.optim.AdamW(
+        [
+            {"params": [torch.nn.Parameter(torch.zeros(1))], "lr": _eg_lr, "weight_decay": _eg_wd}
+            for _, _eg_lr, _eg_wd, _, _ in _expected_group_specs
+        ]
+    )
+    _canon_pgs = _canon_opt_probe.state_dict()["param_groups"]
     opt_param_ids: List[Any] = []
-    for _g_idx, (pg, (_exp_gtag, _exp_glr, _exp_gwd, _exp_gpids, _)) in enumerate(
-        zip(osd["param_groups"], _expected_group_specs)
+    for _g_idx, (pg, _canon_pg, (_exp_gtag, _exp_glr, _exp_gwd, _exp_gpids, _)) in enumerate(
+        zip(osd["param_groups"], _canon_pgs, _expected_group_specs)
     ):
         if not isinstance(pg, dict) or not isinstance(pg.get("params"), list) or "lr" not in pg:
             raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] is malformed.")
@@ -1077,35 +1084,65 @@ def validate_resume_checkpoint_payload(
                 raise ValueError(
                     f"Checkpoint optimizer_state_dict param_group[{_g_idx}] initial_lr={_pg_ilr!r} != canonical {_exp_glr}."
                 )
-        if "weight_decay" in pg:
-            _pg_wd = pg["weight_decay"]
-            if (
-                isinstance(_pg_wd, bool)
-                or not isinstance(_pg_wd, (int, float))
-                or not math.isfinite(float(_pg_wd))
-                or abs(float(_pg_wd) - _exp_gwd) > 1e-12
-            ):
+        for _req_opt_k in ("weight_decay", "eps", "betas", "amsgrad", "maximize"):
+            if _req_opt_k in _canon_pg and _req_opt_k not in pg:
                 raise ValueError(
-                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}] weight_decay={_pg_wd!r} != canonical {_exp_gwd}."
+                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}] missing mandatory AdamW field {_req_opt_k!r}."
                 )
-        if "eps" in pg:
-            _pg_eps = pg["eps"]
-            if isinstance(_pg_eps, bool) or not isinstance(_pg_eps, (int, float)) or not math.isfinite(float(_pg_eps)) or float(_pg_eps) <= 0.0:
-                raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] has invalid eps={_pg_eps!r}.")
-        if "betas" in pg:
-            _pg_betas = pg["betas"]
-            if (
-                not isinstance(_pg_betas, (list, tuple))
-                or len(_pg_betas) != 2
-                or any(
-                    isinstance(_b, bool)
-                    or not isinstance(_b, (int, float))
-                    or not math.isfinite(float(_b))
-                    or not (0.0 <= float(_b) < 1.0)
-                    for _b in _pg_betas
+        _pg_wd = pg.get("weight_decay")
+        if (
+            isinstance(_pg_wd, bool)
+            or not isinstance(_pg_wd, (int, float))
+            or not math.isfinite(float(_pg_wd))
+            or abs(float(_pg_wd) - _exp_gwd) > 1e-12
+        ):
+            raise ValueError(
+                f"Checkpoint optimizer_state_dict param_group[{_g_idx}] weight_decay={_pg_wd!r} != canonical {_exp_gwd}."
+            )
+        _pg_eps = pg.get("eps")
+        _exp_eps = float(_canon_pg.get("eps", 1e-8))
+        if (
+            isinstance(_pg_eps, bool)
+            or not isinstance(_pg_eps, (int, float))
+            or not math.isfinite(float(_pg_eps))
+            or abs(float(_pg_eps) - _exp_eps) > max(1e-18, 1e-12 * abs(_exp_eps))
+        ):
+            raise ValueError(
+                f"Checkpoint optimizer_state_dict param_group[{_g_idx}] eps={_pg_eps!r} != canonical {_exp_eps}."
+            )
+        _pg_betas = pg.get("betas")
+        _exp_betas = tuple(float(x) for x in _canon_pg.get("betas", (0.9, 0.999)))
+        if (
+            not isinstance(_pg_betas, (list, tuple))
+            or len(_pg_betas) != 2
+            or any(
+                isinstance(_b, bool)
+                or not isinstance(_b, (int, float))
+                or not math.isfinite(float(_b))
+                or not (0.0 <= float(_b) < 1.0)
+                for _b in _pg_betas
+            )
+            or any(abs(float(_gb) - _eb) > 1e-12 for _gb, _eb in zip(_pg_betas, _exp_betas))
+        ):
+            raise ValueError(
+                f"Checkpoint optimizer_state_dict param_group[{_g_idx}] betas={_pg_betas!r} != canonical {_exp_betas}."
+            )
+        for _bool_flag in ("amsgrad", "maximize", "capturable", "differentiable"):
+            if _bool_flag in pg:
+                _exp_bf = bool(_canon_pg.get(_bool_flag, False))
+                if not isinstance(pg[_bool_flag], bool) or pg[_bool_flag] is not _exp_bf:
+                    raise ValueError(
+                        f"Checkpoint optimizer_state_dict param_group[{_g_idx}] {_bool_flag}={pg[_bool_flag]!r} != canonical {_exp_bf!r}."
+                    )
+        for _opt_flag in ("foreach", "fused", "decoupled_weight_decay"):
+            if _opt_flag in pg and pg[_opt_flag] is not None and not isinstance(pg[_opt_flag], bool):
+                raise ValueError(
+                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}] {_opt_flag}={pg[_opt_flag]!r} must be bool or None."
                 )
-            ):
-                raise ValueError(f"Checkpoint optimizer_state_dict param_group[{_g_idx}] has invalid betas={_pg_betas!r}.")
+            if _opt_flag == "decoupled_weight_decay" and _opt_flag in pg and pg[_opt_flag] is not True:
+                raise ValueError(
+                    f"Checkpoint optimizer_state_dict param_group[{_g_idx}] decoupled_weight_decay={pg[_opt_flag]!r} != True."
+                )
         if "group_name" in pg and pg["group_name"] != _exp_gtag:
             raise ValueError(
                 f"Checkpoint optimizer_state_dict param_group[{_g_idx}] group_name={pg['group_name']!r} != expected {_exp_gtag!r}."
@@ -1601,6 +1638,21 @@ def merge_saved_bundle_to_export_dir(
                 tokenizer=tokenizer,
             )
             exported.append((lam, target))
+    _exp_prov_doc = {
+        "run_id": meta.get("run_id") or bdir.name,
+        "spec_hash": meta.get("spec_hash") or "",
+        "source_weights_sha256": meta.get("weights_sha256") or "",
+        "training_hash": meta.get("training_hash") or "",
+        "bundle_dir_name": bdir.name,
+    }
+    for _lam_e, _targ_e in exported:
+        try:
+            (_targ_e / ".neo_export_provenance.json").write_text(
+                json.dumps({**_exp_prov_doc, "wise_ft_lambda": _lam_e}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
     return exported
 
 

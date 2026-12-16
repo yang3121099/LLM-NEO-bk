@@ -155,6 +155,7 @@ if __name__ == "__main__":
         "NEO_ALLOW_94G_FOR_130G_SPECS": "1",
         "NEO_FORCE_SAVED_BUNDLE_MERGE": "1",
         "NEO_ENABLE_ENCRYPTED_PUBLIC_CKPT": "1",
+        "NEO_CONSERVE_HF_COMMITS": "1",
         "NEO_CKPT_PASSPHRASE": ENC_PASSPHRASE,
         "NEO_PUBLIC_CKPT_REPO": "yang31210999/tmp-ckpt-scratch-a",
         "NEO_ORCH_VLLM_UTIL": "0.35" if _is_pro6000 else "0.38",

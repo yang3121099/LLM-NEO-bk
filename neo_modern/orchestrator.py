@@ -56,6 +56,15 @@ from .zebralogic_csp import ZEBRALOGIC_CSP_500_SHA256
 TierName = Literal["tier0", "tier1", "tier2", "tier3"]
 DEFAULT_HF_PRIVATE_REPO = "yang31210999/gemini-icml2027-ops"
 DEFAULT_HF_SUBDIR = os.environ.get("NEO_HF_SUBDIR", "llm_neo_2027")
+
+
+def _is_hf_commit_conservation_enabled() -> bool:
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return os.environ.get("NEO_CONSERVE_HF_COMMITS") == "1"
+    raw = os.environ.get("NEO_CONSERVE_HF_COMMITS")
+    if raw is not None:
+        return raw == "1"
+    return os.environ.get("NEO_HF_SUBDIR") == "llm_neo_stage2_2027"
 DEFAULT_LRS: Tuple[float, ...] = (2e-5, 7e-5, 2e-4, 6e-4)
 MAX_HF_ADAPTER_BUNDLE_BYTES = 2048 * 1024 * 1024
 MAX_RETAINED_HF_ADAPTER_BUNDLE_BYTES = 2048 * 1024 * 1024
@@ -2373,6 +2382,69 @@ class PrivateHFSyncClient:
             raise
         except Exception as exc:
             warnings.warn(f"[hf-sync] Non-fatal delete_file failure for {remote_path}: {exc}")
+            return False
+
+    def commit_batch(
+        self,
+        uploads: Sequence[Tuple[str | Path, str]] = (),
+        deletes: Sequence[str] = (),
+        commit_message: str = "neo_modern: batch sync",
+    ) -> bool:
+        valid_uploads = [(Path(lp), str(rp)) for lp, rp in uploads if Path(lp).exists()]
+        valid_deletes = [str(dp) for dp in deletes if str(dp).strip()]
+        if not valid_uploads and not valid_deletes:
+            return True
+        try:
+            api = self.ensure_private()
+            if api is None:
+                return False
+            if self._hf_api_factory is not None or not hasattr(api, "create_commit"):
+                all_ok = True
+                for lp, rp in valid_uploads:
+                    if not self.upload_file(lp, rp, commit_message=commit_message):
+                        all_ok = False
+                for dp in valid_deletes:
+                    self.delete_file(dp, commit_message=commit_message)
+                return all_ok
+            from huggingface_hub import CommitOperationAdd, CommitOperationDelete  # type: ignore
+
+            ops: List[Any] = [
+                CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(lp))
+                for lp, rp in valid_uploads
+            ]
+            for dp in valid_deletes:
+                if self.file_exists(dp):
+                    ops.append(CommitOperationDelete(path_in_repo=dp))
+            if not ops:
+                return True
+            for _rl_try in range(10):
+                try:
+                    api.create_commit(
+                        repo_id=self.repo_id,
+                        repo_type="model",
+                        operations=ops,
+                        commit_message=commit_message,
+                    )
+                    return True
+                except Exception as _b_exc:
+                    _st_c = getattr(getattr(_b_exc, "response", None), "status_code", None)
+                    _err_l = str(_b_exc).lower()
+                    _is_429 = (_st_c == 429) or ("429 client error" in _err_l) or ("rate limit" in _err_l)
+                    _is_409 = (_st_c == 409) or ("409 client error" in _err_l) or ("another commit operation" in _err_l)
+                    _is_412 = (_st_c == 412) or ("412 client error" in _err_l)
+                    if ("PYTEST_CURRENT_TEST" not in os.environ) and _rl_try < 9:
+                        if _is_429:
+                            time.sleep(min(90.0, 8.0 * (1.8**_rl_try)) + random.uniform(0.5, 2.5))
+                            continue
+                        if _is_409 or _is_412:
+                            time.sleep(0.8 + random.uniform(0.3, 1.6) * (_rl_try + 1))
+                            continue
+                    raise
+            return False
+        except PermissionError:
+            raise
+        except Exception as exc:
+            warnings.warn(f"[hf-sync] Non-fatal commit_batch failure ({commit_message}): {exc}")
             return False
 
 
@@ -4962,6 +5034,8 @@ def _run_single_experiment_locked(
                 return None
             if _step < 100 or (_step % 100 != 0):
                 return None
+            if _is_hf_commit_conservation_enabled() and _step != 300:
+                return None
             nonlocal active_public_blob_rel, known_remote_ckpt_step
             if _step <= known_remote_ckpt_step:
                 warnings.warn(
@@ -5135,6 +5209,12 @@ def _run_single_experiment_locked(
                                 # Uncertain commit status after upload attempt (or same-step race): NEVER delete new_blob_rel or prev_blob!
                                 if not attempted_index_write:
                                     _cleanup_orphan_public_blob(new_blob_rel)
+                                if _is_hf_commit_conservation_enabled() and local_resume.is_file():
+                                    warnings.warn(
+                                        f"[encrypted-ckpt] HF commit rate-limit/contention at step {_step} for {spec.run_id}; "
+                                        f"preserving verified local resume_state.pt and continuing GPU training."
+                                    )
+                                    return None
                                 raise RuntimeError(
                                     f"[encrypted-ckpt] Durable private checkpoint index upload failed after 18 CAS attempts for {spec.run_id} step {_step}"
                                 )
@@ -5350,18 +5430,25 @@ def _run_single_experiment_locked(
     if not require_eval:
         if spec.cleanup_model_cache:
             _cleanup_hf_model_cache(spec.student_model)
-        for fp in (
-            out_dir / "TRAIN_DONE.json",
-            out_dir / "train_manifest.json",
-            out_dir / "train_metrics.jsonl",
-            out_dir / "probe_trace.jsonl",
-            out_dir / "rollout_trace.jsonl",
-            out_dir / "dataset_integrity.json",
-        ):
-            if fp.exists():
-                hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: {spec.run_id}/{fp.name}")
-        if not is_lora:
-            hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: cleanup rolling full ckpt {spec.run_id}")
+        _train_only_uploads = [
+            (fp, f"{run_prefix}/{fp.name}")
+            for fp in (
+                out_dir / "TRAIN_DONE.json",
+                out_dir / "TRAIN_DONE.provenance",
+                out_dir / "train_manifest.json",
+                out_dir / "train_metrics.jsonl",
+                out_dir / "probe_trace.jsonl",
+                out_dir / "rollout_trace.jsonl",
+                out_dir / "dataset_integrity.json",
+            )
+            if fp.exists()
+        ]
+        _train_only_deletes = [] if is_lora else [remote_train_bundle]
+        hf_client.commit_batch(
+            uploads=_train_only_uploads,
+            deletes=_train_only_deletes,
+            commit_message=f"neo_modern: train_done metadata {spec.run_id}",
+        )
         return {"run_id": spec.run_id, "status": "completed_train_only", "train": train_res, "reused_train_bundle": reused_train_bundle}
 
     def _eval_all(util: float, use_subprocess: bool = False) -> Dict[str, Any]:
@@ -5766,12 +5853,13 @@ def _run_single_experiment_locked(
                 tmp_ap = Path(f"{local_partial_auth_p}.tmp")
                 tmp_ap.write_text(json.dumps(auth_doc, indent=2), encoding="utf-8")
                 os.replace(str(tmp_ap), str(local_partial_auth_p))
-                hf_client.upload_file(pf, remote_partial_p, commit_message=f"neo_modern: partial {_bname} {sub_id}")
-                hf_client.upload_file(
-                    local_partial_auth_p,
-                    remote_partial_auth_p,
-                    commit_message=f"neo_modern: partial auth {_bname} {sub_id}",
-                )
+                if not _is_hf_commit_conservation_enabled():
+                    hf_client.upload_file(pf, remote_partial_p, commit_message=f"neo_modern: partial {_bname} {sub_id}")
+                    hf_client.upload_file(
+                        local_partial_auth_p,
+                        remote_partial_auth_p,
+                        commit_message=f"neo_modern: partial auth {_bname} {sub_id}",
+                    )
 
             if use_subprocess and benchmark_suites is None and mcq_evaluator is None and vllm_evaluator is None:
                 last_metrics = _run_eval_subprocess(
@@ -5870,15 +5958,25 @@ def _run_single_experiment_locked(
             last_paired_path = Path(pf_str) if pf_str else None
             variant_metrics_paths.append(local_metrics_p)
 
-            for fp in (
-                res_dir / f"metrics_{sub_id}.json",
-                res_dir / f"paired_{sub_id}.jsonl.zst",
-                res_dir / f"paired_{sub_id}.jsonl.gz",
-            ):
-                if fp.exists():
-                    hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: archive {sub_id}/{fp.name}")
-            hf_client.delete_file(remote_partial_p, commit_message=f"neo_modern: cleanup partial {sub_id}")
-            hf_client.delete_file(remote_partial_auth_p, commit_message=f"neo_modern: cleanup partial auth {sub_id}")
+            _sub_uploads = [
+                (fp, f"{run_prefix}/{fp.name}")
+                for fp in (
+                    res_dir / f"metrics_{sub_id}.json",
+                    res_dir / f"paired_{sub_id}.jsonl.zst",
+                    res_dir / f"paired_{sub_id}.jsonl.gz",
+                )
+                if fp.exists()
+            ]
+            _sub_deletes = (
+                []
+                if _is_hf_commit_conservation_enabled()
+                else [remote_partial_p, remote_partial_auth_p]
+            )
+            hf_client.commit_batch(
+                uploads=_sub_uploads,
+                deletes=_sub_deletes,
+                commit_message=f"neo_modern: archive eval {sub_id}",
+            )
             local_partial_auth_p.unlink(missing_ok=True)
 
         # All WiSE-FT variants completed -> verify all & emit authoritative parent EVAL_DONE.json & VERIFIED.json
@@ -5914,23 +6012,33 @@ def _run_single_experiment_locked(
                 expected_benchmark_counts=exp_bench_counts,
             )
             inval_tombstone_p.unlink(missing_ok=True)
-            marker_upload_ok = True
-            for fp in (
-                eval_done_f,
-                verified_f,
-                out_dir / "TRAIN_DONE.json",
-                out_dir / "train_manifest.json",
-                out_dir / "train_metrics.jsonl",
-                out_dir / "probe_trace.jsonl",
-                out_dir / "rollout_trace.jsonl",
-                out_dir / "dataset_integrity.json",
-            ):
-                if fp.exists():
-                    ok = hf_client.upload_file(fp, f"{run_prefix}/{fp.name}", commit_message=f"neo_modern: eval_done {spec.run_id}/{fp.name}")
-                    if fp in (eval_done_f, verified_f) and hf_client.available and not ok:
-                        marker_upload_ok = False
-            if (not hf_client.available or marker_upload_ok) and not (is_lora and spec.retain_adapter):
-                hf_client.delete_file(remote_train_bundle, commit_message=f"neo_modern: prune post-eval bundle {spec.run_id}")
+            _final_eval_uploads = [
+                (fp, f"{run_prefix}/{fp.name}")
+                for fp in (
+                    eval_done_f,
+                    verified_f,
+                    out_dir / "TRAIN_DONE.json",
+                    out_dir / "TRAIN_DONE.provenance",
+                    out_dir / "train_manifest.json",
+                    out_dir / "train_metrics.jsonl",
+                    out_dir / "probe_trace.jsonl",
+                    out_dir / "rollout_trace.jsonl",
+                    out_dir / "dataset_integrity.json",
+                )
+                if fp.exists()
+            ]
+            _final_eval_deletes = [] if (is_lora and spec.retain_adapter) else [remote_train_bundle]
+            marker_upload_ok = hf_client.commit_batch(
+                uploads=_final_eval_uploads,
+                deletes=[],
+                commit_message=f"neo_modern: eval_done verified {spec.run_id}",
+            )
+            if (not hf_client.available or marker_upload_ok) and _final_eval_deletes:
+                hf_client.commit_batch(
+                    uploads=[],
+                    deletes=_final_eval_deletes,
+                    commit_message=f"neo_modern: prune post-eval bundle {spec.run_id}",
+                )
         return last_metrics
 
     if eff_companion and companion_executor is not None and cur_sched.companion_vllm_gpu_mem_util > 0.0:
@@ -6613,8 +6721,9 @@ if __name__ == "__main__":
             tmp_cli_ap = Path(f"{local_partial_auth}.tmp")
             tmp_cli_ap.write_text(json.dumps(_auth_doc, indent=2), encoding="utf-8")
             os.replace(str(tmp_cli_ap), str(local_partial_auth))
-            hf_client.upload_file(pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}")
-            hf_client.upload_file(local_partial_auth, remote_partial_auth, commit_message=f"neo_modern: partial auth {b} {rid}")
+            if not _is_hf_commit_conservation_enabled():
+                hf_client.upload_file(pf, remote_partial, commit_message=f"neo_modern: partial {b} {rid}")
+                hf_client.upload_file(local_partial_auth, remote_partial_auth, commit_message=f"neo_modern: partial auth {b} {rid}")
 
         out = run_full_benchmark_suite(
             args.eval_only_dir,

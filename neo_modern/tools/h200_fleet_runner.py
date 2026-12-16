@@ -52,9 +52,9 @@ W3_G2_RUN_IDS = tuple(s.run_id for s in _ALL_W3_SPECS if s.batch_group == "W3_G2
 W3_G3_RUN_IDS = tuple(s.run_id for s in _ALL_W3_SPECS if s.batch_group == "W3_G3")
 W3_H3_RUN_IDS = tuple(s.run_id for s in _ALL_W3_SPECS if s.batch_group == "W3_H3")
 AUTHORIZED_WAVE3_PHASE_OWNERS: dict[str, tuple[str, ...]] = {
-    "G1": ("H200_8X_GPUS_2_7", "H200_8X", "GPU7_G1_RUNNER"),
-    "G2": ("KR_PRO6000_GPU_1",),
-    "G4": ("KR_PRO6000_GPU_1",),
+    "G1": ("H200_8X_GPUS_2_7", "H200_8X", "GPU7_G1_RUNNER", "H200_GPU_7"),
+    "G2": ("KR_PRO6000_GPU_1", "PL_A100_GPU_0"),
+    "G4": ("KR_PRO6000_GPU_1", "PL_A100_GPU_0"),
     "G3": ("JP_PRO6000_GPU_0",),
     "H3": ("JP_PRO6000_GPU_0",),
 }
@@ -82,6 +82,10 @@ if __name__ == "__main__":
         WORK = Path("/var/tmp/neo_fr")
         REPO = WORK / "LLM-Neo"
         MERGED_ROOT = Path("/dev/shm/neo_fr_merged")
+    elif ROLE == "PL_A100_GPU_0":
+        WORK = Path("/var/tmp/neo_pl")
+        REPO = WORK / "LLM-Neo"
+        MERGED_ROOT = Path("/dev/shm/neo_pl_merged")
     else:
         WORK = Path("/var/tmp/neo_h200")
         REPO = WORK / "LLM-Neo"
@@ -667,6 +671,8 @@ def _validate_forensic_cohort_summary_accounting(phase: str, sum_obj: dict[str, 
         or type(eval_b_cnt) is not int
     ):
         raise RuntimeError(f"Wave-3 {phase} cohort summary has malformed completed/skipped/evaluated_bundle_count fields!")
+    key_flag = "in_g1" if phase == "G1" else "in_g4"
+    reg_hist = {str(e["label"]): e for e in HISTORICAL_G1_G4_COHORT if e.get(key_flag)}
     comp_labels: list[str] = []
     actual_bundle_cnt = 0
     for c_ent in comp_raw:
@@ -675,8 +681,18 @@ def _validate_forensic_cohort_summary_accounting(phase: str, sum_obj: dict[str, 
         lbl = str(c_ent.get("label") or "").strip()
         if not lbl or lbl in comp_labels:
             raise RuntimeError(f"Wave-3 {phase} cohort summary contains empty or duplicate completed label {lbl!r}!")
+        if lbl in W3_G2_RUN_IDS:
+            exp_is_b = True
+        elif lbl in reg_hist:
+            exp_is_b = bool(reg_hist[lbl].get("run_id"))
+        else:
+            raise RuntimeError(f"Wave-3 {phase} cohort summary contains unregistered completed label {lbl!r}!")
+        if c_ent["is_bundle"] is not exp_is_b:
+            raise RuntimeError(
+                f"Wave-3 {phase} cohort summary entry {lbl!r} has wrong is_bundle={c_ent['is_bundle']!r} != registry {exp_is_b!r}!"
+            )
         comp_labels.append(lbl)
-        if c_ent["is_bundle"] is True:
+        if exp_is_b:
             actual_bundle_cnt += 1
     if eval_b_cnt != actual_bundle_cnt:
         raise RuntimeError(
@@ -690,8 +706,6 @@ def _validate_forensic_cohort_summary_accounting(phase: str, sum_obj: dict[str, 
     if comp_set & skip_set:
         raise RuntimeError(f"Wave-3 {phase} cohort summary has overlapping completed and skipped labels: {sorted(comp_set & skip_set)}!")
 
-    key_flag = "in_g1" if phase == "G1" else "in_g4"
-    reg_hist = {str(e["label"]): e for e in HISTORICAL_G1_G4_COHORT if e.get(key_flag)}
     mand_hist = {lbl for lbl, e in reg_hist.items() if bool(e.get("mandatory"))}
     if not mand_hist.issubset(comp_set):
         raise RuntimeError(
@@ -2141,6 +2155,25 @@ elif ROLE == "FR_PRO6000_GPU_0":
                 "s2d2_olmo2_rkl_u1_r256_lr5e-06_s42",
                 "s2d2_olmo2_seqkd_r64_lr2e-05_s42",
                 "s2d2_olmo2_skl_r64_lr2e-05_s42",
+            ],
+            [],
+        )
+    }
+elif ROLE == "PL_A100_GPU_0":
+    # Poland 1x A100-SXM4-80GB ($0.48/h, vast-66109225): Takes over Wave-3 G2 -> G4 from retired Korea node + non-overlapping 2A/2D.1!
+    GPU_PLAN = {
+        0: (
+            ["WAVE3_PHASE:G2", "WAVE3_PHASE:G4"],
+            [
+                "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align0_ce_only_r8_lr2e-05_s42",
+                "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
+                "s2d1_qwen3_4b_fkl_r16_lr2e-05_s42",
+                "s2d1_qwen3_4b_fkl_r16_lr2e-05_s43",
+                "s2d1_qwen3_4b_rkl_r16_lr2e-05_s42",
+                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s42",
+                "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s43",
+                "s2d1_qwen3_4b_skl_std_r8_lr2e-05_s42",
             ],
             [],
         )

@@ -946,6 +946,7 @@ def capture_base_weight_snapshot(
     dense_orig_weights: Dict[str, torch.Tensor] = {}
     lora_a0: Dict[str, torch.Tensor] = {}
     lora_b0: Dict[str, torch.Tensor] = {}
+    lora_a0_init: Dict[str, torch.Tensor] = {}
     dora_mag0: Dict[str, torch.Tensor] = {}
     is_lora = any(hasattr(m, "lora_A") and hasattr(m, "lora_B") for m in base_stu.modules())
 
@@ -962,6 +963,7 @@ def capture_base_weight_snapshot(
                 wa0 = la[adapter_name].weight.detach().to(torch.float32)
                 wb0 = lb[adapter_name].weight.detach().to(torch.float32)
                 s_val = float(sc[adapter_name])
+                lora_a0_init[name] = wa0.to(torch.bfloat16).cpu().clone()
                 if float(wb0.abs().max().item()) > 0.0 and float(wa0.abs().max().item()) > 0.0:
                     # PiSSA / non-zero LoRA init: effective W_0 = W_res + s * B_0 A_0
                     lora_a0[name] = wa0.cpu().clone()
@@ -992,6 +994,7 @@ def capture_base_weight_snapshot(
         "dense_orig_weights": dense_orig_weights,
         "lora_a0": lora_a0,
         "lora_b0": lora_b0,
+        "lora_a0_init": lora_a0_init,
         "dora_mag0": dora_mag0,
     }
 
@@ -1013,9 +1016,15 @@ def compute_model_weight_drift_metrics(
     dense_orig: Dict[str, torch.Tensor] = base_snapshot.get("dense_orig_weights", {})
     lora_a0_map: Dict[str, torch.Tensor] = base_snapshot.get("lora_a0", {})
     lora_b0_map: Dict[str, torch.Tensor] = base_snapshot.get("lora_b0", {})
+    lora_a0_init_map: Dict[str, torch.Tensor] = base_snapshot.get("lora_a0_init", {})
 
     total_dw_sq = 0.0
     total_w0_sq = 0.0
+    total_init_sq = 0.0
+    total_bilin_sq = 0.0
+    total_cross = 0.0
+    kappas: List[float] = []
+    has_lora_gram_decomp = False
     stable_ranks: List[float] = []
 
     if base_snapshot.get("is_lora", False):
@@ -1036,6 +1045,26 @@ def compute_model_weight_drift_metrics(
                     a_eff = torch.cat([wa, -wa0], dim=0)
                 else:
                     b_eff, a_eff = wb, wa
+                    if name in lora_a0_init_map:
+                        has_lora_gram_decomp = True
+                        wa0_i = lora_a0_init_map[name].to(device=wa.device, dtype=torch.float32)
+                        da_i = wa - wa0_i
+                        gb_i = wb.T @ wb
+                        ga0_i = wa0_i @ wa0_i.T
+                        gda_i = da_i @ da_i.T
+                        ga0_da_i = wa0_i @ da_i.T
+                        s2_i = s_val * s_val
+                        f_init_sq = max(float(s2_i * torch.sum(gb_i * ga0_i).item()), 0.0)
+                        f_bilin_sq = max(float(s2_i * torch.sum(gb_i * gda_i).item()), 0.0)
+                        c_cross = float(s2_i * torch.sum(gb_i * ga0_da_i).item())
+                        total_init_sq += f_init_sq
+                        total_bilin_sq += f_bilin_sq
+                        total_cross += c_cross
+                        tr_b = float(torch.trace(gb_i).item())
+                        tr_da = float(torch.trace(gda_i).item())
+                        if tr_b > eps and tr_da > eps:
+                            kap_sq = max(float(torch.sum(gb_i * gda_i).item()), 0.0) / (tr_b * tr_da)
+                            kappas.append(math.sqrt(min(max(kap_sq, 0.0), 1.0)))
                 gram_b = b_eff.T @ b_eff
                 gram_a = a_eff @ a_eff.T
                 dw_sq = max(float((s_val * s_val) * torch.sum(gram_b * gram_a).item()), 0.0)
@@ -1060,10 +1089,17 @@ def compute_model_weight_drift_metrics(
 
     rel_frob = math.sqrt(total_dw_sq) / math.sqrt(max(total_w0_sq, eps)) if total_w0_sq > 0.0 else 0.0
     mean_srank = sum(stable_ranks) / float(len(stable_ranks)) if stable_ranks else 0.0
-    return {
+    out_m: Dict[str, float] = {
         "probe/weight_rel_frob": rel_frob,
         "probe/delta_stable_rank": mean_srank,
     }
+    if has_lora_gram_decomp and total_w0_sq > 0.0:
+        w0_norm = math.sqrt(max(total_w0_sq, eps))
+        out_m["probe/lora_rel_frob_init"] = math.sqrt(max(total_init_sq, 0.0)) / w0_norm
+        out_m["probe/lora_rel_frob_bilin"] = math.sqrt(max(total_bilin_sq, 0.0)) / w0_norm
+        out_m["probe/lora_frob_cross_ratio"] = (2.0 * total_cross) / max(total_dw_sq, eps) if total_dw_sq > eps else 0.0
+        out_m["probe/lora_bilin_kappa_mean"] = sum(kappas) / float(len(kappas)) if kappas else 0.0
+    return out_m
 
 
 @torch.no_grad()

@@ -1175,7 +1175,17 @@ def validate_resume_checkpoint_payload(
 
     from transformers import get_cosine_schedule_with_warmup as _get_cos_sched_chk
 
-    _sched_tot_steps = int(expected_total_steps if expected_total_steps is not None else raw_tstep)
+    raw_ckpt_tot = resume_ckpt.get("total_steps")
+    if expected_total_steps is not None:
+        if type(expected_total_steps) is not int or expected_total_steps <= 0:
+            raise ValueError(f"Invalid expected_total_steps={expected_total_steps!r}.")
+        if raw_ckpt_tot is not None and (type(raw_ckpt_tot) is not int or raw_ckpt_tot != expected_total_steps):
+            raise ValueError(f"Checkpoint total_steps={raw_ckpt_tot!r} != expected_total_steps={expected_total_steps}.")
+        _sched_tot_steps = int(expected_total_steps)
+    elif type(raw_ckpt_tot) is int and raw_ckpt_tot > raw_gstep:
+        _sched_tot_steps = int(raw_ckpt_tot)
+    else:
+        raise ValueError("Canonical expected_total_steps (or persisted total_steps > global_step) is required for resume!")
     _sched_warmup = int(_sched_tot_steps * float(cfg.warmup_ratio))
     _ref_opt = torch.optim.AdamW(
         [
@@ -2539,6 +2549,7 @@ def run_training(
                     "run_id": cfg.run_id,
                     "spec_hash": cfg.spec_hash,
                     "global_step": global_step,
+                    "total_steps": int(total_steps),
                     "start_epoch": next_epoch,
                     "resume_batch_idx": next_batch_idx,
                     "epoch_samples_consumed": next_epoch_samples,

@@ -2541,6 +2541,14 @@ class _NoopHFSyncClient:
     ) -> bool:
         return False
 
+    def commit_batch(
+        self,
+        uploads: Sequence[Tuple[str | Path, str]] = (),
+        deletes: Sequence[str] = (),
+        commit_message: str = "",
+    ) -> bool:
+        return False
+
 
 def resolve_hf_sync_client(
     *,

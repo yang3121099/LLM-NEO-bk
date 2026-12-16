@@ -72,9 +72,9 @@ def _current_wave3_attempt_id() -> str:
 if __name__ == "__main__":
     ROLE = sys.argv[1]  # "H200_8X_GPUS_2_7", "H200_1X_GPU_0", "KR_PRO6000_GPU_1", "KR_PRO6000_GPU_0", "JP_PRO6000_GPU_0", or "FR_PRO6000_GPU_0"
     if ROLE == "JP_PRO6000_GPU_0":
-        WORK = Path("/root/neo_stage2")
-        REPO = Path("/root/LLM-Neo")
-        MERGED_ROOT = Path("/dev/shm/neo_jp_merged")
+        WORK = Path("/var/tmp/neo_jp")
+        REPO = WORK / "LLM-Neo"
+        MERGED_ROOT = WORK / "merged_scratch"
     elif ROLE.startswith("KR_PRO6000"):
         WORK = Path("/var/tmp/neo_kr")
         REPO = WORK / "LLM-Neo"
@@ -82,7 +82,7 @@ if __name__ == "__main__":
     elif ROLE.startswith("FR_PRO6000"):
         WORK = Path("/var/tmp/neo_fr")
         REPO = WORK / "LLM-Neo"
-        MERGED_ROOT = Path("/dev/shm/neo_fr_merged")
+        MERGED_ROOT = WORK / "merged_scratch"
     elif ROLE == "PL_A100_GPU_0":
         WORK = Path("/var/tmp/neo_pl")
         REPO = WORK / "LLM-Neo"

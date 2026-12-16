@@ -12,6 +12,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -5094,7 +5095,7 @@ def _run_single_experiment_locked(
                                 raise RuntimeError(f"[encrypted-ckpt] Private index commit failed for {spec.run_id} step {_step}")
                     else:
                         idx_out_file.write_text(json.dumps(idx_payload, indent=2), encoding="utf-8")
-                        for _cas_attempt in range(3):
+                        for _cas_attempt in range(18):
                             rem_s2, rem_b2, parent_rev = _read_and_verify_remote_index_step()
                             if rem_s2 == _step and rem_b2 == new_blob_rel:
                                 # Lost upload acknowledgement on prior attempt, but our index commit actually landed!
@@ -5119,6 +5120,7 @@ def _run_single_experiment_locked(
                             )
                             if priv_ok:
                                 break
+                            time.sleep(min(6.0, 0.35 * (1.35 ** _cas_attempt)) + random.uniform(0.05, 0.45))
                         if not priv_ok:
                             rem_s3, rem_b3, _ = _read_and_verify_remote_index_step()
                             if rem_s3 == _step and rem_b3 == new_blob_rel:
@@ -5134,7 +5136,7 @@ def _run_single_experiment_locked(
                                 if not attempted_index_write:
                                     _cleanup_orphan_public_blob(new_blob_rel)
                                 raise RuntimeError(
-                                    f"[encrypted-ckpt] Durable private checkpoint index upload failed after 3 CAS attempts for {spec.run_id} step {_step}"
+                                    f"[encrypted-ckpt] Durable private checkpoint index upload failed after 18 CAS attempts for {spec.run_id} step {_step}"
                                 )
 
                     committed_s, committed_b, _ = _read_and_verify_remote_index_step()

@@ -5043,8 +5043,11 @@ def _run_single_experiment_locked(
                 return None
             if _step < 100 or (_step % 100 != 0):
                 return None
-            if _is_hf_commit_conservation_enabled() and _step != 300:
-                return None
+            if _is_hf_commit_conservation_enabled():
+                if _step != 300:
+                    return None
+                if ckpt_file.stat().st_size > 3100 * 1024 * 1024:
+                    return None
             nonlocal active_public_blob_rel, known_remote_ckpt_step
             if _step <= known_remote_ckpt_step:
                 warnings.warn(

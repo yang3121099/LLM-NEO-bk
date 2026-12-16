@@ -1900,10 +1900,11 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
                     if rid.startswith("WAVE3_PHASE:"):
                         record_worker_error(f"GPU{phys_gpu}-{tag} aborted dependent {rid} after fleet WAVE3 failure")
                     break
+                req_free_gib = 52.0 if "qwen3_4b" in rid else min_free_gib
                 while True:
                     if GLOBAL_WAVE3_ABORT.is_set():
                         break
-                    if not solo_heavy_active.is_set() and gpu_free_gib(phys_gpu) >= min_free_gib:
+                    if not solo_heavy_active.is_set() and gpu_free_gib(phys_gpu) >= req_free_gib:
                         with comp_lock:
                             if not solo_heavy_active.is_set():
                                 active_companions[0] += 1

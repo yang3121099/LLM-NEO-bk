@@ -2581,6 +2581,7 @@ def _export_targets_for_spec(base_export_dir: Path, wise_ft_lambdas: str) -> Lis
 
 WAVE3_POSITIVE_DATACENTER_GPU_ALLOWLIST: Tuple[str, ...] = (
     "a100",
+    "a100x",
     "h100",
     "h200",
     "b200",

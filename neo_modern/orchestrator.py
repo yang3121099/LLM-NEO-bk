@@ -2224,16 +2224,23 @@ class PrivateHFSyncClient:
                         f"[hf-sync] Refusing CAS upload for {remote_path}: api.upload_file does not support parent_commit"
                     )
                     return False
-            for _rl_try in range(4):
+            for _rl_try in range(8):
                 try:
                     api.upload_file(**kwargs)
                     return True
                 except Exception as _up_exc:
                     _st_c = getattr(getattr(_up_exc, "response", None), "status_code", None)
-                    _is_429 = (_st_c == 429) or ("429 client error" in str(_up_exc).lower()) or ("rate limit" in str(_up_exc).lower())
-                    if _is_429 and self._hf_api_factory is None and ("PYTEST_CURRENT_TEST" not in os.environ) and _rl_try < 3:
-                        time.sleep(15.0 * (2**_rl_try))
-                        continue
+                    _err_l = str(_up_exc).lower()
+                    _is_429 = (_st_c == 429) or ("429 client error" in _err_l) or ("rate limit" in _err_l)
+                    _is_409 = (_st_c == 409) or ("409 client error" in _err_l) or ("another commit operation" in _err_l)
+                    _is_noncas_412 = (parent_commit is None) and ((_st_c == 412) or ("412 client error" in _err_l))
+                    if self._hf_api_factory is None and ("PYTEST_CURRENT_TEST" not in os.environ) and _rl_try < 7:
+                        if _is_429:
+                            time.sleep(min(120.0, 10.0 * (2**_rl_try)))
+                            continue
+                        if _is_409 or _is_noncas_412:
+                            time.sleep(0.8 + random.uniform(0.3, 1.6) * (_rl_try + 1))
+                            continue
                     raise
             return False
         except PermissionError:
@@ -2339,8 +2346,25 @@ class PrivateHFSyncClient:
                         f"[hf-sync] Refusing CAS delete for {remote_path}: api.delete_file does not support parent_commit"
                     )
                     return False
-            api.delete_file(**kwargs)
-            return True
+            for _rl_try in range(8):
+                try:
+                    api.delete_file(**kwargs)
+                    return True
+                except Exception as _del_exc:
+                    _st_c = getattr(getattr(_del_exc, "response", None), "status_code", None)
+                    _err_l = str(_del_exc).lower()
+                    _is_429 = (_st_c == 429) or ("429 client error" in _err_l) or ("rate limit" in _err_l)
+                    _is_409 = (_st_c == 409) or ("409 client error" in _err_l) or ("another commit operation" in _err_l)
+                    _is_noncas_412 = (parent_commit is None) and ((_st_c == 412) or ("412 client error" in _err_l))
+                    if self._hf_api_factory is None and ("PYTEST_CURRENT_TEST" not in os.environ) and _rl_try < 7:
+                        if _is_429:
+                            time.sleep(min(120.0, 10.0 * (2**_rl_try)))
+                            continue
+                        if _is_409 or _is_noncas_412:
+                            time.sleep(0.8 + random.uniform(0.3, 1.6) * (_rl_try + 1))
+                            continue
+                    raise
+            return False
         except PermissionError:
             raise
         except Exception as exc:

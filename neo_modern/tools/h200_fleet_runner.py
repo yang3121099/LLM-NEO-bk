@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -1204,7 +1205,7 @@ def _begin_wave3_phase_attempt(
     rem_inprog = f"llm_neo_stage2_2027/forensics_wave3/{inprog_fn}"
     if eff_hf is not None and eff_hf.available:
         cas_ok = False
-        for _ in range(3):
+        for _cas_try in range(20):
             cur_rev = _require_hf_revision(eff_hf, f"begin_wave3_phase_attempt({phase})")
             if _cas_upload_phase_marker(
                 eff_hf,
@@ -1215,6 +1216,8 @@ def _begin_wave3_phase_attempt(
             ):
                 cas_ok = True
                 break
+            if "PYTEST_CURRENT_TEST" not in os.environ and _cas_try < 19:
+                time.sleep(0.8 + random.uniform(0.3, 1.8))
         if not cas_ok:
             raise RuntimeError(f"Failed mandatory CAS publication of {inprog_fn} to Private HF!")
     for stale_fn in (f"PHASE_DONE_{phase}.json", f"PHASE_FAILED_{phase}.json"):
@@ -1222,7 +1225,7 @@ def _begin_wave3_phase_attempt(
         if eff_hf is not None and eff_hf.available:
             rem_stale = f"llm_neo_stage2_2027/forensics_wave3/{stale_fn}"
             del_done = False
-            for _ in range(3):
+            for _cas_try in range(20):
                 del_rev = _require_hf_revision(eff_hf, f"clear_stale_{stale_fn}")
                 cur_ip = _read_phase_marker_doc(
                     inprog_fn, hf_client=eff_hf, work_dir=eff_work, revision=del_rev, require_revision=True
@@ -1242,6 +1245,8 @@ def _begin_wave3_phase_attempt(
                 ):
                     del_done = True
                     break
+                if "PYTEST_CURRENT_TEST" not in os.environ and _cas_try < 19:
+                    time.sleep(0.8 + random.uniform(0.3, 1.8))
             if not del_done:
                 raise RuntimeError(f"Failed CAS deletion of stale remote {stale_fn} before starting Wave-3 {phase}!")
     return eff_attempt_id, eff_owner_token
@@ -1301,7 +1306,7 @@ def _publish_wave3_phase_marker(
         # Commit terminal marker FIRST with ownership check & CAS bound to the EXACT SAME revision!
         rem_fn = f"llm_neo_stage2_2027/forensics_wave3/{fn}"
         committed_terminal = False
-        for _ in range(3):
+        for _cas_try in range(20):
             cur_rev = _require_hf_revision(eff_hf, f"publish_{fn}")
             live_ip = _read_phase_marker_doc(
                 f"PHASE_IN_PROGRESS_{phase}.json",
@@ -1341,6 +1346,8 @@ def _publish_wave3_phase_marker(
             ):
                 committed_terminal = True
                 break
+            if "PYTEST_CURRENT_TEST" not in os.environ and _cas_try < 19:
+                time.sleep(0.8 + random.uniform(0.3, 1.8))
         if not committed_terminal:
             tmp.unlink(missing_ok=True)
             raise RuntimeError(f"Failed mandatory CAS publication of Wave-3 phase marker {fn} to Private HF!")
@@ -1350,7 +1357,7 @@ def _publish_wave3_phase_marker(
             f"llm_neo_stage2_2027/forensics_wave3/{stale_opposite}",
             f"llm_neo_stage2_2027/forensics_wave3/PHASE_IN_PROGRESS_{phase}.json",
         ):
-            for _ in range(3):
+            for _cas_try in range(20):
                 cl_rev = _require_hf_revision(eff_hf, f"cleanup_after_{fn}")
                 cur_term = _read_phase_marker_doc(
                     fn, hf_client=eff_hf, work_dir=eff_work, revision=cl_rev, require_revision=True
@@ -1376,6 +1383,8 @@ def _publish_wave3_phase_marker(
                     parent_rev=cl_rev,
                 ):
                     break
+                if "PYTEST_CURRENT_TEST" not in os.environ and _cas_try < 19:
+                    time.sleep(0.8 + random.uniform(0.3, 1.8))
 
         # Mandatory post-cleanup ownership & terminal consistency confirmation before releasing local markers/events!
         fin_rev = _require_hf_revision(eff_hf, f"confirm_terminal_{fn}")
@@ -1639,7 +1648,7 @@ def _is_cross_role_wave3_predecessor_completed(pred: str, hf_client: Any = None,
             return False
         pin_rev = str(raw_r1).strip()
 
-    for _stable_try in range(4):
+    for _stable_try in range(20):
         req_rev = pin_rev is not None
         if _read_phase_marker_doc(
             f"PHASE_FAILED_{pred}.json", hf_client=eff_hf, work_dir=work_dir, revision=pin_rev, require_revision=req_rev

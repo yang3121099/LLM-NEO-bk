@@ -520,7 +520,7 @@ def verify_exported_model_probe_ce(
             f"Probe dataset SHA-256 mismatch: actual {probe_sha} != expected {eff_expected_probe_sha}"
         )
 
-    exported_model_w_sha = compute_model_dir_weights_sha256(model_dir)
+    exported_model_w_sha = compute_model_dir_weights_sha256(exported_model_dir)
     gate_info: Dict[str, Any] = {
         "probe_sha256": probe_sha,
         "expected_probe_sha256": eff_expected_probe_sha,

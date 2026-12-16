@@ -1948,7 +1948,7 @@ def run_gpu_dual_triple_streams(phys_gpu: int, pri_queue: list[str], comp1_queue
                 print(err_ab, flush=True)
                 record_worker_error(err_ab)
                 break
-            needs_solo = ("4b_fullkd" in rid) or ("4b_densekd" in rid)
+            needs_solo = ("4b_fullkd" in rid) or ("4b_densekd" in rid) or ("s2c_" in rid and "_gkd_" in rid and "_r64_" in rid)
             if needs_solo:
                 solo_heavy_active.set()
                 while True:
@@ -2235,16 +2235,15 @@ elif ROLE == "PL_A100_GPU_0":
         )
     }
 elif ROLE == "AU2_PRO6000_GPU_0":
-    # Card 5 (Australia #2 96GB RTX PRO 6000, $0.61/h): Strictly disjoint shard 5/6:
-    # Runs 1.7B Full/Dense-KD dual-stream alongside COMP1 first, then runs 4B Full-KD solo (~76 GiB / 95 GiB, zero OOM!)
+    # Card 5 (96GB RTX PRO 6000): Prioritizes >80GB 4B Full-KD solo runs FIRST, then dual-stream 1.7B dense + 4B LoRA!
     GPU_PLAN = {
         0: (
             [
+                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
+                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
                 "s2b_qwen3_1p7b_fullkd_lr5e-06_s44",
                 "s2b_qwen3_1p7b_fullkd_lr5e-06_s43",
                 "s2b_qwen3_1p7b_densekd_lr1e-05_s42",
-                "s2d1_qwen3_4b_fullkd_lr5e-06_s42",
-                "s2d1_qwen3_4b_fullkd_lr2e-05_s42",
             ],
             [
                 "s2d1_qwen3_4b_skl_u1_r8_lr4e-05_s42",

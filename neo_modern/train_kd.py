@@ -10,6 +10,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import time
 from dataclasses import asdict, dataclass
@@ -1622,11 +1623,41 @@ def merge_saved_bundle_to_export_dir(
             spec=spec,
             target_modules=meta.get("target_modules"),
         )
-        curr_sd = dict(work_model.named_parameters())
+        def _canon_lora_k(k: str) -> str:
+            c = k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k
+            for _pfx in ("base_model.model.", "base_model."):
+                if c.startswith(_pfx):
+                    c = c[len(_pfx) :]
+                    break
+            return re.sub(r"\.(lora_A|lora_B|lora_magnitude_vector)\.default\.", r".\1.", c)
+
+        saved_canon: Dict[str, torch.Tensor] = {}
+        for k, v in weights_sd.items():
+            ck = _canon_lora_k(k)
+            if ck in saved_canon:
+                raise KeyError(f"Duplicate canonical LoRA tensor key {ck!r} in {bdir}")
+            saved_canon[ck] = v
+        trainable_canon: Dict[str, torch.nn.Parameter] = {}
+        for k, p in work_model.named_parameters():
+            if p.requires_grad:
+                ck = _canon_lora_k(k)
+                if ck in trainable_canon:
+                    raise KeyError(f"Duplicate canonical trainable LoRA key {ck!r} in reconstructed model")
+                trainable_canon[ck] = p
+        if not saved_canon or set(saved_canon.keys()) != set(trainable_canon.keys()):
+            missing_t = sorted(set(trainable_canon.keys()) - set(saved_canon.keys()))[:8]
+            extra_s = sorted(set(saved_canon.keys()) - set(trainable_canon.keys()))[:8]
+            raise RuntimeError(
+                f"Incomplete cross-wrapper LoRA parameter coverage in {bdir}: missing={missing_t}, extra={extra_s}"
+            )
         with torch.no_grad():
-            for k, v in weights_sd.items():
-                if k in curr_sd:
-                    curr_sd[k].copy_(v.to(device=curr_sd[k].device, dtype=curr_sd[k].dtype))
+            for ck, v in saved_canon.items():
+                p = trainable_canon[ck]
+                if tuple(v.shape) != tuple(p.shape):
+                    raise ValueError(f"LoRA shape mismatch on {ck!r}: saved={tuple(v.shape)} != model={tuple(p.shape)}")
+                if not torch.isfinite(v).all():
+                    raise ValueError(f"Non-finite LoRA weight detected on {ck!r} in {bdir}")
+                p.copy_(v.to(device=p.device, dtype=p.dtype))
         deltas, extra_tuned = extract_lora_deltas_fp32(work_model, base_state_dict=clean_base.state_dict())
         for lam in lambdas:
             target = exp_base if len(lambdas) == 1 else Path(f"{exp_base}_lam{lam:g}")

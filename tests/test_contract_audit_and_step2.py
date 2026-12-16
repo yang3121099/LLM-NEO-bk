@@ -1,0 +1,918 @@
+"""Comprehensive Unit & Release-Blocking Invariant Tests for Post-External-Review Step 1 & Step 2.
+
+Covers all 15 `Astra-6.3 @ ultra` Pre-Run `L`-Gate Section 4.5 regression cases AND all `Claude Opus 5.5`
+(`post_32_prerun_l_gate_fable_sub.md`) invariants (`R_GENERATOR_ID` dataset identity across all 26 specs,
+Magpie `task_category` screening & natural-EOS matching, secondary `eos_id_set` detection, 4-regime `2x2`
+classification, and two-level `seed x item` hierarchical bootstrap + `TOST` equivalence).
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+
+import pytest
+import torch
+import torch.nn as nn
+
+from neo_modern.contract_audit_eval import (
+    FIVE_BUCKET_NAMES,
+    FROZEN_DATA_PIPELINE_SHA256,
+    FROZEN_EVAL_HARNESS_SHA256,
+    aggregate_cyclic_mcq_predictions,
+    apply_offline_stop_truncation,
+    build_common_spec_code_prompt,
+    build_cyclic_mcq_rotations,
+    build_true_stop_disabled_prompts,
+    canonicalize_lora_param_key,
+    classify_response_tokens_five_buckets,
+    compare_pytorch_merged_vs_fp32_runtime_probe,
+    compute_contract_audit_protocol_hash,
+    compute_five_bucket_position_kl,
+    compute_interface_recovery_ratio,
+    enforce_blind_cohort_barrier_if_applicable,
+    evaluate_leave_recipe_out_kl_predictors,
+    execute_literal_vs_fence_ast_code,
+    export_peft_adapter_dir_from_bundle,
+    load_lora_state_dict_strict_canonical,
+    rescore_math_token_prefixes,
+    resolve_model_eos_id_set,
+    score_math_p0_compatible_records,
+    score_termination_intervention_records,
+    score_unstopped_code_generations_grid,
+    summarize_paired_execution_repeatability,
+    verify_frozen_stage2_files_untouched,
+)
+from neo_modern.data_pipeline import infer_tokenizer_family, validate_dataset_identity
+from neo_modern.scaling import StandaloneLoRALinear, resolve_scaling_spec
+from neo_modern.orchestrator import R_GENERATOR_ID as ORCH_R_GEN_ID, resolve_expected_generator_model_for_spec
+from neo_modern.step2_supervision_matrix import (
+    FROZEN_TEACHER_DECODING_CONFIG,
+    R_GENERATOR_ID,
+    STEP2_CORE_SEEDS,
+    build_dual_stream_gpu_schedule,
+    build_math_heldout_1600,
+    build_non_math_replacement_corpus,
+    build_step2_specs,
+    compute_two_by_two_prefix_eos_factorial,
+    enforce_exact_joint_valid_pair_count,
+    evaluate_step2_outcome_tree,
+    extract_ground_truth_response_from_hf_row,
+    hierarchical_seed_item_bootstrap_diff,
+    holm_bonferroni_adjust,
+    is_hidden_math_text,
+    parse_seed_source_and_index,
+    recover_source_response_corpus,
+    solve_kl_matched_lambda,
+    verify_teacher_decoding_parity,
+    verify_teacher_student_subword_parity,
+    write_verified_step2_corpus_with_meta,
+)
+from neo_modern.tools.run_post_review_campaign import (
+    _align_and_validate_paired_vector_by_id,
+    _safe_extract_archive,
+    _wait_for_primary_steady_state,
+    validate_gate1a_report_strict,
+    verify_addendum3_preregistration_binding,
+    verify_heldout_manifest_and_corpus_digests,
+)
+
+
+class _DummyByteUTF8Tokenizer:
+    """Deterministic UTF-8 byte-level mock tokenizer supporting multibyte emojis and offset mapping."""
+
+    def __init__(self, eos_id: int = 1, with_chat_template: bool = True) -> None:
+        self.eos_token_id = eos_id
+        self.pad_token_id = 0
+        self.chat_template = "mock_chat" if with_chat_template else None
+
+    @property
+    def vocab_size(self) -> int:
+        return 260
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+        raw = [b + 4 for b in str(text).encode("utf-8")]
+        return ([2] + raw) if add_special_tokens else raw
+
+    def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+        bs = bytearray()
+        for i in ids:
+            tid = int(i)
+            if tid in (0, 1, 2, 3):
+                if not skip_special_tokens and tid == 1:
+                    bs.extend(b"<eos>")
+                continue
+            if 4 <= tid < 260:
+                bs.append(tid - 4)
+        return bs.decode("utf-8", errors="replace")
+
+    def apply_chat_template(
+        self,
+        messages: Sequence[Dict[str, str]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        rendered = "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages)
+        if add_generation_prompt:
+            rendered += "<assistant>"
+        if not tokenize:
+            return rendered
+        toks = self.encode(rendered, add_special_tokens=False)
+        if not add_generation_prompt:
+            toks.append(int(self.eos_token_id))
+        return toks
+
+
+class _TinyCausalLM(nn.Module):
+    def __init__(self, vocab_size: int, hidden: int = 16, eos_bias: float = 0.0) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, hidden)
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.head = nn.Linear(hidden, vocab_size, bias=True)
+        with torch.no_grad():
+            self.head.bias[1] += eos_bias
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: Any = None, return_dict: bool = True) -> Any:
+        h = self.q_proj(self.emb(input_ids))
+        logits = self.head(h)
+        return type("Out", (), {"logits": logits})()
+
+
+def test_frozen_stage2_files_remain_byte_identical() -> None:
+    hashes = verify_frozen_stage2_files_untouched()
+    assert hashes["eval_harness_sha256"] == FROZEN_EVAL_HARNESS_SHA256
+    assert hashes["data_pipeline_sha256"] == FROZEN_DATA_PIPELINE_SHA256
+    assert R_GENERATOR_ID == ORCH_R_GEN_ID == "source_ground_truth:8_seed_datasets"
+    h1 = compute_contract_audit_protocol_hash("gate_1a", extra_config={"k": 1})
+    h2 = compute_contract_audit_protocol_hash("gate_1b", extra_config={"k": 1})
+    assert len(h1) == 64 and h1 != h2
+
+
+def test_01_cross_wrapper_lora_canonical_bijection_and_pytorch_probe() -> None:
+    """Astra 4.5 #1: Standalone vs PEFT-prefixed saved keys load identically with nonzero delta & fail on missing keys."""
+    torch.manual_seed(7)
+    tok = _DummyByteUTF8Tokenizer()
+    base = _TinyCausalLM(tok.vocab_size)
+    m_standalone = _TinyCausalLM(tok.vocab_size)
+    m_standalone.load_state_dict(base.state_dict())
+    m_peft = _TinyCausalLM(tok.vocab_size)
+    m_peft.load_state_dict(base.state_dict())
+
+    m_standalone.q_proj = StandaloneLoRALinear(m_standalone.q_proj, r=4, lora_alpha=8)  # type: ignore[assignment]
+    m_peft.q_proj = StandaloneLoRALinear(m_peft.q_proj, r=4, lora_alpha=8)  # type: ignore[assignment]
+    for name, p in m_standalone.named_parameters():
+        p.requires_grad_("lora_" in name)
+    for name, p in m_peft.named_parameters():
+        p.requires_grad_("lora_" in name)
+
+    a_w = torch.randn(4, 16)
+    b_w = torch.randn(16, 4)
+    sd_standalone = {"q_proj.lora_A.default.weight": a_w, "q_proj.lora_B.default.weight": b_w}
+    sd_peft_prefixed = {
+        "base_model.model.q_proj.lora_A.weight": a_w,
+        "base_model.model.q_proj.lora_B.weight": b_w,
+    }
+    assert canonicalize_lora_param_key("base_model.model.q_proj.lora_A.default.weight") == canonicalize_lora_param_key("q_proj.lora_A.weight")
+
+    load_lora_state_dict_strict_canonical(m_standalone, sd_standalone, expected_rank=4)
+    load_lora_state_dict_strict_canonical(m_peft, sd_peft_prefixed, expected_rank=4)
+
+    x = torch.tensor([[2, 10, 11, 12]])
+    out_base = base(x).logits
+    out_s = m_standalone(x).logits
+    out_p = m_peft(x).logits
+    assert not torch.allclose(out_s, out_base)
+    assert torch.allclose(out_s, out_p, atol=1e-6)
+
+    # Missing key must fail closed rather than silently returning base model!
+    with pytest.raises(KeyError):
+        load_lora_state_dict_strict_canonical(m_peft, {"base_model.model.q_proj.lora_A.weight": a_w}, expected_rank=4)
+
+    probes = [{"prompt": "2+2=", "response": "4", "domain": "math"}]
+    equiv = compare_pytorch_merged_vs_fp32_runtime_probe(m_standalone, m_peft, probes, tok)
+    assert equiv["abs_probe_ce_diff"] == pytest.approx(0.0, abs=1e-6)
+    assert equiv["next_token_argmax_agreement_rate"] == pytest.approx(1.0)
+
+
+def test_02_scaling_rules_peft_export_and_dora_rejection(tmp_path: Path) -> None:
+    """Astra 4.5 #2 + Claude P2: `alpha_2r`, `rslora`, `fixed_alpha` (`r=64, alpha=16 -> 0.25`) & DoRA rejection."""
+    from safetensors.torch import save_file
+
+    sp_std = resolve_scaling_spec("lora", "alpha_2r", lora_rank=8)
+    sp_fix = resolve_scaling_spec("lora", "fixed_alpha", lora_rank=64, ref_rank=8, ref_scaling=2.0)  # alpha=16 -> s=16/64=0.25
+    sp_rs = resolve_scaling_spec("rslora", "rslora", lora_rank=64, ref_rank=64, ref_scaling=2.0)
+    assert sp_std.expected_scaling == pytest.approx(2.0)
+    assert sp_fix.lora_alpha == pytest.approx(16.0) and sp_fix.expected_scaling == pytest.approx(0.25)
+    assert sp_rs.use_rslora is True and sp_rs.expected_scaling == pytest.approx(2.0)
+
+    for tag, pmode, srule, r_val, ref_r, exp_alpha, exp_rs in (
+        ("a2r", "lora", "alpha_2r", 8, 64, 16.0, False),
+        ("fix16", "lora", "fixed_alpha", 64, 8, 16.0, False),
+        ("rsl", "rslora", "rslora", 64, 64, 16.0, True),
+    ):
+        bdir = tmp_path / f"b_{tag}"
+        bdir.mkdir()
+        save_file(
+            {
+                "model.layers.0.self_attn.q_proj.lora_A.default.weight": torch.randn(r_val, 16),
+                "model.layers.0.self_attn.q_proj.lora_B.default.weight": torch.randn(16, r_val),
+            },
+            str(bdir / "adapter_weights.safetensors"),
+        )
+        (bdir / "adapter_meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": tag,
+                    "student_model": "Qwen/Qwen3-1.7B-Base",
+                    "parameterization": pmode,
+                    "scaling_rule": srule,
+                    "lora_rank": r_val,
+                    "ref_rank": ref_r,
+                    "ref_scaling": 2.0,
+                    "weights_file": "adapter_weights.safetensors",
+                    "is_lora": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        p_out = export_peft_adapter_dir_from_bundle(bdir, tmp_path / f"peft_{tag}")
+        cfg = json.loads((p_out / "adapter_config.json").read_text(encoding="utf-8"))
+        assert cfg["r"] == r_val and cfg["lora_alpha"] == pytest.approx(exp_alpha) and cfg["use_rslora"] is exp_rs
+
+    # DoRA bundle must be rejected for vLLM PEFT export
+    dora_dir = tmp_path / "b_dora"
+    dora_dir.mkdir()
+    save_file({"model.layers.0.q_proj.lora_A.weight": torch.randn(8, 16)}, str(dora_dir / "adapter_weights.safetensors"))
+    (dora_dir / "adapter_meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": "dora_test",
+                "student_model": "Qwen/Qwen3-1.7B-Base",
+                "parameterization": "dora",
+                "scaling_rule": "alpha_2r",
+                "lora_rank": 8,
+                "weights_file": "adapter_weights.safetensors",
+                "is_lora": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="DoRA"):
+        export_peft_adapter_dir_from_bundle(dora_dir, tmp_path / "peft_dora")
+
+
+def test_03_format_aware_archive_extraction_and_path_traversal_guard(tmp_path: Path) -> None:
+    """Astra 4.5 #3: Gzip magic bytes inside `.tar.zst` suffix extract cleanly, while `../` traversal is rejected."""
+    fake_zst = tmp_path / "misnamed_gzip_archive.tar.zst"
+    with gzip.open(fake_zst, "wb") as gzf:
+        with tarfile.open(fileobj=gzf, mode="w:") as tf:
+            payload = b'{"ok": true}'
+            ti = tarfile.TarInfo("adapter_meta.json")
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+
+    out_ok = tmp_path / "extracted_ok"
+    _safe_extract_archive(fake_zst, out_ok)
+    assert json.loads((out_ok / "adapter_meta.json").read_text(encoding="utf-8")) == {"ok": True}
+
+    bad_tar = tmp_path / "evil.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        payload = b"evil"
+        ti = tarfile.TarInfo("../escape.txt")
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    with pytest.raises(ValueError, match="path-traversal"):
+        _safe_extract_archive(bad_tar, tmp_path / "extracted_bad")
+
+
+def test_04_repeatability_validation_and_secondary_eos_id_set(tmp_path: Path) -> None:
+    """Astra 4.5 #4 + Claude P1-8: Reject empty/incomplete/duplicate A/A records & count secondary EOS IDs."""
+    with pytest.raises(ValueError):
+        summarize_paired_execution_repeatability([], [])
+
+    r1 = [{"id": "m1", "correct": 1.0, "token_ids": [5, 1], "finish_reason": "stop", "stop_reason": 151645, "parsed_answer": "42"}]
+    with pytest.raises(ValueError):
+        summarize_paired_execution_repeatability(r1, r1, expected_count=500)
+    with pytest.raises(ValueError):
+        summarize_paired_execution_repeatability(r1 + r1, r1 + r1)  # duplicate ID m1
+
+    # P0 fallback MATH scorer recovers numeric answer when \boxed{} is absent
+    m_scored = score_math_p0_compatible_records(
+        [{"id": "m1", "question": "6*7?", "answer": "42"}],
+        [{"text": "The answer is #### 42", "token_ids": [10, 151643], "finish_reason": "stop", "stop_reason": 151643}],
+    )
+    assert m_scored[0]["correct"] == 1.0 and m_scored[0]["strict_boxed_correct"] == 0.0
+
+    # Secondary EOS token ID in `generation_config.json` (`stop_reason=151643`) must count as native EOS!
+    mdir = tmp_path / "mock_qwen_model"
+    mdir.mkdir()
+    (mdir / "generation_config.json").write_text(json.dumps({"eos_token_id": [151645, 151643]}), encoding="utf-8")
+    eos_set = resolve_model_eos_id_set(mdir)
+    assert eos_set == {151645, 151643}
+    term_sum, _ = score_termination_intervention_records(
+        "gsm8k",
+        [{"id": "g1", "question": "6*7?", "answer": "42"}],
+        [{"text": "#### 42", "token_ids": [10, 151643], "finish_reason": "stop", "stop_reason": 151643}],
+        eos_id_set=eos_set,
+    )
+    assert term_sum["natural_eos_before_next_question_rate"] == pytest.approx(1.0)
+    assert term_sum["self_terminated_accuracy"] == pytest.approx(1.0)
+
+
+def test_05_multibyte_utf8_five_bucket_alignment_and_mcq_bucket_coverage() -> None:
+    """Astra 4.5 #5: Multibyte UTF-8 emojis keep final `\\boxed{}` aligned, intermediate boxes stay derivation, & all 5 buckets covered."""
+    tok = _DummyByteUTF8Tokenizer()
+    # Multibyte emojis BEFORE intermediate \boxed{2} and final \boxed{4}
+    math_resp = "🚀 Step 1: intermediate \\boxed{2} 😊 then final answer is \\boxed{4}"
+    r_ids = tok.encode(math_resp, add_special_tokens=False) + [tok.eos_token_id]
+    buckets = classify_response_tokens_five_buckets(r_ids, tok, domain="math", eos_token_id=tok.eos_token_id)
+    assert len(buckets) == len(r_ids)
+    assert buckets[-1] == "terminal_eos_fence_delim"
+
+    # Intermediate `\boxed{2}` tokens must be `math_derivation_body`, ONLY final `\boxed{4}` is `math_final_boxed`!
+    final_box_bytes = len("\\boxed{4}".encode("utf-8"))
+    assert all(b == "math_final_boxed" for b in buckets[-1 - final_box_bytes : -1])
+    assert buckets.count("math_final_boxed") == final_box_bytes
+
+    code_resp = "```python\ndef f(x):\n    return x\n```"
+    mcq_cal = [{"prompt": "Question: Pick?\nA. x\nB. y\nAnswer:", "response": " B", "domain": "mcq"}]
+    probes = [
+        {"prompt": "Solve", "response": math_resp, "domain": "math"},
+        {"prompt": "Code", "response": code_resp, "domain": "code"},
+    ]
+    m_orig = _TinyCausalLM(tok.vocab_size, eos_bias=1.5)
+    m_stu = _TinyCausalLM(tok.vocab_size, eos_bias=-1.5)
+    res = compute_five_bucket_position_kl(
+        m_orig, m_stu, probes, tok, mcq_probe_items=mcq_cal, require_all_five_buckets=True
+    )
+    assert all(res["bucket_counts"][b] > 0 for b in FIVE_BUCKET_NAMES)
+    assert res["terminal_eos_vs_all_continuations_log_odds_median_stu"] < res["terminal_eos_vs_all_continuations_log_odds_median_orig"]
+
+
+def test_06_variable_arity_arc_rotations_and_gold_slot_coverage() -> None:
+    """Astra 4.5 #6: 3-, 4-, and 5-option alphabetic & numeric ARC items cover every slot cleanly."""
+    for labels in (["A", "B", "C"], ["1", "2", "3", "4"], ["A", "B", "C", "D", "E"]):
+        k = len(labels)
+        it = {
+            "id": f"item_{k}",
+            "stem": "Which is right?",
+            "labels": labels,
+            "option_texts": [f"opt_{j}" for j in range(k)],
+            "answer_idx": k - 1,
+        }
+        rots = build_cyclic_mcq_rotations(it)
+        assert len(rots) == k
+        assert sorted(r["answer_idx"] for r in rots) == list(range(k))
+        for r in rots:
+            assert r["slot_to_semantic"][r["answer_idx"]] == it["answer_idx"]
+
+
+def test_07_code_grid_unrepaired_literal_symmetric_mbpp_and_sandbox_isolation() -> None:
+    """Astra 4.5 #7: Unindented `return x + 1` FAILS `literal_strict`, MBPP+ prompt is unopened, and network/timeout fail closed."""
+    tok = _DummyByteUTF8Tokenizer(with_chat_template=True)
+    mbpp_item = {
+        "id": "Mbpp/2",
+        "question": "Write a function add_one(x) returning x+1.",
+        "entry_point": "add_one",
+        "test_code": "assert add_one(2) == 3",
+    }
+    p_plain = build_common_spec_code_prompt("mbpp_plus", mbpp_item, protocol="plain_fewshot", tokenizer=tok)
+    p_chat = build_common_spec_code_prompt("mbpp_plus", mbpp_item, protocol="chat_template", tokenizer=tok)
+    assert not p_plain.rstrip().endswith("```python")
+    assert p_plain in p_chat  # symmetric identical task payload wrapped by chat template!
+
+    he_item = {
+        "id": "HumanEval/0",
+        "question": "def add_one(x: int) -> int:\n    \"\"\"Add 1.\"\"\"\n",
+        "entry_point": "add_one",
+        "test_code": "def check(candidate):\n    assert candidate(2) == 3\n",
+    }
+    # Unindented body MUST FAIL `literal_strict` (no hidden 4-space auto-indent repair!)
+    ok_unind, _, tax_unind, _ = execute_literal_vs_fence_ast_code(
+        "humaneval_plus", he_item, "return x + 1\n", extraction_mode="literal_strict"
+    )
+    assert ok_unind is False and tax_unind == "SyntaxError"
+
+    # Properly indented body PASSES `literal_strict`
+    ok_ind, _, _, _ = execute_literal_vs_fence_ast_code(
+        "humaneval_plus", he_item, "    return x + 1\n", extraction_mode="literal_strict"
+    )
+    assert ok_ind is True
+
+    # Network socket creation inside untrusted code MUST be blocked!
+    ok_net, status_net, _, _ = execute_literal_vs_fence_ast_code(
+        "humaneval_plus",
+        he_item,
+        "    import socket\n    socket.socket()\n    return x + 1\n",
+        extraction_mode="literal_strict",
+    )
+    assert ok_net is False and "PermissionError" in status_net
+
+    # Deduplication across stop modes when no stop string is hit
+    grid = score_unstopped_code_generations_grid(
+        "humaneval_plus", [he_item], [{"text": "    return x + 1\n"}], protocol_label="plain_fewshot", max_workers=1
+    )
+    assert grid["plain_fewshot__offline_default_stops__literal_strict"]["unique_sandbox_executions"] == 2  # 2 modes instead of 4!
+
+
+def test_08_interface_recovery_ratio_zero_denom_2pp_boundary_and_id_checks() -> None:
+    """Astra 4.5 #8: Zero denominator / `0.0` threshold safe, exact `2 pp` boundary, 4-way ID checks, finite ratio CI."""
+    ids = [f"q_{i}" for i in range(100)]
+    # Zero raw loss with min_meaningful_loss_pp=0.0 must NEVER raise ZeroDivisionError!
+    z_res = compute_interface_recovery_ratio(
+        [1.0] * 50 + [0.0] * 50,
+        [1.0] * 50 + [0.0] * 50,
+        [1.0] * 50 + [0.0] * 50,
+        [1.0] * 50 + [0.0] * 50,
+        min_meaningful_loss_pp=0.0,
+    )
+    assert z_res["applicable"] is False and z_res["recovery_ratio_R"] is None
+
+    # Exact 2.0 pp (`0.02`) raw loss boundary IS applicable (`40/100` vs `38/100`)
+    b_res = compute_interface_recovery_ratio(
+        [1.0] * 40 + [0.0] * 60,
+        [1.0] * 38 + [0.0] * 62,
+        [1.0] * 40 + [0.0] * 60,
+        [1.0] * 39 + [0.0] * 61,
+        ids_raw_orig=ids,
+        ids_raw_kd=ids,
+        ids_fair_orig=ids,
+        ids_fair_kd=ids,
+        min_meaningful_loss_pp=0.02,
+    )
+    assert b_res["applicable"] is True and b_res["recovery_ratio_R"] == pytest.approx(0.50)
+
+    # Strong recovery yields finite bootstrap ratio CIs; mismatched 4-way IDs fail closed
+    s_res = compute_interface_recovery_ratio(
+        [1.0] * 50 + [0.0] * 50,
+        [1.0] * 20 + [0.0] * 80,
+        [1.0] * 50 + [0.0] * 50,
+        [1.0] * 47 + [0.0] * 53,
+        ids_raw_orig=ids,
+        ids_raw_kd=ids,
+        ids_fair_orig=ids,
+        ids_fair_kd=ids,
+        is_code_domain=True,
+    )
+    assert s_res["ratio_ci_low"] is not None and s_res["ratio_ci_high"] is not None
+    with pytest.raises(ValueError, match="Mismatched"):
+        compute_interface_recovery_ratio(
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            ids_raw_orig=["a", "b"],
+            ids_raw_kd=["b", "a"],
+            ids_fair_orig=["a", "b"],
+            ids_fair_kd=["a", "b"],
+        )
+
+
+def test_09_corpus_r_recovery_strict_provenance_and_26spec_dataset_identity(tmp_path: Path) -> None:
+    """Astra 4.5 #9 + Claude P0-1/P1-2: Reject None turns, cross-source matches, ambiguous duplicates, and validate all 26 specs."""
+    assert extract_ground_truth_response_from_hf_row(
+        {"conversations": [{"from": "gpt", "value": None}]}, "openhermes_2_5"
+    ) is None
+
+    # Ambiguous duplicate prompts in the same source must be rejected (not silently matched!)
+    src_ambig = {
+        "openhermes_2_5": {
+            10: {"instruction": "Same prompt", "output": "Answer A"},
+            11: {"instruction": "Same prompt", "output": "Answer B"},
+        },
+        "magpie_align": {
+            0: {"instruction": "Cross source prompt", "response": "Magpie answer"},
+        },
+    }
+    t_bad = [
+        {"id": "openhermes_2_5_99", "domain": "general", "prompt": "Same prompt", "response": "T1"},
+        {"id": "openhermes_2_5_98", "domain": "general", "prompt": "Cross source prompt", "response": "T2"},
+    ]
+    r_amb, _, rep_amb = recover_source_response_corpus(t_bad, src_ambig, min_prompt_agreement=0.0)
+    assert len(r_amb) == 0 and rep_amb["ambiguous_prompt_rejections"] == 1
+
+    verify_teacher_decoding_parity({"teacher_decoding_config": dict(FROZEN_TEACHER_DECODING_CONFIG)}, FROZEN_TEACHER_DECODING_CONFIG)
+    with pytest.raises(ValueError):
+        verify_teacher_decoding_parity({"teacher_decoding_config": {"temperature": 0.7}}, FROZEN_TEACHER_DECODING_CONFIG)
+
+    # Magpie task_category filtering & natural-EOS rate matching in Arm N
+    assert is_hidden_math_text("A merchant sells 12 apples at 3 coins each...", "", "magpie_align", task_category="Math") is True
+    assert is_hidden_math_text("Write a haiku about autumn leaves.", "", "magpie_align", task_category="Creative Writing") is False
+
+    # Validate orchestrator `validate_dataset_identity` across ALL 5 Step-2 corpora and ALL 26 Step-2 specs (`Claude P0-1`!)
+    dummy_rows = [{"id": f"openhermes_2_5_{i}", "domain": "general", "prompt": f"P {i}", "response": f"R {i}"} for i in range(4)]
+    probe_q = tmp_path / "qwen3_probe.jsonl"
+    probe_o = tmp_path / "olmo2_probe.jsonl"
+    write_verified_step2_corpus_with_meta(
+        [{"id": "p0", "domain": "general", "prompt": "Probe Q?", "response": "Ans"}],
+        probe_q,
+        dataset_tag="qwen3_probe",
+        generator_model="Qwen/Qwen3-8B",
+        tokenizer_family="qwen3",
+        response_origin="probe",
+    )
+    write_verified_step2_corpus_with_meta(
+        [{"id": "p1", "domain": "general", "prompt": "Probe O?", "response": "Ans"}],
+        probe_o,
+        dataset_tag="olmo2_probe",
+        generator_model="allenai/OLMo-2-1124-7B-Instruct",
+        tokenizer_family="olmo2",
+        response_origin="probe",
+    )
+    tag_files: Dict[str, Tuple[Path, Path]] = {}
+    for dtag, gmod, tfam in (
+        ("qwen3_step2_source_r", R_GENERATOR_ID, "qwen3"),
+        ("qwen3_step2_teacher_t", "Qwen/Qwen3-8B", "qwen3"),
+        ("qwen3_step2_nonmath_n", "Qwen/Qwen3-8B", "qwen3"),
+        ("olmo2_step2_source_r", R_GENERATOR_ID, "olmo2"),
+        ("olmo2_step2_teacher_t", "allenai/OLMo-2-1124-7B-Instruct", "olmo2"),
+    ):
+        fp = tmp_path / f"{dtag}.jsonl"
+        write_verified_step2_corpus_with_meta(
+            dummy_rows, fp, dataset_tag=dtag, generator_model=gmod, tokenizer_family=tfam, response_origin="test"
+        )
+        tag_files[dtag] = (fp, probe_q if tfam == "qwen3" else probe_o)
+
+    for sp in build_step2_specs():
+        ds_p, pr_p = tag_files[sp.dataset_tag]
+        exp_gen = resolve_expected_generator_model_for_spec(sp)
+        validate_dataset_identity(
+            str(ds_p),
+            str(pr_p),
+            expected_dataset_tag=sp.dataset_tag,
+            expected_probe_tag=sp.probe_tag,
+            expected_generator_model=exp_gen,
+            expected_tokenizer_family=infer_tokenizer_family(sp.student_model),
+            expected_count=4,
+            require_probe=True,
+            allow_missing_meta_for_default=False,
+        )
+
+
+def test_10_joint_tokenization_exact_count_and_reserve_replenishment() -> None:
+    """Astra 4.5 #10 + Claude P1-3: Reject short counts (e.g. 99/100) and replenish dropped overlong rows to exact target."""
+    tok = _DummyByteUTF8Tokenizer()
+    r_main = [{"id": f"s_{i}", "prompt": f"Prompt {i}", "response": "Short R"} for i in range(100)]
+    t_main = [
+        {"id": f"s_{i}", "prompt": f"Prompt {i}", "response": ("X" * 300 if i < 2 else "Short T")}
+        for i in range(100)
+    ]
+    # Without reserve, 2 overlong rows drop (cutoff_len=120) -> 98 < 100 MUST raise ValueError!
+    with pytest.raises(ValueError, match="!= required_count"):
+        enforce_exact_joint_valid_pair_count(r_main, t_main, tok, tok, required_count=100, cutoff_len=120)
+
+    res_r = [{"id": f"res_{i}", "prompt": f"Res prompt {i}", "response": "Ok R"} for i in range(5)]
+    res_t = [{"id": f"res_{i}", "prompt": f"Res prompt {i}", "response": "Ok T"} for i in range(5)]
+    kr, kt, rep = enforce_exact_joint_valid_pair_count(
+        r_main, t_main, tok, tok, reserve_r=res_r, reserve_t=res_t, required_count=100, cutoff_len=120
+    )
+    assert len(kr) == len(kt) == 100
+    assert rep["dropped_during_joint_tokenization"] == 2 and rep["replenished_from_reserve"] == 2
+
+
+def test_11_math_heldout_1600_4col_schema_multibox_and_short_demo_probe_exclusion(tmp_path: Path) -> None:
+    """Astra 4.5 #11: Support 4-col `problem, level, solution, type`, exclude multi-box solutions, 4th short demo, and short probes."""
+    pool = [
+        {
+            "problem": f"Evaluate synthetic distinct integral configuration number {i} with parameter beta_{i}.",
+            "level": "Level 3",
+            "solution": f"By direct substitution we obtain \\boxed{{{i + 10}}}.",
+            "type": "Algebra" if i % 2 == 0 else "Precalculus",
+        }
+        for i in range(16)
+    ] + [
+        # Multi-box solution (`\boxed{-2}` and `\boxed{1}`) MUST be excluded!
+        {
+            "problem": "Find both roots of the synthetic quadratic equation u^2 + u - 2 = 0.",
+            "level": "Level 2",
+            "solution": "The roots are \\boxed{-2} and \\boxed{1}.",
+            "type": "Algebra",
+        },
+        # Exact 4th short MATH 4-shot demo (< 13 tokens!) MUST be excluded!
+        {
+            "problem": "Compute $\\frac{1}{2} + \\frac{1}{3}$.",
+            "level": "Level 1",
+            "solution": "Common denominator gives \\boxed{\\frac{5}{6}}.",
+            "type": "Prealgebra",
+        },
+        # Short probe prompt (< 13 tokens!) MUST be excluded!
+        {
+            "problem": "What is $7^2 + 1$?",
+            "level": "Level 1",
+            "solution": "We get \\boxed{50}.",
+            "type": "Prealgebra",
+        },
+    ]
+    man = build_math_heldout_1600(
+        pool,
+        math500_items=[{"question": pool[0]["problem"], "answer": "10"}],
+        gsm8k_test_items=[],
+        audited_training_corpora=[],
+        probe_items=[{"prompt": "What is $7^2 + 1$?", "response": "It is \\boxed{50}."}],
+        out_dir=tmp_path / "h1600",
+        target_count=10,
+        require_exact_500_math500_exclusions=False,
+    )
+    assert man["target_count"] == 10
+    assert man["excluded_counts"]["ambiguous_multi_or_zero_boxed_answer"] == 1
+    assert man["excluded_counts"]["math500_or_id"] == 1
+    assert man["excluded_counts"]["ngram13_or_exact_overlap"] >= 2  # both short demo & short probe caught!
+
+
+def test_12_solve_kl_matched_lambda_strict_upper_bound_and_bracketing() -> None:
+    """Astra 4.5 #12: Never query or return `lambda > upper_bound`, and flag unbracketed / non-finite functions."""
+    queried: List[float] = []
+
+    def _small_kl(lam: float) -> float:
+        queried.append(lam)
+        return 0.05 * lam
+
+    sol = solve_kl_matched_lambda(_small_kl, target_kl=0.10, upper_bound=0.6)
+    assert max(queried) <= 0.6 + 1e-12
+    assert sol["lambda_star"] <= 0.6 + 1e-12
+    assert sol["bracketed"] is False and sol["converged_within_tol"] is False
+
+    with pytest.raises(ValueError, match="Non-finite"):
+        solve_kl_matched_lambda(lambda _l: float("nan"), target_kl=0.10)
+
+
+def test_13_seed_blocked_gpu_schedule_eliminates_cross_card_confounding() -> None:
+    """Astra 4.5 #13 + Claude P0-4: Every Qwen seed keeps all 5 core + P/E arms on the EXACT same card."""
+    specs = build_step2_specs()
+    assert all(s.max_steps == 625 for s in specs)
+    sched = build_dual_stream_gpu_schedule(specs, num_cards=3)
+    run_to_card: Dict[str, int] = {}
+    for card_idx, streams in sched.items():
+        for rid in streams["primary_kd_stream"] + streams["companion_ce_stream"]:
+            run_to_card[rid] = card_idx
+    assert len(run_to_card) == 26
+
+    for sd in STEP2_CORE_SEEDS:
+        qwen_seed_cards = {
+            run_to_card[s.run_id]
+            for s in specs
+            if s.seed == sd and s.batch_group in ("STEP2_QWEN_CORE", "STEP2_QWEN_FACTORIAL")
+        }
+        assert len(qwen_seed_cards) == 1, f"Seed {sd} Qwen arms split across cards {qwen_seed_cards}!"
+
+    for sd in (31001, 31002):
+        olmo_seed_cards = {run_to_card[s.run_id] for s in specs if s.seed == sd and s.batch_group == "STEP2_OLMO2_REPL"}
+        assert len(olmo_seed_cards) == 1, f"Seed {sd} OLMo arms split across cards {olmo_seed_cards}!"
+
+
+def test_14_outcome_tree_hierarchical_tost_and_four_regime_2x2() -> None:
+    """Astra 4.5 #14 + Claude P1-5/P1-6: Outcome II requires `R >= 0.50` & TOST equivalence; 2x2 distinguishes OR/AND/single/additive."""
+    # 1. Four-regime 2x2 verification
+    assert compute_two_by_two_prefix_eos_factorial([0.06, 0.08], [0.95, 0.96], [0.10, 0.12], [0.98, 0.99])["attribution"] == "predominantly_teacher_prefix_conditioning"
+    assert compute_two_by_two_prefix_eos_factorial([0.06, 0.08], [0.10, 0.12], [0.95, 0.96], [0.98, 0.99])["attribution"] == "predominantly_terminal_eos_masking"
+    assert compute_two_by_two_prefix_eos_factorial([0.06, 0.08], [0.95, 0.96], [0.94, 0.95], [0.98, 0.99])["attribution"] == "redundant_or_gate_either_fix_suffices"
+    assert compute_two_by_two_prefix_eos_factorial([0.06, 0.08], [0.12, 0.14], [0.11, 0.13], [0.98, 0.99])["attribution"] == "synergistic_and_gate_both_fixes_required"
+    assert compute_two_by_two_prefix_eos_factorial([0.06, 0.06], [0.52, 0.52], [0.52, 0.52], [0.98, 0.98])["attribution"] == "additive_dual_contribution"
+
+    # 2. Outcome II rejected when `max_interface_recovery_ratio < 0.50`, accepted when `>= 0.50` and TOST 90% CI within +-2pp
+    same_math = [[1.0] * 500 + [0.0] * 1100 for _ in range(3)]
+    kc_gsm = [[1.0] * 1000 + [0.0] * 319 for _ in range(3)]
+    kb_gsm = [[1.0] * 100 + [0.0] * 1219 for _ in range(3)]
+
+    out_low_rec = evaluate_step2_outcome_tree(
+        heldout_math_T_per_seed=same_math,
+        heldout_math_R_per_seed=same_math,
+        heldout_math_N_per_seed=same_math,
+        gsm8k_self_term_Kchat_per_seed=kc_gsm,
+        gsm8k_self_term_Kbare_per_seed=kb_gsm,
+        max_interface_recovery_ratio=0.30,
+    )
+    assert out_low_rec["outcome"] != "Outcome_II_Primarily_Contract_And_Source_Data_Transfer"
+
+    out_ii_ok = evaluate_step2_outcome_tree(
+        heldout_math_T_per_seed=same_math,
+        heldout_math_R_per_seed=same_math,
+        heldout_math_N_per_seed=same_math,
+        gsm8k_self_term_Kchat_per_seed=kc_gsm,
+        gsm8k_self_term_Kbare_per_seed=kb_gsm,
+        max_interface_recovery_ratio=0.72,
+    )
+    assert out_ii_ok["outcome"] == "Outcome_II_Primarily_Contract_And_Source_Data_Transfer"
+
+    # Hierarchical bootstrap reflects inter-seed variance (wider CI than identical seeds)
+    h_noisy = hierarchical_seed_item_bootstrap_diff(
+        [[1.0] * 70 + [0.0] * 30, [1.0] * 40 + [0.0] * 60, [1.0] * 55 + [0.0] * 45],
+        [[1.0] * 50 + [0.0] * 50] * 3,
+    )
+    assert h_noisy["ci_high"] - h_noisy["ci_low"] > 0.10
+
+
+def test_15_blind_cohort_barrier_blocks_unfrozen_2d1_and_2d2_sidecar_audit() -> None:
+    """Astra 4.5 #15: Sidecar must refuse `s2d1_*` and `s2d2_*` registered blind runs without verified freeze manifest."""
+    with pytest.raises(RuntimeError, match="Blind-cohort barrier triggered"):
+        enforce_blind_cohort_barrier_if_applicable(
+            run_id="s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
+            model_path="/var/tmp/runs/s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
+            blind_freeze_json=None,
+        )
+    # Dual / conflicting adapter directories (`peft_lora_dir` + `bundle_dir_for_runtime`) MUST fail closed (`Astra P0-15`)!
+    with pytest.raises(ValueError, match="Conflicting adapter arguments"):
+        enforce_blind_cohort_barrier_if_applicable(
+            run_id="innocent_run",
+            model_path="Qwen/Qwen3-4B-Base",
+            peft_lora_dir="/var/tmp/runs/s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
+            bundle_dir_for_runtime="/var/tmp/runs/innocent_bundle",
+            blind_freeze_json=None,
+        )
+    # Blind PEFT path alone with innocent run_id MUST also be blocked!
+    with pytest.raises(RuntimeError, match="Blind-cohort barrier triggered"):
+        enforce_blind_cohort_barrier_if_applicable(
+            run_id="innocent_alias",
+            model_path="Qwen/Qwen3-4B-Base",
+            peft_lora_dir="/var/tmp/runs/s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
+            blind_freeze_json=None,
+        )
+    # Non-blind Step-1 / Step-2 runs pass through cleanly
+    enforce_blind_cohort_barrier_if_applicable(
+        run_id="p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s31001",
+        model_path="/var/tmp/runs/p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s31001",
+        blind_freeze_json=None,
+    )
+
+
+def test_16_arm_n_math_first_row_hidden_math_order_and_eos_rate_guard() -> None:
+    """Astra Round-2 P0-07 counterexamples: math row 0, hidden-math general before math, and EOS-rate mismatch rejection."""
+    tok = _DummyByteUTF8Tokenizer()
+    # Case A: First row is math, second row is hidden-math general, third row is math, fourth is clean general!
+    aligned_t = [
+        {"id": "gsm8k_train_0", "domain": "math", "prompt": "What is 2+2?", "response": "4", "teacher_finish_reason": "stop"},
+        {"id": "magpie_align_1", "domain": "general", "task_category": "Math", "prompt": "Count coins.", "response": "12", "teacher_finish_reason": "stop"},
+        {"id": "math_train_2", "domain": "math", "prompt": "Solve x=1", "response": "1", "teacher_finish_reason": "stop"},
+        {"id": "openhermes_2_5_3", "domain": "general", "prompt": "Write a poem.", "response": "Roses are red.", "teacher_finish_reason": "stop"},
+    ]
+    cands_ok = [
+        {"id": f"openhermes_2_5_{10 + i}", "domain": "general", "source": "openhermes_2_5", "prompt": f"Clean general {i}", "response": "4", "teacher_finish_reason": "stop"}
+        for i in range(4)
+    ]
+    out_n, rep_n = build_non_math_replacement_corpus(
+        aligned_t, cands_ok, student_tokenizer=tok, max_token_exposure_rel_diff=0.50, max_eos_rate_abs_diff=0.02
+    )
+    assert len(out_n) == 4
+    assert rep_n["replaced_math_domain_rows"] == 2
+    assert rep_n["replaced_hidden_math_in_general_code_rows"] == 1
+    assert rep_n["retained_clean_non_math_rows"] == 1
+    assert out_n[3]["id"] == "openhermes_2_5_3"
+
+    # Case B: Natural-stop targets (`100%` stop) with ONLY length-truncated replacements (`0%` stop) MUST fail closed!
+    cands_trunc = [
+        {"id": f"openhermes_2_5_{30 + i}", "domain": "general", "source": "openhermes_2_5", "prompt": f"Trunc {i}", "response": "4", "teacher_finish_reason": "length"}
+        for i in range(4)
+    ]
+    with pytest.raises(ValueError, match="natural-EOS rate mismatch"):
+        build_non_math_replacement_corpus(
+            aligned_t, cands_trunc, student_tokenizer=tok, max_token_exposure_rel_diff=0.50, max_eos_rate_abs_diff=0.02
+        )
+
+
+def test_17_paired_vector_id_reordering_disjoint_rejection_and_undefined_recovery() -> None:
+    """Astra Round-2 P0-11 counterexamples: reversed R records yield [0,0] pp & Outcome II; disjoint IDs fail; None recovery != Outcome III."""
+    ref_ids = [f"item_{i}" for i in range(1600)]
+    t_scores = [1.0 if (i % 3 == 0) else 0.0 for i in range(1600)]
+    # Reversed order of identical per-ID scores
+    rev_ids = list(reversed(ref_ids))
+    rev_scores = list(reversed(t_scores))
+
+    canon_ids, t_aligned = _align_and_validate_paired_vector_by_id(
+        ref_ids, t_scores, reference_ids=None, expected_count=1600, label="T"
+    )
+    _, r_aligned = _align_and_validate_paired_vector_by_id(
+        rev_ids, rev_scores, reference_ids=canon_ids, expected_count=1600, label="R_reversed"
+    )
+    assert t_aligned == r_aligned
+
+    # Disjoint IDs MUST raise ValueError!
+    with pytest.raises(ValueError, match="ID set mismatch"):
+        _align_and_validate_paired_vector_by_id(
+            [f"other_{i}" for i in range(1600)], t_scores, reference_ids=canon_ids, expected_count=1600, label="R_disjoint"
+        )
+
+    kc_gsm = [[1.0] * 1000 + [0.0] * 319 for _ in range(3)]
+    kb_gsm = [[1.0] * 100 + [0.0] * 1219 for _ in range(3)]
+    out_rev = evaluate_step2_outcome_tree(
+        heldout_math_T_per_seed=[t_aligned] * 3,
+        heldout_math_R_per_seed=[r_aligned] * 3,
+        heldout_math_N_per_seed=[r_aligned] * 3,
+        gsm8k_self_term_Kchat_per_seed=kc_gsm,
+        gsm8k_self_term_Kbare_per_seed=kb_gsm,
+        max_interface_recovery_ratio=0.70,
+        item_ids_math=canon_ids,
+    )
+    assert out_rev["T_minus_R_math1600"]["tost_90ci_low"] == pytest.approx(0.0)
+    assert out_rev["T_minus_R_math1600"]["tost_90ci_high"] == pytest.approx(0.0)
+    assert out_rev["outcome"] == "Outcome_II_Primarily_Contract_And_Source_Data_Transfer"
+
+    # Undefined recovery (`max_interface_recovery_ratio=None`) with zero stopping gap MUST NOT produce false Outcome III!
+    out_undef_rec = evaluate_step2_outcome_tree(
+        heldout_math_T_per_seed=[t_aligned] * 3,
+        heldout_math_R_per_seed=[r_aligned] * 3,
+        heldout_math_N_per_seed=[r_aligned] * 3,
+        gsm8k_self_term_Kchat_per_seed=kb_gsm,
+        gsm8k_self_term_Kbare_per_seed=kb_gsm,
+        max_interface_recovery_ratio=None,
+    )
+    assert out_undef_rec["outcome"] == "Outcome_Undecided_Report_Exact_Intervals_Without_PostHoc_Stopping"
+
+
+def test_18_strict_gate1a_embedded_response_leak_empty_box_and_addendum3_binding(tmp_path: Path) -> None:
+    """Astra Round-2 P0-04, P0-05, P0-08, P0-14 & Addendum 3 SHA-256 implementation binding."""
+    import threading
+
+    # 1. Empty `\boxed{}` truthiness parity with frozen P0 (`"42 \boxed{}"` falls back to `"42"`)
+    sc = score_math_p0_compatible_records(
+        [{"id": "m_empty_box", "question": "6*7?", "answer": "42"}],
+        [{"text": "#### 42 \\boxed{}", "token_ids": [1], "finish_reason": "stop", "stop_reason": None}],
+    )
+    assert sc[0]["correct"] == 1.0 and sc[0]["strict_boxed_correct"] == 0.0
+
+    # 2. Empty Gate-1A Orig evidence record MUST be rejected!
+    with pytest.raises(RuntimeError):
+        validate_gate1a_report_strict({"all_same_card_aa_passed": True, "anchors": {"orig_qwen3_1p7b_base": {}}})
+
+    # 3. 9-word math question embedded verbatim inside a probe `response` MUST be excluded from MATH-Heldout-1600!
+    embedded_9word_q = "Find the unique positive prime divisor of ninety one."
+    pool = [
+        {
+            "problem": f"Distinct synthetic combinatorics lattice question number {i} with parameter zeta_{i}.",
+            "level": "Level 2",
+            "solution": f"Answer is \\boxed{{{i + 5}}}.",
+            "type": "Counting & Probability",
+        }
+        for i in range(6)
+    ] + [
+        {
+            "problem": embedded_9word_q,
+            "level": "Level 1",
+            "solution": "Since 91 = 7 * 13, wait \\boxed{7}.",
+            "type": "Number Theory",
+        }
+    ]
+    probe_with_embedded = [
+        {
+            "prompt": "Give me an example number theory exercise.",
+            "response": f"Sure! Try solving this exercise: {embedded_9word_q} Then check your work.",
+        }
+    ]
+    h_dir = tmp_path / "held_emb"
+    man = build_math_heldout_1600(
+        pool,
+        math500_items=[],
+        gsm8k_test_items=[],
+        audited_training_corpora=[],
+        probe_items=probe_with_embedded,
+        out_dir=h_dir,
+        target_count=5,
+        require_exact_500_math500_exclusions=False,
+        corpus_digests={
+            fn: hashlib.sha256(b"test").hexdigest()
+            for fn in (
+                "qwen3_step2_source_r.jsonl",
+                "qwen3_step2_teacher_t.jsonl",
+                "qwen3_step2_nonmath_n.jsonl",
+                "olmo2_step2_source_r.jsonl",
+                "olmo2_step2_teacher_t.jsonl",
+                "qwen3_probe.jsonl",
+                "olmo2_probe.jsonl",
+            )
+        },
+    )
+    selected_qs = [
+        json.loads(ln)["question"]
+        for ln in (h_dir / "math_heldout_1600_questions.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert embedded_9word_q not in selected_qs
+    assert man["excluded_counts"]["ngram13_or_exact_overlap"] >= 1
+
+    # Tampered downloaded corpus digest MUST be rejected by `verify_heldout_manifest_and_corpus_digests`
+    d_dir = tmp_path / "data_d"
+    d_dir.mkdir()
+    for fn in man["audited_corpus_and_probe_sha256"]:
+        (d_dir / fn).write_bytes(b"test")
+    verify_heldout_manifest_and_corpus_digests(h_dir, d_dir)
+    (d_dir / "qwen3_step2_source_r.jsonl").write_bytes(b"tampered!")
+    with pytest.raises(RuntimeError, match="audited digest"):
+        verify_heldout_manifest_and_corpus_digests(h_dir, d_dir)
+
+    # 4. Warmup timeout MUST raise TimeoutError rather than silently admitting companion!
+    lk = threading.Lock()
+    with pytest.raises(TimeoutError):
+        _wait_for_primary_steady_state(tmp_path, {"stalled_kd_run"}, lk, min_step=2, timeout_s=0.05, poll_s=0.01)
+
+    # 5. Live repository `Addendum 3` 7-file cryptographic SHA-256 binding verification
+    repo_root = Path(__file__).resolve().parents[1]
+    bound = verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md", repo_root=repo_root)
+    assert len(bound) == 7
+    assert bound["neo_modern/eval_harness.py"] == FROZEN_EVAL_HARNESS_SHA256
+    assert bound["neo_modern/data_pipeline.py"] == FROZEN_DATA_PIPELINE_SHA256
+

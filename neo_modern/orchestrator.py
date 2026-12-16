@@ -6135,6 +6135,22 @@ def _default_stage2_dataset_map(
     }
 
 
+R_GENERATOR_ID = "source_ground_truth:8_seed_datasets"
+
+
+def resolve_expected_generator_model_for_spec(spec_obj: ExperimentSpec) -> str:
+    """Single canonical expected `generator_model` resolver shared by `orchestrator`, `campaign`, and tests."""
+    if spec_obj.dataset_tag.endswith("_source_r"):
+        return R_GENERATOR_ID
+    if spec_obj.dataset_tag == "self_kd_orig_1p7b_10k":
+        return "Qwen/Qwen3-1.7B-Base"
+    if spec_obj.dataset_tag == "qwen3_8b_10k":
+        return "Qwen/Qwen3-8B"
+    if spec_obj.dataset_tag.startswith("self_kd"):
+        return spec_obj.student_model
+    return spec_obj.teacher_model
+
+
 def run_orchestrator(
     manifest: Sequence[ExperimentSpec],
     *,
@@ -6276,7 +6292,7 @@ def run_orchestrator(
                 key = (s.dataset_tag, s.probe_tag, ds_p, pr_p)
                 if key not in checked_tags:
                     checked_tags.add(key)
-                    exp_gen = s.student_model if s.dataset_tag == "self_kd_orig_1p7b_10k" else s.teacher_model
+                    exp_gen = resolve_expected_generator_model_for_spec(s)
                     src_for_self = None
                     if s.dataset_tag == "self_kd_orig_1p7b_10k":
                         if eff_dataset_map and "qwen3_8b_10k" in eff_dataset_map:
@@ -6768,15 +6784,7 @@ if __name__ == "__main__":
         if args.single_run_id and spec_obj.run_id != args.single_run_id:
             raise SystemExit(f"--spec_json run_id={spec_obj.run_id!r} != --single_run_id={args.single_run_id!r}")
         if spec_obj.stage.startswith("stage2") and spec_obj.stage != "stage2_eval_only" and not args.eval_pending_only:
-            exp_gen = (
-                "Qwen/Qwen3-1.7B-Base"
-                if spec_obj.dataset_tag == "self_kd_orig_1p7b_10k"
-                else (
-                    "Qwen/Qwen3-8B"
-                    if spec_obj.dataset_tag == "qwen3_8b_10k"
-                    else (spec_obj.student_model if spec_obj.dataset_tag.startswith("self_kd") else spec_obj.teacher_model)
-                )
-            )
+            exp_gen = resolve_expected_generator_model_for_spec(spec_obj)
             src_for_self = None
             if spec_obj.dataset_tag == "self_kd_orig_1p7b_10k":
                 cand_src = Path(args.dataset_jsonl).parent / "qwen3_8b_10k.jsonl"
@@ -6785,7 +6793,11 @@ if __name__ == "__main__":
                         f"Dataset {spec_obj.dataset_tag!r} requires canonical prompt-source file {cand_src} for prompt-parity verification!"
                     )
                 src_for_self = str(cand_src)
-            exp_cnt = 10000 if spec_obj.dataset_tag.endswith("_10k") else None
+            exp_cnt = (
+                10000
+                if (spec_obj.dataset_tag.endswith("_10k") or spec_obj.dataset_tag.startswith(("qwen3_step2_", "olmo2_step2_")))
+                else None
+            )
             validate_dataset_identity(
                 args.dataset_jsonl,
                 args.probe_jsonl if (args.probe_jsonl and Path(args.probe_jsonl).exists()) else None,
@@ -6839,7 +6851,7 @@ if __name__ == "__main__":
             raise SystemExit(f"run_id {args.single_run_id!r} not found in manifest={args.manifest!r}, tiers={tiers}")
         s_one = matches[0]
         if s_one.stage.startswith("stage2") and s_one.stage != "stage2_eval_only" and not args.eval_pending_only:
-            exp_gen = s_one.student_model if s_one.dataset_tag == "self_kd_orig_1p7b_10k" else s_one.teacher_model
+            exp_gen = resolve_expected_generator_model_for_spec(s_one)
             src_for_self = None
             if s_one.dataset_tag == "self_kd_orig_1p7b_10k":
                 cand_src = Path(args.dataset_jsonl).parent / "qwen3_8b_10k.jsonl"

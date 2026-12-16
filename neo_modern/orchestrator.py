@@ -281,7 +281,10 @@ def detect_hardware_profile(
     )
     var_tmp_free = float(mock_var_tmp_free_gb) if mock_var_tmp_free_gb is not None else _disk_free_gb("/var/tmp")
 
-    if shm_free >= min_shm_gb:
+    if mock_shm_free_gb is None and os.environ.get("NEO_MERGED_ROOT"):
+        merged_root = str(os.environ["NEO_MERGED_ROOT"]).strip()
+        shm_fallback = not merged_root.startswith("/dev/shm")
+    elif shm_free >= min_shm_gb:
         merged_root = "/dev/shm/neo_merged"
         shm_fallback = False
     else:

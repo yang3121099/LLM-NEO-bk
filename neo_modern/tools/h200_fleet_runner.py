@@ -78,7 +78,7 @@ if __name__ == "__main__":
     elif ROLE.startswith("KR_PRO6000"):
         WORK = Path("/var/tmp/neo_kr")
         REPO = WORK / "LLM-Neo"
-        MERGED_ROOT = Path("/dev/shm/neo_kr_merged")
+        MERGED_ROOT = WORK / "merged_scratch"
     elif ROLE.startswith("FR_PRO6000"):
         WORK = Path("/var/tmp/neo_fr")
         REPO = WORK / "LLM-Neo"
@@ -94,7 +94,7 @@ if __name__ == "__main__":
     elif ROLE == "FR2_A100_GPU_0":
         WORK = Path("/var/tmp/neo_fr2")
         REPO = WORK / "LLM-Neo"
-        MERGED_ROOT = Path("/dev/shm/neo_fr2_merged")
+        MERGED_ROOT = WORK / "merged_scratch"
     else:
         WORK = Path("/var/tmp/neo_h200")
         REPO = WORK / "LLM-Neo"
@@ -118,7 +118,7 @@ if __name__ == "__main__":
     else:
         HF_CACHE = Path("/dev/shm/neo_hf_cache") if shm_total_gb >= 250.0 else (WORK / "hf_cache")
     HF_CACHE.mkdir(parents=True, exist_ok=True)
-    SHM_TMP = Path("/dev/shm/neo_tmp")
+    SHM_TMP = (WORK / "tmp") if shm_total_gb < 250.0 else Path("/dev/shm/neo_tmp")
     SHM_TMP.mkdir(parents=True, exist_ok=True)
 
     if ROLE == "H200_8X_GPUS_2_7":
@@ -139,6 +139,7 @@ if __name__ == "__main__":
         or ROLE.startswith("JP_PRO6000")
         or ROLE.startswith("FR_PRO6000")
         or ROLE.startswith("AU2_PRO6000")
+        or ROLE == "FR2_A100_GPU_0"
     )
     BASE_ENV = dict(os.environ)
     BASE_ENV.update({
@@ -146,6 +147,7 @@ if __name__ == "__main__":
         "NEO_REPO_ROOT": str(REPO),
         "HF_HOME": str(HF_CACHE),
         "TMPDIR": str(SHM_TMP),
+        "NEO_MERGED_ROOT": str(MERGED_ROOT),
         "HF_TOKEN": HF_TOKEN,
         "NEO_HF_SUBDIR": "llm_neo_stage2_2027",
         "NEO_ALLOW_80G_ALL_STAGE2": "1",
@@ -2119,14 +2121,13 @@ elif ROLE == "KR_PRO6000_GPU_0":
                 "s2b_qwen3_1p7b_skl_lowlr_r16_lr2p5e-06_s42",
                 "s2d1_qwen3_4b_skl_lowlr_r16_lr1e-05_s42",
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s42",
-            ],
-            [
                 "s2d1_qwen3_4b_skl_r16_lr2e-05_s44",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s43",
                 "s2d1_qwen3_4b_skl_r64_lr2e-05_s44",
                 "s2d1_qwen3_4b_seqkd_r16_lr2e-05_s44",
                 "s2d1_qwen3_4b_fkl_r16_lr2e-05_s44",
             ],
+            [],
         )
     }
 elif ROLE == "JP_PRO6000_GPU_0":

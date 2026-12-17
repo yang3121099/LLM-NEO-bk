@@ -2099,10 +2099,20 @@ def run_training(
                     offload_mods.append(teacher.lm_head)
             t_inner = getattr(teacher, "model", None)
             t_layers = getattr(t_inner, "layers", None) if t_inner is not None else None
-            n_off = int(os.environ.get("NEO_TEACHER_OFFLOAD_LAYERS") or (24 if need_4b_full_80g_offload else 4))
-            if t_layers is not None and len(t_layers) >= max(8, n_off):
-                for lyr in list(t_layers)[-n_off:]:
-                    offload_mods.append(lyr)
+            _raw_noff = os.environ.get("NEO_TEACHER_OFFLOAD_LAYERS")
+            n_off = (
+                int(_raw_noff)
+                if (_raw_noff is not None and str(_raw_noff).strip() != "")
+                else (8 if need_4b_full_80g_offload else 4)
+            )
+            if t_layers is not None:
+                if n_off < 0 or n_off > len(t_layers):
+                    raise ValueError(
+                        f"Invalid NEO_TEACHER_OFFLOAD_LAYERS={n_off}; expected integer in 0..{len(t_layers)}."
+                    )
+                if n_off > 0 and len(t_layers) >= min(8, n_off):
+                    for lyr in list(t_layers)[-n_off:]:
+                        offload_mods.append(lyr)
             for mod in offload_mods:
                 mod.to("cpu")
                 mod.register_forward_pre_hook(lambda m, inp: m.to(device) and None)
@@ -2793,7 +2803,17 @@ def run_training(
                         )
 
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-            optimizer.step()
+            if need_4b_full_80g_offload:
+                _prev_foreach = [pg.get("foreach") for pg in optimizer.param_groups]
+                try:
+                    for pg in optimizer.param_groups:
+                        pg["foreach"] = False
+                    optimizer.step()
+                finally:
+                    for pg, prev_f in zip(optimizer.param_groups, _prev_foreach):
+                        pg["foreach"] = prev_f
+            else:
+                optimizer.step()
             scheduler.step()
             global_step += 1
             effective_supervised_tokens += int(total_step_tokens.item())

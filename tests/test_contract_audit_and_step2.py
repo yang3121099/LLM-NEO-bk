@@ -5990,7 +5990,7 @@ def test_26_round10_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     bound12_r10 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked" and len(bound12_r10) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r10) == 12
 
     # --- 2. R10-1: `continued_into_new_question=True` with `hit_delimiter=None`, `threshold=NaN`, and gate discrepancy ---
     clean_olmo_rows = [
@@ -6646,7 +6646,7 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r11 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked" and len(bound12_r11) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r11) == 12
 
     # --- 1. R11-1: Actual `score_termination_intervention_records` with `stop_reason=100257` under `{100257}` vs `{101}` ---
     gsm_items_1319 = [{"id": f"gsm8k_{i}", "question": f"Q{i}?", "answer": "42"} for i in range(1319)]
@@ -7552,7 +7552,7 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r12 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked" and len(bound12_r12) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r12) == 12
     assert camp.CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256 == "9a3cdc38c270c378066dc26cf3561b1024241bbb9918c91eaa1242631af13d62"
 
     # --- 1. R12-5: Complete Producer -> 3-File Bundle -> Strict Reader across Physical GPUs 0, 1, and 2! ---
@@ -8416,7 +8416,7 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r13 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked" and len(bound12_r13) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r13) == 12
 
     # --- 1. R13-1 Scorer-level strict EOS-only generation contract ---
     one_item = [{"id": "gsm8k_0", "question": "6*7?", "answer": "42"}]
@@ -9119,7 +9119,7 @@ def test_30_round14_dual_all_blockers_closed(
     from neo_modern.train_kd import tokenize_and_validate_sft_examples
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
     assert camp.CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256 == "06b04dd98152fbc036362b18a7d595577bc57589915f31bc640f9a692c7fa820"
     assert camp.CANONICAL_QWEN3_PROBE_SHA256 == "e1d7ccb2723d2ef8c5ebfe7e885ce370af5c1c193db86345772fce219ad891a5"
     bound12_r14 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
@@ -10064,7 +10064,7 @@ def test_31_round15_dual_all_blockers_closed(
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r15 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked" and len(bound12_r15) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r15) == 12
 
     # --- 1. Opus R15-1 + Astra R15-4 + Astra R15-8B: Real historical metadata & reachable fallback vs falsy/Step-2 tamper ---
     s2a_seq_sp = next(s for s in build_stage2_manifest() if s.run_id == "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42")
@@ -10841,7 +10841,7 @@ def test_32_round16_dual_all_blockers_closed(
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r16 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked" and len(bound12_r16) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r16) == 12
 
     # --- 1. Opus R16-1 + Astra R16-1 + Astra R16-2: Stop-string vLLM batches, partial UTF-8 on length, & leading-newline strictness ---
     q_tok16 = _DummyByteUTF8Tokenizer()
@@ -11462,7 +11462,7 @@ def test_33_round17_dual_all_blockers_closed(
     from neo_modern.data_pipeline import _canonical_hash
     from neo_modern.train_kd import TrainKDConfig, _compute_training_hash
 
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
     bound17 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
@@ -12197,7 +12197,7 @@ def test_34_round18_dual_all_blockers_closed(
     from neo_modern.step2_supervision_matrix import build_dual_stream_gpu_schedule, build_step2_specs
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
     bound18 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
     assert len(bound18) == 12
 
@@ -12979,7 +12979,7 @@ def test_35_round19_dual_all_blockers_closed(
     from neo_modern.step2_supervision_matrix import build_dual_stream_gpu_schedule, build_step2_specs
     from neo_modern.tools.wave3_decisive_verification import CANONICAL_QWEN3_PROBE_SHA256
 
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.9_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
     bound19 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
@@ -13069,6 +13069,23 @@ def test_35_round19_dual_all_blockers_closed(
     )
     assert sc_r19["self_terminated_accuracy"] == 1.0
 
+    # Astra R20-1 exact sequence `[21704, 249, 820, 220, 19, 17, 198, 820, 21704, 151644, 151643]` (`151644 = <|im_start|>` skipped by canonical decode!):
+    r20_seq = [21704, 249, 820, 220, 19, 17, 198, 820, 21704, 151644, 151643]
+    u_txt_r20, dang_r20 = cae._resolve_canonical_decode_and_utf8_tail(r20_seq[:-1], q19_tok)
+    assert dang_r20 is True
+    assert u_txt_r20 == "∛#### 42\n####"
+    rec_r20 = cae._reconcile_vllm_incremental_utf8_holdback("∛#### 42\n####", r20_seq, q_eos, q19_tok)
+    ver_r20 = cae._verify_decoded_text_matches_token_ids(rec_r20, r20_seq, q_eos, q19_tok, "r20_special_mask", finish_reason="stop")
+    assert ver_r20 == "∛#### 42\n####"
+    sc_r20, _ = cae.score_termination_intervention_records(
+        "gsm8k",
+        [{"id": "g_r20", "answer": "42"}],
+        [{"text": ver_r20, "token_ids": r20_seq, "num_tokens": len(r20_seq), "finish_reason": "stop", "stop_reason": None}],
+        eos_id_set=q_eos,
+        tokenizer=q19_tok,
+    )
+    assert sc_r20["self_terminated_accuracy"] == 1.0
+
     # Opus N1 `[... 11995]` (`" \xe2\x88"`), `[... 2858, 234]` (`" \xe2" + "\x88"`), `[... 29333]` (`" \ufffd"`), `[... 82266]` (`".\ufffd"`):
     base_42 = [820, 220, 19, 17]  # `"#### 42"`
     for tail_toks, vllm_held_text, exp_unique in (
@@ -13092,6 +13109,11 @@ def test_35_round19_dual_all_blockers_closed(
     rec_drop_before_fffd = cae._reconcile_vllm_incremental_utf8_holdback("#### 4", base_42 + [29333], q_eos, q19_tok)
     with pytest.raises(ValueError, match="contradicts unique canonical token_ids"):
         cae._verify_decoded_text_matches_token_ids(rec_drop_before_fffd, base_42 + [29333], q_eos, q19_tok, "r19_drop_before_fffd", finish_reason="length")
+    # Astra R20 line 33: Feeding partial `"#### 42 "` (which is NOT an exact `j`-token holdback prefix for `[... 29333]`) MUST ALSO FAIL CLOSED!
+    rec_partial_29333 = cae._reconcile_vllm_incremental_utf8_holdback("#### 42 ", base_42 + [29333], q_eos, q19_tok)
+    assert rec_partial_29333 == "#### 42 "
+    with pytest.raises(ValueError, match="contradicts unique canonical token_ids"):
+        cae._verify_decoded_text_matches_token_ids(rec_partial_29333, base_42 + [29333], q_eos, q19_tok, "r20_partial_29333", finish_reason="length")
 
     # --- 2, 4, & 5. End-to-End `phase_step2_analyze` + `_clone_identical_weight_sidecar_audit` + `R19-5` ---
     pr_raw19, _ = _get_cached_r13_step2_assets()
@@ -13449,6 +13471,38 @@ def test_35_round19_dual_all_blockers_closed(
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(camp.subprocess, "run", _plant_oov_999999)
+    with pytest.raises(RuntimeError, match="failed input/model authentication"):
+        camp.phase_prepare_step2_assets(w_prep19, dry_run_no_gpu=False)
+
+    # Opus R20 P2 #4a: Valid in-vocab `teacher_token_ids` with mismatched `teacher_raw_text_sha256` ALSO FAILS CLOSED!
+    def _plant_bad_raw_sha(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(cmd, list) and "--_internal_vllm_worker" in cmd:
+            in_p = Path(cmd[cmd.index("--worker_in") + 1])
+            out_p = Path(cmd[cmd.index("--worker_out") + 1])
+            m_arg = str(cmd[cmd.index("--worker_model") + 1])
+            eos_tok = 151645 if "qwen" in m_arg.lower() else 100257
+            prompts_b = [json.loads(ln) for ln in in_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            bad_sha_rows = [
+                {
+                    **p_r,
+                    "response": "12",
+                    "teacher_token_ids": [4 + ord("1"), 4 + ord("2"), eos_tok],
+                    "teacher_raw_text_sha256": "0" * 64,
+                    "teacher_stripped_tokens": 0,
+                    "teacher_finish_reason": "stop",
+                    "teacher_raw_finish_reason": "stop",
+                    "teacher_stop_reason": None,
+                    "teacher_raw_stop_reason": eos_tok,
+                    "teacher_final_token_id": eos_tok,
+                    "teacher_num_tokens": 3,
+                    "teacher_has_interior_eos": False,
+                }
+                for p_r in prompts_b
+            ]
+            out_p.write_text("\n".join(json.dumps(x) for x in bad_sha_rows) + "\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(camp.subprocess, "run", _plant_bad_raw_sha)
     with pytest.raises(RuntimeError, match="failed input/model authentication"):
         camp.phase_prepare_step2_assets(w_prep19, dry_run_no_gpu=False)
 

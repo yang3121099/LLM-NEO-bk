@@ -858,7 +858,29 @@ def _resolve_canonical_decode_and_utf8_tail(
     if not canonical_dec.endswith("\ufffd") or len(content_tids) == 0:
         return canonical_dec, False
 
-    tail_ids = [int(x) for x in content_tids[-min(16, len(content_tids)) :]]
+    # Astra R20-1 Fix: Filter out special tokens that `skip_special_tokens=True` ignores (e.g. `[21704, 151644]` where
+    # `151644 = <|im_start|>` is skipped by canonical decode) BEFORE inspecting trailing visible bytes!
+    spec_id_set: Set[int] = {
+        int(x) for x in (getattr(tokenizer, "all_special_ids", None) or ()) if isinstance(x, int) and not isinstance(x, bool)
+    }
+    visible_tail_rev: List[int] = []
+    for raw_tid in reversed(content_tids):
+        t_cand = int(raw_tid)
+        if t_cand in spec_id_set:
+            continue
+        try:
+            if _decode_canonical_skip_special(tokenizer, [t_cand]) == "" and str(
+                tokenizer.decode([t_cand], skip_special_tokens=False)
+            ) != "":
+                continue
+        except Exception:
+            pass
+        visible_tail_rev.append(t_cand)
+        if len(visible_tail_rev) >= 16:
+            break
+    tail_ids = list(reversed(visible_tail_rev))
+    if not tail_ids:
+        return canonical_dec, False
 
     # 1. Exact RFC-3629 raw-byte tail suffix check on ByteLevel BPE / `<0xHH>` byte-fallback tokenizers:
     #    Scan BACKWARDS from `tail_ids[-1]` until `>= 4` raw tail bytes are collected (or an added special-token
@@ -936,13 +958,13 @@ def _resolve_canonical_decode_and_utf8_tail(
                     lit_ids = [int(x) for x in tokenizer.encode("\ufffd" * k_rep, add_special_tokens=False)]
                 except TypeError:
                     lit_ids = [int(x) for x in tokenizer.encode("\ufffd" * k_rep)]
-                if lit_ids and len(content_tids) >= len(lit_ids) and list(content_tids[-len(lit_ids) :]) == lit_ids:
+                if lit_ids and len(tail_ids) >= len(lit_ids) and list(tail_ids[-len(lit_ids) :]) == lit_ids:
                     return canonical_dec, False
 
     for m_peel in (1, 2, 3):
-        if len(content_tids) < m_peel:
+        if len(tail_ids) < m_peel:
             break
-        peeled = [int(x) for x in content_tids[-m_peel:]]
+        peeled = [int(x) for x in tail_ids[-m_peel:]]
         if not all(4 <= tid < 260 for tid in peeled):
             continue
         raw_peeled = bytes(tid - 4 for tid in peeled)
@@ -952,7 +974,21 @@ def _resolve_canonical_decode_and_utf8_tail(
         except UnicodeDecodeError as perr:
             if perr.reason != "unexpected end of data" or perr.end != len(raw_peeled) or perr.start != 0:
                 continue
-        prefix_dec = _decode_canonical_skip_special(tokenizer, content_tids[:-m_peel])
+        peeled_set_cnt = m_peel
+        rem_vis = list(content_tids)
+        while peeled_set_cnt > 0 and rem_vis:
+            last_v = int(rem_vis.pop())
+            if last_v in spec_id_set:
+                continue
+            try:
+                if _decode_canonical_skip_special(tokenizer, [last_v]) == "" and str(
+                    tokenizer.decode([last_v], skip_special_tokens=False)
+                ) != "":
+                    continue
+            except Exception:
+                pass
+            peeled_set_cnt -= 1
+        prefix_dec = _decode_canonical_skip_special(tokenizer, rem_vis)
         if canonical_dec.startswith(prefix_dec):
             rem = canonical_dec[len(prefix_dec) :]
             if 1 <= len(rem) <= 3 and set(rem) == {"\ufffd"}:
@@ -980,13 +1016,10 @@ def _reconcile_vllm_incremental_utf8_holdback(
     content_tids = list(tids[:-1]) if (len(tids) >= 1 and eos_set_norm and int(tids[-1]) in eos_set_norm) else list(tids)
     if not content_tids:
         return comp_text
-    unique_txt, has_dangling = _resolve_canonical_decode_and_utf8_tail(content_tids, tokenizer)
+    unique_txt, _ = _resolve_canonical_decode_and_utf8_tail(content_tids, tokenizer)
     if comp_text == unique_txt:
         return unique_txt
-    if (not has_dangling) and unique_txt.endswith("\ufffd") and unique_txt.rstrip("\ufffd") == comp_text:
-        return unique_txt
-    max_j = min(16, len(content_tids))
-    for j_hold in range(1, max_j + 1):
+    for j_hold in range(1, len(content_tids) + 1):
         prev_slice = content_tids if j_hold == 1 else content_tids[: len(content_tids) - (j_hold - 1)]
         if not _decode_canonical_skip_special(tokenizer, prev_slice).endswith("\ufffd"):
             break

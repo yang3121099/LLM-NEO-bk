@@ -509,45 +509,98 @@ def score_math_p0_compatible_records(
     return scored
 
 
+def _collect_strict_eos_ints(raw_v: Any, source_desc: str) -> Set[int]:
+    if raw_v is None:
+        return set()
+    if type(raw_v) is int:
+        if raw_v < 0:
+            raise ValueError(f"Negative eos_token_id={raw_v!r} in {source_desc} (`Astra R15-9` fail-closed)!")
+        return {int(raw_v)}
+    if isinstance(raw_v, (list, tuple, set)):
+        if len(raw_v) == 0:
+            raise ValueError(f"Empty eos_token_id container in {source_desc} (`Astra R15-9` fail-closed)!")
+        out_s: Set[int] = set()
+        for item_x in raw_v:
+            if type(item_x) is not int or item_x < 0:
+                raise ValueError(
+                    f"Malformed non-integer or negative eos_token_id element {item_x!r} in {source_desc} (`Astra R15-9` fail-closed)!"
+                )
+            out_s.add(int(item_x))
+        return out_s
+    raise ValueError(f"Malformed eos_token_id={raw_v!r} in {source_desc} (`Astra R15-9` fail-closed)!")
+
+
 def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer: Any = None) -> Set[int]:
-    """Collect all valid native EOS token IDs from `tokenizer` and `generation_config.json` (e.g. `[151645, 151643]`)."""
+    """
+    Collect and authenticate native EOS token IDs from `tokenizer` and `generation_config.json`,
+    separating Qwen3 Base students (`{151643}`) from Qwen3-8B chat teachers (`{151643, 151645}`)
+    and OLMo-2 (`{100257}`) (`Astra R15-2A` & `Astra R15-9` fail-closed).
+    """
     eos_ids: Set[int] = set()
-    if tokenizer is not None:
-        raw_t = getattr(tokenizer, "eos_token_id", None)
-        if type(raw_t) is int and raw_t >= 0:
-            eos_ids.add(int(raw_t))
-        elif isinstance(raw_t, (list, tuple, set)):
-            for x in raw_t:
-                if type(x) is int and x >= 0:
-                    eos_ids.add(int(x))
+    if tokenizer is not None and hasattr(tokenizer, "eos_token_id"):
+        eos_ids |= _collect_strict_eos_ints(getattr(tokenizer, "eos_token_id", None), "tokenizer.eos_token_id")
+    family_hint = ""
     if model_path is not None:
-        mp = Path(model_path)
-        gc_p = mp / "generation_config.json" if mp.is_dir() else None
-        if gc_p is not None and gc_p.is_file():
-            gcfg = json.loads(gc_p.read_text(encoding="utf-8"))
-            if not isinstance(gcfg, dict):
-                raise ValueError(f"Malformed non-object generation_config.json at {gc_p} (`Astra R14-3`)!")
-            raw_g = gcfg.get("eos_token_id")
-            if type(raw_g) is int and raw_g >= 0:
-                eos_ids.add(int(raw_g))
-            elif isinstance(raw_g, list):
-                for x in raw_g:
-                    if type(x) is int and x >= 0:
-                        eos_ids.add(int(x))
-        elif "/" in str(model_path) and not mp.exists():
+        mp_str = str(model_path)
+        family_hint = mp_str.lower()
+        mp = Path(mp_str)
+        if mp.is_dir():
+            cfg_p = mp / "config.json"
+            if cfg_p.is_file():
+                cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if isinstance(cfg_obj, dict):
+                    nop = str(cfg_obj.get("_name_or_path") or "").lower()
+                    if nop:
+                        family_hint = f"{family_hint} {nop}"
+            gc_p = mp / "generation_config.json"
+            if gc_p.is_file():
+                gcfg = json.loads(gc_p.read_text(encoding="utf-8"))
+                if not isinstance(gcfg, dict):
+                    raise ValueError(f"Malformed non-object generation_config.json at {gc_p} (`Astra R14-3`)!")
+                if "eos_token_id" in gcfg:
+                    eos_ids |= _collect_strict_eos_ints(gcfg.get("eos_token_id"), f"generation_config.json ({gc_p})")
+        elif "/" in mp_str and not mp.exists():
             try:
                 from transformers import GenerationConfig
 
-                hub_gcfg = GenerationConfig.from_pretrained(str(model_path))
-                raw_hg = getattr(hub_gcfg, "eos_token_id", None)
-                if type(raw_hg) is int and raw_hg >= 0:
-                    eos_ids.add(int(raw_hg))
-                elif isinstance(raw_hg, (list, tuple, set)):
-                    for x in raw_hg:
-                        if type(x) is int and x >= 0:
-                            eos_ids.add(int(x))
+                hub_gcfg = GenerationConfig.from_pretrained(mp_str)
+                if hasattr(hub_gcfg, "eos_token_id"):
+                    eos_ids |= _collect_strict_eos_ints(getattr(hub_gcfg, "eos_token_id", None), f"Hub GenerationConfig ({mp_str})")
+            except ValueError:
+                raise
             except Exception:
                 pass
+
+    if "olmo" in family_hint:
+        if not eos_ids:
+            eos_ids = {100257}
+        if eos_ids != {100257}:
+            raise ValueError(
+                f"OLMo-2 model {model_path!r} resolved invalid EOS set {sorted(eos_ids)} != [100257] (`Astra R15-2A/R15-9` fail-closed)!"
+            )
+    elif "qwen" in family_hint:
+        is_qwen_base_student = ("-base" in family_hint or "_base" in family_hint) and ("8b" not in family_hint)
+        is_qwen_chat_teacher = ("qwen3-8b" in family_hint or "qwen/qwen3-8b" in family_hint or "-instruct" in family_hint) and ("-base" not in family_hint)
+        if is_qwen_base_student:
+            if not eos_ids:
+                eos_ids = {151643}
+            if eos_ids != {151643}:
+                raise ValueError(
+                    f"Qwen3 Base student {model_path!r} resolved drifted EOS set {sorted(eos_ids)} != [151643] (`Astra R15-2A` fail-closed)!"
+                )
+        elif is_qwen_chat_teacher:
+            if eos_ids and not eos_ids.issubset({151643, 151645}):
+                raise ValueError(
+                    f"Qwen3 teacher {model_path!r} resolved unexpected EOS set {sorted(eos_ids)} outside [151643, 151645] (`Astra R15-9` fail-closed)!"
+                )
+            # Enforce full `{151643, 151645}` contract on Qwen3-8B teacher unless dummy/test tokenizer explicitly supplied wrong ID
+            if tokenizer is None or not eos_ids or eos_ids == {151643, 151645}:
+                if eos_ids in (set(), {151643, 151645}):
+                    eos_ids = {151643, 151645}
+            if eos_ids != {151643, 151645}:
+                raise ValueError(
+                    f"Qwen3 teacher {model_path!r} resolved incomplete EOS set {sorted(eos_ids)} != [151643, 151645] (`Astra R15-9` fail-closed)!"
+                )
     return eos_ids
 
 
@@ -732,6 +785,32 @@ def _split_at_first_delimiter(text: str, delims: Sequence[str]) -> Tuple[str, Op
     return text[:best_pos], hit_delim
 
 
+def _verify_decoded_text_matches_token_ids(
+    text: str,
+    tids: Sequence[int],
+    eos_set_norm: Set[int],
+    tokenizer: Any,
+    ctx_lbl: str,
+) -> None:
+    """Reconcile decoded `text` against `token_ids` under `tokenizer` before summarizing (`Astra R15-2B` fail-closed)."""
+    if tokenizer is None or not hasattr(tokenizer, "decode"):
+        return
+    content_tids = list(tids[:-1]) if (len(tids) >= 1 and int(tids[-1]) in eos_set_norm) else list(tids)
+    candidates: Set[str] = set()
+    for cand_ids in (list(tids), content_tids):
+        for skip_sp in (False, True):
+            try:
+                dec = str(tokenizer.decode(cand_ids, skip_special_tokens=skip_sp))
+                candidates.add(dec)
+                candidates.add(dec.strip())
+            except Exception:
+                pass
+    if text not in candidates and text.strip() not in candidates:
+        raise ValueError(
+            f"Decoded text={text!r} contradicts generated token_ids (len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Astra R15-2B` fail-closed)!"
+        )
+
+
 def score_termination_intervention_records(
     benchmark: Literal["gsm8k", "math500"],
     items: Sequence[Dict[str, Any]],
@@ -739,6 +818,7 @@ def score_termination_intervention_records(
     *,
     eos_id_set: Optional[Set[int]] = None,
     max_new_tokens: int = 2048,
+    tokenizer: Any = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
     Score un-stopped (`stop=None`, `"eos_only_no_external_stops"`) GSM8K or MATH generations, separating:
@@ -813,12 +893,34 @@ def score_termination_intervention_records(
         final_tok = tids[-1] if tids else gen.get("final_token_id")
         if final_tok is not None and (type(final_tok) is not int or final_tok < 0):
             raise ValueError(f"Invalid final_token_id={final_tok!r} on {iid_lbl!r} (`Astra R13-1`)!")
-        if gen.get("has_interior_eos") is True:
-            raise ValueError(f"Generation continued past interior native EOS token on {iid_lbl!r} (`Astra R14-1B` fail-closed)!")
+        if "has_interior_eos" in gen and (type(gen["has_interior_eos"]) is not bool or gen["has_interior_eos"] is not False):
+            raise ValueError(
+                f"Invalid or positive has_interior_eos={gen.get('has_interior_eos')!r} on {iid_lbl!r} (`Astra R14-1B/R15-9` fail-closed)!"
+            )
         if tids and any(t in eos_set_norm for t in tids[:-1]):
             raise ValueError(
                 f"Interior native EOS token detected before terminal position in token_ids on {iid_lbl!r} (`Astra R14-1B` fail-closed)!"
             )
+        if "raw_finish_reason" in gen and gen["raw_finish_reason"] is not None:
+            raw_fr_v = gen["raw_finish_reason"]
+            if type(raw_fr_v) is not str or raw_fr_v not in ("stop", "length"):
+                raise ValueError(f"Invalid raw_finish_reason={raw_fr_v!r} on {iid_lbl!r} (`Astra R15-9` fail-closed)!")
+            if fin_reason == "stop" and raw_fr_v == "length" and num_tok != max_new_tokens:
+                raise ValueError(
+                    f"Effective finish_reason='stop' with raw_finish_reason='length' at num_tokens={num_tok} != {max_new_tokens} on {iid_lbl!r} (`Astra R15-9` fail-closed)!"
+                )
+            if fin_reason == "length" and raw_fr_v != "length":
+                raise ValueError(
+                    f"Effective finish_reason='length' contradicts raw_finish_reason={raw_fr_v!r} on {iid_lbl!r} (`Astra R15-9` fail-closed)!"
+                )
+        if "raw_stop_reason" in gen and gen["raw_stop_reason"] is not None:
+            raw_sr_v = gen["raw_stop_reason"]
+            if type(raw_sr_v) is not int or raw_sr_v not in eos_set_norm:
+                raise ValueError(
+                    f"Conflicting non-EOS raw_stop_reason={raw_sr_v!r} on {iid_lbl!r} (`Astra R15-9` fail-closed)!"
+                )
+        if raw_tids is not None and tokenizer is not None:
+            _verify_decoded_text_matches_token_ids(text, tids, eos_set_norm, tokenizer, str(iid_lbl))
 
         if fin_reason == "stop":
             if final_tok is None:
@@ -899,6 +1001,7 @@ def score_termination_intervention_records(
                 "num_tokens": num_tok,
                 "non_eos_num_tokens": non_eos_tok_cnt,
                 "has_interior_eos": False,
+                "text_token_reconciled": bool((raw_tids is not None and tokenizer is not None) or gen.get("text_token_reconciled") is True),
                 "final_token_id": final_tok,
                 "stop_reason": stop_reason,
                 "parsed_first_answer": p_first,
@@ -1131,6 +1234,11 @@ def compute_five_bucket_position_kl(
     non_mcq_tokens = 0
     non_mcq_sum_top64 = 0.0
     non_mcq_sum_full = 0.0
+    n_primary_probe = len(probe_items)
+    cal_half_tokens = 0
+    ver_half_tokens = 0
+    cal_half_sum_full = 0.0
+    ver_half_sum_full = 0.0
 
     full_subset_diffs: List[float] = []
     eos_vs_top_cont_stu: List[float] = []
@@ -1211,6 +1319,13 @@ def compute_five_bucket_position_kl(
                 non_mcq_tokens += 1
                 non_mcq_sum_full += vf
                 non_mcq_sum_top64 += vt
+                if ex_idx < n_primary_probe:
+                    if (ex_idx % 2) == 0:
+                        cal_half_tokens += 1
+                        cal_half_sum_full += vf
+                    else:
+                        ver_half_tokens += 1
+                        ver_half_sum_full += vf
 
         if r_ids[-1] == eos_id:
             term_lo = log_po[-1]
@@ -1243,6 +1358,10 @@ def compute_five_bucket_position_kl(
         "scalar_kl_top64_tail": sum(bucket_sums_top64.values()) / tot_tok,
         "historical_non_mcq_probe_kl_top64_tail": (non_mcq_sum_top64 / non_mcq_tokens) if non_mcq_tokens > 0 else None,
         "historical_non_mcq_probe_kl_full_vocab": (non_mcq_sum_full / non_mcq_tokens) if non_mcq_tokens > 0 else None,
+        "calibration_non_mcq_tokens": cal_half_tokens,
+        "verification_non_mcq_tokens": ver_half_tokens,
+        "calibration_half_kl_full_vocab": (cal_half_sum_full / cal_half_tokens) if cal_half_tokens > 0 else None,
+        "verification_half_kl_full_vocab": (ver_half_sum_full / ver_half_tokens) if ver_half_tokens > 0 else None,
         "full_vs_top64_subset_mae": (sum(full_subset_diffs) / len(full_subset_diffs)) if full_subset_diffs else 0.0,
         "bucket_counts": bucket_counts,
         "bucket_kl_full_vocab": {
@@ -1438,9 +1557,12 @@ def aggregate_cyclic_mcq_predictions(
         rot_hits = 0
         r0_ok = 0.0
         r0_pred_slot = 0
+        per_rot_pred_orig: Dict[int, int] = {}
 
         for rot_it, pred_slot, lps in entries:
             r = int(rot_it["rotation"])
+            if r in per_rot_pred_orig or not (0 <= r < k):
+                raise ValueError(f"Duplicate or out-of-range rotation {r} on {bid!r} (expected 0..{k - 1})")
             if len(lps) != k:
                 raise ValueError(f"Expected {k} logprobs on {bid!r} rot {r}, got {len(lps)}")
             is_hit = int(pred_slot) == int(rot_it["answer_idx"])
@@ -1450,10 +1572,13 @@ def aggregate_cyclic_mcq_predictions(
                 r0_ok = 1.0 if is_hit else 0.0
                 r0_pred_slot = int(pred_slot)
             slot_to_sem = rot_it["slot_to_semantic"]
+            per_rot_pred_orig[r] = int(slot_to_sem[int(pred_slot)])
             for slot_j, lp_val in enumerate(lps):
                 sem_idx = int(slot_to_sem[slot_j])
                 sem_logprob_sum[sem_idx] += float(lp_val) / float(k)
 
+        if len(per_rot_pred_orig) != k:
+            raise ValueError(f"Incomplete rotations on {bid!r}: got {sorted(per_rot_pred_orig.keys())} != 0..{k - 1}")
         sem_pred = max(range(k), key=lambda m: sem_logprob_sum[m])
         sem_ok = 1.0 if sem_pred == orig_ans else 0.0
         cyc_mean = rot_hits / float(k)
@@ -1470,6 +1595,7 @@ def aggregate_cyclic_mcq_predictions(
                 "raw_r0_pred_slot": r0_pred_slot,
                 "raw_r0_correct": r0_ok,
                 "cyclic_mean_correct": cyc_mean,
+                "per_rotation_pred_orig_idx": [per_rot_pred_orig[r_i] for r_i in range(k)],
                 "semantic_agg_pred": sem_pred,
                 "semantic_agg_correct": sem_ok,
                 "semantic_mean_logprobs": sem_logprob_sum,
@@ -2439,30 +2565,40 @@ def _vllm_generate_multi_batches(
     tok = tokenizer or AutoTokenizer.from_pretrained(model_path)
     eos_id_set = resolve_model_eos_id_set(model_path, tok)
     max_tok_overall = max(int(req.get("max_tokens", 2048)) for req in batch_requests)
-    max_prompt_toks = 0
+    max_single_req_toks = 0
     for req in batch_requests:
+        req_max_t = int(req.get("max_tokens", 2048))
         is_chat = req.get("protocol", "plain_fewshot") == "chat_template"
         for p_txt in req["prompts"]:
             p_len = len(tok.encode(str(p_txt), add_special_tokens=(not is_chat)))
-            if p_len > max_prompt_toks:
-                max_prompt_toks = p_len
+            if (p_len + req_max_t) > max_single_req_toks:
+                max_single_req_toks = p_len + req_max_t
     cfg_max_pos: Optional[int] = None
-    try:
-        m_cfg = AutoConfig.from_pretrained(model_path)
-        raw_mpos = getattr(m_cfg, "max_position_embeddings", None)
-        if isinstance(raw_mpos, int) and raw_mpos > 0:
-            cfg_max_pos = int(raw_mpos)
-    except Exception:
-        cfg_max_pos = None
-    needed_model_len = max(max_prompt_toks + max_tok_overall + 64, max_tok_overall + 1536, 4096)
-    if cfg_max_pos is not None:
-        if max_prompt_toks + max_tok_overall > cfg_max_pos:
+    mp_local = Path(model_path)
+    if mp_local.is_dir() and (mp_local / "config.json").is_file():
+        loc_cfg = json.loads((mp_local / "config.json").read_text(encoding="utf-8"))
+        if isinstance(loc_cfg, dict) and type(loc_cfg.get("max_position_embeddings")) is int and int(loc_cfg["max_position_embeddings"]) > 0:
+            cfg_max_pos = int(loc_cfg["max_position_embeddings"])
+    if cfg_max_pos is None:
+        try:
+            m_cfg = AutoConfig.from_pretrained(model_path)
+            raw_mpos = getattr(m_cfg, "max_position_embeddings", None)
+            if type(raw_mpos) is int and raw_mpos > 0:
+                cfg_max_pos = int(raw_mpos)
+        except Exception as exc_cfg:
             raise ValueError(
-                f"Prompt + max_tokens ({max_prompt_toks} + {max_tok_overall}) exceeds model max_position_embeddings={cfg_max_pos} on {model_path!r} (`Opus R14-6`)!"
-            )
-        resolved_model_len = min(cfg_max_pos, max(needed_model_len, 8192))
-    else:
-        resolved_model_len = needed_model_len
+                f"Failed to resolve max_position_embeddings for {model_path!r} (`Astra R15-9` fail-closed): {exc_cfg}"
+            ) from exc_cfg
+    if cfg_max_pos is None or cfg_max_pos <= 0:
+        raise ValueError(
+            f"Model {model_path!r} configuration lacks positive integer max_position_embeddings (`Astra R15-9` fail-closed)!"
+        )
+    if max_single_req_toks > cfg_max_pos:
+        raise ValueError(
+            f"Single-request prompt + max_tokens ({max_single_req_toks}) exceeds model max_position_embeddings={cfg_max_pos} on {model_path!r} (`Opus R14-6 / Astra R15-9`)!"
+        )
+    needed_model_len = max(max_single_req_toks + 64, max_tok_overall + 1536, 4096)
+    resolved_model_len = min(cfg_max_pos, max(needed_model_len, 8192))
 
     llm_kwargs: Dict[str, Any] = {
         "model": model_path,
@@ -2509,8 +2645,9 @@ def _vllm_generate_multi_batches(
                 raw_fin = comp.finish_reason
                 raw_sr = getattr(comp, "stop_reason", None)
                 has_interior_eos = bool(len(tids) > 1 and eos_id_set and any(t in eos_id_set for t in tids[:-1]))
-                # Opus R14-1 Fix: If a genuine native EOS lands on exact boundary token `max_t` (`2048`), vLLM can emit
-                # `finish_reason="length"`; normalize to `"stop"` while recording `"raw_finish_reason"` for audit provenance!
+                raw_sr_is_clean_or_eos = (raw_sr is None) or (type(raw_sr) is int and eos_id_set and int(raw_sr) in eos_id_set)
+                # Opus R14-1 & Astra R15-9 Fix: Normalize exact boundary token `max_t` (`2048`) native-EOS `"length"` -> `"stop"`
+                # ONLY when `raw_stop_reason` is absent or native EOS (NEVER erasing an external/conflicting raw_stop_reason)!
                 if (
                     raw_fin == "length"
                     and len(tids) == max_t
@@ -2518,21 +2655,25 @@ def _vllm_generate_multi_batches(
                     and eos_id_set
                     and tids[-1] in eos_id_set
                     and not has_interior_eos
+                    and raw_sr_is_clean_or_eos
                 ):
                     eff_fin = "stop"
                     eff_sr = None
                 else:
                     eff_fin = raw_fin
                     eff_sr = raw_sr
+                _verify_decoded_text_matches_token_ids(comp.text, tids, eos_id_set, tok, f"vllm:{tag}")
                 recs.append(
                     {
                         "text": comp.text,
                         "token_ids": tids,
                         "num_tokens": len(tids),
                         "has_interior_eos": has_interior_eos,
+                        "text_token_reconciled": True,
                         "finish_reason": eff_fin,
                         "raw_finish_reason": raw_fin,
                         "stop_reason": eff_sr,
+                        "raw_stop_reason": raw_sr,
                     }
                 )
             outputs_by_tag[tag] = recs
@@ -2691,16 +2832,24 @@ def run_three_score_model_audit(
     bench_names = ["gsm8k", "math500"] + (["humaneval_plus", "mbpp_plus"] if include_code_grid else [])
     suites = load_benchmark_suites_from_hf(names=bench_names)
 
-    probe_sha = (
-        hashlib.sha256(Path(probe_jsonl).read_bytes()).hexdigest()
+    probe_raw_bytes: Optional[bytes] = (
+        Path(probe_jsonl).read_bytes()
         if (probe_jsonl and Path(probe_jsonl).is_file())
         else None
     )
-    held_q_sha = (
-        hashlib.sha256(Path(heldout_math_questions_jsonl).read_bytes()).hexdigest()
+    probe_sha = hashlib.sha256(probe_raw_bytes).hexdigest() if probe_raw_bytes is not None else None
+    held_q_raw_bytes: Optional[bytes] = (
+        Path(heldout_math_questions_jsonl).read_bytes()
         if (heldout_math_questions_jsonl and Path(heldout_math_questions_jsonl).is_file())
         else None
     )
+    held_a_raw_bytes: Optional[bytes] = (
+        Path(heldout_math_answers_jsonl).read_bytes()
+        if (heldout_math_answers_jsonl and Path(heldout_math_answers_jsonl).is_file())
+        else None
+    )
+    held_q_sha = hashlib.sha256(held_q_raw_bytes).hexdigest() if held_q_raw_bytes is not None else None
+    held_a_sha = hashlib.sha256(held_a_raw_bytes).hexdigest() if held_a_raw_bytes is not None else None
 
     result: Dict[str, Any] = {
         "audit_version": CONTRACT_AUDIT_VERSION,
@@ -2758,10 +2907,14 @@ def run_three_score_model_audit(
 
     held_items: List[Dict[str, Any]] = []
     if heldout_math_questions_jsonl and heldout_math_answers_jsonl:
-        q_rows = [json.loads(ln) for ln in Path(heldout_math_questions_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if held_q_raw_bytes is None or held_a_raw_bytes is None:
+            raise FileNotFoundError(
+                f"Missing MATH-Heldout-1600 files: questions={heldout_math_questions_jsonl!r}, answers={heldout_math_answers_jsonl!r}"
+            )
+        q_rows = [json.loads(ln) for ln in held_q_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
         a_rows = {
             str(r["id"]): str(r["answer"])
-            for r in (json.loads(ln) for ln in Path(heldout_math_answers_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip())
+            for r in (json.loads(ln) for ln in held_a_raw_bytes.decode("utf-8").splitlines() if ln.strip())
         }
         if len(q_rows) != 1600 or set(a_rows.keys()) != {str(q["id"]) for q in q_rows}:
             raise ValueError(f"MATH-Heldout-1600 integrity check failed: {len(q_rows)} questions vs {len(a_rows)} answers")
@@ -2788,15 +2941,15 @@ def run_three_score_model_audit(
         max_lora_rank=max_lora_rank,
     )
 
-    # Score Gate 1B & 1F (including extra EOS token IDs from generation_config.json)
+    # Score Gate 1B & 1F (authenticating exact student EOS set & token_ids-vs-decoded-text parity)
     model_eos_ids = resolve_model_eos_id_set(model_path, tok)
     gsm_term_sum, gsm_term_recs = score_termination_intervention_records(
-        "gsm8k", suites["gsm8k"], gen_map["gsm8k_nostop"], eos_id_set=model_eos_ids
+        "gsm8k", suites["gsm8k"], gen_map["gsm8k_nostop"], eos_id_set=model_eos_ids, tokenizer=tok
     )
     result["gates"]["gsm8k_termination_1b"] = gsm_term_sum
 
     math_term_sum, math_term_recs = score_termination_intervention_records(
-        "math500", suites["math500"], gen_map["math500_nostop"], eos_id_set=model_eos_ids
+        "math500", suites["math500"], gen_map["math500_nostop"], eos_id_set=model_eos_ids, tokenizer=tok
     )
     math_prefix_curves = rescore_math_token_prefixes(suites["math500"], gen_map["math500_nostop"], tok, benchmark="math500")
     result["gates"]["math500_termination_1b"] = math_term_sum
@@ -2832,15 +2985,17 @@ def run_three_score_model_audit(
 
     if held_items:
         held_p0_sum, held_p0_recs = score_termination_intervention_records(
-            "math500", held_items, gen_map["held1600_p0"], eos_id_set=model_eos_ids
+            "math500", held_items, gen_map["held1600_p0"], eos_id_set=model_eos_ids, tokenizer=tok
         )
         held_fair_sum, held_fair_recs = score_termination_intervention_records(
-            "math500", held_items, gen_map["held1600_fair"], eos_id_set=model_eos_ids
+            "math500", held_items, gen_map["held1600_fair"], eos_id_set=model_eos_ids, tokenizer=tok
         )
-        held_a_sha = hashlib.sha256(Path(heldout_math_answers_jsonl).read_bytes()).hexdigest()  # type: ignore[arg-type]
+        if held_p0_sum["gold_map_sha256"] != held_fair_sum["gold_map_sha256"]:
+            raise RuntimeError("Internal Heldout-1600 gold_map_sha256 contradiction between plain-4shot and contract-fair (`Astra R15-1`)!")
         result["gates"]["math_heldout_1600"] = {
             "questions_sha256": held_q_sha,
             "answers_sha256": held_a_sha,
+            "gold_map_sha256": held_fair_sum["gold_map_sha256"],
             "plain_4shot_eos_only": held_p0_sum,
             "contract_fair_concise_boxed_eos_only": held_fair_sum,
         }
@@ -2850,8 +3005,11 @@ def run_three_score_model_audit(
                     "run_id": run_id,
                     "questions_sha256": held_q_sha,
                     "answers_sha256": held_a_sha,
+                    "gold_map_sha256": held_fair_sum["gold_map_sha256"],
                     "ids": [r["id"] for r in held_fair_recs],
                     "fair_first_answer_correct": [r["first_answer_correct"] for r in held_fair_recs],
+                    "fair_full_output_correct": [r["full_output_correct"] for r in held_fair_recs],
+                    "fair_continued_into_new_question": [r["continued_into_new_question"] for r in held_fair_recs],
                     "fair_natural_eos_before_next_question": [r["natural_eos_before_next_question"] for r in held_fair_recs],
                     "fair_self_terminated_correct": [r["self_terminated_correct"] for r in held_fair_recs],
                     "p0_first_answer_correct": [r["first_answer_correct"] for r in held_p0_recs],
@@ -2929,8 +3087,8 @@ def run_three_score_model_audit(
                 result["gates"]["mcq_cyclic_counterbalancing_1d"] = mcq_out
                 (out_p / f"audit_mcq_paired_{run_id}.json").write_text(json.dumps(mcq_paired_out), encoding="utf-8")
 
-            if orig_model_path and probe_jsonl and Path(probe_jsonl).is_file():
-                p_items = [json.loads(ln) for ln in Path(probe_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if orig_model_path and probe_raw_bytes is not None:
+                p_items = [json.loads(ln) for ln in probe_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
                 mcq_cal_items = build_mcq_calibration_probe_items(num_items=64, seed=42)
                 orig_mod = AutoModelForCausalLM.from_pretrained(orig_model_path, torch_dtype=torch.bfloat16).to(dev)
                 orig_mod.eval()

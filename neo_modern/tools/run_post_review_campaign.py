@@ -71,7 +71,12 @@ from neo_modern.data_pipeline import (
     validate_dataset_identity,
     verify_zero_benchmark_contamination,
 )
-from neo_modern.eval_harness import MATH_FEWSHOT_PREFIX, compute_model_dir_weights_sha256, normalize_numeric_str
+from neo_modern.eval_harness import (
+    MATH_FEWSHOT_PREFIX,
+    compute_model_dir_weights_sha256,
+    normalize_math_answer,
+    normalize_numeric_str,
+)
 from neo_modern.orchestrator import (
     CORE6_BENCHMARK_NAMES,
     _expected_benchmarks_for_spec,
@@ -598,9 +603,9 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
                 f"{ctx}: OLMo-2 run {expected_run_id} declared `eos_id_set`={sorted(eos_set)} != registered [100257] (`Astra R11-1`)!"
             )
     elif "qwen3" in rid_low:
-        if 151643 not in eos_set or not eos_set.issubset({151643, 151645}):
+        if eos_set != {151643}:
             raise RuntimeError(
-                f"{ctx}: Qwen3 run {expected_run_id} declared `eos_id_set`={sorted(eos_set)} outside registered {{151643, 151645}} (`Astra R11-3`)!"
+                f"{ctx}: Qwen3 Base student run {expected_run_id} declared drifted `eos_id_set`={sorted(eos_set)} != registered [151643] (`Astra R15-2A` fail-closed)!"
             )
     else:
         raise RuntimeError(f"{ctx}: unrecognized model family in expected_run_id={expected_run_id!r} for EOS authentication (`Astra R11-1`)!")
@@ -685,8 +690,32 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
             )
         if type(ftok_v) is not int or ftok_v < 0:
             raise RuntimeError(f"{ctx}: missing or invalid final_token_id={ftok_v!r} on {sid!r} (`Astra R11-1/R11-3/R12-1`)!")
-        if r.get("has_interior_eos") is True:
-            raise RuntimeError(f"{ctx}: interior native EOS token before terminal position forbidden on {sid!r} (`Astra R14-1B` fail-closed)!")
+        if "has_interior_eos" in r and (type(r["has_interior_eos"]) is not bool or r["has_interior_eos"] is not False):
+            raise RuntimeError(
+                f"{ctx}: invalid or positive has_interior_eos={r.get('has_interior_eos')!r} on {sid!r} (`Astra R14-1B/R15-9` fail-closed)!"
+            )
+        if "text_token_reconciled" in r and (type(r["text_token_reconciled"]) is not bool or r["text_token_reconciled"] is not True):
+            raise RuntimeError(
+                f"{ctx}: row {sid!r} failed decoded-text vs token_ids reconciliation (`text_token_reconciled`={r.get('text_token_reconciled')!r}; `Astra R15-2B` fail-closed)!"
+            )
+        if "raw_finish_reason" in r and r["raw_finish_reason"] is not None:
+            rfr_v = r["raw_finish_reason"]
+            if type(rfr_v) is not str or rfr_v not in ("stop", "length"):
+                raise RuntimeError(f"{ctx}: invalid raw_finish_reason={rfr_v!r} on {sid!r} (`Astra R15-9` fail-closed)!")
+            if fin_v == "stop" and rfr_v == "length" and ntok_v != 2048:
+                raise RuntimeError(
+                    f"{ctx}: finish_reason='stop' with raw_finish_reason='length' at num_tokens={ntok_v} != 2048 on {sid!r} (`Astra R15-9` fail-closed)!"
+                )
+            if fin_v == "length" and rfr_v != "length":
+                raise RuntimeError(
+                    f"{ctx}: finish_reason='length' contradicts raw_finish_reason={rfr_v!r} on {sid!r} (`Astra R15-9` fail-closed)!"
+                )
+        if "raw_stop_reason" in r and r["raw_stop_reason"] is not None:
+            rsr_v = r["raw_stop_reason"]
+            if type(rsr_v) is not int or rsr_v not in eos_set:
+                raise RuntimeError(
+                    f"{ctx}: conflicting non-EOS raw_stop_reason={rsr_v!r} on {sid!r} (`Astra R15-9` fail-closed)!"
+                )
         if "non_eos_num_tokens" in r:
             exp_neos_nt = (ntok_v - 1) if fin_v == "stop" else ntok_v
             if type(r["non_eos_num_tokens"]) is not int or int(r["non_eos_num_tokens"]) != exp_neos_nt:
@@ -1008,6 +1037,30 @@ def verify_mcq_paired_and_audit_metrics_strict(
             raise RuntimeError(
                 f"{ctx}: impossible cyclic_mean_correct={cyc_v!r} (rot_hits={rot_hits}/{k_v}) given rotation-0 raw_r0_correct={r0_ok_v!r} on {sid!r} (`Astra R14-2A` fail-closed)!"
             )
+        max_sem_lp = max(float(lp_x) for lp_x in sem_lps_v)
+        gold_sem_lp = float(sem_lps_v[ans_v])
+        if rot_hits == k_v and (float(sem_ok_v) != 1.0 or gold_sem_lp < max_sem_lp - 1e-6):
+            raise RuntimeError(
+                f"{ctx}: impossible cyclic_mean_correct=1.0 (all {k_v}/{k_v} rotations won by gold={ans_v}) while semantic_mean_logprobs={sem_lps_v!r} favors option {sem_pred_v} on {sid!r} (`Astra R15-3A` fail-closed)!"
+            )
+        if "per_rotation_pred_orig_idx" in r:
+            pr_orig = r["per_rotation_pred_orig_idx"]
+            if (
+                not isinstance(pr_orig, list)
+                or len(pr_orig) != k_v
+                or any(type(px) is not int or not (0 <= px < k_v) for px in pr_orig)
+            ):
+                raise RuntimeError(f"{ctx}: invalid per_rotation_pred_orig_idx={pr_orig!r} on {sid!r} (`Astra R15-3A` fail-closed)!")
+            if pr_orig[0] != r0_slot_v:
+                raise RuntimeError(
+                    f"{ctx}: per_rotation_pred_orig_idx[0]={pr_orig[0]} != raw_r0_pred_slot={r0_slot_v} on {sid!r} (`Astra R15-3A` fail-closed)!"
+                )
+            if sum(1 for px in pr_orig if px == ans_v) != rot_hits:
+                raise RuntimeError(
+                    f"{ctx}: per_rotation_pred_orig_idx={pr_orig!r} gold hit count != rot_hits={rot_hits} on {sid!r} (`Astra R15-3A` fail-closed)!"
+                )
+            if rot_hits == 0 and sem_pred_v == ans_v and k_v == 2:
+                raise RuntimeError(f"{ctx}: impossible 0/2 cyclic hits with semantic win on {sid!r} (`Astra R15-3A`)!")
         ans_key_by_id[sid] = (k_v, ans_v)
         raw_ids.append(sid)
         raw_r0_scores.append(float(r0_ok_v))
@@ -1104,13 +1157,443 @@ def verify_mcq_paired_and_audit_metrics_strict(
             raise RuntimeError(
                 f"{ctx}: gates.mcq_cyclic_counterbalancing_1d.mmlu_strat2000.semantic_minus_raw_diff={obs_s_diff:.6f} != {fair_mean - raw_mean:.6f} (`Astra R14-2`)!"
             )
-    if "answer_key_sha256" in mcq_gate:
-        gate_ak_sha = _require_hex64_sha256(mcq_gate.get("answer_key_sha256"), f"{ctx} mcq_gate.answer_key_sha256")
-        if gate_ak_sha != computed_mcq_key_sha:
+    gate_ak_sha = _require_hex64_sha256(mcq_gate.get("answer_key_sha256"), f"{ctx} mcq_gate.answer_key_sha256 (`Astra R15-3A`)")
+    if gate_ak_sha != computed_mcq_key_sha:
+        raise RuntimeError(
+            f"{ctx}: mcq_gate.answer_key_sha256={gate_ak_sha} contradicts paired MMLU answer-key digest {computed_mcq_key_sha} (`Astra R14-2B/R15-3A`)!"
+        )
+    return aligned_ids, aligned_raw, aligned_fair
+
+
+CANONICAL_HUMANEVAL_PLUS_IDS: Set[str] = {f"HumanEval/{i}" for i in range(164)}
+
+
+def verify_code_grid_paired_and_audit_metrics_strict(
+    code_paired_doc: Any,
+    am_doc: Any,
+    *,
+    expected_run_id: str,
+    reference_ids: Optional[Sequence[str]] = None,
+    ctx: str = "Code grid",
+) -> Tuple[List[str], List[float], List[float]]:
+    """
+    Shared strict `HumanEval+` Gate-1E paired & summary/taxonomy validator across `phase_step2_analyze`,
+    pre-CAS & post-CAS `phase_step2_extension_31004`, and `phase_step2_shard` (`Astra R15-3B` fail-closed):
+      - Requires canonical 164 `HumanEval/0..HumanEval/163` item IDs and binary `{0.0, 1.0}` scores,
+      - Reconciles `gates.code_contract_grid_1e.humaneval_plus[cell].accuracy` AND `n_items == 164`,
+      - Requires `exclusive_taxonomy_counts` summing to `164` with `passed` count == exact integer paired pass sum!
+    """
+    if not isinstance(code_paired_doc, dict) or not isinstance(code_paired_doc.get("humaneval_plus"), dict):
+        raise RuntimeError(f"{ctx}: invalid or missing `humaneval_plus` in audit_code_grid_paired_{expected_run_id}.json (`Astra R15-3B`)!")
+    if not isinstance(am_doc, dict) or str(am_doc.get("run_id") or "") != expected_run_id:
+        raise RuntimeError(f"{ctx}: invalid or mismatched run_id in audit_metrics_{expected_run_id}.json (`Astra R15-3B`)!")
+    he_paired = code_paired_doc["humaneval_plus"]
+    raw_ck = "plain_fewshot__offline_default_stops__literal_strict"
+    fair_ck = "plain_fewshot__no_early_stops__fence_ast_fair"
+    if not isinstance(he_paired.get(raw_ck), dict) or not isinstance(he_paired.get(fair_ck), dict):
+        raise RuntimeError(f"{ctx}: missing mandatory HumanEval+ raw/fair cells in audit_code_grid_paired_{expected_run_id}.json (`Astra R15-3B`)!")
+    raw_ids_in = he_paired[raw_ck].get("item_ids") or ()
+    if {str(x).strip() for x in raw_ids_in} != CANONICAL_HUMANEVAL_PLUS_IDS:
+        raise RuntimeError(f"{ctx}: non-canonical HumanEval+ item IDs in {expected_run_id} (`Astra R15-3B` fail-closed)!")
+    aligned_ids, aligned_raw = _align_and_validate_paired_vector_by_id(
+        raw_ids_in,
+        he_paired[raw_ck].get("per_item_scores") or (),
+        reference_ids=reference_ids,
+        expected_count=164,
+        label=f"{ctx}_he_raw",
+    )
+    _, aligned_fair = _align_and_validate_paired_vector_by_id(
+        he_paired[fair_ck].get("item_ids") or (),
+        he_paired[fair_ck].get("per_item_scores") or (),
+        reference_ids=aligned_ids,
+        expected_count=164,
+        label=f"{ctx}_he_fair",
+    )
+    for vec_c, lbl_c in ((aligned_raw, "raw"), (aligned_fair, "fair")):
+        if any(v not in (0.0, 1.0) for v in vec_c):
+            raise RuntimeError(f"{ctx}: non-binary HumanEval+ {lbl_c} per_item_scores in {expected_run_id} (`Astra R15-3B` fail-closed)!")
+    cg_he = ((am_doc.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
+    if not isinstance(cg_he, dict):
+        raise RuntimeError(f"{ctx}: audit_metrics_{expected_run_id}.json missing `gates.code_contract_grid_1e.humaneval_plus` (`Astra R15-3B`)!")
+    am_lbl = "Orig audit_metrics" if expected_run_id.startswith("orig_") else "audit_metrics"
+    for ck_name, vec_chk, cell_lbl in (
+        (raw_ck, aligned_raw, f"{ctx} HumanEval+ raw"),
+        (fair_ck, aligned_fair, f"{ctx} HumanEval+ fair"),
+    ):
+        c_obj = cg_he.get(ck_name)
+        if not isinstance(c_obj, dict):
+            raise RuntimeError(f"{cell_lbl} missing cell {ck_name!r} in {am_lbl} (`Astra R15-3B`)!")
+        if "n_items" in c_obj:
+            _require_exact_int(c_obj, "n_items", 164, cell_lbl)
+        exp_acc = _require_finite_float_in(c_obj, "accuracy", 0.0, 1.0, cell_lbl)
+        hit_cnt = int(round(sum(vec_chk)))
+        if abs((hit_cnt / 164.0) - exp_acc) > 1e-6:
+            raise RuntimeError(f"{cell_lbl} paired records ({hit_cnt / 164.0:.6f}) contradict {am_lbl} ({exp_acc:.6f}; `Astra R12-6/R15-3B`)!")
+        tax_obj = c_obj.get("exclusive_taxonomy_counts")
+        if not isinstance(tax_obj, dict) or len(tax_obj) == 0:
             raise RuntimeError(
-                f"{ctx}: mcq_gate.answer_key_sha256={gate_ak_sha} contradicts paired MMLU answer-key digest {computed_mcq_key_sha} (`Astra R14-2B`)!"
+                f"{cell_lbl} missing mandatory `exclusive_taxonomy_counts` in {am_lbl} (`Astra R15-3B` fail-closed)!"
+            )
+        tax_tot = 0
+        for tk, tv in tax_obj.items():
+            if type(tk) is not str or not tk.strip() or type(tv) is not int or tv < 0:
+                raise RuntimeError(f"{cell_lbl} invalid taxonomy count {tk!r}={tv!r} (`Astra R15-3B` fail-closed)!")
+            tax_tot += tv
+        if tax_tot != 164:
+            raise RuntimeError(
+                f"{cell_lbl} exclusive_taxonomy_counts total={tax_tot} != 164 (`Astra R15-3B` fail-closed)!"
+            )
+        tax_pass = int(tax_obj.get("passed", 0))
+        if tax_pass != hit_cnt:
+            raise RuntimeError(
+                f"{cell_lbl} paired pass count ({hit_cnt}) contradicts exclusive_taxonomy_counts['passed'] ({tax_pass}; `Astra R15-3B` fail-closed)!"
             )
     return aligned_ids, aligned_raw, aligned_fair
+
+
+def compute_heldout1600_normalized_gold_map_sha256(ha_rows: Sequence[Dict[str, Any]]) -> str:
+    """Compute canonical normalized-gold map SHA-256 directly from authenticated `math_heldout_1600_answers.jsonl` rows (`Astra R15-1`)."""
+    gmap: Dict[str, str] = {}
+    for idx_a, r_a in enumerate(ha_rows):
+        if not isinstance(r_a, dict):
+            raise RuntimeError(f"Non-object Heldout answer row at {idx_a} (`Astra R15-1`)!")
+        aid = r_a.get("id")
+        raw_ans = r_a.get("answer")
+        if type(aid) is not str or not aid.strip() or type(raw_ans) is not str or not raw_ans.strip():
+            raise RuntimeError(f"Invalid Heldout answer row at {idx_a}: {r_a!r} (`Astra R15-1`)!")
+        norm_ans = normalize_math_answer(raw_ans.strip())
+        if norm_ans is None or not str(norm_ans).strip():
+            raise RuntimeError(f"Unnormalizable Heldout gold answer on {aid!r}: {raw_ans!r} (`Astra R15-1`)!")
+        gmap[aid.strip()] = str(norm_ans)
+    if len(gmap) != 1600:
+        raise RuntimeError(f"Expected 1600 unique Heldout gold answers, got {len(gmap)} (`Astra R15-1`)!")
+    return _canonical_hash(gmap)
+
+
+def verify_heldout1600_paired_and_audit_metrics_strict(
+    h_doc: Any,
+    am_doc: Any,
+    *,
+    expected_run_id: str,
+    expected_q_sha: str,
+    expected_a_sha: str,
+    expected_gold_map_sha: str,
+    reference_ids: Optional[Sequence[str]],
+    ctx: str,
+) -> Tuple[List[str], List[float]]:
+    """
+    Shared strict `MATH-Heldout-1600` paired & summary validator across `phase_step2_analyze`,
+    pre-CAS & post-CAS `phase_step2_extension_31004`, and in-shard `W_lambda` (`Astra R15-1` fail-closed):
+      - Reconciles `questions_sha256`, `answers_sha256`, AND normalized `gold_map_sha256` against authenticated answer file,
+      - Reconciles `first_answer_accuracy`, `full_output_accuracy`, `self_terminated_accuracy`, `natural_eos_before_next_question_rate`,
+        `continued_into_new_question_rate`, `final_natural_eos_rate`, `cap_exhaustion_rate`, and student `eos_id_set`,
+      - Rejects impossible `full_output_accuracy != first_answer_accuracy` when `continued_into_new_question_rate == 0`!
+    """
+    if not isinstance(h_doc, dict) or str(h_doc.get("run_id") or "") != expected_run_id:
+        raise RuntimeError(
+            f"{ctx}: embedded run_id mismatch in audit_heldout1600_paired_{expected_run_id}.json "
+            f"(got {h_doc.get('run_id') if isinstance(h_doc, dict) else type(h_doc).__name__!r} != {expected_run_id!r})!"
+        )
+    aligned_ids, vec = _align_and_validate_paired_vector_by_id(
+        h_doc.get("ids") or (),
+        h_doc.get("fair_first_answer_correct") or (),
+        reference_ids=reference_ids,
+        expected_count=1600,
+        label=ctx,
+    )
+    if any(v not in (0.0, 1.0) for v in vec):
+        raise RuntimeError(f"{ctx}: non-binary Heldout fair_first_answer_correct on {expected_run_id} (`Astra R15-1`)!")
+    if not isinstance(am_doc, dict) or str(am_doc.get("run_id") or "") != expected_run_id:
+        raise RuntimeError(f"{ctx}: invalid audit_metrics_{expected_run_id}.json (`Astra R15-1`)!")
+    mh_gate = (am_doc.get("gates") or {}).get("math_heldout_1600")
+    if not isinstance(mh_gate, dict):
+        raise RuntimeError(f"{ctx}: missing mandatory `gates.math_heldout_1600` in audit_metrics_{expected_run_id}.json!")
+    am_q_sha = _require_hex64_sha256(mh_gate.get("questions_sha256"), f"{ctx} audit_metrics Heldout questions_sha256")
+    am_a_sha = _require_hex64_sha256(mh_gate.get("answers_sha256"), f"{ctx} audit_metrics Heldout answers_sha256")
+    hp_q_sha = _require_hex64_sha256(h_doc.get("questions_sha256"), f"{ctx} paired Heldout questions_sha256")
+    hp_a_sha = _require_hex64_sha256(h_doc.get("answers_sha256"), f"{ctx} paired Heldout answers_sha256")
+    if hp_q_sha != am_q_sha:
+        raise RuntimeError(f"{ctx}: paired Heldout questions_sha256 contradicts audit_metrics_{expected_run_id}.json!")
+    if hp_a_sha != am_a_sha:
+        raise RuntimeError(f"{ctx}: paired Heldout answers_sha256 contradicts audit_metrics_{expected_run_id}.json!")
+    if am_q_sha != expected_q_sha or am_a_sha != expected_a_sha:
+        raise RuntimeError(
+            f"{ctx}: contradictory MATH-Heldout-1600 corpus SHA-256 ({am_q_sha[:12]}/{am_a_sha[:12]} != {expected_q_sha[:12]}/{expected_a_sha[:12]})!"
+        )
+
+    hp_g_sha = _require_hex64_sha256(h_doc.get("gold_map_sha256"), f"{ctx} paired Heldout gold_map_sha256 (`Astra R15-1`)")
+    if hp_g_sha != expected_gold_map_sha:
+        raise RuntimeError(
+            f"{ctx}: paired Heldout gold_map_sha256 ({hp_g_sha}) != authenticated answer-file gold digest ({expected_gold_map_sha}; `Astra R15-1` fail-closed)!"
+        )
+    if "gold_map_sha256" in mh_gate:
+        if _require_hex64_sha256(mh_gate.get("gold_map_sha256"), f"{ctx} mh_gate.gold_map_sha256") != expected_gold_map_sha:
+            raise RuntimeError(f"{ctx}: mh_gate.gold_map_sha256 != authenticated gold digest (`Astra R15-1` fail-closed)!")
+
+    h_gate_obj = mh_gate.get("contract_fair_concise_boxed_eos_only")
+    if not isinstance(h_gate_obj, dict) or h_gate_obj.get("first_answer_accuracy") is None:
+        raise RuntimeError(f"{ctx}: missing mandatory Heldout summary accuracy in audit_metrics_{expected_run_id}.json!")
+    fg_g_sha = _require_hex64_sha256(
+        h_gate_obj.get("gold_map_sha256"), f"{ctx} Heldout contract_fair gold_map_sha256 (`Astra R15-1`)"
+    )
+    if fg_g_sha != expected_gold_map_sha:
+        raise RuntimeError(
+            f"{ctx}: Heldout contract_fair gold_map_sha256 ({fg_g_sha}) != authenticated answer-file gold digest ({expected_gold_map_sha}; `Astra R15-1` fail-closed)!"
+        )
+    p0_gate_obj = mh_gate.get("plain_4shot_eos_only")
+    if isinstance(p0_gate_obj, dict):
+        p0_g_sha = _require_hex64_sha256(
+            p0_gate_obj.get("gold_map_sha256"), f"{ctx} Heldout plain_4shot gold_map_sha256 (`Astra R15-1`)"
+        )
+        if p0_g_sha != expected_gold_map_sha:
+            raise RuntimeError(
+                f"{ctx}: Heldout plain_4shot gold_map_sha256 ({p0_g_sha}) != authenticated answer-file gold digest ({expected_gold_map_sha}; `Astra R15-1` fail-closed)!"
+            )
+
+    if "eos_id_set" in h_gate_obj:
+        exp_h_eos = [100257] if "olmo2" in expected_run_id.lower() else [151643]
+        if h_gate_obj.get("eos_id_set") != exp_h_eos:
+            raise RuntimeError(
+                f"{ctx}: Heldout eos_id_set={h_gate_obj.get('eos_id_set')!r} != registered {exp_h_eos} on {expected_run_id} (`Astra R15-2A` fail-closed)!"
+            )
+    if "n_items" in h_gate_obj:
+        _require_exact_int(h_gate_obj, "n_items", 1600, f"{ctx} Heldout contract_fair")
+
+    h_gate_acc = _require_finite_float_in(h_gate_obj, "first_answer_accuracy", 0.0, 1.0, f"{ctx} Heldout summary")
+    if abs((sum(vec) / 1600.0) - h_gate_acc) > 1e-6:
+        raise RuntimeError(
+            f"{ctx}: Heldout paired mean ({sum(vec)/1600.0:.6f}) contradicts audit_metrics_{expected_run_id}.json ({h_gate_acc:.6f})!"
+        )
+    if "fair_self_terminated_correct" not in h_doc:
+        raise RuntimeError(f"{ctx}: missing mandatory `fair_self_terminated_correct` in audit_heldout1600_paired_{expected_run_id}.json!")
+    if "fair_natural_eos_before_next_question" not in h_doc:
+        raise RuntimeError(f"{ctx}: missing mandatory `fair_natural_eos_before_next_question` in audit_heldout1600_paired_{expected_run_id}.json (`Astra R9-5`)!")
+    _, st_h_vec = _align_and_validate_paired_vector_by_id(
+        h_doc.get("ids") or (),
+        h_doc.get("fair_self_terminated_correct") or (),
+        reference_ids=aligned_ids,
+        expected_count=1600,
+        label=f"{ctx}_selfterm",
+    )
+    raw_h_nat = h_doc.get("fair_natural_eos_before_next_question")
+    if not isinstance(raw_h_nat, list) or len(raw_h_nat) != 1600:
+        raise ValueError(f"{ctx}: invalid fair_natural_eos_before_next_question length!")
+    nat_h_num: List[float] = []
+    for ne_h in raw_h_nat:
+        if isinstance(ne_h, bool):
+            nat_h_num.append(1.0 if ne_h else 0.0)
+        elif isinstance(ne_h, (int, float)) and math.isfinite(float(ne_h)) and float(ne_h) in (0.0, 1.0):
+            nat_h_num.append(float(ne_h))
+        else:
+            raise ValueError(f"{ctx}: invalid Heldout natural_eos value {ne_h!r}!")
+    _, nat_h_vec = _align_and_validate_paired_vector_by_id(
+        h_doc.get("ids") or (), nat_h_num, reference_ids=aligned_ids, expected_count=1600, label=f"{ctx}_nateos"
+    )
+    for idx_h, (fa_h, ne_hv, st_h) in enumerate(zip(vec, nat_h_vec, st_h_vec)):
+        if st_h > fa_h:
+            raise ValueError(
+                f"{ctx}: impossible Heldout self-termination score on item {aligned_ids[idx_h]!r}: "
+                f"fair_self_terminated_correct={st_h} > fair_first_answer_correct={fa_h}!"
+            )
+        exp_h_st = 1.0 if (fa_h == 1.0 and ne_hv == 1.0) else 0.0
+        if st_h != exp_h_st:
+            raise ValueError(
+                f"{ctx}: contradictory Heldout termination conjunction on {aligned_ids[idx_h]!r}: "
+                f"self_term={st_h} != (first_ans={fa_h} AND nat_eos={ne_hv})!"
+            )
+    h_st_acc = _require_finite_float_in(h_gate_obj, "self_terminated_accuracy", 0.0, 1.0, f"{ctx} Heldout self_term")
+    if abs((sum(st_h_vec) / 1600.0) - h_st_acc) > 1e-6:
+        raise RuntimeError(f"{ctx}: Heldout paired self_terminated mean contradicts audit_metrics_{expected_run_id}.json (`Astra R9-5`)!")
+    h_nat_acc = _require_finite_float_in(
+        h_gate_obj, "natural_eos_before_next_question_rate", 0.0, 1.0, f"{ctx} Heldout natural_eos_rate"
+    )
+    if abs((sum(nat_h_vec) / 1600.0) - h_nat_acc) > 1e-6:
+        raise RuntimeError(f"{ctx}: Heldout paired natural_eos mean contradicts audit_metrics_{expected_run_id}.json (`Astra R9-5`)!")
+
+    h_full_acc = _require_finite_float_in(h_gate_obj, "full_output_accuracy", 0.0, 1.0, f"{ctx} Heldout full_output_accuracy (`Astra R15-1`)")
+    h_cont_rate = _require_finite_float_in(
+        h_gate_obj, "continued_into_new_question_rate", 0.0, 1.0, f"{ctx} Heldout continued_into_new_question_rate (`Astra R15-1`)"
+    )
+    h_fn_rate = _require_finite_float_in(
+        h_gate_obj, "final_natural_eos_rate", 0.0, 1.0, f"{ctx} Heldout final_natural_eos_rate (`Astra R15-1`)"
+    )
+    h_cap_rate = _require_finite_float_in(
+        h_gate_obj, "cap_exhaustion_rate", 0.0, 1.0, f"{ctx} Heldout cap_exhaustion_rate (`Astra R15-1`)"
+    )
+    if abs((h_fn_rate + h_cap_rate) - 1.0) > 1e-6:
+        raise RuntimeError(f"{ctx}: Heldout final_natural_eos_rate + cap_exhaustion_rate != 1.0 on {expected_run_id} (`Astra R15-1`)!")
+    if h_nat_acc > h_fn_rate + 1e-6 or (h_nat_acc + h_cont_rate) > 1.0 + 1e-6:
+        raise RuntimeError(f"{ctx}: Heldout natural_eos/continuation rate contradiction on {expected_run_id} (`Astra R15-1`)!")
+    if abs(h_full_acc - h_gate_acc) > h_cont_rate + 1e-6:
+        raise RuntimeError(
+            f"{ctx}: Heldout full_output_accuracy ({h_full_acc:.6f}) vs first_answer_accuracy ({h_gate_acc:.6f}) exceeds continued_into_new_question_rate ({h_cont_rate:.6f}) on {expected_run_id} (`Astra R15-1` fail-closed)!"
+        )
+    if "fair_full_output_correct" in h_doc or "fair_continued_into_new_question" in h_doc:
+        if "fair_full_output_correct" not in h_doc or "fair_continued_into_new_question" not in h_doc:
+            raise RuntimeError(f"{ctx}: incomplete fair_full_output_correct / fair_continued_into_new_question pair on {expected_run_id} (`Astra R15-1`)!")
+        _, full_h_vec = _align_and_validate_paired_vector_by_id(
+            h_doc.get("ids") or (), h_doc.get("fair_full_output_correct") or (), reference_ids=aligned_ids, expected_count=1600, label=f"{ctx}_full"
+        )
+        raw_cont_h = h_doc.get("fair_continued_into_new_question")
+        if not isinstance(raw_cont_h, list) or len(raw_cont_h) != 1600 or any(type(cx) is not bool for cx in raw_cont_h):
+            raise RuntimeError(f"{ctx}: invalid boolean fair_continued_into_new_question vector on {expected_run_id} (`Astra R15-1`)!")
+        _, cont_h_vec = _align_and_validate_paired_vector_by_id(
+            h_doc.get("ids") or (), [1.0 if cx else 0.0 for cx in raw_cont_h], reference_ids=aligned_ids, expected_count=1600, label=f"{ctx}_cont"
+        )
+        if abs((sum(full_h_vec) / 1600.0) - h_full_acc) > 1e-6 or abs((sum(cont_h_vec) / 1600.0) - h_cont_rate) > 1e-6:
+            raise RuntimeError(f"{ctx}: Heldout paired full/continuation vector contradicts summary on {expected_run_id} (`Astra R15-1`)!")
+        for idx_fc, (fa_fc, fu_fc, cn_fc, ne_fc) in enumerate(zip(vec, full_h_vec, cont_h_vec, nat_h_vec)):
+            if cn_fc == 0.0 and fu_fc != fa_fc:
+                raise RuntimeError(
+                    f"{ctx}: Heldout item {aligned_ids[idx_fc]!r} has full_output_correct={fu_fc} != first_answer_correct={fa_fc} without continuation (`Astra R15-1` fail-closed)!"
+                )
+            if cn_fc == 1.0 and ne_fc == 1.0:
+                raise RuntimeError(
+                    f"{ctx}: Heldout item {aligned_ids[idx_fc]!r} claims both natural_eos_before_next_question and continuation (`Astra R15-1` fail-closed)!"
+                )
+    return aligned_ids, vec
+
+
+def _verify_five_bucket_position_kl_gate_strict(
+    am_doc: Any,
+    *,
+    expected_run_id: str,
+    is_zero_dose: bool = False,
+    ctx: str = "5-bucket KL",
+) -> Dict[str, Any]:
+    """
+    Shared strict 5-bucket KL mass, split-half, and physical zero-dose validator across ALL KL-bearing Step-2 arms
+    (`K_bare`, `K_chat`, `R`, `N`, `T`, `P`, `E`, `OLMo-2`, `W_lambda`, and `doselam*`; `Astra R15-7A/7B` fail-closed).
+    """
+    if not isinstance(am_doc, dict) or str(am_doc.get("run_id") or "") != expected_run_id:
+        raise RuntimeError(f"{ctx}: invalid audit_metrics_{expected_run_id}.json (`Astra R15-7`)!")
+    fb = (am_doc.get("gates") or {}).get("five_bucket_position_kl_1c")
+    if not isinstance(fb, dict) or "scalar_kl_full_vocab" not in fb:
+        raise RuntimeError(f"{ctx}: {expected_run_id} missing mandatory `gates.five_bucket_position_kl_1c.scalar_kl_full_vocab` (`Astra R9-3/R15-7`)!")
+    sc_kl = _require_finite_float_in(fb, "scalar_kl_full_vocab", 0.0, 1e6, f"{ctx} {expected_run_id} scalar_kl_full_vocab")
+    tot_tok = fb.get("total_tokens")
+    non_mcq_tok = fb.get("non_mcq_total_tokens")
+    if type(tot_tok) is not int or type(non_mcq_tok) is not int or non_mcq_tok < 64 or (tot_tok - non_mcq_tok) < 64:
+        raise RuntimeError(
+            f"{ctx}: {expected_run_id} invalid `total_tokens`={tot_tok!r} / `non_mcq_total_tokens`={non_mcq_tok!r} (expected non_mcq >= 64 and mcq >= 64; `Astra R14-6B/R15-7`)!"
+        )
+    hist_kl = _require_finite_float_in(
+        fb, "historical_non_mcq_probe_kl_full_vocab", 0.0, 1e6, f"{ctx} {expected_run_id} historical_non_mcq_probe_kl_full_vocab"
+    )
+    bcnts = fb.get("bucket_counts")
+    bkls = fb.get("bucket_kl_full_vocab")
+    if not isinstance(bcnts, dict) or not isinstance(bkls, dict):
+        raise RuntimeError(
+            f"{ctx}: {expected_run_id} missing mandatory `bucket_counts` / `bucket_kl_full_vocab` (`Astra R14-6B/R15-7A` fail-closed)!"
+        )
+    for b_nm in FIVE_BUCKET_NAMES:
+        if type(bcnts.get(b_nm)) is not int or int(bcnts[b_nm]) <= 0:
+            raise RuntimeError(f"{ctx}: {expected_run_id} bucket_counts[{b_nm!r}]={bcnts.get(b_nm)!r} must be > 0 (`Astra R15-7A`)!")
+        _require_finite_float_in(bkls, b_nm, 0.0, 1e6, f"{ctx} {expected_run_id} bucket_kl_full_vocab")
+    if sum(int(bcnts[b_nm]) for b_nm in FIVE_BUCKET_NAMES) != tot_tok:
+        raise RuntimeError(f"{ctx}: {expected_run_id} bucket_counts sum != total_tokens={tot_tok} (`Astra R15-7A`)!")
+    if int(bcnts["mcq_label"]) != (tot_tok - non_mcq_tok):
+        raise RuntimeError(
+            f"{ctx}: {expected_run_id} bucket_counts['mcq_label']={bcnts['mcq_label']} != total_tokens - non_mcq_total_tokens ({tot_tok - non_mcq_tok}; `Astra R15-7A`)!"
+        )
+    tot_mass = sc_kl * float(tot_tok)
+    bkt_mass = sum(int(bcnts[b_nm]) * float(bkls[b_nm]) for b_nm in FIVE_BUCKET_NAMES)
+    spl_mass = (hist_kl * float(non_mcq_tok)) + (int(bcnts["mcq_label"]) * float(bkls["mcq_label"]))
+    mass_tol = max(1e-7, 1e-6 * max(tot_mass, bkt_mass, spl_mass))
+    if abs(tot_mass - bkt_mass) > mass_tol or abs(tot_mass - spl_mass) > mass_tol:
+        raise RuntimeError(
+            f"{ctx}: {expected_run_id} sidecar total KL mass ({tot_mass:.6f}) contradicts 5-bucket mass ({bkt_mass:.6f}) or non-MCQ+MCQ decomposition ({spl_mass:.6f}; `Astra R14-6B/R15-7A` fail-closed)!"
+        )
+    if any(k_sp in fb for k_sp in ("calibration_non_mcq_tokens", "verification_non_mcq_tokens", "calibration_half_kl_full_vocab", "verification_half_kl_full_vocab")):
+        c_tok = fb.get("calibration_non_mcq_tokens")
+        v_tok = fb.get("verification_non_mcq_tokens")
+        if type(c_tok) is not int or c_tok < 32 or type(v_tok) is not int or v_tok < 32 or (c_tok + v_tok) != non_mcq_tok:
+            raise RuntimeError(
+                f"{ctx}: {expected_run_id} invalid split-half token counts cal={c_tok!r}, ver={v_tok!r}, non_mcq={non_mcq_tok} (`Astra R15-7B` fail-closed)!"
+            )
+        c_kl = _require_finite_float_in(fb, "calibration_half_kl_full_vocab", 0.0, 1e6, f"{ctx} {expected_run_id} calibration_half_kl_full_vocab")
+        v_kl = _require_finite_float_in(fb, "verification_half_kl_full_vocab", 0.0, 1e6, f"{ctx} {expected_run_id} verification_half_kl_full_vocab")
+        exp_h_from_halves = ((float(c_tok) * c_kl) + (float(v_tok) * v_kl)) / float(non_mcq_tok)
+        if abs(hist_kl - exp_h_from_halves) > max(1e-7, 1e-6 * max(hist_kl, exp_h_from_halves)):
+            raise RuntimeError(
+                f"{ctx}: {expected_run_id} historical_non_mcq_probe_kl_full_vocab ({hist_kl:.8f}) contradicts sidecar split-half calibration/verification KL ({exp_h_from_halves:.8f}; `Astra R15-7B` fail-closed)!"
+            )
+    if is_zero_dose:
+        if sc_kl != 0.0 or hist_kl != 0.0:
+            raise RuntimeError(
+                f"{ctx}: zero-dose sidecar {expected_run_id} carries non-zero full-vocab KL (scalar={sc_kl!r}, historical={hist_kl!r}; `Astra R15-7B` fail-closed)!"
+            )
+        for b_nm in FIVE_BUCKET_NAMES:
+            if float(bkls[b_nm]) != 0.0:
+                raise RuntimeError(
+                    f"{ctx}: zero-dose sidecar {expected_run_id} carries non-zero bucket_kl_full_vocab[{b_nm!r}]={bkls[b_nm]!r} (`Astra R15-7B` fail-closed)!"
+                )
+        for opt_z_k in ("scalar_kl_top64_tail", "historical_non_mcq_probe_kl_top64_tail", "calibration_half_kl_full_vocab", "verification_half_kl_full_vocab", "full_vs_top64_subset_mae"):
+            if opt_z_k in fb and fb[opt_z_k] is not None:
+                z_v = _require_finite_float_in(fb, opt_z_k, 0.0, 1e6, f"{ctx} {expected_run_id} {opt_z_k}")
+                if z_v != 0.0:
+                    raise RuntimeError(
+                        f"{ctx}: zero-dose sidecar {expected_run_id} carries non-zero {opt_z_k}={z_v!r} (`Astra R15-7B` fail-closed)!"
+                    )
+        if "bucket_kl_top64_tail" in fb and fb["bucket_kl_top64_tail"] is not None:
+            bt64 = fb["bucket_kl_top64_tail"]
+            if not isinstance(bt64, dict):
+                raise RuntimeError(f"{ctx}: invalid bucket_kl_top64_tail on {expected_run_id} (`Astra R15-7B`)!")
+            for b_nm in FIVE_BUCKET_NAMES:
+                bv64 = _require_finite_float_in(bt64, b_nm, 0.0, 1e6, f"{ctx} {expected_run_id} bucket_kl_top64_tail")
+                if bv64 != 0.0:
+                    raise RuntimeError(
+                        f"{ctx}: zero-dose sidecar {expected_run_id} carries non-zero bucket_kl_top64_tail[{b_nm!r}]={bv64!r} (`Astra R15-7B` fail-closed)!"
+                    )
+    return fb
+
+
+def _extract_and_verify_p0_exported_weights_sha256(
+    p0_m: Any,
+    *,
+    expected_run_id: str,
+    expected_probe_sha256: Optional[str] = None,
+    ctx: str = "P0 metrics",
+) -> str:
+    """
+    Shared strict P0 `export_probe_consistency_gate` & `weights_sha256` reconciler across `phase_step2_shard`,
+    pre-CAS & post-CAS `phase_step2_extension_31004`, and `phase_step2_analyze` (`Astra R15-8A` fail-closed):
+      - Never falls back to top-level `weights_sha256` when `export_probe_consistency_gate` is missing, failed, or contradictory!
+    """
+    if not isinstance(p0_m, dict) or str(p0_m.get("run_id") or "") != expected_run_id:
+        raise RuntimeError(f"{ctx}: embedded run_id mismatch in P0 metrics for {expected_run_id} (`Astra R15-8A`)!")
+    _require_finite_float_in(p0_m, "macro_avg", 0.0, 1.0, f"{ctx} {expected_run_id} macro_avg")
+    top_w_sha = _require_hex64_sha256(p0_m.get("weights_sha256"), f"{ctx} {expected_run_id} top-level weights_sha256 (`Astra R15-8A`)")
+    prov = p0_m.get("provenance")
+    if not isinstance(prov, dict):
+        raise RuntimeError(f"{ctx}: {expected_run_id} P0 metrics missing mandatory `provenance` object (`Astra R15-8A` fail-closed)!")
+    if "weights_sha256" in prov and prov["weights_sha256"] is not None:
+        prov_w_sha = _require_hex64_sha256(prov.get("weights_sha256"), f"{ctx} {expected_run_id} provenance.weights_sha256")
+        if prov_w_sha != top_w_sha:
+            raise RuntimeError(
+                f"{ctx}: {expected_run_id} P0 provenance.weights_sha256 ({prov_w_sha}) != top-level weights_sha256 ({top_w_sha}; `Astra R15-8A` fail-closed)!"
+            )
+    epg = prov.get("export_probe_consistency_gate")
+    if not isinstance(epg, dict) or epg.get("passed") is not True:
+        raise RuntimeError(
+            f"{ctx}: {expected_run_id} P0 metrics missing passing `provenance.export_probe_consistency_gate` (`passed=True`; `Astra R15-8A` fail-closed)!"
+        )
+    gate_w_sha = _require_hex64_sha256(
+        epg.get("exported_weights_sha256"), f"{ctx} {expected_run_id} export_probe_consistency_gate.exported_weights_sha256 (`Astra R15-8A`)"
+    )
+    if gate_w_sha != top_w_sha:
+        raise RuntimeError(
+            f"{ctx}: {expected_run_id} P0 export_probe_consistency_gate.exported_weights_sha256 ({gate_w_sha}) contradicts top-level weights_sha256 ({top_w_sha}; `Astra R15-8A` fail-closed)!"
+        )
+    if "run_id" in epg and epg["run_id"] is not None and str(epg["run_id"]) != expected_run_id:
+        raise RuntimeError(f"{ctx}: {expected_run_id} P0 export_probe_consistency_gate.run_id mismatch (`Astra R15-8A`)!")
+    if expected_probe_sha256 is not None or ("probe_sha256" in epg and epg["probe_sha256"] is not None):
+        g_psha = _require_hex64_sha256(epg.get("probe_sha256"), f"{ctx} {expected_run_id} export_probe_consistency_gate.probe_sha256")
+        if expected_probe_sha256 is not None and g_psha != expected_probe_sha256:
+            raise RuntimeError(
+                f"{ctx}: {expected_run_id} P0 export_probe_consistency_gate.probe_sha256 ({g_psha}) != expected {expected_probe_sha256} (`Astra R15-8A`)!"
+            )
+    return gate_w_sha
 
 
 def verify_olmo2_orig_precondition_strict(
@@ -1616,12 +2099,16 @@ def _lookup_registered_spec(run_id: str) -> Optional[Tuple[Any, str]]:
             cache[sp.run_id] = (sp, "stage2")
         for sp in build_wave3_specs():
             cache[sp.run_id] = (sp, "wave3")
-        for sp in build_step2_specs():
-            cache[sp.run_id] = (sp, "step2")
-        for sp in build_step2_extension_31004_specs():
-            cache[sp.run_id] = (sp, "step2_ext")
         _REGISTERED_SPEC_CACHE = cache
-    return _REGISTERED_SPEC_CACHE.get(run_id)
+    if run_id in _REGISTERED_SPEC_CACHE:
+        return _REGISTERED_SPEC_CACHE[run_id]
+    for sp in build_step2_specs(max_steps=STEP2_TARGET_STEPS, include_olmo2=True):
+        if sp.run_id == run_id:
+            return (sp, "step2")
+    for sp in build_step2_extension_31004_specs(max_steps=STEP2_TARGET_STEPS):
+        if sp.run_id == run_id:
+            return (sp, "step2_ext")
+    return None
 
 
 def _validate_registered_bundle_meta_strict(run_id: str, bdir_check: Path) -> str:
@@ -1641,14 +2128,16 @@ def _validate_registered_bundle_meta_strict(run_id: str, bdir_check: Path) -> st
         raise ValueError(f"Bundle {bdir_check} lacks mandatory pinned spec_hash in adapter_meta.json!")
 
     reg_hit = _lookup_registered_spec(run_id)
+    if reg_hit is None and str(run_id).startswith(("s2", "w3_", "p2_")):
+        raise ValueError(f"Unregistered campaign run_id={run_id!r} in _validate_registered_bundle_meta_strict (`Astra R15-8B`)!")
     if reg_hit is not None:
         reg_sp, fam = reg_hit
         if reg_sp.spec_hash and sh_actual != str(reg_sp.spec_hash):
             raise ValueError(
                 f"Bundle {bdir_check} spec_hash={sh_actual!r} != registered {fam} spec_hash={reg_sp.spec_hash!r}!"
             )
-        # Astra R14-7A Fix: Authenticate EVERY execution-affecting field consumed by `merge_saved_bundle_to_export_dir`,
-        # `export_peft_adapter_dir_from_bundle`, and `load_runtime_unmerged_bundle_model` against registered `reg_sp`!
+        # Astra R14-7A, Opus R15-1, & Astra R15-4/R15-8B Fix: Authenticate EVERY execution-affecting field consumed by
+        # `merge_saved_bundle_to_export_dir`, `export_peft_adapter_dir_from_bundle`, and `load_runtime_unmerged_bundle_model`!
         exp_is_lora = reg_sp.parameterization in ("lora", "rslora", "fixed_alpha", "dora")
         if meta_obj.get("is_lora") is not exp_is_lora:
             raise ValueError(
@@ -1685,6 +2174,20 @@ def _validate_registered_bundle_meta_strict(run_id: str, bdir_check: Path) -> st
                 raise ValueError(
                     f"Bundle {bdir_check} ref_scaling={raw_ref_sc!r} != registered {reg_sp.ref_scaling!r} (`Astra R14-7A` fail-closed)!"
                 )
+            if "init_lora_weights" not in meta_obj or meta_obj.get("init_lora_weights") != reg_sp.init_lora_weights:
+                raise ValueError(
+                    f"Bundle {bdir_check} init_lora_weights={meta_obj.get('init_lora_weights')!r} != registered {reg_sp.init_lora_weights!r} (`Astra R14-7A` fail-closed)!"
+                )
+            if reg_sp.target_modules is None:
+                if "target_modules" not in meta_obj or meta_obj["target_modules"] is not None:
+                    raise ValueError(
+                        f"Bundle {bdir_check} target_modules={meta_obj.get('target_modules')!r} != registered None (`Astra R15-4` fail-closed: zero falsy coercion)!"
+                    )
+            else:
+                if not isinstance(meta_obj.get("target_modules"), list) or list(meta_obj["target_modules"]) != list(reg_sp.target_modules):
+                    raise ValueError(
+                        f"Bundle {bdir_check} target_modules={meta_obj.get('target_modules')!r} != registered {reg_sp.target_modules!r} (`Astra R14-7A/R15-4` fail-closed)!"
+                    )
             exp_sc = resolve_scaling_spec(
                 reg_sp.parameterization,
                 reg_sp.scaling_rule,
@@ -1694,24 +2197,32 @@ def _validate_registered_bundle_meta_strict(run_id: str, bdir_check: Path) -> st
                 init_lora_weights=reg_sp.init_lora_weights,
                 target_modules=reg_sp.target_modules,
             )
-            raw_la = meta_obj.get("lora_alpha")
-            if isinstance(raw_la, bool) or not isinstance(raw_la, (int, float)) or not math.isfinite(float(raw_la)) or abs(float(raw_la) - float(exp_sc.lora_alpha)) > 1e-12:
+            meta_sc = resolve_scaling_spec(
+                meta_obj["parameterization"],
+                meta_obj["scaling_rule"],
+                lora_rank=int(meta_obj["lora_rank"]),
+                ref_rank=int(meta_obj["ref_rank"]),
+                ref_scaling=float(meta_obj["ref_scaling"]),
+                init_lora_weights=meta_obj["init_lora_weights"],
+                target_modules=meta_obj["target_modules"],
+            )
+            if abs(float(meta_sc.lora_alpha) - float(exp_sc.lora_alpha)) > 1e-12 or abs(float(meta_sc.expected_scaling) - float(exp_sc.expected_scaling)) > 1e-12:
                 raise ValueError(
-                    f"Bundle {bdir_check} lora_alpha={raw_la!r} != expected {float(exp_sc.lora_alpha)!r} (`Astra R14-7A` fail-closed)!"
+                    f"Bundle {bdir_check} resolved scaling ({meta_sc.lora_alpha}, {meta_sc.expected_scaling}) != registered ({exp_sc.lora_alpha}, {exp_sc.expected_scaling}) (`Astra R14-7A`)!"
                 )
-            raw_ss = meta_obj.get("scaling_s")
-            if isinstance(raw_ss, bool) or not isinstance(raw_ss, (int, float)) or not math.isfinite(float(raw_ss)) or abs(float(raw_ss) - float(exp_sc.expected_scaling)) > 1e-12:
-                raise ValueError(
-                    f"Bundle {bdir_check} scaling_s={raw_ss!r} != expected {float(exp_sc.expected_scaling)!r} (`Astra R14-7A` fail-closed)!"
-                )
-            if meta_obj.get("init_lora_weights") != reg_sp.init_lora_weights:
-                raise ValueError(
-                    f"Bundle {bdir_check} init_lora_weights={meta_obj.get('init_lora_weights')!r} != registered {reg_sp.init_lora_weights!r} (`Astra R14-7A` fail-closed)!"
-                )
-            if (meta_obj.get("target_modules") or None) != (reg_sp.target_modules or None):
-                raise ValueError(
-                    f"Bundle {bdir_check} target_modules={meta_obj.get('target_modules')!r} != registered {reg_sp.target_modules!r} (`Astra R14-7A` fail-closed)!"
-                )
+            require_explicit_derived = fam in ("step2", "step2_ext")
+            if require_explicit_derived or ("lora_alpha" in meta_obj):
+                raw_la = meta_obj.get("lora_alpha")
+                if isinstance(raw_la, bool) or not isinstance(raw_la, (int, float)) or not math.isfinite(float(raw_la)) or abs(float(raw_la) - float(exp_sc.lora_alpha)) > 1e-12:
+                    raise ValueError(
+                        f"Bundle {bdir_check} lora_alpha={raw_la!r} != expected {float(exp_sc.lora_alpha)!r} (`Astra R14-7A/R15-8B` fail-closed)!"
+                    )
+            if require_explicit_derived or ("scaling_s" in meta_obj):
+                raw_ss = meta_obj.get("scaling_s")
+                if isinstance(raw_ss, bool) or not isinstance(raw_ss, (int, float)) or not math.isfinite(float(raw_ss)) or abs(float(raw_ss) - float(exp_sc.expected_scaling)) > 1e-12:
+                    raise ValueError(
+                        f"Bundle {bdir_check} scaling_s={raw_ss!r} != expected {float(exp_sc.expected_scaling)!r} (`Astra R14-7A/R15-8B` fail-closed)!"
+                    )
 
         if fam in ("stage2", "wave3") and reg_sp.probe_tag == "qwen3_probe":
             p_sha = str(meta_obj.get("probe_sha256") or "").strip()
@@ -1832,39 +2343,48 @@ def _pull_vaulted_bundle(
     def _verify_remote_vault_sha256_strict(bdir_v: Path, w_sha_expected: str) -> None:
         raw_w_actual = hashlib.sha256((bdir_v / "adapter_weights.safetensors").read_bytes()).hexdigest()
         raw_m_actual = hashlib.sha256((bdir_v / "adapter_meta.json").read_bytes()).hexdigest()
-        if run_id in MANDATORY_GATE1A_VAULTED_IDS and (api is not None or bool(rset)):
-            if v_sha not in rset:
+        meta_v_obj = json.loads((bdir_v / "adapter_meta.json").read_text(encoding="utf-8"))
+        th_expected = str(meta_v_obj.get("training_hash") or "").strip()
+        if api is not None or bool(rset):
+            has_vsha = v_sha in rset
+            has_rtd = r_td in rset
+            if not has_vsha and not has_rtd:
                 raise ValueError(
-                    f"Mandatory vaulted Step-1 anchor {run_id!r} missing remote sidecar {v_sha} on Private HF (`Astra R13-7` fail-closed)!"
+                    f"Step-1 anchor {run_id!r} missing remote sidecar {v_sha} and fallback {r_td} on Private HF (`Astra R13-7/R15-4` fail-closed)!"
                 )
-        if v_sha in rset:
-            vsha_tmp = dest_root / f"_vsha_dl_{run_id}_{uuid.uuid4().hex}"
-            try:
-                sdl = _dl_vault_file(v_sha, vsha_tmp)
-                v_obj = json.loads(sdl.read_text(encoding="utf-8"))
-            finally:
-                shutil.rmtree(vsha_tmp, ignore_errors=True)
-            if not isinstance(v_obj, dict) or not v_obj.get("adapter_weights_sha256"):
-                raise ValueError(f"Invalid or missing adapter_weights_sha256 in remote {v_sha} for {run_id!r} (`Astra R13-7`)!")
-            exp_raw_w = str(v_obj["adapter_weights_sha256"]).strip()
-            if len(exp_raw_w) != 64 or raw_w_actual != exp_raw_w:
-                raise ValueError(f"Vault SHA-256 mismatch for {run_id}: {raw_w_actual} != {exp_raw_w} (`Astra R13-7`)!")
-            if v_obj.get("adapter_meta_sha256"):
-                exp_raw_m = str(v_obj["adapter_meta_sha256"]).strip()
-                if len(exp_raw_m) != 64 or raw_m_actual != exp_raw_m:
-                    raise ValueError(f"Vault adapter_meta.json SHA-256 mismatch for {run_id}: {raw_m_actual} != {exp_raw_m} (`Astra R14-7`)!")
-        elif r_td in rset:
-            td_tmp = dest_root / f"_vtd_dl_{run_id}_{uuid.uuid4().hex}"
-            try:
-                tdl = _dl_vault_file(r_td, td_tmp)
-                td_rem = json.loads(tdl.read_text(encoding="utf-8"))
-            finally:
-                shutil.rmtree(td_tmp, ignore_errors=True)
-            rem_w_sha = str((td_rem or {}).get("weights_sha256") or "").strip()
-            if len(rem_w_sha) != 64 or rem_w_sha != w_sha_expected:
-                raise ValueError(
-                    f"Remote TRAIN_DONE.json weights_sha256={rem_w_sha!r} != bundle weights_sha256={w_sha_expected!r} on {run_id!r} (`Opus R14-4 / Astra R14-7`)!"
-                )
+            if has_vsha:
+                vsha_tmp = dest_root / f"_vsha_dl_{run_id}_{uuid.uuid4().hex}"
+                try:
+                    sdl = _dl_vault_file(v_sha, vsha_tmp)
+                    v_obj = json.loads(sdl.read_text(encoding="utf-8"))
+                finally:
+                    shutil.rmtree(vsha_tmp, ignore_errors=True)
+                if not isinstance(v_obj, dict) or not v_obj.get("adapter_weights_sha256"):
+                    raise ValueError(f"Invalid or missing adapter_weights_sha256 in remote {v_sha} for {run_id!r} (`Astra R13-7`)!")
+                exp_raw_w = str(v_obj["adapter_weights_sha256"]).strip()
+                if len(exp_raw_w) != 64 or raw_w_actual != exp_raw_w:
+                    raise ValueError(f"Vault SHA-256 mismatch for {run_id}: {raw_w_actual} != {exp_raw_w} (`Astra R13-7`)!")
+                if v_obj.get("adapter_meta_sha256"):
+                    exp_raw_m = str(v_obj["adapter_meta_sha256"]).strip()
+                    if len(exp_raw_m) != 64 or raw_m_actual != exp_raw_m:
+                        raise ValueError(f"Vault adapter_meta.json SHA-256 mismatch for {run_id}: {raw_m_actual} != {exp_raw_m} (`Astra R14-7`)!")
+            if has_rtd:
+                td_tmp = dest_root / f"_vtd_dl_{run_id}_{uuid.uuid4().hex}"
+                try:
+                    tdl = _dl_vault_file(r_td, td_tmp)
+                    td_rem = json.loads(tdl.read_text(encoding="utf-8"))
+                finally:
+                    shutil.rmtree(td_tmp, ignore_errors=True)
+                rem_w_sha = str((td_rem or {}).get("weights_sha256") or "").strip()
+                if len(rem_w_sha) != 64 or rem_w_sha != w_sha_expected:
+                    raise ValueError(
+                        f"Remote TRAIN_DONE.json weights_sha256={rem_w_sha!r} != bundle weights_sha256={w_sha_expected!r} on {run_id!r} (`Opus R14-4 / Astra R15-4`)!"
+                    )
+                rem_th = str((td_rem or {}).get("training_hash") or ((td_rem or {}).get("provenance") or {}).get("training_hash") or "").strip()
+                if th_expected and rem_th and rem_th != th_expected:
+                    raise ValueError(
+                        f"Remote TRAIN_DONE.json training_hash={rem_th!r} != bundle training_hash={th_expected!r} on {run_id!r} (`Astra R15-4`)!"
+                    )
         (bdir_v / ".verified_raw_adapter_sha256").write_text(raw_w_actual, encoding="utf-8")
         if verified_digests_out is not None:
             verified_digests_out[run_id] = (w_sha_expected, raw_w_actual, raw_m_actual)
@@ -1964,21 +2484,24 @@ def _internal_vllm_arm_n_worker(in_jsonl: Path, out_jsonl: Path, model_name: str
         raw_sr = getattr(comp, "stop_reason", None)
         final_tid = int(tids[-1]) if tids else None
         has_interior_eos = bool(len(tids) > 1 and any(t in t_eos_set for t in tids[:-1]))
-        # Opus R14-1 Fix: Normalize exact boundary token `max_new_tokens` native-EOS hits from `"length"` -> `"stop"`!
+        raw_sr_clean_or_eos = (raw_sr is None) or (type(raw_sr) is int and int(raw_sr) in t_eos_set)
+        # Opus R14-1 & Astra R15-9 Fix: Normalize exact boundary token `max_new_tokens` native-EOS hits from `"length"` -> `"stop"`
+        # ONLY when `raw_stop_reason` is absent or native EOS (NEVER erasing an external/conflicting raw_stop_reason)!
         if (
             raw_fin == "length"
             and len(tids) == max_new_toks
             and len(tids) >= 1
             and final_tid in t_eos_set
             and not has_interior_eos
+            and raw_sr_clean_or_eos
         ):
             eff_fin = "stop"
-            eff_raw_sr = None
+            eff_raw_sr = raw_sr
             norm_sr = None
         else:
             eff_fin = raw_fin
             eff_raw_sr = raw_sr
-            norm_sr = None if (raw_sr is None or (type(raw_sr) is int and int(raw_sr) in t_eos_set)) else raw_sr
+            norm_sr = None if raw_sr_clean_or_eos else raw_sr
         recs.append(
             {
                 "id": row.get("id"),
@@ -2348,6 +2871,8 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
             ntok_r = c_row.get("teacher_num_tokens")
             ftok_r = c_row.get("teacher_final_token_id")
             raw_sr_r = c_row.get("teacher_raw_stop_reason")
+            raw_fin_r = c_row.get("teacher_raw_finish_reason")
+            has_interior_r = c_row.get("teacher_has_interior_eos")
             if (
                 type(c_row.get("id")) is not str
                 or type(p_row.get("id")) is not str
@@ -2357,9 +2882,11 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
                 or c_row["prompt"] != p_row["prompt"]
                 or ("is_dry_run_stub" in c_row and c_row.get("is_dry_run_stub") is not False)
                 or "stub dry-run" in resp_txt.lower()
-                or c_row.get("teacher_has_interior_eos") is True
+                or type(has_interior_r) is not bool
+                or has_interior_r is not False
                 or type(fin_r) is not str
                 or fin_r not in ("stop", "length")
+                or (raw_fin_r is not None and (type(raw_fin_r) is not str or raw_fin_r not in ("stop", "length")))
                 or not has_explicit_null_sr
                 or not has_terminal_evidence
                 or type(ntok_r) is not int
@@ -2374,23 +2901,29 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
                     return None
                 if raw_sr_r is not None and (raw_sr_r not in t_eos or ftok_r != raw_sr_r):
                     return None
+                if raw_fin_r == "length" and ntok_r != max_new_toks:
+                    return None
                 if ntok_r == 1 and resp_txt.strip() != "":
                     return None
             else:
+                if raw_fin_r is not None and raw_fin_r != "length":
+                    return None
                 if ntok_r != max_new_toks or raw_sr_r is not None or ftok_r in t_eos:
                     return None
             enc_tea = list(tea_tok_v.encode(resp_txt, add_special_tokens=False))
             enc_stu = list(stu_tok_v.encode(resp_txt, add_special_tokens=False))
-            # Astra R14-3B: Decoded response text must NEVER re-encode with native EOS tokens (especially on `"length"`,
-            # where trailing literal `<|endoftext|>` / `<|im_end|>` would corrupt EOS supervision or accounting)!
-            if any(tid in t_eos for tid in enc_tea):
-                return None
-            if type(stu_eos_id) is int and any(tid == stu_eos_id for tid in enc_stu):
-                return None
-            if any(lit_eos in resp_txt for lit_eos in ("<|endoftext|>", "<|im_end|>", "<|im_start|>")):
-                return None
-            # Opus R14-2: Filter individual unusable spare completions (`empty`, leaked `<think>`, or retokenized length > cap)
-            # while failing closed if >= 10% of the batch (or a small <= 10-row batch!) is unusable!
+            has_special_tok_in_text = (
+                any(tid in t_eos for tid in enc_tea)
+                or (type(stu_eos_id) is int and any(tid == stu_eos_id for tid in enc_stu))
+                or any(lit_eos in resp_txt for lit_eos in ("<|endoftext|>", "<|im_end|>", "<|im_start|>"))
+            )
+            # Astra R14-3B & Opus R15-4: ANY `"length"` special-token/EOS anomaly (or small batch) fails closed immediately;
+            # rare `"stop"` spare rows discussing literal `<|im_end|>` in code/chat text are filtered under strict > 90% usability!
+            if has_special_tok_in_text:
+                if fin_r == "length" or len(prompts_batch) <= 10:
+                    return None
+                continue
+            # Opus R14-2 & Astra R15-9: Strictly > 90% usable (`< 10%` loss: 19/20 passes, 18/20 == 90% fails closed)!
             if (
                 not resp_txt.strip()
                 or "<think>" in resp_txt.lower()
@@ -2400,7 +2933,7 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
             ):
                 continue
             usable_rows.append(c_row)
-        min_usable = len(prompts_batch) if len(prompts_batch) <= 10 else math.ceil(0.90 * len(prompts_batch))
+        min_usable = len(prompts_batch) if len(prompts_batch) <= 10 else ((9 * len(prompts_batch)) // 10 + 1)
         if len(usable_rows) < min_usable:
             return None
         return usable_rows
@@ -2667,6 +3200,26 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
         source_dataset_revision=math_rev,
         corpus_digests=corpus_digests,
     )
+    # Opus R15-5 Fix: Verify every rendered `MATH-Heldout-1600` prompt (both plain 4-shot and concise boxed) fits within
+    # OLMo-2's 4,096 context window (`prompt_tokens + 2048 <= 4096`, i.e., `prompt_tokens <= 2048`) during asset prep!
+    hq_prep_rows = [
+        json.loads(ln)
+        for ln in (held_dir / "math_heldout_1600_questions.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    olmo_hp0, _ = build_true_stop_disabled_prompts("math500", hq_prep_rows, tokenizer=o_stu_tok, use_concise_boxed_math=False)
+    olmo_hfair, _ = build_true_stop_disabled_prompts("math500", hq_prep_rows, tokenizer=o_stu_tok, use_concise_boxed_math=True)
+    max_olmo_held_prompt_toks = max(
+        len(o_stu_tok.encode(p_str, add_special_tokens=True)) for p_str in (olmo_hp0 + olmo_hfair)
+    )
+    if max_olmo_held_prompt_toks + 2048 > 4096:
+        raise RuntimeError(
+            f"MATH-Heldout-1600 rendered prompt ({max_olmo_held_prompt_toks} OLMo-2 tokens) + 2048 exceeds OLMo-2 4,096 context window (`Opus R15-5` fail-closed)!"
+        )
+    held_manifest["max_olmo2_rendered_prompt_tokens"] = int(max_olmo_held_prompt_toks)
+    held_manifest.pop("manifest_body_sha256", None)
+    held_manifest["manifest_body_sha256"] = _canonical_hash(held_manifest)
+    (held_dir / "math_heldout_1600_manifest.json").write_text(json.dumps(held_manifest, indent=2), encoding="utf-8")
 
     for hfn in ("math_heldout_1600_questions.jsonl", "math_heldout_1600_answers.jsonl", "math_heldout_1600_manifest.json"):
         ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/{hfn}", path_or_fileobj=str(held_dir / hfn)))
@@ -3038,7 +3591,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 # ==============================================================================
 
 
-EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.4_locked"
+EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.5_locked"
 
 ADDENDUM3_BOUND_IMPLEMENTATION_FILES: Tuple[str, ...] = (
     "neo_modern/eval_harness.py",
@@ -3333,21 +3886,21 @@ def validate_w_lambda_report_strict(
             raise RuntimeError(f"{ctx}: invalid trace entry search_trace[{t_i}]={t_pair!r} (`Astra R10-3`)!")
         tl_f, tk_f = float(tl_raw), float(tk_raw)
         tl_r, tk_r = Fraction(str(tl_f)), Fraction(str(tk_f))
-        if tl_r == Fraction(0) and abs(tk_f) > 1e-9:
+        if tl_r == Fraction(0) and tk_r != Fraction(0):
             raise RuntimeError(
-                f"{ctx}: physical identity violation in search_trace[{t_i}]: KL(Orig || W_0) must equal 0.0 at lambda=0.0, got {tk_f!r} (`Astra R14-6A` fail-closed)!"
+                f"{ctx}: physical identity violation in search_trace[{t_i}]: KL(Orig || W_0) must equal exact 0.0 at lambda=0.0, got {tk_f!r} (`Astra R14-6A/R15-7B` fail-closed)!"
             )
         t_rel_r, _, _ = exact_kl_relative_error_and_within_tol(tk_f, kb_cal)
         parsed_trace.append((tl_r, tk_r, t_rel_r))
         if tl_r == sol_lam_r and tk_r == ach_cal_r:
             matched_trace_indices.append(t_i)
-    if parsed_trace[0][0] != Fraction(0) or abs(float(parsed_trace[0][1])) > 1e-9:
+    if parsed_trace[0][0] != Fraction(0) or parsed_trace[0][1] != Fraction(0):
         raise RuntimeError(
-            f"{ctx}: search_trace[0]={raw_trace[0]!r} must start at exact Orig point [0.0, 0.0] (`Astra R14-6A` fail-closed)!"
+            f"{ctx}: search_trace[0]={raw_trace[0]!r} must start at exact Orig point [0.0, 0.0] (`Astra R14-6A/R15-7B` fail-closed)!"
         )
-    if sol_lam_r == Fraction(0) and abs(ach_cal) > 1e-9:
+    if sol_lam_r == Fraction(0) and ach_cal_r != Fraction(0):
         raise RuntimeError(
-            f"{ctx}: impossible achieved_calibration_kl={ach_cal!r} > 0 at lambda_star=0.0 (`Astra R14-6A` fail-closed)!"
+            f"{ctx}: impossible achieved_calibration_kl={ach_cal!r} != 0.0 at lambda_star=0.0 (`Astra R14-6A/R15-7B` fail-closed)!"
         )
     if not matched_trace_indices:
         raise RuntimeError(
@@ -3413,9 +3966,9 @@ def validate_w_lambda_report_strict(
         )
 
     kc_ver = _require_finite_float_in(w_doc, "kchat_lambda_verification_kl", 0.0, 1e6, ctx)
-    if sol_lam_r == Fraction(0) and abs(kc_ver) > 1e-9:
+    if sol_lam_r == Fraction(0) and Fraction(str(float(kc_ver))) != Fraction(0):
         raise RuntimeError(
-            f"{ctx}: impossible kchat_lambda_verification_kl={kc_ver!r} > 0 at lambda_star=0.0 (`Astra R14-6A` fail-closed)!"
+            f"{ctx}: impossible kchat_lambda_verification_kl={kc_ver!r} != 0.0 at lambda_star=0.0 (`Astra R14-6A/R15-7B` fail-closed)!"
         )
     ver_rel = _require_finite_float_in(w_doc, "verification_relative_error", 0.0, 1e6, ctx)
     recomp_ver_rel_r, recomp_ver_rel, ver_5pct_ok = exact_kl_relative_error_and_within_tol(kc_ver, kb_ver)
@@ -3518,74 +4071,43 @@ def validate_w_lambda_report_strict(
                 f"{ctx}: sidecar three_scores_summary (self_term={sc_st:.6f}, nat_eos={sc_nat:.6f}) contradicts "
                 f"W_lambda report/paired GSM8K (self_term={recomp_w_st:.6f}, nat_eos={recomp_w_nat:.6f})!"
             )
-        # Astra R9-3 & R13-6 Fix: Require finite `five_bucket_position_kl_1c.scalar_kl_full_vocab`, exact token-weighted
-        # reconciliation of `historical_non_mcq_probe_kl_full_vocab` against `(n_cal * ach_cal + n_ver * kc_ver) / (n_cal + n_ver)`,
-        # AND non-negative MCQ calibration KL sum on BOTH seeds 31001 & 31002!
-        sc_fb_all = (sidecar_audit_metrics.get("gates") or {}).get("five_bucket_position_kl_1c")
-        if not isinstance(sc_fb_all, dict) or "scalar_kl_full_vocab" not in sc_fb_all:
-            raise RuntimeError(f"{ctx}: sidecar audit_metrics missing mandatory `gates.five_bucket_position_kl_1c.scalar_kl_full_vocab` (`Astra R9-3`)!")
-        sc_kl_verified = _require_finite_float_in(sc_fb_all, "scalar_kl_full_vocab", 0.0, 1e6, f"{ctx} sidecar scalar_kl")
-        sc_non_mcq_tok = sc_fb_all.get("non_mcq_total_tokens")
-        sc_tot_tok = sc_fb_all.get("total_tokens")
-        if type(sc_non_mcq_tok) is not int or sc_non_mcq_tok != (n_cal_tok + n_ver_tok):
+        sc_fb_all = _verify_five_bucket_position_kl_gate_strict(
+            sidecar_audit_metrics,
+            expected_run_id=exp_run_id,
+            is_zero_dose=(sol_lam_r == Fraction(0)),
+            ctx=f"{ctx} sidecar",
+        )
+        sc_kl_verified = float(sc_fb_all["scalar_kl_full_vocab"])
+        sc_non_mcq_tok = int(sc_fb_all["non_mcq_total_tokens"])
+        if sc_non_mcq_tok != (n_cal_tok + n_ver_tok):
             raise RuntimeError(
                 f"{ctx}: sidecar `non_mcq_total_tokens`={sc_non_mcq_tok!r} != calibration_non_mcq_tokens + verification_non_mcq_tokens ({n_cal_tok} + {n_ver_tok} = {n_cal_tok + n_ver_tok}; `Astra R13-6`)!"
             )
-        if type(sc_tot_tok) is not int or (sc_tot_tok - sc_non_mcq_tok) < 64:
-            raise RuntimeError(
-                f"{ctx}: sidecar `total_tokens`={sc_tot_tok!r} lacks positive MCQ calibration token mass >= 64 over non_mcq_total_tokens={sc_non_mcq_tok} (`Astra R13-6/R14-6B` fail-closed)!"
-            )
-        sc_hist_non_mcq_kl = _require_finite_float_in(
-            sc_fb_all, "historical_non_mcq_probe_kl_full_vocab", 0.0, 1e6, f"{ctx} sidecar historical_non_mcq_probe_kl_full_vocab"
-        )
+        sc_hist_non_mcq_kl = float(sc_fb_all["historical_non_mcq_probe_kl_full_vocab"])
         exp_non_mcq_probe_kl = ((float(n_cal_tok) * ach_cal) + (float(n_ver_tok) * kc_ver)) / float(n_cal_tok + n_ver_tok)
         if abs(sc_hist_non_mcq_kl - exp_non_mcq_probe_kl) > max(1e-7, 1e-5 * exp_non_mcq_probe_kl):
             raise RuntimeError(
                 f"{ctx}: sidecar `historical_non_mcq_probe_kl_full_vocab`={sc_hist_non_mcq_kl:.8f} contradicts token-weighted calibration+verification probe KL {exp_non_mcq_probe_kl:.8f} (`Astra R13-6/R14-6B` fail-closed)!"
             )
-        if sol_lam_r == Fraction(0) and (abs(sc_kl_verified) > 1e-9 or abs(sc_hist_non_mcq_kl) > 1e-9):
-            raise RuntimeError(
-                f"{ctx}: lambda_star=0.0 sidecar carries non-zero KL (scalar={sc_kl_verified!r}, non_mcq={sc_hist_non_mcq_kl!r}; `Astra R14-6A` fail-closed)!"
-            )
-        sc_bcnts = sc_fb_all.get("bucket_counts")
-        sc_bkls = sc_fb_all.get("bucket_kl_full_vocab")
-        if not isinstance(sc_bcnts, dict) or not isinstance(sc_bkls, dict):
-            raise RuntimeError(
-                f"{ctx}: sidecar `five_bucket_position_kl_1c` missing mandatory `bucket_counts` / `bucket_kl_full_vocab` decomposition (`Astra R14-6B` fail-closed)!"
-            )
-        for b_nm in FIVE_BUCKET_NAMES:
-            if type(sc_bcnts.get(b_nm)) is not int or int(sc_bcnts[b_nm]) <= 0:
+        if "calibration_half_kl_full_vocab" in sc_fb_all and sc_fb_all["calibration_half_kl_full_vocab"] is not None:
+            if int(sc_fb_all.get("calibration_non_mcq_tokens", -1)) != n_cal_tok or int(sc_fb_all.get("verification_non_mcq_tokens", -1)) != n_ver_tok:
+                raise RuntimeError(f"{ctx}: W_lambda sidecar split-half token counts != ({n_cal_tok}, {n_ver_tok}) (`Astra R15-7B`)!")
+            if abs(float(sc_fb_all["calibration_half_kl_full_vocab"]) - ach_cal) > max(1e-7, 1e-5 * ach_cal) or abs(float(sc_fb_all["verification_half_kl_full_vocab"]) - kc_ver) > max(1e-7, 1e-5 * kc_ver):
                 raise RuntimeError(
-                    f"{ctx}: sidecar `bucket_counts[{b_nm!r}]`={sc_bcnts.get(b_nm)!r} must be a positive integer (`Astra R14-6B` fail-closed)!"
+                    f"{ctx}: W_lambda sidecar split-half KLs ({sc_fb_all['calibration_half_kl_full_vocab']}, {sc_fb_all['verification_half_kl_full_vocab']}) contradict report ({ach_cal}, {kc_ver}; `Astra R15-7B` fail-closed)!"
                 )
-            _require_finite_float_in(sc_bkls, b_nm, 0.0, 1e6, f"{ctx} sidecar bucket_kl_full_vocab")
-        if sum(int(sc_bcnts[b_nm]) for b_nm in FIVE_BUCKET_NAMES) != sc_tot_tok:
-            raise RuntimeError(
-                f"{ctx}: sidecar 5-bucket counts sum {sum(int(sc_bcnts[b_nm]) for b_nm in FIVE_BUCKET_NAMES)} != total_tokens={sc_tot_tok} (`Astra R14-6B` fail-closed)!"
-            )
-        if int(sc_bcnts["mcq_label"]) != (sc_tot_tok - sc_non_mcq_tok):
-            raise RuntimeError(
-                f"{ctx}: sidecar `bucket_counts['mcq_label']`={sc_bcnts['mcq_label']} != total_tokens - non_mcq_total_tokens ({sc_tot_tok - sc_non_mcq_tok}; `Astra R14-6B` fail-closed)!"
-            )
-        tot_kl_mass = sc_kl_verified * float(sc_tot_tok)
-        bucket_kl_mass = sum(int(sc_bcnts[b_nm]) * float(sc_bkls[b_nm]) for b_nm in FIVE_BUCKET_NAMES)
-        split_kl_mass = (sc_hist_non_mcq_kl * float(sc_non_mcq_tok)) + (int(sc_bcnts["mcq_label"]) * float(sc_bkls["mcq_label"]))
-        mass_tol = max(1e-6, 1e-5 * max(tot_kl_mass, bucket_kl_mass, split_kl_mass))
-        if abs(tot_kl_mass - bucket_kl_mass) > mass_tol or abs(tot_kl_mass - split_kl_mass) > mass_tol:
-            raise RuntimeError(
-                f"{ctx}: sidecar total KL mass ({tot_kl_mass:.6f}) contradicts 5-bucket mass ({bucket_kl_mass:.6f}) or non-MCQ+MCQ decomposition ({split_kl_mass:.6f}; `Astra R14-6B` fail-closed)!"
-            )
         if kbare_audit_metrics is None:
             raise RuntimeError(
                 f"{ctx}: missing mandatory `kbare_audit_metrics` for K_bare probe KL reconciliation (`Astra R14-6B` fail-closed)!"
             )
-        if not isinstance(kbare_audit_metrics, dict) or str(kbare_audit_metrics.get("run_id") or "") != exp_kb_id:
-            raise RuntimeError(f"{ctx}: K_bare audit_metrics missing or run_id != {exp_kb_id!r} (`Astra R14-6B`)!")
-        kb_fb_all = (kbare_audit_metrics.get("gates") or {}).get("five_bucket_position_kl_1c")
-        if not isinstance(kb_fb_all, dict):
-            raise RuntimeError(f"{ctx}: K_bare audit_metrics missing `gates.five_bucket_position_kl_1c` (`Astra R14-6B`)!")
-        kb_non_mcq_tok = kb_fb_all.get("non_mcq_total_tokens")
-        if type(kb_non_mcq_tok) is not int or kb_non_mcq_tok != (n_cal_tok + n_ver_tok):
+        kb_fb_all = _verify_five_bucket_position_kl_gate_strict(
+            kbare_audit_metrics,
+            expected_run_id=exp_kb_id,
+            is_zero_dose=False,
+            ctx=f"{ctx} K_bare sidecar",
+        )
+        kb_non_mcq_tok = int(kb_fb_all["non_mcq_total_tokens"])
+        if kb_non_mcq_tok != (n_cal_tok + n_ver_tok):
             raise RuntimeError(
                 f"{ctx}: K_bare sidecar `non_mcq_total_tokens`={kb_non_mcq_tok!r} != {n_cal_tok + n_ver_tok} (`Astra R14-6B` fail-closed)!"
             )
@@ -3597,6 +4119,13 @@ def validate_w_lambda_report_strict(
             raise RuntimeError(
                 f"{ctx}: K_bare sidecar `historical_non_mcq_probe_kl_full_vocab`={kb_hist_kl:.8f} contradicts token-weighted K_bare calibration+verification probe KL {exp_kb_non_mcq_kl:.8f} (`Astra R14-6B` fail-closed)!"
             )
+        if "calibration_half_kl_full_vocab" in kb_fb_all and kb_fb_all["calibration_half_kl_full_vocab"] is not None:
+            if int(kb_fb_all.get("calibration_non_mcq_tokens", -1)) != n_cal_tok or int(kb_fb_all.get("verification_non_mcq_tokens", -1)) != n_ver_tok:
+                raise RuntimeError(f"{ctx}: K_bare sidecar split-half token counts != ({n_cal_tok}, {n_ver_tok}) (`Astra R15-7B`)!")
+            if abs(float(kb_fb_all["calibration_half_kl_full_vocab"]) - kb_cal) > max(1e-7, 1e-5 * kb_cal) or abs(float(kb_fb_all["verification_half_kl_full_vocab"]) - kb_ver) > max(1e-7, 1e-5 * kb_ver):
+                raise RuntimeError(
+                    f"{ctx}: K_bare sidecar split-half KLs ({kb_fb_all['calibration_half_kl_full_vocab']}, {kb_fb_all['verification_half_kl_full_vocab']}) contradict report ({kb_cal}, {kb_ver}; `Astra R15-7B` fail-closed)!"
+                )
         if aligned_wlam_heldout_vec is None or len(aligned_wlam_heldout_vec) == 0:
             raise RuntimeError(f"{ctx}: missing mandatory aligned_wlam_heldout_vec (`Astra R9-3`)!")
         if "three_scores_summary" in w_doc:
@@ -3609,14 +4138,44 @@ def validate_w_lambda_report_strict(
                 raise RuntimeError(f"{ctx}: embedded three_scores_summary contradicts sidecar audit_metrics!")
 
     if kchat_audit_metrics is not None:
-        if not isinstance(kchat_audit_metrics, dict) or str(kchat_audit_metrics.get("run_id") or "") != exp_kc_id:
-            raise RuntimeError(f"{ctx}: K_chat audit_metrics missing or run_id != {exp_kc_id!r}!")
-        kc_fb_all = (kchat_audit_metrics.get("gates") or {}).get("five_bucket_position_kl_1c")
-        if not isinstance(kc_fb_all, dict) or "scalar_kl_full_vocab" not in kc_fb_all:
-            raise RuntimeError(f"{ctx}: K_chat audit_metrics missing mandatory `gates.five_bucket_position_kl_1c.scalar_kl_full_vocab` (`Astra R9-3`)!")
-        kc_kl_verified = _require_finite_float_in(kc_fb_all, "scalar_kl_full_vocab", 0.0, 1e6, f"{ctx} K_chat scalar_kl")
+        kc_fb_all = _verify_five_bucket_position_kl_gate_strict(
+            kchat_audit_metrics,
+            expected_run_id=exp_kc_id,
+            is_zero_dose=False,
+            ctx=f"{ctx} K_chat sidecar",
+        )
+        kc_kl_verified = float(kc_fb_all["scalar_kl_full_vocab"])
         if aligned_kchat_heldout_vec is None or len(aligned_kchat_heldout_vec) == 0:
             raise RuntimeError(f"{ctx}: missing mandatory aligned_kchat_heldout_vec (`Astra R9-3`)!")
+        if sol_lam_r == Fraction(1):
+            kc_w_sha = _require_hex64_sha256(kchat_audit_metrics.get("weights_sha256"), f"{ctx} K_chat weights_sha256")
+            if exp_w_sha != kc_w_sha:
+                raise RuntimeError(
+                    f"{ctx}: lambda_star=1.0 W_lambda exported_weights_sha256 ({exp_w_sha}) != K_chat weights_sha256 ({kc_w_sha}; `Astra R15-7B` fail-closed)!"
+                )
+            if sc_kl_verified is not None and abs(sc_kl_verified - kc_kl_verified) > 1e-6:
+                raise RuntimeError(
+                    f"{ctx}: lambda_star=1.0 W_lambda scalar_kl ({sc_kl_verified:.8f}) != K_chat scalar_kl ({kc_kl_verified:.8f}; `Astra R15-7B` fail-closed)!"
+                )
+            if "calibration_half_kl_full_vocab" in kc_fb_all and kc_fb_all["calibration_half_kl_full_vocab"] is not None:
+                if abs(float(kc_fb_all["calibration_half_kl_full_vocab"]) - ach_cal) > max(1e-7, 1e-5 * ach_cal) or abs(float(kc_fb_all["verification_half_kl_full_vocab"]) - kc_ver) > max(1e-7, 1e-5 * kc_ver):
+                    raise RuntimeError(
+                        f"{ctx}: lambda_star=1.0 W_lambda cal/ver KLs ({ach_cal}, {kc_ver}) != K_chat split-half KLs (`Astra R15-7B` fail-closed)!"
+                    )
+            if aligned_kchat_selfterm_vec is not None and aligned_kchat_nateos_vec is not None:
+                kc_st_lam1 = sum(aligned_kchat_selfterm_vec) / float(len(aligned_kchat_selfterm_vec))
+                kc_nat_lam1 = sum(aligned_kchat_nateos_vec) / float(len(aligned_kchat_nateos_vec))
+                if abs(recomp_w_st - kc_st_lam1) > 1e-6 or abs(recomp_w_nat - kc_nat_lam1) > 1e-6:
+                    raise RuntimeError(
+                        f"{ctx}: lambda_star=1.0 W_lambda GSM8K endpoints ({recomp_w_st:.6f}, {recomp_w_nat:.6f}) contradict K_chat ({kc_st_lam1:.6f}, {kc_nat_lam1:.6f}; `Astra R15-7B` fail-closed)!"
+                    )
+            if aligned_wlam_heldout_vec is not None:
+                w_h_lam1 = sum(aligned_wlam_heldout_vec) / float(len(aligned_wlam_heldout_vec))
+                kc_h_lam1 = sum(aligned_kchat_heldout_vec) / float(len(aligned_kchat_heldout_vec))
+                if abs(w_h_lam1 - kc_h_lam1) > 1e-6:
+                    raise RuntimeError(
+                        f"{ctx}: lambda_star=1.0 W_lambda Heldout ({w_h_lam1:.6f}) != K_chat Heldout ({kc_h_lam1:.6f}; `Astra R15-7B` fail-closed)!"
+                    )
 
     if int(expected_seed) == 31001:
         dc = w_doc.get("dose_response_curve")
@@ -3665,9 +4224,9 @@ def validate_w_lambda_report_strict(
                 f"{ctx}: 7-point dose_response_curve run_id set {sorted(run_ids_seen)} != expected registered set {sorted(expected_7_rids)}!"
             )
         dose0_rid = f"p2_qwen3_1p7b_armKchat_doselam0p0_s{expected_seed}"
-        if abs(float(pt_by_rid[dose0_rid]["scalar_kl"])) > 1e-9:
+        if float(pt_by_rid[dose0_rid]["scalar_kl"]) != 0.0:
             raise RuntimeError(
-                f"{ctx}: lambda=0 Orig dose point {dose0_rid} carries non-zero scalar_kl={pt_by_rid[dose0_rid]['scalar_kl']!r} > 1e-9 (`Astra R13-6` fail-closed)!"
+                f"{ctx}: lambda=0 Orig dose point {dose0_rid} carries non-zero scalar_kl={pt_by_rid[dose0_rid]['scalar_kl']!r} != 0.0 (`Astra R13-6/R15-7B` fail-closed)!"
             )
         if sidecar_audit_metrics is not None:
             if doselam0_audit_metrics is None:
@@ -3678,29 +4237,12 @@ def validate_w_lambda_report_strict(
                 expected_model_path="Qwen/Qwen3-1.7B-Base",
                 ctx=f"{ctx} lambda=0 Orig identity",
             )
-            d0_fb = (doselam0_audit_metrics.get("gates") or {}).get("five_bucket_position_kl_1c")
-            if not isinstance(d0_fb, dict) or abs(_require_finite_float_in(d0_fb, "scalar_kl_full_vocab", 0.0, 1e6, f"{ctx} doselam0p0 scalar_kl")) > 1e-9:
-                raise RuntimeError(
-                    f"{ctx}: lambda=0 Orig sidecar {dose0_rid} carries non-zero scalar_kl_full_vocab (`Astra R13-6` fail-closed)!"
-                )
-            d0_hist = _require_finite_float_in(
-                d0_fb, "historical_non_mcq_probe_kl_full_vocab", 0.0, 1e6, f"{ctx} doselam0p0 historical_non_mcq_probe_kl_full_vocab"
+            _verify_five_bucket_position_kl_gate_strict(
+                doselam0_audit_metrics,
+                expected_run_id=dose0_rid,
+                is_zero_dose=True,
+                ctx=f"{ctx} doselam0p0",
             )
-            if abs(d0_hist) > 1e-9:
-                raise RuntimeError(
-                    f"{ctx}: lambda=0 Orig sidecar {dose0_rid} carries non-zero historical_non_mcq_probe_kl_full_vocab={d0_hist!r} (`Astra R14-6C` fail-closed)!"
-                )
-            d0_bkls = d0_fb.get("bucket_kl_full_vocab")
-            if not isinstance(d0_bkls, dict):
-                raise RuntimeError(
-                    f"{ctx}: lambda=0 Orig sidecar {dose0_rid} missing `bucket_kl_full_vocab` (`Astra R14-6C` fail-closed)!"
-                )
-            for b_nm0 in FIVE_BUCKET_NAMES:
-                d0_bv = _require_finite_float_in(d0_bkls, b_nm0, 0.0, 1e6, f"{ctx} doselam0p0 bucket_kl_full_vocab")
-                if abs(d0_bv) > 1e-9:
-                    raise RuntimeError(
-                        f"{ctx}: lambda=0 Orig sidecar {dose0_rid} carries non-zero bucket_kl_full_vocab[{b_nm0!r}]={d0_bv!r} (`Astra R14-6C` fail-closed)!"
-                    )
         for int_rid, exp_int_lam in expected_interm_map.items():
             int_pt = pt_by_rid[int_rid]
             if abs(float(int_pt["lambda"]) - exp_int_lam) > 1e-4:
@@ -4061,6 +4603,8 @@ def _run_kl_matched_w_lambda_evaluation(
     if len(set(calib_probe_ids)) != 32 or len(set(verif_probe_ids)) != 32 or not set(calib_probe_ids).isdisjoint(set(verif_probe_ids)):
         raise ValueError("Probe corpus failed disjoint 32/32 calibration/verification ID split.")
 
+    _validate_registered_bundle_meta_strict(kb_bundle_dir.name, kb_bundle_dir)
+    _validate_registered_bundle_meta_strict(kc_bundle_dir.name, kc_bundle_dir)
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B-Base")
     orig_mod = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-1.7B-Base", torch_dtype=torch.bfloat16).to(dev)
@@ -4248,33 +4792,95 @@ def _run_kl_matched_w_lambda_evaluation(
         "three_scores_summary": audit_res["three_scores_summary"],
         "dose_response_curve": dose_curve,
     }
-    # Opus R14-3 Fix: Pass ALL sidecar & paired vectors directly to `validate_w_lambda_report_strict` in-shard!
-    _, kb_st_inshard, _, _, _ = verify_gsm8k_paired_and_audit_metrics_strict(
+    hq_inshard_b = Path(held_q).read_bytes()
+    ha_inshard_b = Path(held_a).read_bytes()
+    hq_inshard_sha = hashlib.sha256(hq_inshard_b).hexdigest()
+    ha_inshard_sha = hashlib.sha256(ha_inshard_b).hexdigest()
+    ha_inshard_rows = [json.loads(ln) for ln in ha_inshard_b.decode("utf-8").splitlines() if ln.strip()]
+    h_gold_sha_inshard = compute_heldout1600_normalized_gold_map_sha256(ha_inshard_rows)
+
+    # Opus R14-3 & Astra R15-7B Fix: Reconstruct ALL paired vectors (including intermediate doses!) from raw paired JSONs!
+    inshard_gsm_gold_holder: List[Optional[Dict[str, str]]] = [None]
+    inshard_gsm_ids, kb_st_inshard, _, _, _ = verify_gsm8k_paired_and_audit_metrics_strict(
         json.loads((res_audit_dir / f"audit_gsm8k_paired_{kb_bundle_dir.name}.json").read_text(encoding="utf-8")),
         kb_audit,
         expected_run_id=kb_bundle_dir.name,
+        reference_gold_holder=inshard_gsm_gold_holder,
         ctx=f"inshard_wlam_kbare_s{seed}",
     )
     _, kc_st_inshard, kc_nat_inshard, _, _ = verify_gsm8k_paired_and_audit_metrics_strict(
         json.loads((res_audit_dir / f"audit_gsm8k_paired_{kc_bundle_dir.name}.json").read_text(encoding="utf-8")),
         kc_audit,
         expected_run_id=kc_bundle_dir.name,
+        reference_ids=inshard_gsm_ids,
+        reference_gold_holder=inshard_gsm_gold_holder,
         ctx=f"inshard_wlam_kchat_s{seed}",
     )
     _, w_st_inshard, w_nat_inshard, _, _ = verify_gsm8k_paired_and_audit_metrics_strict(
         json.loads((res_audit_dir / f"audit_gsm8k_paired_{w_run_id}.json").read_text(encoding="utf-8")),
         audit_res,
         expected_run_id=w_run_id,
+        reference_ids=inshard_gsm_ids,
+        reference_gold_holder=inshard_gsm_gold_holder,
         ctx=f"inshard_wlam_s{seed}",
     )
     w_held_doc_inshard = json.loads((res_audit_dir / f"audit_heldout1600_paired_{w_run_id}.json").read_text(encoding="utf-8"))
     kc_held_doc_inshard = json.loads((res_audit_dir / f"audit_heldout1600_paired_{kc_bundle_dir.name}.json").read_text(encoding="utf-8"))
-    h_ref_ids, w_held_vec_inshard = _align_and_validate_paired_vector_by_id(
-        w_held_doc_inshard["ids"], w_held_doc_inshard["fair_first_answer_correct"], reference_ids=None, expected_count=1600, label=f"inshard_wlam_held_s{seed}"
+    h_ref_ids, w_held_vec_inshard = verify_heldout1600_paired_and_audit_metrics_strict(
+        w_held_doc_inshard,
+        audit_res,
+        expected_run_id=w_run_id,
+        expected_q_sha=hq_inshard_sha,
+        expected_a_sha=ha_inshard_sha,
+        expected_gold_map_sha=h_gold_sha_inshard,
+        reference_ids=None,
+        ctx=f"inshard_wlam_held_s{seed}",
     )
-    _, kc_held_vec_inshard = _align_and_validate_paired_vector_by_id(
-        kc_held_doc_inshard["ids"], kc_held_doc_inshard["fair_first_answer_correct"], reference_ids=h_ref_ids, expected_count=1600, label=f"inshard_kc_held_s{seed}"
+    _, kc_held_vec_inshard = verify_heldout1600_paired_and_audit_metrics_strict(
+        kc_held_doc_inshard,
+        kc_audit,
+        expected_run_id=kc_bundle_dir.name,
+        expected_q_sha=hq_inshard_sha,
+        expected_a_sha=ha_inshard_sha,
+        expected_gold_map_sha=h_gold_sha_inshard,
+        reference_ids=h_ref_ids,
+        ctx=f"inshard_kc_held_s{seed}",
     )
+    if int(seed) == 31001 and inshard_interm_ev is not None:
+        inshard_interm_ev.clear()
+        for _itag_in in ("0p0", "0p25", "0p5", "0p75", "1p25"):
+            _irid_in = f"p2_qwen3_1p7b_armKchat_doselam{_itag_in}_s{seed}"
+            _iam_in = json.loads((res_audit_dir / f"audit_metrics_{_irid_in}.json").read_text(encoding="utf-8"))
+            _ifb_in = _verify_five_bucket_position_kl_gate_strict(
+                _iam_in,
+                expected_run_id=_irid_in,
+                is_zero_dose=(_itag_in == "0p0"),
+                ctx=f"inshard_interm_{_irid_in}",
+            )
+            _, _ist_in, _inat_in, _, _ = verify_gsm8k_paired_and_audit_metrics_strict(
+                json.loads((res_audit_dir / f"audit_gsm8k_paired_{_irid_in}.json").read_text(encoding="utf-8")),
+                _iam_in,
+                expected_run_id=_irid_in,
+                reference_ids=inshard_gsm_ids,
+                reference_gold_holder=inshard_gsm_gold_holder,
+                ctx=f"inshard_interm_gsm_{_irid_in}",
+            )
+            _, _ih_in = verify_heldout1600_paired_and_audit_metrics_strict(
+                json.loads((res_audit_dir / f"audit_heldout1600_paired_{_irid_in}.json").read_text(encoding="utf-8")),
+                _iam_in,
+                expected_run_id=_irid_in,
+                expected_q_sha=hq_inshard_sha,
+                expected_a_sha=ha_inshard_sha,
+                expected_gold_map_sha=h_gold_sha_inshard,
+                reference_ids=h_ref_ids,
+                ctx=f"inshard_interm_held_{_irid_in}",
+            )
+            inshard_interm_ev[_irid_in] = {
+                "scalar_kl": float(_ifb_in["scalar_kl_full_vocab"]),
+                "gsm8k_natural_eos_before_delim": sum(_inat_in) / float(len(_inat_in)),
+                "gsm8k_self_terminated_acc": sum(_ist_in) / float(len(_ist_in)),
+                "heldout1600_fair_first_acc": sum(_ih_in) / float(len(_ih_in)),
+            }
     validate_w_lambda_report_strict(
         doc,
         expected_seed=int(seed),
@@ -4397,26 +5003,48 @@ def _stage_and_authenticate_step2_assets_from_pinned_rev(
             asset_specs.append((snap_data / pfn, shared_data_dir / pfn, f"{PRIVATE_HF_SUBDIR}/data_cache/{pfn}"))
 
         pulled_triples: List[Tuple[Path, Path, bytes, str]] = []
+        immutable_bytes_by_name: Dict[str, bytes] = {}
+        immutable_sha_by_name: Dict[str, str] = {}
         for snap_p, shared_p, rel_p in asset_specs:
             raw_b = _dl_pinned_bytes(rel_p)
+            rem_sha = hashlib.sha256(raw_b).hexdigest()
             if shared_p.is_file():
                 loc_sha = hashlib.sha256(shared_p.read_bytes()).hexdigest()
-                rem_sha = hashlib.sha256(raw_b).hexdigest()
                 if loc_sha != rem_sha:
                     raise RuntimeError(
                         f"{ctx}: pre-existing local cached asset {shared_p} (sha={loc_sha[:12]}) contradicts pinned remote "
                         f"{rel_p} @ {rev_sha[:12]} (sha={rem_sha[:12]}; `Astra R12-6/R13-4/R13-5` fail-closed)!"
                     )
             pulled_triples.append((snap_p, shared_p, raw_b, rel_p))
+            immutable_bytes_by_name[snap_p.name] = raw_b
+            immutable_sha_by_name[snap_p.name] = rem_sha
 
         for snap_p, shared_p, raw_b, _ in pulled_triples:
-            # Opus R14-5 Fix: Write strictly into the private per-launch `snap_root` snapshot directory
-            # (NEVER mutating shared `work_dir/data_cache` or `work_dir/heldout_math_1600`, which would race across concurrent shards)!
+            # Opus R14-5 & Astra R15-5 Fix: Write strictly into private `snap_root` AND derive all rows + SHA-256 digests
+            # strictly from `immutable_bytes_by_name` / `immutable_sha_by_name` (eliminating any intra-staging parse-vs-hash race)!
             snap_p.write_bytes(raw_b)
 
         hman = verify_heldout_manifest_and_corpus_digests(snap_held, snap_data)
-        hq_rows = [json.loads(ln) for ln in (snap_held / "math_heldout_1600_questions.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-        ha_rows = [json.loads(ln) for ln in (snap_held / "math_heldout_1600_answers.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if hman.get("questions_sha256") != immutable_sha_by_name["math_heldout_1600_questions.jsonl"] or hman.get("answers_sha256") != immutable_sha_by_name["math_heldout_1600_answers.jsonl"]:
+            raise RuntimeError(f"{ctx}: MATH-Heldout-1600 manifest digest mismatch against immutable downloaded buffer (`Astra R15-5`)!")
+        aud_map_hman = hman.get("audited_corpus_and_probe_sha256")
+        if not isinstance(aud_map_hman, dict):
+            raise RuntimeError(f"{ctx}: MATH-Heldout-1600 manifest missing audited_corpus_and_probe_sha256 (`Astra R15-5`)!")
+        for req_aud_fn in (
+            "qwen3_step2_source_r.jsonl",
+            "qwen3_step2_teacher_t.jsonl",
+            "qwen3_step2_nonmath_n.jsonl",
+            "olmo2_step2_source_r.jsonl",
+            "olmo2_step2_teacher_t.jsonl",
+            "qwen3_probe.jsonl",
+            "olmo2_probe.jsonl",
+        ):
+            if aud_map_hman.get(req_aud_fn) != immutable_sha_by_name[req_aud_fn]:
+                raise RuntimeError(
+                    f"{ctx}: audited_corpus_and_probe_sha256[{req_aud_fn!r}] contradicts immutable downloaded buffer (`Astra R15-5` fail-closed)!"
+                )
+        hq_rows = [json.loads(ln) for ln in immutable_bytes_by_name["math_heldout_1600_questions.jsonl"].decode("utf-8").splitlines() if ln.strip()]
+        ha_rows = [json.loads(ln) for ln in immutable_bytes_by_name["math_heldout_1600_answers.jsonl"].decode("utf-8").splitlines() if ln.strip()]
         if len(hq_rows) != 1600 or len(ha_rows) != 1600:
             raise RuntimeError(f"{ctx}: MATH-Heldout-1600 expected 1600 question/answer rows (`Astra R13-4/R13-5`)!")
         hq_ids = [str(r.get("id") or "").strip() for r in hq_rows]
@@ -4426,6 +5054,7 @@ def _stage_and_authenticate_step2_assets_from_pinned_rev(
         if "selected_ids_sha256" in hman:
             if _canonical_hash(hq_ids) != _require_hex64_sha256(hman.get("selected_ids_sha256"), f"{ctx} selected_ids_sha256"):
                 raise RuntimeError(f"{ctx}: MATH-Heldout-1600 selected_ids_sha256 mismatch (`Astra R13-4/R13-5`)!")
+        heldout_gold_map_sha = compute_heldout1600_normalized_gold_map_sha256(ha_rows)
 
         corpus_identity_specs = (
             ("qwen3_step2_source_r.jsonl", "qwen3_step2_source_r", R_GENERATOR_ID, "qwen3", "qwen3_probe.jsonl", "qwen3_probe"),
@@ -4451,7 +5080,9 @@ def _stage_and_authenticate_step2_assets_from_pinned_rev(
                 expected_count=STEP2_REQUIRED_EXAMPLES,
                 require_probe=True,
             )
-            c_rows = [json.loads(ln) for ln in c_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if hashlib.sha256(c_path.read_bytes()).hexdigest() != immutable_sha_by_name[c_fn] or hashlib.sha256(p_path.read_bytes()).hexdigest() != immutable_sha_by_name[p_fn]:
+                raise RuntimeError(f"{ctx}: disk snapshot drift detected during staging of {c_fn} / {p_fn} (`Astra R15-5` fail-closed)!")
+            c_rows = [json.loads(ln) for ln in immutable_bytes_by_name[c_fn].decode("utf-8").splitlines() if ln.strip()]
             for r_i, r_o in enumerate(c_rows):
                 if not isinstance(r_o, dict):
                     raise RuntimeError(f"{ctx}: non-object JSONL row in {c_fn} at row {r_i} (`Astra R14-4B`)!")
@@ -4466,13 +5097,15 @@ def _stage_and_authenticate_step2_assets_from_pinned_rev(
                     raise RuntimeError(f"{ctx}: placeholder dry-run stub detected in {c_fn} at row {r_i} (`Astra R13-4/R13-5`)!")
             parsed_corpora[c_tag] = c_rows
             corpus_map_snap[c_tag] = (c_path, p_path)
-            ds_sha_by_tag[c_tag] = hashlib.sha256(c_path.read_bytes()).hexdigest()
-            probe_sha_by_tag[c_tag] = hashlib.sha256(p_path.read_bytes()).hexdigest()
+            ds_sha_by_tag[c_tag] = immutable_sha_by_name[c_fn]
+            probe_sha_by_tag[c_tag] = immutable_sha_by_name[p_fn]
 
         for p_fn_chk in ("qwen3_probe.jsonl", "olmo2_probe.jsonl"):
-            p_raw_b_chk = (snap_data / p_fn_chk).read_bytes()
+            p_raw_b_chk = immutable_bytes_by_name[p_fn_chk]
+            if hashlib.sha256((snap_data / p_fn_chk).read_bytes()).hexdigest() != immutable_sha_by_name[p_fn_chk]:
+                raise RuntimeError(f"{ctx}: disk snapshot drift detected on {p_fn_chk} (`Astra R15-5` fail-closed)!")
             if p_fn_chk == "qwen3_probe.jsonl" and STEP2_REQUIRED_EXAMPLES == 10000 and CANONICAL_QWEN3_PROBE_SHA256:
-                act_qpr_sha = hashlib.sha256(p_raw_b_chk).hexdigest()
+                act_qpr_sha = immutable_sha_by_name[p_fn_chk]
                 if act_qpr_sha != CANONICAL_QWEN3_PROBE_SHA256:
                     raise RuntimeError(
                         f"{ctx}: staged qwen3_probe.jsonl SHA-256 ({act_qpr_sha}) != pinned canonical {CANONICAL_QWEN3_PROBE_SHA256} (`Astra R14-5B` fail-closed)!"
@@ -4515,6 +5148,7 @@ def _stage_and_authenticate_step2_assets_from_pinned_rev(
             "snap_data_dir": snap_data,
             "snap_held_dir": snap_held,
             "hman": hman,
+            "heldout_gold_map_sha256": heldout_gold_map_sha,
             "heldout_ids_sorted": sorted(hq_ids),
             "corpus_map": corpus_map_snap,
             "ds_sha_by_tag": ds_sha_by_tag,
@@ -4796,7 +5430,9 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
     def _run_train_cmd(rid: str, tag: str, allow_defer_on_fail: bool = False) -> bool:
         sp = specs_by_id[rid]
         _, pr_p = corpus_map[sp.dataset_tag]
-        probe_sha = hashlib.sha256(pr_p.read_bytes()).hexdigest()
+        probe_sha = probe_sha_cache[sp.dataset_tag]
+        if hashlib.sha256(pr_p.read_bytes()).hexdigest() != probe_sha:
+            raise RuntimeError(f"Private snapshot probe_jsonl SHA-256 tamper detected on {rid} (`Astra R15-5`)!")
         exp_ds_sha = ds_sha_cache[sp.dataset_tag]
         rdir = runs_dir / rid
         if is_train_completed(
@@ -4808,18 +5444,22 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
             require_probe_trace=True,
             expected_target_steps=STEP2_TARGET_STEPS,
         ):
+            _validate_registered_bundle_meta_strict(rid, rdir)
             _verify_trainer_bound_gpu_provenance(rdir, cur_shard_gpu_pair, rid)
             _verify_625_step_train_manifest(rdir, sp.spec_hash, probe_sha, expected_dataset_sha=exp_ds_sha)
             print(f"[{tag}] ALREADY_VERIFIED_TRAINED {rid}", flush=True)
             return True
 
-        # Astra R8-5 & R9-4 Fix: Pass `--no_hf_sync` during `--train_only_no_eval` AND never overwrite pre-existing provenance!
+        # Astra R8-5, R9-4, & R15-5 Fix: Pass `--no_hf_sync` + authenticated dataset/probe SHA-256 expectations into trainer!
         if (rdir / "TRAIN_DONE.json").is_file():
             _verify_trainer_bound_gpu_provenance(rdir, cur_shard_gpu_pair, rid)
         cmd = _build_orch_cmd(rid, "--train_only_no_eval") + ["--no_hf_sync"]
+        train_env = dict(base_env)
+        train_env["NEO_EXPECTED_DATASET_SHA256"] = exp_ds_sha
+        train_env["NEO_EXPECTED_PROBE_SHA256"] = probe_sha
         print(f"[{tag}] LAUNCH_TRAIN {rid} on phys_gpu={phys_gpu} (total_vram={total_vram_gib:.1f}GiB)", flush=True)
         with open(log_dir / f"train_{tag}_{rid}.log", "w") as lf:
-            rc = subprocess.call(cmd, cwd=str(REPO_ROOT), env=base_env, stdout=lf, stderr=subprocess.STDOUT)
+            rc = subprocess.call(cmd, cwd=str(REPO_ROOT), env=train_env, stdout=lf, stderr=subprocess.STDOUT)
         print(f"[{tag}] DONE_TRAIN {rid} rc={rc}", flush=True)
         if rc != 0:
             if allow_defer_on_fail:
@@ -4832,6 +5472,7 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
                 train_failures.append(f"{rid}:rc={rc}")
             return False
 
+        _validate_registered_bundle_meta_strict(rid, rdir)
         _verify_625_step_train_manifest(rdir, sp.spec_hash, probe_sha, expected_dataset_sha=exp_ds_sha)
         (rdir / "resume_state.pt").unlink(missing_ok=True)
         # Astra R9-4 Fix: Verify trainer-written `training_gpu_provenance.json` WITHOUT overwriting it!
@@ -4950,6 +5591,7 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
 
             # Fable P1-5 & Astra R10-4 Fix: Re-verify full 3-file GPU agreement BEFORE frozen P0/sidecar evaluation!
             try:
+                _validate_registered_bundle_meta_strict(rid, rdir)
                 _verify_trainer_bound_gpu_provenance(rdir, cur_shard_gpu_pair, rid)
                 # B1. Mandatory Frozen `P0` Evaluation + Export Probe CE Consistency Gate (`P0-05`!)
                 if not is_run_completed(
@@ -4989,15 +5631,17 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
 
                 verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, rid)
                 p0_metrics = json.loads((res_p0_dir / f"metrics_{rid}.json").read_text(encoding="utf-8"))
-                p0_exported_sha = _require_hex64_sha256(
-                    (p0_metrics.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
-                    or p0_metrics.get("weights_sha256"),
-                    f"step2_shard P0 exported_weights_sha256 on {rid}",
+                p0_exported_sha = _extract_and_verify_p0_exported_weights_sha256(
+                    p0_metrics,
+                    expected_run_id=rid,
+                    expected_probe_sha256=probe_sha,
+                    ctx="step2_shard P0",
                 )
 
                 # B2. Standalone Contract-Audit Sidecar Three-Score + `MATH-Heldout-1600`
                 is_olmo = "olmo2" in rid
                 needs_code_and_mcq = (not is_olmo) and any(t in rid for t in ("_armT_", "_armKbare_", "_armKchat_"))
+                _validate_registered_bundle_meta_strict(rid, rdir)
                 exp_list = merge_saved_bundle_to_export_dir(rdir, merged_dir / rid, wise_ft_lambdas="1.0", bf16=True)
                 m_path = str(exp_list[0][1])
                 try:
@@ -5058,35 +5702,50 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
                 eval_failures.append(f"{rid}:{type(exc_ev).__name__}:{exc_ev}")
 
         # B4. Execute `$W_\lambda$` `KL`-Matched Calibration & Disjoint Verification on Same-Seed Pairs (`31001, 31002`)
+        # Opus R15-2 Fix: Always upload raw `doselam*` / `klmatched_wlam` evidence FIRST even if `$W_\lambda$` raises,
+        # recording typed `eval_failures` rather than aborting Phase B before forensic upload!
         lr_s = "2e-05"
         for sd in STEP2_FACTORIAL_SEEDS:
             kb_id = f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr{lr_s}_s{sd}"
             kc_id = f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr{lr_s}_s{sd}"
             if kb_id in completed_ids and kc_id in completed_ids:
-                w_doc = _run_kl_matched_w_lambda_evaluation(
-                    seed=sd,
-                    kb_bundle_dir=runs_dir / kb_id,
-                    kc_bundle_dir=runs_dir / kc_id,
-                    probe_jsonl=data_dir / "qwen3_probe.jsonl",
-                    held_q=held_dir / "math_heldout_1600_questions.jsonl",
-                    held_a=held_dir / "math_heldout_1600_answers.jsonl",
-                    merged_dir=merged_dir,
-                    res_audit_dir=res_audit_dir,
-                )
-                w_lambda_docs.append(w_doc)
-                # Fable P1-7 Fix: Upload all `doselam*` raw dose-response audit JSONs alongside `klmatched_wlam`!
-                w_ops = [
-                    CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{wf.name}", path_or_fileobj=str(wf))
-                    for wf in sorted(res_audit_dir.glob(f"*s{sd}*.json"))
-                    if ("klmatched_wlam" in wf.name or "doselam" in wf.name or wf.name == f"kl_matched_w_lambda_s{sd}.json")
-                ]
-                if w_ops:
-                    api.create_commit(
-                        repo_id=PRIVATE_HF_REPO,
-                        repo_type="model",
-                        operations=w_ops,
-                        commit_message=f"[neo-step2-wlambda] Upload KL-matched W_lambda evaluation for seed {sd}",
+                w_exc_caught: Optional[Exception] = None
+                try:
+                    w_doc = _run_kl_matched_w_lambda_evaluation(
+                        seed=sd,
+                        kb_bundle_dir=runs_dir / kb_id,
+                        kc_bundle_dir=runs_dir / kc_id,
+                        probe_jsonl=data_dir / "qwen3_probe.jsonl",
+                        held_q=held_dir / "math_heldout_1600_questions.jsonl",
+                        held_a=held_dir / "math_heldout_1600_answers.jsonl",
+                        merged_dir=merged_dir,
+                        res_audit_dir=res_audit_dir,
                     )
+                    w_lambda_docs.append(w_doc)
+                except Exception as exc_wl:
+                    w_exc_caught = exc_wl
+                    print(f"[W_lambda] ERROR on seed {sd}: {type(exc_wl).__name__}: {exc_wl}", flush=True)
+                    eval_failures.append(f"w_lambda_s{sd}:{type(exc_wl).__name__}:{exc_wl}")
+                finally:
+                    w_ops = [
+                        CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{wf.name}", path_or_fileobj=str(wf))
+                        for wf in sorted(res_audit_dir.glob(f"*s{sd}*.json"))
+                        if ("klmatched_wlam" in wf.name or "doselam" in wf.name or wf.name == f"kl_matched_w_lambda_s{sd}.json")
+                    ]
+                    if w_ops:
+                        try:
+                            api.create_commit(
+                                repo_id=PRIVATE_HF_REPO,
+                                repo_type="model",
+                                operations=w_ops,
+                                commit_message=(
+                                    f"[neo-step2-wlambda] Upload KL-matched W_lambda evaluation for seed {sd}"
+                                    if w_exc_caught is None
+                                    else f"[neo-step2-wlambda-forensic] Upload raw W_lambda evidence on error for seed {sd}"
+                                ),
+                            )
+                        except Exception as exc_wup:
+                            print(f"[W_lambda] Warning: forensic upload error on seed {sd}: {exc_wup}", flush=True)
 
     # B5. Strict Artifact Checklist Gate BEFORE Writing `ALL_H200_DONE.json` (`P0-5`): never trigger reaper if any run is incomplete!
     shutil.rmtree(snap_root, ignore_errors=True)
@@ -5423,10 +6082,12 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     exp_ext_ha_sha = _require_hex64_sha256(hm_ext.get("answers_sha256"), held_man_rel)
     hq_ext_p = _ext_pinned_dl(held_q_rel)
     ha_ext_p = _ext_pinned_dl(held_a_rel)
-    if hashlib.sha256(hq_ext_p.read_bytes()).hexdigest() != exp_ext_hq_sha or hashlib.sha256(ha_ext_p.read_bytes()).hexdigest() != exp_ext_ha_sha:
+    hq_ext_b = hq_ext_p.read_bytes()
+    ha_ext_b = ha_ext_p.read_bytes()
+    if hashlib.sha256(hq_ext_b).hexdigest() != exp_ext_hq_sha or hashlib.sha256(ha_ext_b).hexdigest() != exp_ext_ha_sha:
         raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 question/answer raw SHA-256 mismatch!")
-    hq_ext_rows = [json.loads(ln) for ln in hq_ext_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    ha_ext_rows = [json.loads(ln) for ln in ha_ext_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    hq_ext_rows = [json.loads(ln) for ln in hq_ext_b.decode("utf-8").splitlines() if ln.strip()]
+    ha_ext_rows = [json.loads(ln) for ln in ha_ext_b.decode("utf-8").splitlines() if ln.strip()]
     if len(hq_ext_rows) != 1600 or len(ha_ext_rows) != 1600:
         raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 expected 1600 question/answer rows!")
     hq_ext_ids = [str(r.get("id") or "").strip() for r in hq_ext_rows]
@@ -5436,6 +6097,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     if "selected_ids_sha256" in hm_ext:
         if _canonical_hash(hq_ext_ids) != _require_hex64_sha256(hm_ext.get("selected_ids_sha256"), held_man_rel):
             raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 selected_ids_sha256 mismatch!")
+    exp_ext_gold_map_sha = compute_heldout1600_normalized_gold_map_sha256(ha_ext_rows)
     ext_math_ids: List[str] = sorted(hq_ext_ids)
     ext_gsm_ids: List[str] = sorted(CANONICAL_GSM8K_ITEM_IDS)
 
@@ -5455,25 +6117,13 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
         reference_answer_idx_holder=ext_mcq_ans_holder,
         ctx="Refusing s31004 extension: Orig MMLU",
     )
-    orig_code_ext = _ext_pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json")["humaneval_plus"]
-    o_he_raw_c = orig_code_ext["plain_fewshot__offline_default_stops__literal_strict"]
-    o_he_fair_c = orig_code_ext["plain_fewshot__no_early_stops__fence_ast_fair"]
-    o_he_ids_e, o_he_raw_e = _align_and_validate_paired_vector_by_id(
-        o_he_raw_c["item_ids"], o_he_raw_c["per_item_scores"], reference_ids=None, expected_count=164, label="ext_Orig_he_raw"
+    o_he_ids_e, o_he_raw_e, o_he_fair_e = verify_code_grid_paired_and_audit_metrics_strict(
+        _ext_pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json"),
+        orig_am_ext,
+        expected_run_id="orig_qwen3_1p7b_base",
+        reference_ids=None,
+        ctx="Refusing s31004 extension: Orig",
     )
-    _, o_he_fair_e = _align_and_validate_paired_vector_by_id(
-        o_he_fair_c["item_ids"], o_he_fair_c["per_item_scores"], reference_ids=o_he_ids_e, expected_count=164, label="ext_Orig_he_fair"
-    )
-    orig_cg_he_ext = ((orig_am_ext.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
-    if not isinstance(orig_cg_he_ext, dict):
-        raise RuntimeError("Refusing s31004 extension: Orig audit_metrics missing `gates.code_contract_grid_1e.humaneval_plus` (`Astra R12-6`)!")
-    for _he_ck_e, _he_v_e, _he_l_e in (
-        ("plain_fewshot__offline_default_stops__literal_strict", o_he_raw_e, "ext_Orig HumanEval+ raw"),
-        ("plain_fewshot__no_early_stops__fence_ast_fair", o_he_fair_e, "ext_Orig HumanEval+ fair"),
-    ):
-        _c_obj_e = orig_cg_he_ext.get(_he_ck_e)
-        if not isinstance(_c_obj_e, dict) or abs((sum(_he_v_e) / 164.0) - _require_finite_float_in(_c_obj_e, "accuracy", 0.0, 1.0, _he_l_e)) > 1e-6:
-            raise RuntimeError(f"Refusing s31004 extension: {_he_l_e} paired records contradict Orig audit_metrics (`Astra R12-6`)!")
 
     ext_gsm_gold_holder: List[Optional[Dict[str, str]]] = [None]
     orig_qwen_gsm_rel_e = f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_qwen3_1p7b_base.json"
@@ -5492,52 +6142,16 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
 
     def _ext_verify_heldout(rid_e: str, am_e: Dict[str, Any]) -> List[float]:
         hd_e = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{rid_e}.json")
-        if not isinstance(hd_e, dict) or str(hd_e.get("run_id") or "") != rid_e:
-            raise RuntimeError(f"Refusing s31004 extension: embedded run_id mismatch in paired Heldout for {rid_e}!")
-        _, vec_e = _align_and_validate_paired_vector_by_id(
-            hd_e.get("ids") or (), hd_e.get("fair_first_answer_correct") or (), reference_ids=ext_math_ids, expected_count=1600, label=f"ext_held_{rid_e}"
+        _, vec_e = verify_heldout1600_paired_and_audit_metrics_strict(
+            hd_e,
+            am_e,
+            expected_run_id=rid_e,
+            expected_q_sha=exp_ext_hq_sha,
+            expected_a_sha=exp_ext_ha_sha,
+            expected_gold_map_sha=exp_ext_gold_map_sha,
+            reference_ids=ext_math_ids,
+            ctx=f"Refusing s31004 extension: Heldout {rid_e}",
         )
-        mhg_e = (am_e.get("gates") or {}).get("math_heldout_1600")
-        if not isinstance(mhg_e, dict):
-            raise RuntimeError(f"Refusing s31004 extension: missing gates.math_heldout_1600 on {rid_e}!")
-        if (
-            _require_hex64_sha256(hd_e.get("questions_sha256"), rid_e) != exp_ext_hq_sha
-            or _require_hex64_sha256(hd_e.get("answers_sha256"), rid_e) != exp_ext_ha_sha
-            or _require_hex64_sha256(mhg_e.get("questions_sha256"), rid_e) != exp_ext_hq_sha
-            or _require_hex64_sha256(mhg_e.get("answers_sha256"), rid_e) != exp_ext_ha_sha
-        ):
-            raise RuntimeError(f"Refusing s31004 extension: Heldout SHA-256 mismatch on {rid_e}!")
-        hg_c = mhg_e.get("contract_fair_concise_boxed_eos_only")
-        if not isinstance(hg_c, dict):
-            raise RuntimeError(f"Refusing s31004 extension: missing Heldout summary object on {rid_e}!")
-        if abs((sum(vec_e) / 1600.0) - _require_finite_float_in(hg_c, "first_answer_accuracy", 0.0, 1.0, rid_e)) > 1e-6:
-            raise RuntimeError(f"Refusing s31004 extension: Heldout mean mismatch on {rid_e}!")
-        if "fair_self_terminated_correct" not in hd_e:
-            raise RuntimeError(f"Refusing s31004 extension: missing `fair_self_terminated_correct` on {rid_e} (`Astra R12-6`)!")
-        _, st_he = _align_and_validate_paired_vector_by_id(
-            hd_e.get("ids") or (), hd_e.get("fair_self_terminated_correct") or (), reference_ids=ext_math_ids, expected_count=1600, label=f"ext_held_st_{rid_e}"
-        )
-        raw_ne_he = hd_e.get("fair_natural_eos_before_next_question")
-        if not isinstance(raw_ne_he, list) or len(raw_ne_he) != 1600:
-            raise RuntimeError(f"Refusing s31004 extension: missing Heldout natural_eos vector on {rid_e}!")
-        ne_num_he: List[float] = []
-        for _ne_x in raw_ne_he:
-            if isinstance(_ne_x, bool):
-                ne_num_he.append(1.0 if _ne_x else 0.0)
-            elif isinstance(_ne_x, (int, float)) and math.isfinite(float(_ne_x)) and float(_ne_x) in (0.0, 1.0):
-                ne_num_he.append(float(_ne_x))
-            else:
-                raise RuntimeError(f"Refusing s31004 extension: invalid Heldout natural_eos value {_ne_x!r} on {rid_e} (`Astra R12-6`)!")
-        _, nat_he = _align_and_validate_paired_vector_by_id(
-            hd_e.get("ids") or (), ne_num_he, reference_ids=ext_math_ids, expected_count=1600, label=f"ext_held_nat_{rid_e}"
-        )
-        for fa_x, ne_x, st_x in zip(vec_e, nat_he, st_he):
-            if st_x != (1.0 if (fa_x == 1.0 and ne_x == 1.0) else 0.0):
-                raise RuntimeError(f"Refusing s31004 extension: contradictory Heldout termination conjunction on {rid_e}!")
-        if abs((sum(st_he) / 1600.0) - _require_finite_float_in(hg_c, "self_terminated_accuracy", 0.0, 1.0, f"{rid_e} Heldout self_term")) > 1e-6:
-            raise RuntimeError(f"Refusing s31004 extension: Heldout self_terminated_accuracy summary mismatch on {rid_e} (`Astra R12-6`)!")
-        if abs((sum(nat_he) / 1600.0) - _require_finite_float_in(hg_c, "natural_eos_before_next_question_rate", 0.0, 1.0, f"{rid_e} Heldout nat_eos")) > 1e-6:
-            raise RuntimeError(f"Refusing s31004 extension: Heldout natural_eos_before_next_question_rate summary mismatch on {rid_e} (`Astra R12-6`)!")
         return vec_e
 
     ext_t_m, ext_r_m, ext_n_m, ext_kc_m = [], [], [], []
@@ -5582,11 +6196,17 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                 audited_digests=hm_ext.get("audited_corpus_and_probe_sha256"),
                 ctx="Refusing s31004 extension",
             )
+            _verify_five_bucket_position_kl_gate_strict(
+                am_pre_doc,
+                expected_run_id=arm_tag_chk,
+                is_zero_dose=False,
+                ctx="Refusing s31004 extension: 5-bucket KL",
+            )
             p0_pre_doc = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{arm_tag_chk}.json")
-            p0_pre_w_sha = _require_hex64_sha256(
-                (p0_pre_doc.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
-                or p0_pre_doc.get("weights_sha256"),
-                f"Refusing s31004 extension: P0 exported_weights_sha256 on {arm_tag_chk}",
+            p0_pre_w_sha = _extract_and_verify_p0_exported_weights_sha256(
+                p0_pre_doc,
+                expected_run_id=arm_tag_chk,
+                ctx="Refusing s31004 extension: P0",
             )
             am_pre_w_sha = _require_hex64_sha256(
                 am_pre_doc.get("weights_sha256"),
@@ -5594,7 +6214,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
             )
             if p0_pre_w_sha != am_pre_w_sha:
                 raise RuntimeError(
-                    f"Refusing s31004 extension: P0 exported_weights_sha256 ({p0_pre_w_sha}) contradicts sidecar weights_sha256 ({am_pre_w_sha}) on {arm_tag_chk} (`Astra R14 §5.3` fail-closed)!"
+                    f"Refusing s31004 extension: P0 exported_weights_sha256 ({p0_pre_w_sha}) contradicts sidecar weights_sha256 ({am_pre_w_sha}) on {arm_tag_chk} (`Astra R14 §5.3 / R15-8A` fail-closed)!"
                 )
             sd_pre_gpus.add(a_p)
             sd_ams[arm_k_e] = am_pre_doc
@@ -5632,27 +6252,13 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
             o_mmlu_raw_e, kc_mr_e, o_mmlu_fair_e, kc_mf_e,
             ids_raw_orig=o_mmlu_ids_e, ids_raw_kd=o_mmlu_ids_e, ids_fair_orig=o_mmlu_ids_e, ids_fair_kd=o_mmlu_ids_e, is_code_domain=False,
         )
-        kc_code_e = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sd_arms['K_chat']}.json")["humaneval_plus"]
-        _, kc_cr_e = _align_and_validate_paired_vector_by_id(
-            kc_code_e["plain_fewshot__offline_default_stops__literal_strict"]["item_ids"],
-            kc_code_e["plain_fewshot__offline_default_stops__literal_strict"]["per_item_scores"],
-            reference_ids=o_he_ids_e, expected_count=164, label=f"ext_kc_he_raw_s{sd_pre_chk}",
+        _, kc_cr_e, kc_cf_e = verify_code_grid_paired_and_audit_metrics_strict(
+            _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sd_arms['K_chat']}.json"),
+            sd_ams["K_chat"],
+            expected_run_id=sd_arms["K_chat"],
+            reference_ids=o_he_ids_e,
+            ctx=f"Refusing s31004 extension: K_chat s{sd_pre_chk}",
         )
-        _, kc_cf_e = _align_and_validate_paired_vector_by_id(
-            kc_code_e["plain_fewshot__no_early_stops__fence_ast_fair"]["item_ids"],
-            kc_code_e["plain_fewshot__no_early_stops__fence_ast_fair"]["per_item_scores"],
-            reference_ids=o_he_ids_e, expected_count=164, label=f"ext_kc_he_fair_s{sd_pre_chk}",
-        )
-        kc_cg_he_e = ((sd_ams["K_chat"].get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
-        if not isinstance(kc_cg_he_e, dict):
-            raise RuntimeError(f"Refusing s31004 extension: K_chat s{sd_pre_chk} missing `gates.code_contract_grid_1e.humaneval_plus` (`Astra R12-6`)!")
-        for _kc_ck_e, _kc_v_e, _kc_l_e in (
-            ("plain_fewshot__offline_default_stops__literal_strict", kc_cr_e, f"ext_K_chat s{sd_pre_chk} HumanEval+ raw"),
-            ("plain_fewshot__no_early_stops__fence_ast_fair", kc_cf_e, f"ext_K_chat s{sd_pre_chk} HumanEval+ fair"),
-        ):
-            _kc_cobj_e = kc_cg_he_e.get(_kc_ck_e)
-            if not isinstance(_kc_cobj_e, dict) or abs((sum(_kc_v_e) / 164.0) - _require_finite_float_in(_kc_cobj_e, "accuracy", 0.0, 1.0, _kc_l_e)) > 1e-6:
-                raise RuntimeError(f"Refusing s31004 extension: {_kc_l_e} paired records contradict audit_metrics (`Astra R12-6`)!")
         rec_c_e = compute_interface_recovery_ratio(
             o_he_raw_e, kc_cr_e, o_he_fair_e, kc_cf_e,
             ids_raw_orig=o_he_ids_e, ids_raw_kd=o_he_ids_e, ids_fair_orig=o_he_ids_e, ids_fair_kd=o_he_ids_e, is_code_domain=True,
@@ -5682,6 +6288,58 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
             f"Refusing s31004 extension: recomputed 3-seed `outcome_tree` is ineligible for s31004 (`Astra R11-6`): {recomp_out_3_full.get('outcome')!r}"
         )
 
+    # Astra R15-8A Fix: Validate the COMPLETE registered Step-2 matrix (including Arm P, Arm E, and OLMo-2 when enabled) BEFORE CAS!
+    ext_olmo_pre = _ext_pull_json(f"{PRIVATE_HF_SUBDIR}/step2_corpora/olmo2_orig_precondition.json")
+    ext_o_am_rel = next(
+        (c for c in (f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json", f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json") if c in remote_files),
+        None,
+    )
+    ext_o_gsm_rel = next(
+        (c for c in (f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json", f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json") if c in remote_files),
+        None,
+    )
+    if ext_o_am_rel is None or ext_o_gsm_rel is None:
+        raise RuntimeError("Refusing s31004 extension: missing independent OLMo-2 Orig audit_metrics/GSM8K paired files on Private HF (`Astra R15-8A`)!")
+    ext_olmo_en = verify_olmo2_orig_precondition_strict(
+        ext_olmo_pre,
+        _ext_pull_json(ext_o_am_rel),
+        _ext_pull_json(ext_o_gsm_rel),
+        reference_gold_holder=ext_gsm_gold_holder,
+        ctx="Refusing s31004 extension: OLMo-2 Orig precondition",
+    )
+    for sp_rem_chk in build_step2_specs(max_steps=STEP2_TARGET_STEPS, include_olmo2=ext_olmo_en):
+        am_rem_c = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp_rem_chk.run_id}.json")
+        _verify_five_bucket_position_kl_gate_strict(
+            am_rem_c,
+            expected_run_id=sp_rem_chk.run_id,
+            is_zero_dose=False,
+            ctx="Refusing s31004 extension: full-matrix 5-bucket KL",
+        )
+        p0_rem_c = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp_rem_chk.run_id}.json")
+        p0_rem_w = _extract_and_verify_p0_exported_weights_sha256(
+            p0_rem_c,
+            expected_run_id=sp_rem_chk.run_id,
+            ctx="Refusing s31004 extension: full-matrix P0",
+        )
+        am_rem_w = _require_hex64_sha256(am_rem_c.get("weights_sha256"), f"Refusing s31004 extension: sidecar weights_sha256 on {sp_rem_chk.run_id}")
+        if p0_rem_w != am_rem_w:
+            raise RuntimeError(
+                f"Refusing s31004 extension: P0 exported_weights_sha256 ({p0_rem_w}) contradicts sidecar weights_sha256 ({am_rem_w}) on {sp_rem_chk.run_id} (`Astra R15-8A` fail-closed)!"
+            )
+        _ = _ext_verify_heldout(sp_rem_chk.run_id, am_rem_c)
+        verify_gsm8k_paired_and_audit_metrics_strict(
+            _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp_rem_chk.run_id}.json"),
+            am_rem_c,
+            expected_run_id=sp_rem_chk.run_id,
+            reference_ids=ext_gsm_ids,
+            reference_gold_holder=ext_gsm_gold_holder,
+            ctx=f"ext_prelock_full_gsm:{sp_rem_chk.run_id}",
+        )
+
+    # Opus R15-3 Fix: Execute BOTH code sandbox preflights BEFORE acquiring the one-time CAS lock!
+    verify_frozen_p0_code_sandbox_preflight()
+    verify_sidecar_code_sandbox_preflight()
+
     # Astra R12-6 & R13-4 Fix: Stage, cryptographically authenticate, and validate full `.meta.json` dataset/probe/common-prompt
     # identity for ALL Step-2 corpora, probes, and `MATH-Heldout-1600` assets from `inspected_rev` into a private snapshot
     # directory BEFORE acquiring CAS, and consume strictly from that private snapshot post-CAS!
@@ -5702,6 +6360,37 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     ):
         shutil.rmtree(ext_snap_root, ignore_errors=True)
         raise RuntimeError("Refusing s31004 extension: pre-CAS staged Heldout/corpus digest mismatch against pinned remote manifest (`Astra R12-6`)!")
+
+    # Astra R15-6 & R15-8B Fix: Validate `_validate_registered_bundle_meta_strict` AND `_verify_625_step_train_manifest`
+    # (plus resumable checkpoint dataset/probe digests) on EVERY pre-existing local `s31004` bundle BEFORE consuming CAS!
+    if any((runs_dir / sp.run_id).exists() for sp in ext_specs):
+        try:
+            for sp_loc_pre in ext_specs:
+                _rdir_pre = runs_dir / sp_loc_pre.run_id
+                if not _rdir_pre.exists():
+                    continue
+                _exp_ds_pre = ext_staged["ds_sha_by_tag"][sp_loc_pre.dataset_tag]
+                _exp_pr_pre = ext_staged["probe_sha_by_tag"][sp_loc_pre.dataset_tag]
+                _done_pre = is_train_completed(
+                    sp_loc_pre.run_id,
+                    runs_dir,
+                    expected_spec_hash=sp_loc_pre.spec_hash,
+                    require_steps_and_weights=True,
+                    expected_probe_sha256=_exp_pr_pre,
+                    require_probe_trace=True,
+                    expected_target_steps=STEP2_TARGET_STEPS,
+                )
+                if _done_pre or (_rdir_pre / "TRAIN_DONE.json").is_file():
+                    _validate_registered_bundle_meta_strict(sp_loc_pre.run_id, _rdir_pre)
+                    _verify_625_step_train_manifest(_rdir_pre, sp_loc_pre.spec_hash, _exp_pr_pre, expected_dataset_sha=_exp_ds_pre)
+                    _verify_full_local_bundle_gpu_agreement(_rdir_pre, sp_loc_pre.run_id, expected_gpu_pair=prelock_cur_gpu, require_complete_three_files=True)
+                elif (_rdir_pre / "resume_state.pt").is_file():
+                    _rs_pre = torch.load(str(_rdir_pre / "resume_state.pt"), map_location="cpu", weights_only=False)
+                    if not isinstance(_rs_pre, dict) or _rs_pre.get("dataset_sha256") != _exp_ds_pre or (_rs_pre.get("probe_sha256") and _rs_pre.get("probe_sha256") != _exp_pr_pre):
+                        raise RuntimeError(f"Refusing s31004 extension: corrupt or mismatched pre-existing resume_state.pt on {sp_loc_pre.run_id} (`Astra R15-6`)!")
+        except BaseException:
+            shutil.rmtree(ext_snap_root, ignore_errors=True)
+            raise
 
     try:
         with _INPROC_EXT31004_CAS_LOCK:
@@ -5827,6 +6516,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                 raise RuntimeError(f"Private snapshot SHA-256 tamper detected before launching {sp.run_id} (`Astra R13-4`)!")
             rdir_e = runs_dir / sp.run_id
             if (rdir_e / "TRAIN_DONE.json").is_file():
+                _validate_registered_bundle_meta_strict(sp.run_id, rdir_e)
                 _verify_full_local_bundle_gpu_agreement(rdir_e, sp.run_id, expected_gpu_pair=cur_ext_gpu_pair, require_complete_three_files=True)
             cmd_base = [
                 sys.executable, "-m", "neo_modern.orchestrator", "--manifest", "stage2", "--single_run_id", sp.run_id,
@@ -5834,8 +6524,12 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                 "--results_dir", str(res_p0_dir), "--save_every_steps", "100", "--dataset_jsonl", str(ds_p),
                 "--probe_jsonl", str(pr_snap_p), "--require_probe",
             ]
+            ext_train_env = dict(base_env)
+            ext_train_env["NEO_EXPECTED_DATASET_SHA256"] = ds_sha
+            ext_train_env["NEO_EXPECTED_PROBE_SHA256"] = pr_snap_sha
             with open(log_dir / f"train_ext31004_{sp.run_id}.log", "w") as lf:
-                subprocess.run(cmd_base + ["--train_only_no_eval", "--no_hf_sync"], cwd=str(REPO_ROOT), env=base_env, stdout=lf, stderr=subprocess.STDOUT, check=True)
+                subprocess.run(cmd_base + ["--train_only_no_eval", "--no_hf_sync"], cwd=str(REPO_ROOT), env=ext_train_env, stdout=lf, stderr=subprocess.STDOUT, check=True)
+            _validate_registered_bundle_meta_strict(sp.run_id, rdir_e)
             _verify_625_step_train_manifest(rdir_e, sp.spec_hash, probe_sha, expected_dataset_sha=ds_sha)
             _verify_full_local_bundle_gpu_agreement(rdir_e, sp.run_id, expected_gpu_pair=cur_ext_gpu_pair, require_complete_three_files=True)
 
@@ -5876,12 +6570,14 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                     raise RuntimeError(f"Frozen P0 completion or export_probe_consistency_gate failed for extension run {sp.run_id}!")
                 verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, sp.run_id)
                 ext_p0_m = json.loads((res_p0_dir / f"metrics_{sp.run_id}.json").read_text(encoding="utf-8"))
-                ext_p0_exp_sha = _require_hex64_sha256(
-                    (ext_p0_m.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
-                    or ext_p0_m.get("weights_sha256"),
-                    f"ext31004 P0 exported_weights_sha256 on {sp.run_id}",
+                ext_p0_exp_sha = _extract_and_verify_p0_exported_weights_sha256(
+                    ext_p0_m,
+                    expected_run_id=sp.run_id,
+                    expected_probe_sha256=probe_sha,
+                    ctx="ext31004 P0",
                 )
                 needs_cm = any(t in sp.run_id for t in ("_armT_", "_armKbare_", "_armKchat_"))
+                _validate_registered_bundle_meta_strict(sp.run_id, runs_dir / sp.run_id)
                 m_path = str(merge_saved_bundle_to_export_dir(runs_dir / sp.run_id, merged_dir / sp.run_id, wise_ft_lambdas="1.0", bf16=True)[0][1])
                 try:
                     ext_sidecar_exp_sha = compute_model_dir_weights_sha256(m_path)
@@ -6009,36 +6705,13 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         reference_answer_idx_holder=canonical_mcq_answer_holder,
         ctx="Orig MMLU",
     )
-    orig_code = _pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json")["humaneval_plus"]
-    orig_raw_he_cell = orig_code["plain_fewshot__offline_default_stops__literal_strict"]
-    orig_fair_he_cell = orig_code["plain_fewshot__no_early_stops__fence_ast_fair"]
-    orig_he_ids, orig_he_raw = _align_and_validate_paired_vector_by_id(
-        orig_raw_he_cell["item_ids"],
-        orig_raw_he_cell["per_item_scores"],
+    orig_he_ids, orig_he_raw, orig_he_fair = verify_code_grid_paired_and_audit_metrics_strict(
+        _pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json"),
+        orig_am,
+        expected_run_id="orig_qwen3_1p7b_base",
         reference_ids=None,
-        expected_count=164,
-        label="Orig_he_raw",
+        ctx="Orig",
     )
-    _, orig_he_fair = _align_and_validate_paired_vector_by_id(
-        orig_fair_he_cell["item_ids"],
-        orig_fair_he_cell["per_item_scores"],
-        reference_ids=orig_he_ids,
-        expected_count=164,
-        label="Orig_he_fair",
-    )
-    orig_cg_he = ((orig_am.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
-    if not isinstance(orig_cg_he, dict):
-        raise RuntimeError("Orig audit_metrics missing mandatory `gates.code_contract_grid_1e.humaneval_plus` (`Astra Round-7 #2`)!")
-    for he_cell_k, he_vec, he_lbl in (
-        ("plain_fewshot__offline_default_stops__literal_strict", orig_he_raw, "Orig HumanEval+ raw"),
-        ("plain_fewshot__no_early_stops__fence_ast_fair", orig_he_fair, "Orig HumanEval+ fair"),
-    ):
-        cell_obj = orig_cg_he.get(he_cell_k)
-        if not isinstance(cell_obj, dict):
-            raise RuntimeError(f"Orig audit_metrics missing HumanEval+ cell {he_cell_k!r}!")
-        exp_orig_he_acc = _require_finite_float_in(cell_obj, "accuracy", 0.0, 1.0, he_lbl)
-        if abs((sum(he_vec) / 164.0) - exp_orig_he_acc) > 1e-6:
-            raise RuntimeError(f"{he_lbl} paired records ({sum(he_vec)/164.0:.6f}) contradict Orig audit_metrics ({exp_orig_he_acc:.6f})!")
 
     am_cache: Dict[str, Dict[str, Any]] = {}
 
@@ -6049,6 +6722,13 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         if not isinstance(am_chk, dict) or str(am_chk.get("run_id") or "") != run_id_check:
             raise RuntimeError(
                 f"Embedded run_id mismatch in audit_metrics_{run_id_check}.json: got {am_chk.get('run_id') if isinstance(am_chk, dict) else am_chk!r} != {run_id_check!r}!"
+            )
+        if run_id_check.startswith("p2_"):
+            _verify_five_bucket_position_kl_gate_strict(
+                am_chk,
+                expected_run_id=run_id_check,
+                is_zero_dose=("doselam0p0" in run_id_check),
+                ctx="Step-2 synthesis 5-bucket KL",
             )
         am_cache[run_id_check] = am_chk
         return am_chk
@@ -6093,12 +6773,14 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
     exp_ha_sha = _require_hex64_sha256(hm_remote.get("answers_sha256"), held_man_rel)
     hq_dl_p = _pinned_hf_download(held_q_rel)
     ha_dl_p = _pinned_hf_download(held_a_rel)
-    if hashlib.sha256(hq_dl_p.read_bytes()).hexdigest() != exp_hq_sha:
+    hq_dl_b = hq_dl_p.read_bytes()
+    ha_dl_b = ha_dl_p.read_bytes()
+    if hashlib.sha256(hq_dl_b).hexdigest() != exp_hq_sha:
         raise RuntimeError("MATH-Heldout-1600 questions.jsonl SHA-256 mismatch against authenticated manifest (`Astra R10-6`)!")
-    if hashlib.sha256(ha_dl_p.read_bytes()).hexdigest() != exp_ha_sha:
+    if hashlib.sha256(ha_dl_b).hexdigest() != exp_ha_sha:
         raise RuntimeError("MATH-Heldout-1600 answers.jsonl SHA-256 mismatch against authenticated manifest (`Astra R10-6`)!")
-    hq_rows = [json.loads(ln) for ln in hq_dl_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    ha_rows = [json.loads(ln) for ln in ha_dl_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    hq_rows = [json.loads(ln) for ln in hq_dl_b.decode("utf-8").splitlines() if ln.strip()]
+    ha_rows = [json.loads(ln) for ln in ha_dl_b.decode("utf-8").splitlines() if ln.strip()]
     if len(hq_rows) != 1600 or len(ha_rows) != 1600:
         raise RuntimeError(f"Expected 1600 MATH-Heldout-1600 question/answer rows, got q={len(hq_rows)}, a={len(ha_rows)} (`Astra R10-6`)!")
     hq_ordered_ids: List[str] = []
@@ -6123,108 +6805,25 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         if _canonical_hash(hq_ordered_ids) != exp_sel_sha:
             raise RuntimeError("MATH-Heldout-1600 selected_ids_sha256 mismatch (`Astra R10-6`)!")
     canonical_heldout_ids_sorted: List[str] = sorted(hq_ordered_ids)
-    canonical_heldout_q_sha: List[Optional[str]] = [exp_hq_sha]
-    canonical_heldout_a_sha: List[Optional[str]] = [exp_ha_sha]
+    expected_heldout_gold_map_sha = compute_heldout1600_normalized_gold_map_sha256(ha_rows)
 
     def _pull_and_verify_heldout1600_paired(
         expected_rid: str,
         ref_ids: Optional[Sequence[str]],
         label: str,
     ) -> Tuple[List[str], List[float]]:
-        """
-        Require exact embedded `run_id`, consistent 64-hex Heldout `questions_sha256` & `answers_sha256` across all arms,
-        valid `fair_self_terminated_correct <= fair_first_answer_correct` (& natural-EOS conjunction), and summary cross-checks
-        (`Astra Round-6 #2` & `Astra R8-5` fix).
-        """
         h_doc = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{expected_rid}.json")
-        if not isinstance(h_doc, dict) or str(h_doc.get("run_id") or "") != expected_rid:
-            raise RuntimeError(
-                f"{label}: embedded run_id mismatch in audit_heldout1600_paired_{expected_rid}.json "
-                f"(got {h_doc.get('run_id') if isinstance(h_doc, dict) else type(h_doc).__name__!r} != {expected_rid!r})!"
-            )
-        aligned_ids, vec = _align_and_validate_paired_vector_by_id(
-            h_doc.get("ids") or (),
-            h_doc.get("fair_first_answer_correct") or (),
-            reference_ids=ref_ids,
-            expected_count=1600,
-            label=label,
-        )
         am_doc = _pull_and_verify_audit_metrics(expected_rid)
-        mh_gate = (am_doc.get("gates") or {}).get("math_heldout_1600")
-        if not isinstance(mh_gate, dict):
-            raise RuntimeError(f"{label}: missing mandatory `gates.math_heldout_1600` in audit_metrics_{expected_rid}.json!")
-        am_q_sha = _require_hex64_sha256(mh_gate.get("questions_sha256"), f"{label} audit_metrics Heldout questions_sha256")
-        am_a_sha = _require_hex64_sha256(mh_gate.get("answers_sha256"), f"{label} audit_metrics Heldout answers_sha256")
-        # Astra R9-5 Fix: Unconditionally require `questions_sha256`, `answers_sha256`, and `fair_natural_eos_before_next_question` in paired Heldout JSON!
-        hp_q_sha = _require_hex64_sha256(h_doc.get("questions_sha256"), f"{label} paired Heldout questions_sha256")
-        hp_a_sha = _require_hex64_sha256(h_doc.get("answers_sha256"), f"{label} paired Heldout answers_sha256")
-        if hp_q_sha != am_q_sha:
-            raise RuntimeError(f"{label}: paired Heldout questions_sha256 contradicts audit_metrics_{expected_rid}.json!")
-        if hp_a_sha != am_a_sha:
-            raise RuntimeError(f"{label}: paired Heldout answers_sha256 contradicts audit_metrics_{expected_rid}.json!")
-        if canonical_heldout_q_sha[0] is None:
-            canonical_heldout_q_sha[0] = am_q_sha
-            canonical_heldout_a_sha[0] = am_a_sha
-        elif am_q_sha != canonical_heldout_q_sha[0] or am_a_sha != canonical_heldout_a_sha[0]:
-            raise RuntimeError(
-                f"{label}: contradictory MATH-Heldout-1600 corpus SHA-256 across arms ({am_q_sha[:12]} != {str(canonical_heldout_q_sha[0])[:12]})!"
-            )
-
-        h_gate_obj = mh_gate.get("contract_fair_concise_boxed_eos_only")
-        if not isinstance(h_gate_obj, dict) or h_gate_obj.get("first_answer_accuracy") is None:
-            raise RuntimeError(f"{label}: missing mandatory Heldout summary accuracy in audit_metrics_{expected_rid}.json!")
-        h_gate_acc = _require_finite_float_in(h_gate_obj, "first_answer_accuracy", 0.0, 1.0, f"{label} Heldout summary")
-        if abs((sum(vec) / 1600.0) - h_gate_acc) > 1e-6:
-            raise RuntimeError(
-                f"{label}: Heldout paired mean ({sum(vec)/1600.0:.6f}) contradicts audit_metrics_{expected_rid}.json ({h_gate_acc:.6f})!"
-            )
-        if "fair_self_terminated_correct" not in h_doc:
-            raise RuntimeError(f"{label}: missing mandatory `fair_self_terminated_correct` in audit_heldout1600_paired_{expected_rid}.json!")
-        if "fair_natural_eos_before_next_question" not in h_doc:
-            raise RuntimeError(f"{label}: missing mandatory `fair_natural_eos_before_next_question` in audit_heldout1600_paired_{expected_rid}.json (`Astra R9-5`)!")
-        _, st_h_vec = _align_and_validate_paired_vector_by_id(
-            h_doc.get("ids") or (),
-            h_doc.get("fair_self_terminated_correct") or (),
-            reference_ids=aligned_ids,
-            expected_count=1600,
-            label=f"{label}_selfterm",
+        return verify_heldout1600_paired_and_audit_metrics_strict(
+            h_doc,
+            am_doc,
+            expected_run_id=expected_rid,
+            expected_q_sha=exp_hq_sha,
+            expected_a_sha=exp_ha_sha,
+            expected_gold_map_sha=expected_heldout_gold_map_sha,
+            reference_ids=ref_ids,
+            ctx=label,
         )
-        for idx_h, (fa_h, st_h) in enumerate(zip(vec, st_h_vec)):
-            if st_h > fa_h:
-                raise ValueError(
-                    f"{label}: impossible Heldout self-termination score on item {aligned_ids[idx_h]!r}: "
-                    f"fair_self_terminated_correct={st_h} > fair_first_answer_correct={fa_h}!"
-                )
-        raw_h_nat = h_doc.get("fair_natural_eos_before_next_question")
-        if not isinstance(raw_h_nat, list) or len(raw_h_nat) != 1600:
-            raise ValueError(f"{label}: invalid fair_natural_eos_before_next_question length!")
-        nat_h_num: List[float] = []
-        for ne_h in raw_h_nat:
-            if isinstance(ne_h, bool):
-                nat_h_num.append(1.0 if ne_h else 0.0)
-            elif isinstance(ne_h, (int, float)) and math.isfinite(float(ne_h)) and float(ne_h) in (0.0, 1.0):
-                nat_h_num.append(float(ne_h))
-            else:
-                raise ValueError(f"{label}: invalid Heldout natural_eos value {ne_h!r}!")
-        _, nat_h_vec = _align_and_validate_paired_vector_by_id(
-            h_doc.get("ids") or (), nat_h_num, reference_ids=aligned_ids, expected_count=1600, label=f"{label}_nateos"
-        )
-        for idx_h, (fa_h, ne_hv, st_h) in enumerate(zip(vec, nat_h_vec, st_h_vec)):
-            exp_h_st = 1.0 if (fa_h == 1.0 and ne_hv == 1.0) else 0.0
-            if st_h != exp_h_st:
-                raise ValueError(
-                    f"{label}: contradictory Heldout termination conjunction on {aligned_ids[idx_h]!r}: "
-                    f"self_term={st_h} != (first_ans={fa_h} AND nat_eos={ne_hv})!"
-                )
-        h_st_acc = _require_finite_float_in(h_gate_obj, "self_terminated_accuracy", 0.0, 1.0, f"{label} Heldout self_term")
-        if abs((sum(st_h_vec) / 1600.0) - h_st_acc) > 1e-6:
-            raise RuntimeError(f"{label}: Heldout paired self_terminated mean contradicts audit_metrics_{expected_rid}.json (`Astra R9-5`)!")
-        h_nat_acc = _require_finite_float_in(
-            h_gate_obj, "natural_eos_before_next_question_rate", 0.0, 1.0, f"{label} Heldout natural_eos_rate"
-        )
-        if abs((sum(nat_h_vec) / 1600.0) - h_nat_acc) > 1e-6:
-            raise RuntimeError(f"{label}: Heldout paired natural_eos mean contradicts audit_metrics_{expected_rid}.json (`Astra R9-5`)!")
-        return aligned_ids, vec
 
     canonical_gsm8k_gold_holder: List[Optional[Dict[str, str]]] = [None]
     orig_qwen_gsm_rel = f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_qwen3_1p7b_base.json"
@@ -6334,28 +6933,13 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             ids_fair_kd=orig_mmlu_ids,
             is_code_domain=False,
         )
-        kc_code = _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{ids_map['K_chat']}.json")["humaneval_plus"]
-        raw_cell = kc_code["plain_fewshot__offline_default_stops__literal_strict"]
-        fair_cell = kc_code["plain_fewshot__no_early_stops__fence_ast_fair"]
-        _, kc_c_raw = _align_and_validate_paired_vector_by_id(
-            raw_cell["item_ids"], raw_cell["per_item_scores"], reference_ids=orig_he_ids, expected_count=len(orig_he_ids), label=f"Kchat_he_raw_s{sd}"
+        _, kc_c_raw, kc_c_fair = verify_code_grid_paired_and_audit_metrics_strict(
+            _pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{ids_map['K_chat']}.json"),
+            kc_am,
+            expected_run_id=ids_map["K_chat"],
+            reference_ids=orig_he_ids,
+            ctx=f"K_chat s{sd}",
         )
-        _, kc_c_fair = _align_and_validate_paired_vector_by_id(
-            fair_cell["item_ids"], fair_cell["per_item_scores"], reference_ids=orig_he_ids, expected_count=len(orig_he_ids), label=f"Kchat_he_fair_s{sd}"
-        )
-        kc_cg_he = ((kc_am.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
-        if not isinstance(kc_cg_he, dict):
-            raise RuntimeError(f"K_chat s{sd} audit_metrics missing mandatory `gates.code_contract_grid_1e.humaneval_plus`!")
-        for he_cell_k, he_vec, he_lbl in (
-            ("plain_fewshot__offline_default_stops__literal_strict", kc_c_raw, f"K_chat s{sd} HumanEval+ raw"),
-            ("plain_fewshot__no_early_stops__fence_ast_fair", kc_c_fair, f"K_chat s{sd} HumanEval+ fair"),
-        ):
-            cell_obj = kc_cg_he.get(he_cell_k)
-            if not isinstance(cell_obj, dict):
-                raise RuntimeError(f"{he_lbl} missing cell {he_cell_k!r} in audit_metrics!")
-            exp_kc_he_acc = _require_finite_float_in(cell_obj, "accuracy", 0.0, 1.0, he_lbl)
-            if abs((sum(he_vec) / 164.0) - exp_kc_he_acc) > 1e-6:
-                raise RuntimeError(f"{he_lbl} paired records contradict audit_metrics summary!")
         rec_c = compute_interface_recovery_ratio(
             orig_he_raw,
             kc_c_raw,
@@ -6519,13 +7103,16 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         if p0_m_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory remote P0 metrics {p0_m_rel}!")
         p0_m = _pull_json(p0_m_rel)
-        if not isinstance(p0_m, dict) or str(p0_m.get("run_id") or "") != run_id_chk:
-            raise RuntimeError(f"Embedded run_id mismatch in {p0_m_rel}: {p0_m.get('run_id') if isinstance(p0_m, dict) else p0_m!r} != {run_id_chk!r}")
-        _require_finite_float_in(p0_m, "macro_avg", 0.0, 1.0, p0_m_rel)
-        p0_exp_w_sha = _require_hex64_sha256(
-            (p0_m.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
-            or p0_m.get("weights_sha256"),
-            f"{p0_m_rel} exported_weights_sha256",
+        exp_p0_probe_sha = (
+            ((_pull_and_verify_audit_metrics(run_id_chk).get("training_hardware_and_stack") or {}).get("probe_sha256"))
+            if isinstance(_pull_and_verify_audit_metrics(run_id_chk).get("training_hardware_and_stack"), dict)
+            else None
+        )
+        p0_exp_w_sha = _extract_and_verify_p0_exported_weights_sha256(
+            p0_m,
+            expected_run_id=run_id_chk,
+            expected_probe_sha256=(str(exp_p0_probe_sha) if exp_p0_probe_sha else None),
+            ctx=p0_m_rel,
         )
         am_for_p0 = _pull_and_verify_audit_metrics(run_id_chk)
         am_exp_w_sha = _require_hex64_sha256(
@@ -6534,7 +7121,7 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         )
         if p0_exp_w_sha != am_exp_w_sha:
             raise RuntimeError(
-                f"P0 vs sidecar exported weights SHA-256 contradiction on {run_id_chk}: P0={p0_exp_w_sha} != sidecar={am_exp_w_sha} (`Astra R14 §5.3` fail-closed)!"
+                f"P0 vs sidecar exported weights SHA-256 contradiction on {run_id_chk}: P0={p0_exp_w_sha} != sidecar={am_exp_w_sha} (`Astra R14 §5.3 / R15-8A` fail-closed)!"
             )
         pf_ref = str(p0_m.get("paired_file") or "").strip()
         if not pf_ref:

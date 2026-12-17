@@ -552,12 +552,12 @@ def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer:
 
 
 def _is_native_eos_termination(finish_reason: Any, stop_reason: Any, eos_id_set: Optional[Set[int]] = None) -> bool:
-    """Recognize native EOS termination including vLLM secondary `generation_config` EOS token IDs (`P1-8`)."""
-    if str(finish_reason or "") != "stop":
+    """Recognize native EOS termination including vLLM secondary `generation_config` EOS token IDs (`P1-8` & `Astra R11-1`)."""
+    if type(finish_reason) is not str or finish_reason != "stop":
         return False
     if stop_reason is None:
         return True
-    if eos_id_set and isinstance(stop_reason, int) and int(stop_reason) in eos_id_set:
+    if eos_id_set and (not isinstance(stop_reason, bool)) and isinstance(stop_reason, int) and int(stop_reason) in eos_id_set:
         return True
     return False
 
@@ -775,6 +775,7 @@ def score_termination_intervention_records(
                 "natural_eos_before_next_question": nat_eos_before_delim,
                 "continued_into_new_question": continued_new_problem,
                 "hit_delimiter": hit_delim,
+                "finish_reason": fin_reason,
                 "final_natural_eos": final_nat_eos,
                 "cap_exhausted": cap_exhausted,
                 "num_tokens": int(gen.get("num_tokens", len(tids))),

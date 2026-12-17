@@ -177,8 +177,14 @@ def is_hidden_math_text(prompt: str, response: str = "", source_name: str = "", 
 def verify_teacher_decoding_parity(
     meta_t: Optional[Dict[str, Any]],
     decoding_n: Dict[str, Any],
+    *,
+    allow_pinned_historical_sha: Optional[str] = None,
 ) -> None:
-    """Assert that Arm `N` and source teacher metadata match `FROZEN_TEACHER_DECODING_CONFIG` across all 6 keys (`Astra R10 §5.1`)."""
+    """
+    Assert that Arm `N` and source teacher metadata match `FROZEN_TEACHER_DECODING_CONFIG` across all keys,
+    rejecting absent or empty source decoding configs unless authenticated by an explicit pinned historical
+    corpus SHA-256 (`Astra R10 §5.1` & `Astra R11 §5`).
+    """
     if not isinstance(decoding_n, dict):
         raise ValueError(f"Expected dict for decoding_n, got {type(decoding_n).__name__}")
     frozen_keys = tuple(FROZEN_TEACHER_DECODING_CONFIG.keys())
@@ -198,44 +204,54 @@ def verify_teacher_decoding_parity(
             if isinstance(obs_n, bool) or not isinstance(obs_n, (int, float)) or not math.isfinite(float(obs_n)) or abs(float(obs_n) - float(expected)) > 1e-12:
                 raise ValueError(f"Arm N decoding mismatch on {key!r}: {obs_n!r} != frozen {expected!r}")
 
-    if meta_t is not None:
-        if not isinstance(meta_t, dict):
-            raise ValueError(f"Expected dict for teacher metadata, got {type(meta_t).__name__}")
+    if not isinstance(meta_t, dict) or not meta_t:
+        raise ValueError("Source teacher metadata must be a non-empty dictionary containing explicit decoding settings (`Astra R11 §5`)!")
 
-        def _check_val(k: str, t_val: Any, src_lbl: str) -> None:
-            exp = decoding_n[k]
-            if isinstance(exp, bool):
-                if type(t_val) is not bool or t_val is not exp:
-                    raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
-            elif isinstance(exp, int):
-                if isinstance(t_val, bool) or not isinstance(t_val, int) or t_val != exp:
-                    raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
-            else:
-                if isinstance(t_val, bool) or not isinstance(t_val, (int, float)) or not math.isfinite(float(t_val)) or abs(float(t_val) - float(exp)) > 1e-12:
-                    raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
+    def _check_val(k: str, t_val: Any, src_lbl: str) -> None:
+        exp = decoding_n[k]
+        if isinstance(exp, bool):
+            if type(t_val) is not bool or t_val is not exp:
+                raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
+        elif isinstance(exp, int):
+            if isinstance(t_val, bool) or not isinstance(t_val, int) or t_val != exp:
+                raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
+        else:
+            if isinstance(t_val, bool) or not isinstance(t_val, (int, float)) or not math.isfinite(float(t_val)) or abs(float(t_val) - float(exp)) > 1e-12:
+                raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
 
-        seen_cfg_dicts: List[Dict[str, Any]] = []
-        for cfg_field in ("teacher_decoding_config", "decoding_config"):
-            if cfg_field in meta_t and meta_t[cfg_field] is not None:
-                sub = meta_t[cfg_field]
-                if not isinstance(sub, dict):
-                    raise ValueError(f"Source metadata `{cfg_field}` must be a dict when present, got {type(sub).__name__}!")
-                unknown_sub = set(sub.keys()) - set(frozen_keys)
-                if unknown_sub:
-                    raise ValueError(f"Unexpected decoding keys in source `{cfg_field}`: {sorted(unknown_sub)}")
-                for key in frozen_keys:
-                    if key in sub:
-                        if sub[key] is None:
-                            raise ValueError(f"Null value for {key!r} in source `{cfg_field}`!")
-                        _check_val(key, sub[key], cfg_field)
-                seen_cfg_dicts.append(sub)
-        if len(seen_cfg_dicts) == 2 and seen_cfg_dicts[0] != seen_cfg_dicts[1]:
+    seen_cfg_dicts: List[Dict[str, Any]] = []
+    for cfg_field in ("teacher_decoding_config", "decoding_config"):
+        if cfg_field in meta_t:
+            sub = meta_t[cfg_field]
+            if not isinstance(sub, dict) or not sub:
+                raise ValueError(f"Source metadata `{cfg_field}` must be a non-empty dict, got {sub!r} (`Astra R11 §5`)!")
+            unknown_sub = set(sub.keys()) - set(frozen_keys)
+            if unknown_sub:
+                raise ValueError(f"Unexpected decoding keys in source `{cfg_field}`: {sorted(unknown_sub)}")
+            missing_sub = set(frozen_keys) - set(sub.keys())
+            if missing_sub:
+                raise ValueError(f"Incomplete source `{cfg_field}` missing required keys {sorted(missing_sub)} (`Astra R11 §5`)!")
+            for key in frozen_keys:
+                if sub[key] is None:
+                    raise ValueError(f"Null value for {key!r} in source `{cfg_field}`!")
+                _check_val(key, sub[key], cfg_field)
+            seen_cfg_dicts.append(sub)
+    if len(seen_cfg_dicts) == 2 and seen_cfg_dicts[0] != seen_cfg_dicts[1]:
+        raise ValueError(
+            f"Contradictory `teacher_decoding_config` vs `decoding_config` in source metadata: {seen_cfg_dicts[0]} != {seen_cfg_dicts[1]}"
+        )
+    for key in frozen_keys:
+        if key in meta_t and meta_t[key] is not None:
+            _check_val(key, meta_t[key], "top_level_meta")
+    if not seen_cfg_dicts:
+        pinned_ok = bool(
+            allow_pinned_historical_sha
+            and str(meta_t.get("dataset_sha256") or "").strip() == str(allow_pinned_historical_sha).strip()
+        )
+        if not pinned_ok:
             raise ValueError(
-                f"Contradictory `teacher_decoding_config` vs `decoding_config` in source metadata: {seen_cfg_dicts[0]} != {seen_cfg_dicts[1]}"
+                "Source teacher metadata omits `teacher_decoding_config`/`decoding_config` without matching pinned canonical corpus SHA-256 (`Astra R11 §5`)!"
             )
-        for key in frozen_keys:
-            if key in meta_t and meta_t[key] is not None:
-                _check_val(key, meta_t[key], "top_level_meta")
 
 
 def write_verified_step2_corpus_with_meta(
@@ -1678,6 +1694,8 @@ def solve_kl_matched_lambda(
         }
 
     kl_0 = _eval(0.0)
+    if exact_kl_relative_error_and_within_tol(kl_0, target_kl, tol_fraction=tol_r)[2]:
+        return _pack_result(0.0, kl_0, True)
     init_hi = min(1.0, ub)
     kl_hi = _eval(init_hi)
 
@@ -1691,6 +1709,8 @@ def solve_kl_matched_lambda(
         lo, kl_lo = init_hi, kl_hi
         hi = ub
         kl_hi = _eval(hi)
+        if exact_kl_relative_error_and_within_tol(kl_hi, target_kl, tol_fraction=tol_r)[2]:
+            return _pack_result(hi, kl_hi, ((min(kl_lo, kl_hi) - 1e-12) <= target_kl <= (max(kl_lo, kl_hi) + 1e-12)))
 
     bracketed = (min(kl_lo, kl_hi) - 1e-12) <= target_kl <= (max(kl_lo, kl_hi) + 1e-12)
     best_lam, best_kl = min(trace, key=lambda pair: exact_kl_relative_error_and_within_tol(pair[1], target_kl, tol_fraction=tol_r)[0])

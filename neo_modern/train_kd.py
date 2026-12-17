@@ -2246,20 +2246,28 @@ def run_training(
                     raise RuntimeError(
                         f"Checkpoint segment[{_sidx}] `gpu_devices` contradicts `assigned_physical_gpu` {cur_pair} on {cfg.run_id} (`Astra R10-4`)!"
                     )
-                _raw_seg_start = _seg.get("resumed_from_step", _seg.get("segment_start_step", (0 if _sidx == 0 else None)))
-                if type(_raw_seg_start) is not int:
-                    raise RuntimeError(
-                        f"Incomplete step provenance on checkpoint segment[{_sidx}] of {cfg.run_id}: missing integer `resumed_from_step`/`segment_start_step` (`Astra R10-4`)!"
-                    )
                 if _sidx == 0:
-                    if _raw_seg_start != 0:
+                    if (
+                        "segment_start_step" not in _seg
+                        or type(_seg.get("segment_start_step")) is not int
+                        or int(_seg["segment_start_step"]) != 0
+                        or ("resumed_from_step" in _seg and (type(_seg["resumed_from_step"]) is not int or int(_seg["resumed_from_step"]) != 0))
+                    ):
                         raise RuntimeError(
-                            f"Incomplete checkpoint GPU history on {cfg.run_id}: initial segment[0] starts at step {_raw_seg_start} != 0 (`Astra R10-4`)!"
+                            f"Incomplete checkpoint GPU history on {cfg.run_id}: initial segment[0] lacks explicit integer `segment_start_step=0` (`Astra R11-5`)!"
                         )
+                    _raw_seg_start = 0
                 else:
+                    _raw_seg_start = _seg.get("resumed_from_step")
+                    if type(_raw_seg_start) is not int or (
+                        "segment_start_step" in _seg and _seg.get("segment_start_step") != _raw_seg_start
+                    ):
+                        raise RuntimeError(
+                            f"Incomplete step provenance on checkpoint segment[{_sidx}] of {cfg.run_id}: missing integer `resumed_from_step` (`Astra R10-4/R11-5`)!"
+                        )
                     if not (prev_step_seen < _raw_seg_start < global_step):
                         raise RuntimeError(
-                            f"Non-monotonic or out-of-range checkpoint GPU history on {cfg.run_id}: segment[{_sidx}] step={_raw_seg_start} vs prev={prev_step_seen}, global_step={global_step} (`Astra R10-4`)!"
+                            f"Non-monotonic or out-of-range checkpoint GPU history on {cfg.run_id}: segment[{_sidx}] step={_raw_seg_start} vs prev={prev_step_seen}, global_step={global_step} (`Astra R10-4/R11-5`)!"
                         )
                 prev_step_seen = _raw_seg_start
         if isinstance(raw_ckpt_hist, list) and raw_ckpt_hist:

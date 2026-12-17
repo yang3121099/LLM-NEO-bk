@@ -41,6 +41,7 @@ from neo_modern.contract_audit_eval import (
     FROZEN_DATA_PIPELINE_SHA256,
     FROZEN_EVAL_HARNESS_SHA256,
     _collect_hardware_and_stack_provenance,
+    _is_native_eos_termination,
     _vllm_generate_with_tokens,
     build_true_stop_disabled_prompts,
     compare_pytorch_merged_vs_fp32_runtime_probe,
@@ -69,7 +70,7 @@ from neo_modern.data_pipeline import (
     validate_dataset_identity,
     verify_zero_benchmark_contamination,
 )
-from neo_modern.eval_harness import MATH_FEWSHOT_PREFIX, compute_model_dir_weights_sha256
+from neo_modern.eval_harness import MATH_FEWSHOT_PREFIX, compute_model_dir_weights_sha256, normalize_numeric_str
 from neo_modern.orchestrator import (
     CORE6_BENCHMARK_NAMES,
     _expected_benchmarks_for_spec,
@@ -103,6 +104,7 @@ from neo_modern.step2_supervision_matrix import (
     exact_kl_relative_error_and_within_tol,
     filter_benchmark_contaminated_pairs,
     filter_benchmark_contaminated_rows,
+    holm_bonferroni_adjust,
     is_hidden_math_text,
     parse_seed_source_and_index,
     recover_source_response_corpus,
@@ -233,57 +235,133 @@ def _validate_nonplaceholder_gpu_identity(name: Any, uuid_val: Any, ctx: str) ->
     return (s_name, s_uuid)
 
 
+def _verify_pinned_hf_client_signatures(
+    api: Any,
+    hf_hub_download_fn: Any,
+    ctx: str,
+    *,
+    refresh_repo_info: bool = False,
+) -> str:
+    """
+    Verify `api.repo_info`, `api.list_repo_files(revision=...)`, `hf_hub_download(revision=..., cache_dir=..., force_download=...)`,
+    and `api.create_commit(parent_commit=...)` checking BOTH parameter presence AND explicit keyword-accepting `.kind`
+    (`POSITIONAL_OR_KEYWORD` or `KEYWORD_ONLY` — rejecting `VAR_KEYWORD` like `**parent_commit` and `VAR_POSITIONAL`; `Astra R11 §5`).
+    """
+    rinfo = None if refresh_repo_info else getattr(api, "_neo_inspected_repo_info", None)
+    if rinfo is None:
+        if not callable(getattr(api, "repo_info", None)):
+            raise RuntimeError(f"Refusing {ctx}: HF API client lacks repo_info() needed for pinned revision & atomic CAS verification!")
+        rinfo = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model")
+    inspected_rev = str(getattr(rinfo, "sha", "") or "").strip()
+    if not inspected_rev or inspected_rev.lower() in _INVALID_GPU_PLACEHOLDER_TOKENS:
+        raise RuntimeError(f"Refusing {ctx}: api.repo_info() returned empty or placeholder revision SHA ({inspected_rev!r})!")
+
+    allowed_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+    def _req_kw_param(fn_obj: Any, p_name: str, fn_lbl: str) -> None:
+        if not callable(fn_obj):
+            raise RuntimeError(f"Refusing {ctx}: {fn_lbl} is not callable!")
+        sig = inspect.signature(fn_obj)
+        param = sig.parameters.get(p_name)
+        if param is None or param.kind not in allowed_kinds:
+            raise RuntimeError(
+                f"Refusing {ctx}: {fn_lbl} lacks explicit mandatory `{p_name}` keyword parameter "
+                f"(kind={getattr(param, 'kind', None)!r}; `Astra R10 §5.3 / R11 §5`)!"
+            )
+
+    _req_kw_param(getattr(api, "list_repo_files", None), "revision", "api.list_repo_files")
+    for req_dlp in ("revision", "cache_dir", "force_download"):
+        _req_kw_param(hf_hub_download_fn, req_dlp, "hf_hub_download")
+    _req_kw_param(getattr(api, "create_commit", None), "parent_commit", "api.create_commit")
+    return inspected_rev
+
+
 def _extract_gpu_pair_from_provenance_doc(doc: Any, ctx: str, *, require_device_records: bool = False) -> Tuple[str, str]:
     """
-    Extract `(name, uuid)` from a GPU provenance document and enforce agreement across `assigned_physical_gpu`,
-    `cuda_runtime_device` (when present), and `gpus`/`gpu_devices` device lists (`Astra R10-4`).
+    Extract `(name, uuid)` from a GPU provenance document and enforce strict index-level agreement across
+    explicit `assigned_physical_gpu` (NEVER inferred when missing!), `cuda_runtime_device` (index 0),
+    `gpu_devices` (PyTorch logical device index 0), and `gpus` (`nvidia-smi` physical list via `cuda_visible_devices`)
+    (`Astra R10-4` & `Astra R11-5`).
     """
     if not isinstance(doc, dict):
         raise RuntimeError(f"Invalid non-object GPU provenance document on {ctx}!")
     agpu = doc.get("assigned_physical_gpu")
-    dev_list = doc.get("gpus") if isinstance(doc.get("gpus"), list) else (doc.get("gpu_devices") if isinstance(doc.get("gpu_devices"), list) else None)
     if not isinstance(agpu, dict):
-        agpu = dev_list[0] if (isinstance(dev_list, list) and len(dev_list) == 1) else None
-    if not isinstance(agpu, dict):
-        raise RuntimeError(f"Missing `assigned_physical_gpu` in GPU provenance on {ctx}!")
+        raise RuntimeError(f"Missing explicit `assigned_physical_gpu` in GPU provenance on {ctx} (`Astra R11-5` fail-closed)!")
     a_pair = _validate_nonplaceholder_gpu_identity(agpu.get("name"), agpu.get("uuid"), ctx)
 
     c_rt = doc.get("cuda_runtime_device")
     if c_rt is not None:
         if not isinstance(c_rt, dict):
             raise RuntimeError(f"Invalid non-dict `cuda_runtime_device` on {ctx} (`Astra R10-4`)!")
+        if "index" in c_rt:
+            c_idx_raw = c_rt.get("index")
+            if isinstance(c_idx_raw, bool) or str(c_idx_raw).strip() != "0":
+                raise RuntimeError(f"`cuda_runtime_device` index={c_idx_raw!r} != 0 on {ctx} (`Astra R11-5`)!")
         c_pair = _validate_nonplaceholder_gpu_identity(c_rt.get("name"), c_rt.get("uuid"), f"{ctx}:cuda_runtime_device")
         if c_pair != a_pair:
             raise RuntimeError(f"CUDA runtime device {c_pair} contradicts assigned_physical_gpu {a_pair} on {ctx} (`Astra R10-4`)!")
 
-    if require_device_records and (not isinstance(dev_list, list) or len(dev_list) == 0):
-        raise RuntimeError(f"Missing mandatory non-empty `gpus`/`gpu_devices` record on {ctx} (`Astra R10-4`)!")
+    raw_gpus = doc.get("gpus")
+    raw_gpu_devs = doc.get("gpu_devices")
+    if raw_gpus is not None and not isinstance(raw_gpus, list):
+        raise RuntimeError(f"Invalid non-list `gpus` field on {ctx} (`Astra R11-5`)!")
+    if raw_gpu_devs is not None and not isinstance(raw_gpu_devs, list):
+        raise RuntimeError(f"Invalid non-list `gpu_devices` field on {ctx} (`Astra R11-5`)!")
+    has_gpus = isinstance(raw_gpus, list) and len(raw_gpus) > 0
+    has_gpu_devs = isinstance(raw_gpu_devs, list) and len(raw_gpu_devs) > 0
+    if require_device_records and not (has_gpus or has_gpu_devs):
+        raise RuntimeError(f"Missing mandatory non-empty `gpus`/`gpu_devices` record on {ctx} (`Astra R10-4/R11-5`)!")
 
-    if isinstance(dev_list, list) and len(dev_list) > 0:
-        dev_pairs: List[Tuple[str, Tuple[str, str]]] = []
-        for d_i, d_item in enumerate(dev_list):
+    def _parse_device_list(d_list: List[Any], list_lbl: str) -> List[Tuple[str, Tuple[str, str]]]:
+        parsed: List[Tuple[str, Tuple[str, str]]] = []
+        seen_idx: Set[str] = set()
+        seen_uuids: Set[str] = set()
+        for d_i, d_item in enumerate(d_list):
             if not isinstance(d_item, dict):
-                raise RuntimeError(f"Non-object device entry[{d_i}] in `gpus`/`gpu_devices` on {ctx}!")
-            dp = _validate_nonplaceholder_gpu_identity(d_item.get("name"), d_item.get("uuid"), f"{ctx}:device[{d_i}]")
-            dev_pairs.append((str(d_item.get("index", d_i)).strip(), dp))
-        if len(dev_pairs) == 1:
-            if dev_pairs[0][1] != a_pair:
-                raise RuntimeError(
-                    f"Device record {dev_pairs[0][1]} contradicts assigned_physical_gpu {a_pair} on {ctx} (`Astra R10-4`)!"
-                )
-        else:
-            cvd_raw = str(doc.get("cuda_visible_devices") or "").strip()
-            sel_tok = cvd_raw.split(",")[0].strip() if (cvd_raw and cvd_raw.lower() != "all") else None
-            if sel_tok is not None:
-                matched_sel = [dp for idx_s, dp in dev_pairs if idx_s == sel_tok or dp[1] == sel_tok]
-                if matched_sel and matched_sel[0] != a_pair:
-                    raise RuntimeError(
-                        f"Selected device {matched_sel[0]} (cuda_visible_devices={cvd_raw!r}) contradicts assigned_physical_gpu {a_pair} on {ctx} (`Astra R10-4`)!"
-                    )
-            if all(dp != a_pair for _, dp in dev_pairs):
-                raise RuntimeError(
-                    f"assigned_physical_gpu {a_pair} does not match ANY device in `gpus`/`gpu_devices` {[dp for _, dp in dev_pairs]} on {ctx} (`Astra R10-4`)!"
-                )
+                raise RuntimeError(f"Non-object device entry[{d_i}] in `{list_lbl}` on {ctx}!")
+            raw_idx = d_item.get("index", d_i)
+            if isinstance(raw_idx, bool) or re.fullmatch(r"\d+", str(raw_idx).strip()) is None:
+                raise RuntimeError(f"Invalid device index {raw_idx!r} in `{list_lbl}`[{d_i}] on {ctx} (`Astra R11-5`)!")
+            idx_s = str(int(str(raw_idx).strip()))
+            if idx_s in seen_idx:
+                raise RuntimeError(f"Duplicate device index {idx_s!r} in `{list_lbl}` on {ctx} (`Astra R11-5`)!")
+            seen_idx.add(idx_s)
+            dp = _validate_nonplaceholder_gpu_identity(d_item.get("name"), d_item.get("uuid"), f"{ctx}:{list_lbl}[{d_i}]")
+            if dp[1] in seen_uuids:
+                raise RuntimeError(f"Duplicate device UUID {dp[1]!r} in `{list_lbl}` on {ctx} (`Astra R11-5`)!")
+            seen_uuids.add(dp[1])
+            parsed.append((idx_s, dp))
+        return parsed
+
+    if has_gpu_devs:
+        logical_pairs = _parse_device_list(raw_gpu_devs, "gpu_devices")
+        if logical_pairs[0][0] != "0":
+            raise RuntimeError(
+                f"Logical `gpu_devices`[0] has index {logical_pairs[0][0]!r} != '0' on {ctx} (`Astra R11-5`)!"
+            )
+        if logical_pairs[0][1] != a_pair:
+            raise RuntimeError(
+                f"Logical training device index 0 {logical_pairs[0][1]} contradicts assigned_physical_gpu {a_pair} on {ctx} (`Astra R11-5`)!"
+            )
+
+    if has_gpus:
+        phys_pairs = _parse_device_list(raw_gpus, "gpus")
+        cvd_raw = str(doc.get("cuda_visible_devices") or "").strip()
+        sel_tok = cvd_raw.split(",")[0].strip() if (cvd_raw and cvd_raw.lower() != "all") else "0"
+        if re.fullmatch(r"\d+", sel_tok):
+            sel_tok = str(int(sel_tok))
+        matched_sel = [dp for idx_s, dp in phys_pairs if idx_s == sel_tok or dp[1] == sel_tok]
+        if len(phys_pairs) == 1 and not matched_sel and (not cvd_raw or cvd_raw.lower() == "all"):
+            matched_sel = [phys_pairs[0][1]]
+        if not matched_sel:
+            raise RuntimeError(
+                f"Active physical GPU selection (cuda_visible_devices={cvd_raw!r} -> {sel_tok!r}) not found in `gpus` {phys_pairs} on {ctx} (`Astra R11-5`)!"
+            )
+        if matched_sel[0] != a_pair:
+            raise RuntimeError(
+                f"Selected physical device {matched_sel[0]} (cuda_visible_devices={cvd_raw!r}) contradicts assigned_physical_gpu {a_pair} on {ctx} (`Astra R10-4/R11-5`)!"
+            )
     return a_pair
 
 
@@ -295,7 +373,7 @@ def _verify_host_provenance_history_strict(
     require_device_records: bool = True,
     max_step_bound: int = STEP2_TARGET_STEPS,
 ) -> None:
-    """Require non-empty, step-0 anchored, monotonic `host_provenance_history` where every segment agrees on GPU (`Astra R10-4`)."""
+    """Require non-empty, explicit step-0 anchored, monotonic `host_provenance_history` where every segment agrees on GPU (`Astra R10-4/R11-5`)."""
     if not isinstance(hist, list) or len(hist) == 0:
         raise RuntimeError(f"Missing or empty `host_provenance_history` on {ctx} (`Astra R10-4`)!")
     prev_step = -1
@@ -313,15 +391,23 @@ def _verify_host_provenance_history_strict(
             raise RuntimeError(
                 f"Cross-GPU or contradictory `host_provenance_history` segment[{s_idx}] on {ctx}: {seg_pair} != {expected_pair} (`Astra R10-4`)!"
             )
-        raw_st = seg.get("resumed_from_step", seg.get("segment_start_step", (0 if s_idx == 0 else None)))
-        if type(raw_st) is not int:
-            raise RuntimeError(
-                f"Incomplete step provenance on `host_provenance_history` segment[{s_idx}] of {ctx}: missing integer `resumed_from_step`/`segment_start_step` (`Astra R10-4`)!"
-            )
         if s_idx == 0:
-            if raw_st != 0:
-                raise RuntimeError(f"Initial `host_provenance_history` segment[0] starts at step {raw_st} != 0 on {ctx} (`Astra R10-4`)!")
+            if (
+                "segment_start_step" not in seg
+                or type(seg.get("segment_start_step")) is not int
+                or int(seg["segment_start_step"]) != 0
+                or ("resumed_from_step" in seg and (type(seg.get("resumed_from_step")) is not int or int(seg["resumed_from_step"]) != 0))
+            ):
+                raise RuntimeError(
+                    f"Initial `host_provenance_history` segment[0] lacks explicit integer `segment_start_step=0` on {ctx} (`Astra R11-5`)!"
+                )
+            raw_st = 0
         else:
+            raw_st = seg.get("resumed_from_step")
+            if type(raw_st) is not int or ("segment_start_step" in seg and seg.get("segment_start_step") != raw_st):
+                raise RuntimeError(
+                    f"Incomplete step provenance on `host_provenance_history` segment[{s_idx}] of {ctx}: missing integer `resumed_from_step` (`Astra R10-4/R11-5`)!"
+                )
             if not (prev_step < raw_st < max_step_bound):
                 raise RuntimeError(
                     f"Non-monotonic or out-of-bounds `host_provenance_history` segment[{s_idx}] step={raw_st} (prev={prev_step}, max={max_step_bound}) on {ctx} (`Astra R10-4`)!"
@@ -454,6 +540,32 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
     ):
         raise RuntimeError(f"{ctx}: invalid `gates.gsm8k_termination_1b` header in audit_metrics_{expected_run_id}.json: {gsm_gate!r}!")
 
+    raw_eos_list = gsm_gate.get("eos_id_set")
+    if (
+        not isinstance(raw_eos_list, list)
+        or len(raw_eos_list) == 0
+        or any(type(x) is not int or x <= 0 for x in raw_eos_list)
+        or len(set(raw_eos_list)) != len(raw_eos_list)
+        or raw_eos_list != sorted(raw_eos_list)
+    ):
+        raise RuntimeError(
+            f"{ctx}: missing or invalid `gates.gsm8k_termination_1b.eos_id_set`={raw_eos_list!r} on {expected_run_id} (`Astra R11-1/R11-3`)!"
+        )
+    eos_set: Set[int] = set(raw_eos_list)
+    rid_low = expected_run_id.lower()
+    if "olmo2" in rid_low:
+        if eos_set != {100257}:
+            raise RuntimeError(
+                f"{ctx}: OLMo-2 run {expected_run_id} declared `eos_id_set`={sorted(eos_set)} != registered [100257] (`Astra R11-1`)!"
+            )
+    elif "qwen3" in rid_low:
+        if 151643 not in eos_set or not eos_set.issubset({151643, 151645}):
+            raise RuntimeError(
+                f"{ctx}: Qwen3 run {expected_run_id} declared `eos_id_set`={sorted(eos_set)} outside registered {{151643, 151645}} (`Astra R11-3`)!"
+            )
+    else:
+        raise RuntimeError(f"{ctx}: unrecognized model family in expected_run_id={expected_run_id!r} for EOS authentication (`Astra R11-1`)!")
+
     if not isinstance(gsm_rows, list) or len(gsm_rows) != 1319:
         raise RuntimeError(f"{ctx}: expected 1319 paired GSM8K rows in audit_gsm8k_paired_{expected_run_id}.json!")
 
@@ -462,7 +574,7 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
     raw_fa: List[float] = []
     raw_nat: List[float] = []
     seen_ids: Set[str] = set()
-    counts = {"nat": 0, "fa": 0, "st": 0, "cont": 0, "final_nat": 0, "cap": 0}
+    counts = {"nat": 0, "fa": 0, "full": 0, "st": 0, "cont": 0, "final_nat": 0, "cap": 0}
 
     for idx_r, r in enumerate(gsm_rows):
         if not isinstance(r, dict):
@@ -477,20 +589,30 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
 
         for req_fk in (
             "first_answer_correct",
+            "full_output_correct",
             "self_terminated_correct",
             "natural_eos_before_next_question",
             "final_natural_eos",
             "continued_into_new_question",
             "hit_delimiter",
+            "finish_reason",
             "cap_exhausted",
+            "stop_reason",
+            "final_token_id",
+            "parsed_first_answer",
+            "parsed_full_answer",
+            "gold",
         ):
             if req_fk not in r:
-                raise RuntimeError(f"{ctx}: row {sid!r} missing mandatory termination field {req_fk!r} (`Astra R10-1/R10-2`)!")
+                raise RuntimeError(f"{ctx}: row {sid!r} missing mandatory termination/answer field {req_fk!r} (`Astra R10-2/R11-1/R11-3`)!")
 
         fa_v = r["first_answer_correct"]
+        full_v = r["full_output_correct"]
         st_v = r["self_terminated_correct"]
         if isinstance(fa_v, bool) or not isinstance(fa_v, (int, float)) or not math.isfinite(float(fa_v)) or float(fa_v) not in (0.0, 1.0):
             raise RuntimeError(f"{ctx}: non-binary first_answer_correct={fa_v!r} on {sid!r}!")
+        if isinstance(full_v, bool) or not isinstance(full_v, (int, float)) or not math.isfinite(float(full_v)) or float(full_v) not in (0.0, 1.0):
+            raise RuntimeError(f"{ctx}: non-binary full_output_correct={full_v!r} on {sid!r} (`Astra R11-3`)!")
         if isinstance(st_v, bool) or not isinstance(st_v, (int, float)) or not math.isfinite(float(st_v)) or float(st_v) not in (0.0, 1.0):
             raise RuntimeError(f"{ctx}: non-binary self_terminated_correct={st_v!r} on {sid!r}!")
 
@@ -499,15 +621,68 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
         cn_v = r["continued_into_new_question"]
         ce_v = r["cap_exhausted"]
         hd_v = r["hit_delimiter"]
+        fin_v = r["finish_reason"]
+        sr_v = r["stop_reason"]
+        ftok_v = r["final_token_id"]
+        p_first_v = r["parsed_first_answer"]
+        p_full_v = r["parsed_full_answer"]
+        gold_v = r["gold"]
+
         if type(ne_v) is not bool or type(fn_v) is not bool or type(cn_v) is not bool or type(ce_v) is not bool:
             raise RuntimeError(
                 f"{ctx}: strictly typed boolean termination fields required on {sid!r} (got nat={ne_v!r}, final={fn_v!r}, cont={cn_v!r}, cap={ce_v!r}; `Astra R10-2`)!"
             )
+        if type(fin_v) is not str or fin_v not in ("stop", "length"):
+            raise RuntimeError(f"{ctx}: invalid finish_reason={fin_v!r} on {sid!r} (`Astra R11-1/R11-3`)!")
+        if sr_v is not None and type(sr_v) is not str and (type(sr_v) is not int or sr_v < 0):
+            raise RuntimeError(f"{ctx}: invalid stop_reason={sr_v!r} on {sid!r} (`Astra R11-1/R11-3`)!")
+        if ftok_v is not None and (type(ftok_v) is not int or ftok_v < 0):
+            raise RuntimeError(f"{ctx}: invalid final_token_id={ftok_v!r} on {sid!r} (`Astra R11-1/R11-3`)!")
+        if p_first_v is not None and type(p_first_v) is not str:
+            raise RuntimeError(f"{ctx}: invalid parsed_first_answer={p_first_v!r} on {sid!r} (`Astra R11-3`)!")
+        if p_full_v is not None and type(p_full_v) is not str:
+            raise RuntimeError(f"{ctx}: invalid parsed_full_answer={p_full_v!r} on {sid!r} (`Astra R11-3`)!")
+        if type(gold_v) is not str or not gold_v.strip():
+            raise RuntimeError(f"{ctx}: missing or invalid gold={gold_v!r} on {sid!r} (`Astra R11-3`)!")
+
+        gold_norm = normalize_numeric_str(gold_v.strip())
+        if gold_norm is None or not gold_norm.strip():
+            raise RuntimeError(f"{ctx}: unnormalizable gold={gold_v!r} on {sid!r} (`Astra R11-3`)!")
+        exp_fa_f = 1.0 if (normalize_numeric_str(p_first_v) == gold_norm) else 0.0
+        exp_full_f = 1.0 if (normalize_numeric_str(p_full_v) == gold_norm) else 0.0
+        if float(fa_v) != exp_fa_f:
+            raise RuntimeError(
+                f"{ctx}: first_answer_correct={fa_v} contradicts parsed_first_answer={p_first_v!r} vs gold={gold_v!r} on {sid!r} (`Astra R11-3`)!"
+            )
+        if float(full_v) != exp_full_f:
+            raise RuntimeError(
+                f"{ctx}: full_output_correct={full_v} contradicts parsed_full_answer={p_full_v!r} vs gold={gold_v!r} on {sid!r} (`Astra R11-3`)!"
+            )
+
         if hd_v is not None and (type(hd_v) is not str or hd_v not in VALID_GSM8K_HIT_DELIMITERS):
             raise RuntimeError(f"{ctx}: invalid hit_delimiter={hd_v!r} on {sid!r} (`Astra R10-1`)!")
         if cn_v is not (hd_v is not None):
             raise RuntimeError(
                 f"{ctx}: contradictory continued_into_new_question={cn_v!r} vs hit_delimiter={hd_v!r} on {sid!r} (`Astra R10-1`)!"
+            )
+        if hd_v is None and (p_first_v != p_full_v or float(fa_v) != float(full_v)):
+            raise RuntimeError(
+                f"{ctx}: contradictory parsed_first_answer={p_first_v!r} (correct={fa_v}) vs parsed_full_answer={p_full_v!r} "
+                f"(correct={full_v}) when hit_delimiter is None on {sid!r} (`Astra R11-3`)!"
+            )
+
+        recomp_cap_b = fin_v == "length"
+        if recomp_cap_b and sr_v is not None:
+            raise RuntimeError(f"{ctx}: impossible non-null stop_reason={sr_v!r} on finish_reason='length' row {sid!r} (`Astra R11-1`)!")
+        if ce_v is not recomp_cap_b:
+            raise RuntimeError(
+                f"{ctx}: cap_exhausted={ce_v} contradicts finish_reason={fin_v!r} on {sid!r} (`Astra R11-1/R11-3`)!"
+            )
+        recomp_fn_b = _is_native_eos_termination(fin_v, sr_v, eos_set)
+        if fn_v is not recomp_fn_b:
+            raise RuntimeError(
+                f"{ctx}: final_natural_eos={fn_v} contradicts underlying (finish_reason={fin_v!r}, stop_reason={sr_v!r}, "
+                f"eos_id_set={sorted(eos_set)}) -> {recomp_fn_b} on {sid!r} (`Astra R11-1/R11-3`)!"
             )
         if fn_v and ce_v:
             raise RuntimeError(
@@ -529,6 +704,8 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
             counts["nat"] += 1
         if float(fa_v) == 1.0:
             counts["fa"] += 1
+        if float(full_v) == 1.0:
+            counts["full"] += 1
         if float(st_v) == 1.0:
             counts["st"] += 1
         if cn_v:
@@ -570,6 +747,7 @@ def verify_gsm8k_paired_and_audit_metrics_strict(
 
     for gate_k, cnt_v in (
         ("first_answer_accuracy", counts["fa"]),
+        ("full_output_accuracy", counts["full"]),
         ("self_terminated_accuracy", counts["st"]),
         ("natural_eos_before_next_question_rate", counts["nat"]),
         ("continued_into_new_question_rate", counts["cont"]),
@@ -651,6 +829,154 @@ def verify_olmo2_orig_precondition_strict(
             f"contradicts exact rational threshold ({nat_cnt}/1319 >= 0.80 -> {recomp_enabled})!"
         )
     return recomp_enabled
+
+
+def _publish_or_reuse_olmo2_orig_evidence_cas(
+    *,
+    api: Any,
+    tok: str,
+    work_dir: Path,
+    eval_out_dir: Path,
+    probe_jsonl: Optional[Path] = None,
+    hold_solo_lock: bool = True,
+    ctx: str = "OLMo-2 Orig precondition publication",
+) -> Tuple[Dict[str, Any], bool]:
+    """Shared atomic & CAS-protected OLMo-2 Orig evidence publisher (`Astra R11-2`)."""
+    from huggingface_hub import CommitOperationAdd, hf_hub_download
+
+    olmo_pre_hf_rel = f"{PRIVATE_HF_SUBDIR}/step2_corpora/olmo2_orig_precondition.json"
+    olmo_alias_hf_rel = f"{STEP1_AUDIT_HF_DIR}/audit_olmo2_precondition.json"
+    am_candidates = (
+        f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
+        f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
+    )
+    gsm_candidates = (
+        f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
+        f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
+    )
+    all_watch_paths = (olmo_pre_hf_rel, olmo_alias_hf_rel) + am_candidates + gsm_candidates
+
+    def _try_load_verified_at_rev(rev_sha: str, rset: Set[str], sub_ctx: str) -> Optional[Dict[str, Any]]:
+        if not any(p in rset for p in all_watch_paths):
+            return None
+        am_rel = next((c for c in am_candidates if c in rset), None)
+        gsm_rel = next((c for c in gsm_candidates if c in rset), None)
+        if olmo_pre_hf_rel not in rset or am_rel is None or gsm_rel is None:
+            raise RuntimeError(
+                f"Partial previously frozen OLMo-2 Orig evidence detected on Private HF @ {rev_sha[:12]} during {sub_ctx} "
+                "(missing complete 3-file set `olmo2_orig_precondition.json` + `audit_metrics_orig_olmo2_0425_1b.json` + "
+                "`audit_gsm8k_paired_orig_olmo2_0425_1b.json`; `Astra R10-1/R11-2` fail-closed)!"
+            )
+        cas_cache = work_dir / f"_olmo_cas_dl_{rev_sha[:12]}_{time.time_ns()}"
+        cas_cache.mkdir(parents=True, exist_ok=True)
+        try:
+            dl_pre = hf_hub_download(
+                repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_pre_hf_rel, token=tok,
+                revision=rev_sha, cache_dir=str(cas_cache), force_download=True,
+            )
+            dl_oam = hf_hub_download(
+                repo_id=PRIVATE_HF_REPO, repo_type="model", filename=am_rel, token=tok,
+                revision=rev_sha, cache_dir=str(cas_cache), force_download=True,
+            )
+            dl_ogsm = hf_hub_download(
+                repo_id=PRIVATE_HF_REPO, repo_type="model", filename=gsm_rel, token=tok,
+                revision=rev_sha, cache_dir=str(cas_cache), force_download=True,
+            )
+            pre_doc = json.loads(Path(dl_pre).read_text(encoding="utf-8"))
+            am_doc = json.loads(Path(dl_oam).read_text(encoding="utf-8"))
+            gsm_rows = json.loads(Path(dl_ogsm).read_text(encoding="utf-8"))
+            verify_olmo2_orig_precondition_strict(pre_doc, am_doc, gsm_rows, ctx=sub_ctx)
+            (work_dir / "olmo2_orig_precondition.json").write_text(json.dumps(pre_doc, indent=2), encoding="utf-8")
+            return pre_doc
+        finally:
+            shutil.rmtree(cas_cache, ignore_errors=True)
+
+    inspected_rev = _verify_pinned_hf_client_signatures(api, hf_hub_download, ctx, refresh_repo_info=True)
+    remote_at_rev = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev))
+    existing_pre = _try_load_verified_at_rev(inspected_rev, remote_at_rev, f"{ctx} reuse@{inspected_rev[:12]}")
+    if existing_pre is not None:
+        return existing_pre, True
+
+    eval_out_dir.mkdir(parents=True, exist_ok=True)
+    lock_cm: Any = _exclusive_solo_eval_lock(work_dir / "solo_eval.lock") if hold_solo_lock else contextlib.nullcontext()
+    with lock_cm:
+        _run_three_score_audit_in_subprocess(
+            "allenai/OLMo-2-0425-1B",
+            run_id="orig_olmo2_0425_1b",
+            out_dir=eval_out_dir,
+            orig_model_path=("allenai/OLMo-2-0425-1B" if probe_jsonl else None),
+            probe_jsonl=probe_jsonl,
+            include_code_grid=False,
+            include_mcq_cyclic=False,
+        )
+
+    am_fresh_p = eval_out_dir / "audit_metrics_orig_olmo2_0425_1b.json"
+    gsm_fresh_p = eval_out_dir / "audit_gsm8k_paired_orig_olmo2_0425_1b.json"
+    if not (am_fresh_p.is_file() and gsm_fresh_p.is_file()):
+        raise RuntimeError(f"Fresh OLMo-2 Orig audit failed to emit both `audit_metrics` and `audit_gsm8k_paired` files during {ctx} (`Astra R10-1`)!")
+    oam_doc = json.loads(am_fresh_p.read_text(encoding="utf-8"))
+    ogsm_rows = json.loads(gsm_fresh_p.read_text(encoding="utf-8"))
+    _, _, _, _, fresh_cnts = verify_gsm8k_paired_and_audit_metrics_strict(
+        ogsm_rows,
+        oam_doc,
+        expected_run_id="orig_olmo2_0425_1b",
+        ctx=f"{ctx} fresh execution",
+    )
+    o_eos = fresh_cnts["nat"] / 1319.0
+    fresh_pre_doc = {
+        "model": "allenai/OLMo-2-0425-1B",
+        "gsm8k_natural_eos_before_delim": o_eos,
+        "gsm8k_first_answer_acc": fresh_cnts["fa"] / 1319.0,
+        "gsm8k_self_terminated_acc": fresh_cnts["st"] / 1319.0,
+        "threshold": 0.80,
+        "olmo2_replication_enabled": (Fraction(fresh_cnts["nat"], 1319) >= Fraction(4, 5)),
+        "audit_protocol_hash": oam_doc["protocol_hash"],
+        "evaluated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    fresh_pre_doc["precondition_sha256"] = _canonical_hash(fresh_pre_doc)
+    verify_olmo2_orig_precondition_strict(fresh_pre_doc, oam_doc, ogsm_rows, ctx=f"{ctx} fresh pre-publication")
+
+    pre_p = eval_out_dir / "olmo2_orig_precondition.json"
+    pre_p.write_text(json.dumps(fresh_pre_doc, indent=2), encoding="utf-8")
+    (work_dir / "olmo2_orig_precondition.json").write_text(json.dumps(fresh_pre_doc, indent=2), encoding="utf-8")
+
+    olmo_ops = [
+        CommitOperationAdd(path_in_repo=olmo_pre_hf_rel, path_or_fileobj=str(pre_p)),
+        CommitOperationAdd(path_in_repo=olmo_alias_hf_rel, path_or_fileobj=str(pre_p)),
+        CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/{am_fresh_p.name}", path_or_fileobj=str(am_fresh_p)),
+        CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/{gsm_fresh_p.name}", path_or_fileobj=str(gsm_fresh_p)),
+    ]
+    for opt_fn in (
+        "audit_math500_paired_orig_olmo2_0425_1b.json",
+        "audit_math500_prefix_paired_orig_olmo2_0425_1b.json",
+    ):
+        opt_p = eval_out_dir / opt_fn
+        if opt_p.is_file():
+            olmo_ops.append(CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/{opt_fn}", path_or_fileobj=str(opt_p)))
+
+    cur_parent = inspected_rev
+    for _attempt in range(3):
+        try:
+            api.create_commit(
+                repo_id=PRIVATE_HF_REPO,
+                repo_type="model",
+                operations=olmo_ops,
+                commit_message=f"[neo-olmo2-precond-atomic] Atomic CAS publish OLMo-2 Orig 3-file evidence (natural_eos={o_eos:.3f}) @ {cur_parent[:12]}",
+                parent_commit=cur_parent,
+            )
+            return fresh_pre_doc, False
+        except Exception as exc_cas:
+            new_rev = _verify_pinned_hf_client_signatures(api, hf_hub_download, f"{ctx} cas_retry", refresh_repo_info=True)
+            if new_rev == cur_parent:
+                raise
+            new_rset = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=new_rev))
+            winner_pre = _try_load_verified_at_rev(new_rev, new_rset, f"{ctx} cas_winner@{new_rev[:12]}")
+            if winner_pre is not None:
+                return winner_pre, True
+            cur_parent = new_rev
+            if _attempt == 2:
+                raise RuntimeError(f"{ctx}: exhausted atomic CAS retries after concurrent unrelated commits ({exc_cas})!") from exc_cas
+    raise RuntimeError(f"{ctx}: unreachable CAS exit!")
 
 
 def _startup_preflight_banner(require_datacenter_gpu: bool = True) -> Dict[str, Any]:
@@ -1184,8 +1510,46 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
 
     meta_t_existing = json.loads((data_dir / "qwen3_8b_10k.jsonl.meta.json").read_text(encoding="utf-8"))
     meta_o_existing = json.loads((data_dir / "olmo2_7b_10k.jsonl.meta.json").read_text(encoding="utf-8"))
-    verify_teacher_decoding_parity(meta_t_existing, FROZEN_TEACHER_DECODING_CONFIG)
-    verify_teacher_decoding_parity(meta_o_existing, FROZEN_TEACHER_DECODING_CONFIG)
+    verify_teacher_decoding_parity(
+        meta_t_existing,
+        FROZEN_TEACHER_DECODING_CONFIG,
+        allow_pinned_historical_sha=(
+            "05686d4fe01144c6d79c81cb978c1f11f9c210fb2b2f4111feeb13187f532458"
+            if STEP2_REQUIRED_EXAMPLES == 10000
+            else None
+        ),
+    )
+    verify_teacher_decoding_parity(
+        meta_o_existing,
+        FROZEN_TEACHER_DECODING_CONFIG,
+        allow_pinned_historical_sha=(
+            CANONICAL_OLMO2_DATASET_META_SHA256
+            if STEP2_REQUIRED_EXAMPLES == 10000
+            else None
+        ),
+    )
+
+    def _has_explicit_source_decoding_meta(meta_obj: Dict[str, Any]) -> bool:
+        return isinstance(meta_obj.get("teacher_decoding_config"), dict) or isinstance(meta_obj.get("decoding_config"), dict)
+
+    qwen_t_has_explicit_dec = _has_explicit_source_decoding_meta(meta_t_existing)
+    olmo_t_has_explicit_dec = _has_explicit_source_decoding_meta(meta_o_existing)
+    for _src_rows, _src_lbl, _src_max_toks in (
+        (qwen_t_raw, "qwen3_8b_10k.jsonl", (int(FROZEN_TEACHER_DECODING_CONFIG["max_new_tokens"]) if qwen_t_has_explicit_dec else 3072)),
+        (olmo_t_raw, "olmo2_7b_10k.jsonl", (int(FROZEN_TEACHER_DECODING_CONFIG["max_new_tokens"]) if olmo_t_has_explicit_dec else 3072)),
+    ):
+        for _r_i, _r_obj in enumerate(_src_rows):
+            if "teacher_finish_reason" in _r_obj and _r_obj["teacher_finish_reason"] is not None:
+                if type(_r_obj["teacher_finish_reason"]) is not str or _r_obj["teacher_finish_reason"] not in ("stop", "length"):
+                    raise RuntimeError(
+                        f"Invalid teacher_finish_reason={_r_obj.get('teacher_finish_reason')!r} in {_src_lbl} row {_r_i} (`Astra R11-7/§5`)!"
+                    )
+            if "teacher_num_tokens" in _r_obj and _r_obj["teacher_num_tokens"] is not None:
+                _nt_s = _r_obj["teacher_num_tokens"]
+                if type(_nt_s) is not int or not (1 <= _nt_s <= _src_max_toks):
+                    raise RuntimeError(
+                        f"Invalid teacher_num_tokens={_nt_s!r} outside [1, {_src_max_toks}] in {_src_lbl} row {_r_i} (`Astra R11-7/§5`)!"
+                    )
 
     # 2. Full-corpus subword parity & OLMo-2 shared-EOS (100257) assertion
     q_stu_tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B-Base")
@@ -1350,6 +1714,43 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
             }
         )
 
+    def _validate_generated_trajectory_rows_strict(
+        rows_chk: Sequence[Dict[str, Any]],
+        prompts_batch: Sequence[Dict[str, Any]],
+        model_id: str,
+        label_chk: str,
+    ) -> bool:
+        tea_tok_v = q_tea_tok if "Qwen" in model_id else o_tea_tok
+        max_new_toks = int(FROZEN_TEACHER_DECODING_CONFIG["max_new_tokens"])
+        if len(rows_chk) != len(prompts_batch):
+            return False
+        for c_row, p_row in zip(rows_chk, prompts_batch):
+            if not isinstance(c_row, dict):
+                return False
+            resp_txt = str(c_row.get("response") or "")
+            fin_r = c_row.get("teacher_finish_reason")
+            sr_r = c_row.get("teacher_stop_reason")
+            ntok_r = c_row.get("teacher_num_tokens")
+            if (
+                str(c_row.get("id") or "") != str(p_row.get("id") or "")
+                or str(c_row.get("prompt") or "") != str(p_row.get("prompt") or "")
+                or ("is_dry_run_stub" in c_row and c_row.get("is_dry_run_stub") is not False)
+                or "stub dry-run" in resp_txt.lower()
+                or not resp_txt.strip()
+                or "<think>" in resp_txt.lower()
+                or "</think>" in resp_txt.lower()
+                or type(fin_r) is not str
+                or fin_r not in ("stop", "length")
+                or sr_r is not None
+                or type(ntok_r) is not int
+                or not (1 <= ntok_r <= max_new_toks)
+            ):
+                return False
+            enc_resp_len = len(tea_tok_v.encode(resp_txt, add_special_tokens=False))
+            if not (1 <= enc_resp_len <= max_new_toks):
+                return False
+        return True
+
     def _validate_authenticated_live_cache(
         durable_out: Path,
         auth_file: Path,
@@ -1372,17 +1773,8 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
             ):
                 return None
             cached_rows = [json.loads(ln) for ln in durable_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            if len(cached_rows) != len(prompts_batch):
+            if not _validate_generated_trajectory_rows_strict(cached_rows, prompts_batch, model_id, str(durable_out)):
                 return None
-            for c_row, p_row in zip(cached_rows, prompts_batch):
-                resp_txt = str(c_row.get("response") or "")
-                if (
-                    str(c_row.get("id") or "") != str(p_row.get("id") or "")
-                    or str(c_row.get("prompt") or "") != str(p_row.get("prompt") or "")
-                    or ("is_dry_run_stub" in c_row and c_row.get("is_dry_run_stub") is not False)
-                    or "stub dry-run" in resp_txt.lower()
-                ):
-                    return None
             return cached_rows
         except Exception:
             return None
@@ -1537,125 +1929,53 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
     finally:
         shutil.rmtree(dry_ephemeral_dir, ignore_errors=True)
 
-    # 5. Evaluate OLMo-2 Orig GSM8K natural-EOS precondition (>= 80%) ONCE globally (reuse authenticated HF record if already frozen!)
-    remote_now = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
-    olmo_pre_hf_rel = f"{PRIVATE_HF_SUBDIR}/step2_corpora/olmo2_orig_precondition.json"
+    # 5. Evaluate OLMo-2 Orig GSM8K natural-EOS precondition (>= 80%) ONCE globally via shared atomic & CAS-protected publisher (`Astra R11-2`)!
     olmo_precond_dir = work_dir / "olmo2_precondition"
-    olmo_precond_file = work_dir / "olmo2_orig_precondition.json"
-    reused_existing_olmo_precond = False
-    olmo_am_reuse = next(
-        (
-            c
-            for c in (
-                f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-                f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-            )
-            if c in remote_now
-        ),
-        None,
+    olmo_precond_doc, _ = _publish_or_reuse_olmo2_orig_evidence_cas(
+        api=api,
+        tok=tok,
+        work_dir=work_dir,
+        eval_out_dir=olmo_precond_dir,
+        probe_jsonl=(data_dir / "olmo2_probe.jsonl"),
+        hold_solo_lock=True,
+        ctx="prepare_step2_assets OLMo-2 Orig precondition",
     )
-    olmo_gsm_reuse = next(
-        (
-            c
-            for c in (
-                f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-                f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-            )
-            if c in remote_now
-        ),
-        None,
-    )
-    any_olmo_frozen = any(
-        p in remote_now
-        for p in (
-            olmo_pre_hf_rel,
-            f"{STEP1_AUDIT_HF_DIR}/audit_olmo2_precondition.json",
-            f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-            f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-            f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-            f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-        )
-    )
-    if any_olmo_frozen:
-        if olmo_pre_hf_rel not in remote_now or olmo_am_reuse is None or olmo_gsm_reuse is None:
-            raise RuntimeError(
-                "Partial previously frozen OLMo-2 Orig evidence detected on Private HF (missing complete 3-file set "
-                "`olmo2_orig_precondition.json` + `audit_metrics_orig_olmo2_0425_1b.json` + `audit_gsm8k_paired_orig_olmo2_0425_1b.json`; `Astra R10-1` fail-closed)!"
-            )
-        dl_pre = hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_pre_hf_rel, token=tok, force_download=True)
-        dl_oam = hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_am_reuse, token=tok, force_download=True)
-        dl_ogsm = hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_gsm_reuse, token=tok, force_download=True)
-        existing_pre = json.loads(Path(dl_pre).read_text(encoding="utf-8"))
-        verify_olmo2_orig_precondition_strict(
-            existing_pre,
-            json.loads(Path(dl_oam).read_text(encoding="utf-8")),
-            json.loads(Path(dl_ogsm).read_text(encoding="utf-8")),
-            ctx="prepare_step2_assets OLMo-2 reuse",
-        )
-        olmo_precond_doc = existing_pre
-        olmo_precond_file.write_text(json.dumps(olmo_precond_doc, indent=2), encoding="utf-8")
-        reused_existing_olmo_precond = True
-    else:
-        with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "neo_modern.contract_audit_eval",
-                    "--model_path",
-                    "allenai/OLMo-2-0425-1B",
-                    "--run_id",
-                    "orig_olmo2_0425_1b",
-                    "--out_dir",
-                    str(olmo_precond_dir),
-                    "--orig_model_path",
-                    "allenai/OLMo-2-0425-1B",
-                    "--probe_jsonl",
-                    str(data_dir / "olmo2_probe.jsonl"),
-                    "--skip_code_grid",
-                    "--skip_mcq_cyclic",
-                ],
-                check=True,
-            )
-        olmo_am_fresh_p = olmo_precond_dir / "audit_metrics_orig_olmo2_0425_1b.json"
-        olmo_gsm_fresh_p = olmo_precond_dir / "audit_gsm8k_paired_orig_olmo2_0425_1b.json"
-        if not (olmo_am_fresh_p.is_file() and olmo_gsm_fresh_p.is_file()):
-            raise RuntimeError("Fresh OLMo-2 Orig audit failed to emit both `audit_metrics` and `audit_gsm8k_paired` files (`Astra R10-1`)!")
-        olmo_orig_audit = json.loads(olmo_am_fresh_p.read_text(encoding="utf-8"))
-        olmo_orig_gsm = json.loads(olmo_gsm_fresh_p.read_text(encoding="utf-8"))
-        _, _, _, _, fresh_olmo_cnts = verify_gsm8k_paired_and_audit_metrics_strict(
-            olmo_orig_gsm,
-            olmo_orig_audit,
-            expected_run_id="orig_olmo2_0425_1b",
-            ctx="prepare_step2_assets OLMo-2 fresh execution",
-        )
-        olmo_eos = fresh_olmo_cnts["nat"] / 1319.0
-        olmo_precond_doc = {
-            "model": "allenai/OLMo-2-0425-1B",
-            "gsm8k_natural_eos_before_delim": olmo_eos,
-            "gsm8k_first_answer_acc": fresh_olmo_cnts["fa"] / 1319.0,
-            "gsm8k_self_terminated_acc": fresh_olmo_cnts["st"] / 1319.0,
-            "threshold": 0.80,
-            "olmo2_replication_enabled": (Fraction(fresh_olmo_cnts["nat"], 1319) >= Fraction(4, 5)),
-            "audit_protocol_hash": olmo_orig_audit["protocol_hash"],
-            "evaluated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        olmo_precond_doc["precondition_sha256"] = _canonical_hash(olmo_precond_doc)
-        verify_olmo2_orig_precondition_strict(
-            olmo_precond_doc,
-            olmo_orig_audit,
-            olmo_orig_gsm,
-            ctx="prepare_step2_assets OLMo-2 fresh pre-publication",
-        )
-        olmo_precond_file.write_text(json.dumps(olmo_precond_doc, indent=2), encoding="utf-8")
 
     # 6. Write verified corpora + `.meta.json` and build zero-overlap `MATH-Heldout-1600`
+    qwen_t_meta_extra = {**qwen_r_rep, **qwen_joint_rep}
+    if not qwen_t_has_explicit_dec:
+        qwen_t_meta_extra["historical_source_decoding_provenance"] = (
+            "pinned_canonical_stage2_corpus_without_embedded_source_decoding_config"
+        )
+    olmo_t_meta_extra = {**olmo_r_rep, **olmo_joint_rep}
+    if not olmo_t_has_explicit_dec:
+        olmo_t_meta_extra["historical_source_decoding_provenance"] = (
+            "pinned_canonical_stage2_corpus_without_embedded_source_decoding_config"
+        )
     corpora_to_write = [
         (qwen_r, "qwen3_step2_source_r.jsonl", "qwen3_step2_source_r", R_GENERATOR_ID, "qwen3", "source_ground_truth", None, {**qwen_r_rep, **qwen_joint_rep}),
-        (qwen_t, "qwen3_step2_teacher_t.jsonl", "qwen3_step2_teacher_t", "Qwen/Qwen3-8B", "qwen3", "teacher_trajectories", FROZEN_TEACHER_DECODING_CONFIG, {**qwen_r_rep, **qwen_joint_rep}),
+        (
+            qwen_t,
+            "qwen3_step2_teacher_t.jsonl",
+            "qwen3_step2_teacher_t",
+            "Qwen/Qwen3-8B",
+            "qwen3",
+            "teacher_trajectories",
+            (FROZEN_TEACHER_DECODING_CONFIG if qwen_t_has_explicit_dec else None),
+            qwen_t_meta_extra,
+        ),
         (qwen_n, "qwen3_step2_nonmath_n.jsonl", "qwen3_step2_nonmath_n", "Qwen/Qwen3-8B", "qwen3", "non_math_teacher_trajectories", FROZEN_TEACHER_DECODING_CONFIG, qwen_n_rep),
         (olmo_r, "olmo2_step2_source_r.jsonl", "olmo2_step2_source_r", R_GENERATOR_ID, "olmo2", "source_ground_truth", None, {**olmo_r_rep, **olmo_joint_rep}),
-        (olmo_t, "olmo2_step2_teacher_t.jsonl", "olmo2_step2_teacher_t", "allenai/OLMo-2-1124-7B-Instruct", "olmo2", "teacher_trajectories", FROZEN_TEACHER_DECODING_CONFIG, {**olmo_r_rep, **olmo_joint_rep}),
+        (
+            olmo_t,
+            "olmo2_step2_teacher_t.jsonl",
+            "olmo2_step2_teacher_t",
+            "allenai/OLMo-2-1124-7B-Instruct",
+            "olmo2",
+            "teacher_trajectories",
+            (FROZEN_TEACHER_DECODING_CONFIG if olmo_t_has_explicit_dec else None),
+            olmo_t_meta_extra,
+        ),
     ]
     corpus_digests: Dict[str, str] = {
         "qwen3_probe.jsonl": hashlib.sha256((data_dir / "qwen3_probe.jsonl").read_bytes()).hexdigest(),
@@ -1695,16 +2015,16 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
 
     for hfn in ("math_heldout_1600_questions.jsonl", "math_heldout_1600_answers.jsonl", "math_heldout_1600_manifest.json"):
         ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/{hfn}", path_or_fileobj=str(held_dir / hfn)))
-    if not reused_existing_olmo_precond:
-        ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/step2_corpora/olmo2_orig_precondition.json", path_or_fileobj=str(olmo_precond_file)))
-        ops.append(CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json", path_or_fileobj=str(olmo_precond_dir / "audit_metrics_orig_olmo2_0425_1b.json")))
-        ops.append(CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json", path_or_fileobj=str(olmo_precond_dir / "audit_gsm8k_paired_orig_olmo2_0425_1b.json")))
 
+    corp_parent_rev = _verify_pinned_hf_client_signatures(
+        api, hf_hub_download, "prepare_step2_assets corpora publication", refresh_repo_info=True
+    )
     api.create_commit(
         repo_id=PRIVATE_HF_REPO,
         repo_type="model",
         operations=ops,
-        commit_message=f"[neo-step2-prep] Freeze 10k R/T/N/OLMo corpora + OLMo precondition + MATH-Heldout-1600 ({held_manifest['questions_sha256'][:12]})",
+        commit_message=f"[neo-step2-prep] Freeze 10k R/T/N/OLMo corpora + MATH-Heldout-1600 ({held_manifest['questions_sha256'][:12]})",
+        parent_commit=corp_parent_rev,
     )
     summary = {
         "qwen_parity": q_parity,
@@ -1956,103 +2276,16 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
         )
         _upload_anchor_files("teacher_qwen3_8b")
 
-        # Also evaluate OLMo-2 Orig GSM8K precondition in Step 1 if not yet uploaded (`P1-7`)!
-        olmo_pre_hf_path = f"{PRIVATE_HF_SUBDIR}/step2_corpora/olmo2_orig_precondition.json"
-        olmo_s1_am_rel = next(
-            (
-                c
-                for c in (
-                    f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-                    f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-                )
-                if c in remote_files
-            ),
-            None,
+        # Also evaluate & atomically CAS-publish OLMo-2 Orig GSM8K precondition in Step 1 (`P1-7` & `Astra R11-2`)!
+        _publish_or_reuse_olmo2_orig_evidence_cas(
+            api=api,
+            tok=tok,
+            work_dir=work_dir,
+            eval_out_dir=out_dir,
+            probe_jsonl=None,
+            hold_solo_lock=False,
+            ctx="step1_audit OLMo-2 Orig precondition",
         )
-        olmo_s1_gsm_rel = next(
-            (
-                c
-                for c in (
-                    f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-                    f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-                )
-                if c in remote_files
-            ),
-            None,
-        )
-        any_s1_olmo_frozen = any(
-            p in remote_files
-            for p in (
-                olmo_pre_hf_path,
-                f"{STEP1_AUDIT_HF_DIR}/audit_olmo2_precondition.json",
-                f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-                f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
-                f"{STEP1_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-                f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_orig_olmo2_0425_1b.json",
-            )
-        )
-        if any_s1_olmo_frozen:
-            if olmo_pre_hf_path not in remote_files or olmo_s1_am_rel is None or olmo_s1_gsm_rel is None:
-                raise RuntimeError(
-                    "Partial previously frozen OLMo-2 Orig evidence detected on Private HF during step1_audit "
-                    "(missing complete 3-file evidence set; `Astra R10-1` fail-closed)!"
-                )
-            verify_olmo2_orig_precondition_strict(
-                json.loads(Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_pre_hf_path, token=tok, force_download=True)).read_text(encoding="utf-8")),
-                json.loads(Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_s1_am_rel, token=tok, force_download=True)).read_text(encoding="utf-8")),
-                json.loads(Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=olmo_s1_gsm_rel, token=tok, force_download=True)).read_text(encoding="utf-8")),
-                ctx="step1_audit OLMo-2 Orig reuse",
-            )
-        else:
-            olmo_orig_res = _run_three_score_audit_in_subprocess(
-                "allenai/OLMo-2-0425-1B",
-                run_id="orig_olmo2_0425_1b",
-                out_dir=out_dir,
-                include_code_grid=False,
-                include_mcq_cyclic=False,
-            )
-            s1_oam_p = out_dir / "audit_metrics_orig_olmo2_0425_1b.json"
-            s1_ogsm_p = out_dir / "audit_gsm8k_paired_orig_olmo2_0425_1b.json"
-            if not (s1_oam_p.is_file() and s1_ogsm_p.is_file()):
-                raise RuntimeError("Fresh Step-1 OLMo-2 Orig audit failed to write both `audit_metrics` and `audit_gsm8k_paired` files (`Astra R10-1`)!")
-            s1_oam_doc = json.loads(s1_oam_p.read_text(encoding="utf-8"))
-            s1_ogsm_rows = json.loads(s1_ogsm_p.read_text(encoding="utf-8"))
-            _, _, _, _, s1_ocnts = verify_gsm8k_paired_and_audit_metrics_strict(
-                s1_ogsm_rows,
-                s1_oam_doc,
-                expected_run_id="orig_olmo2_0425_1b",
-                ctx="step1_audit OLMo-2 fresh execution",
-            )
-            o_eos = s1_ocnts["nat"] / 1319.0
-            o_doc = {
-                "model": "allenai/OLMo-2-0425-1B",
-                "gsm8k_natural_eos_before_delim": o_eos,
-                "gsm8k_first_answer_acc": s1_ocnts["fa"] / 1319.0,
-                "gsm8k_self_terminated_acc": s1_ocnts["st"] / 1319.0,
-                "threshold": 0.80,
-                "olmo2_replication_enabled": (Fraction(s1_ocnts["nat"], 1319) >= Fraction(4, 5)),
-                "audit_protocol_hash": olmo_orig_res["protocol_hash"],
-                "evaluated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
-            o_doc["precondition_sha256"] = _canonical_hash(o_doc)
-            verify_olmo2_orig_precondition_strict(
-                o_doc,
-                s1_oam_doc,
-                s1_ogsm_rows,
-                ctx="step1_audit OLMo-2 fresh pre-publication",
-            )
-            _upload_anchor_files("orig_olmo2_0425_1b")
-            o_fp = out_dir / "olmo2_orig_precondition.json"
-            o_fp.write_text(json.dumps(o_doc, indent=2), encoding="utf-8")
-            api.create_commit(
-                repo_id=PRIVATE_HF_REPO,
-                repo_type="model",
-                operations=[
-                    CommitOperationAdd(path_in_repo=olmo_pre_hf_path, path_or_fileobj=str(o_fp)),
-                    CommitOperationAdd(path_in_repo=f"{STEP1_AUDIT_HF_DIR}/audit_olmo2_precondition.json", path_or_fileobj=str(o_fp)),
-                ],
-                commit_message=f"[neo-step1-olmo-precond] Upload OLMo-2 Orig precondition (natural_eos={o_eos:.3f})",
-            )
 
         audited_count = 2
         for rid in STEP1_FULL_AUDIT_ANCHOR_IDS:
@@ -2093,7 +2326,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 # ==============================================================================
 
 
-EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.0_locked"
+EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.1_locked"
 
 ADDENDUM3_BOUND_IMPLEMENTATION_FILES: Tuple[str, ...] = (
     "neo_modern/eval_harness.py",
@@ -2305,47 +2538,64 @@ def validate_w_lambda_report_strict(
     sol = w_doc.get("solver_result")
     if not isinstance(sol, dict):
         raise RuntimeError(f"{ctx}: missing solver_result dictionary!")
+    for req_sol_k in (
+        "target_kl",
+        "rel_tol",
+        "converged_within_tol",
+        "converged_within_5pct",
+        "lambda_star",
+        "achieved_calibration_kl",
+        "relative_error",
+        "iterations",
+        "search_trace",
+    ):
+        if req_sol_k not in sol:
+            raise RuntimeError(f"{ctx}: solver_result missing mandatory field {req_sol_k!r} (`Astra R11-4`)!")
+
     lam_star = _require_finite_float_in(w_doc, "lambda_star", 0.0, 1.25, ctx)
     sol_lam = _require_finite_float_in(sol, "lambda_star", 0.0, 1.25, f"{ctx} solver_result")
-    if abs(lam_star - sol_lam) > 1e-9:
-        raise RuntimeError(f"{ctx}: lambda_star={lam_star} != solver_result.lambda_star={sol_lam}")
+    lam_star_r = Fraction(str(float(lam_star)))
+    sol_lam_r = Fraction(str(float(sol_lam)))
+    if lam_star_r != sol_lam_r:
+        raise RuntimeError(f"{ctx}: lambda_star={lam_star!r} != solver_result.lambda_star={sol_lam!r} (`Astra R11-4`)!")
 
     kb_cal = _require_finite_float_in(w_doc, "kbare_calibration_kl", 1e-12, 1e6, ctx)
     kb_ver = _require_finite_float_in(w_doc, "kbare_verification_kl", 1e-12, 1e6, ctx)
     sol_tgt = _require_finite_float_in(sol, "target_kl", 1e-12, 1e6, f"{ctx} solver_result")
-    if abs(sol_tgt - kb_cal) > 1e-9:
-        raise RuntimeError(f"{ctx}: solver_result.target_kl={sol_tgt} != kbare_calibration_kl={kb_cal} (`Astra R10-3`)!")
-    sol_tol_val = _require_finite_float_in(sol, "rel_tol", 1e-9, 0.05, f"{ctx} solver_result") if "rel_tol" in sol else 0.005
+    if Fraction(str(float(sol_tgt))) != Fraction(str(float(kb_cal))):
+        raise RuntimeError(f"{ctx}: solver_result.target_kl={sol_tgt!r} != kbare_calibration_kl={kb_cal!r} (`Astra R10-3/R11-4`)!")
+    sol_tol_val = _require_finite_float_in(sol, "rel_tol", 1e-9, 0.05, f"{ctx} solver_result")
     sol_tol_r = Fraction(str(float(sol_tol_val)))
+    if sol_tol_r != Fraction(1, 200):
+        raise RuntimeError(f"{ctx}: solver_result.rel_tol={sol_tol_val!r} != registered 0.005 (`Astra R11-4`)!")
 
     ach_cal = _require_finite_float_in(sol, "achieved_calibration_kl", 0.0, 1e6, f"{ctx} solver_result")
+    ach_cal_r = Fraction(str(float(ach_cal)))
     sol_rel = _require_finite_float_in(sol, "relative_error", 0.0, 1e6, f"{ctx} solver_result")
     recomp_cal_rel_r, recomp_cal_rel, cal_5pct_ok = exact_kl_relative_error_and_within_tol(ach_cal, kb_cal)
     _, _, cal_tol_ok = exact_kl_relative_error_and_within_tol(ach_cal, kb_cal, tol_fraction=sol_tol_r)
-    if abs(recomp_cal_rel - sol_rel) > 1e-5:
-        raise RuntimeError(f"{ctx}: calibration KL relative error={recomp_cal_rel:.6f} != recorded={sol_rel:.6f}!")
+    if abs(recomp_cal_rel - sol_rel) > 1e-12:
+        raise RuntimeError(f"{ctx}: calibration KL relative error={recomp_cal_rel:.12f} != recorded={sol_rel:.12f} (`Astra R11-4`)!")
 
     if type(sol.get("converged_within_tol")) is not bool:
         raise RuntimeError(f"{ctx}: solver_result missing mandatory boolean `converged_within_tol` (`Astra R10-3`)!")
-    if "rel_tol" in sol and sol["converged_within_tol"] is not cal_tol_ok:
+    if sol["converged_within_tol"] is not cal_tol_ok:
         raise RuntimeError(
-            f"{ctx}: solver_result.converged_within_tol={sol['converged_within_tol']} contradicts exact relative error {recomp_cal_rel:.6f} vs rel_tol={sol_tol_val} (`Astra R10-3`)!"
+            f"{ctx}: solver_result.converged_within_tol={sol['converged_within_tol']} contradicts exact relative error {recomp_cal_rel:.8f} vs rel_tol={sol_tol_val} (`Astra R10-3/R11-4`)!"
         )
     if sol["converged_within_tol"] is True and not cal_5pct_ok:
-        raise RuntimeError(f"{ctx}: solver_result claims converged_within_tol=True while calibration error {recomp_cal_rel:.6f} > 5% (`Astra R10-3`)!")
-    if "converged_within_5pct" in sol:
-        if type(sol["converged_within_5pct"]) is not bool or sol["converged_within_5pct"] is not cal_5pct_ok:
-            raise RuntimeError(
-                f"{ctx}: solver_result.converged_within_5pct={sol.get('converged_within_5pct')!r} contradicts exact 5% check ({cal_5pct_ok}; `Astra R10-3`)!"
-            )
+        raise RuntimeError(f"{ctx}: solver_result claims converged_within_tol=True while calibration error {recomp_cal_rel:.8f} > 5% (`Astra R10-3`)!")
+    if type(sol["converged_within_5pct"]) is not bool or sol["converged_within_5pct"] is not cal_5pct_ok:
+        raise RuntimeError(
+            f"{ctx}: solver_result.converged_within_5pct={sol.get('converged_within_5pct')!r} contradicts exact 5% check ({cal_5pct_ok}; `Astra R10-3/R11-4`)!"
+        )
 
     raw_trace = sol.get("search_trace")
     if not isinstance(raw_trace, list) or len(raw_trace) == 0:
         raise RuntimeError(f"{ctx}: solver_result missing mandatory non-empty `search_trace` (`Astra R10-3`)!")
-    if "iterations" in sol:
-        _require_exact_int(sol, "iterations", len(raw_trace), f"{ctx} solver_result")
-    parsed_trace: List[Tuple[float, float, Fraction]] = []
-    matched_trace_hits = 0
+    _require_exact_int(sol, "iterations", len(raw_trace), f"{ctx} solver_result")
+    parsed_trace: List[Tuple[Fraction, Fraction, Fraction]] = []
+    matched_trace_indices: List[int] = []
     for t_i, t_pair in enumerate(raw_trace):
         if not isinstance(t_pair, (list, tuple)) or len(t_pair) != 2:
             raise RuntimeError(f"{ctx}: solver_result.search_trace[{t_i}] must be a 2-element [lambda, kl] pair (`Astra R10-3`)!")
@@ -2362,29 +2612,34 @@ def validate_w_lambda_report_strict(
         ):
             raise RuntimeError(f"{ctx}: invalid trace entry search_trace[{t_i}]={t_pair!r} (`Astra R10-3`)!")
         tl_f, tk_f = float(tl_raw), float(tk_raw)
+        tl_r, tk_r = Fraction(str(tl_f)), Fraction(str(tk_f))
         t_rel_r, _, _ = exact_kl_relative_error_and_within_tol(tk_f, kb_cal)
-        parsed_trace.append((tl_f, tk_f, t_rel_r))
-        if abs(tl_f - sol_lam) <= 1e-9 and abs(tk_f - ach_cal) <= 1e-9:
-            matched_trace_hits += 1
-    if matched_trace_hits == 0:
+        parsed_trace.append((tl_r, tk_r, t_rel_r))
+        if tl_r == sol_lam_r and tk_r == ach_cal_r:
+            matched_trace_indices.append(t_i)
+    if not matched_trace_indices:
         raise RuntimeError(
-            f"{ctx}: selected (lambda_star={sol_lam}, achieved_calibration_kl={ach_cal}) does NOT appear in solver_result.search_trace (`Astra R10-3`)!"
+            f"{ctx}: selected (lambda_star={sol_lam!r}, achieved_calibration_kl={ach_cal!r}) does NOT exactly match ANY measurement in solver_result.search_trace (`Astra R11-4`)!"
         )
     min_trace_rel_r = min(t[2] for t in parsed_trace)
     if sol["converged_within_tol"] is True:
-        last_lam, last_kl, _ = parsed_trace[-1]
-        if not (abs(last_lam - sol_lam) <= 1e-9 and abs(last_kl - ach_cal) <= 1e-9):
+        last_lam_r, last_kl_r, _ = parsed_trace[-1]
+        if last_lam_r != sol_lam_r or last_kl_r != ach_cal_r:
             raise RuntimeError(
-                f"{ctx}: converged solver_result selected ({sol_lam}, {ach_cal}) instead of terminal converged iterate ({last_lam}, {last_kl}) (`Astra R10-3`)!"
+                f"{ctx}: converged solver_result selected ({sol_lam!r}, {ach_cal!r}) instead of terminal converged iterate ({float(last_lam_r)!r}, {float(last_kl_r)!r}) (`Astra R10-3/R11-4`)!"
+            )
+        if any(t[2] <= sol_tol_r for t in parsed_trace[:-1]):
+            raise RuntimeError(
+                f"{ctx}: non-terminal trace iterate already satisfied rel_tol={sol_tol_val} before terminal iterate (`Astra R11-4`)!"
             )
     else:
-        if recomp_cal_rel_r > min_trace_rel_r:
+        if recomp_cal_rel_r != min_trace_rel_r:
             raise RuntimeError(
-                f"{ctx}: non-converged solver_result selected suboptimal trace point (rel={float(recomp_cal_rel_r):.6f} > min={float(min_trace_rel_r):.6f}; `Astra R10-3`)!"
+                f"{ctx}: non-converged solver_result selected suboptimal trace point (rel={float(recomp_cal_rel_r):.8f} != min={float(min_trace_rel_r):.8f}; `Astra R10-3/R11-4`)!"
             )
-        if "rel_tol" in sol and min_trace_rel_r <= sol_tol_r:
+        if min_trace_rel_r <= sol_tol_r:
             raise RuntimeError(
-                f"{ctx}: solver_result claims converged_within_tol=False despite trace achieving rel_err={float(min_trace_rel_r):.6f} <= rel_tol={sol_tol_val} (`Astra R10-3`)!"
+                f"{ctx}: solver_result claims converged_within_tol=False despite trace achieving rel_err={float(min_trace_rel_r):.8f} <= rel_tol={sol_tol_val} (`Astra R10-3/R11-4`)!"
             )
 
     kc_ver = _require_finite_float_in(w_doc, "kchat_lambda_verification_kl", 0.0, 1e6, ctx)
@@ -3757,24 +4012,51 @@ def is_eligible_for_one_time_31004_extension(outcome_tree_3seed: Dict[str, Any])
     stop_holm = _finite_num(stop_obj, "holm_p_value")
     tr_diff = _finite_num(tr_obj, "diff")
     tr_ci_low = _finite_num(tr_obj, "ci_low")
+    tr_ci_high = _finite_num(tr_obj, "ci_high")
     tr_holm = _finite_num(tr_obj, "holm_p_value")
     tost_low = _finite_num(tr_obj, "tost_90ci_low")
     tost_high = _finite_num(tr_obj, "tost_90ci_high")
-    tost_margin = _finite_num(tr_obj, "tost_margin") if "tost_margin" in tr_obj else 0.02
+    tost_margin = _finite_num(tr_obj, "tost_margin") if "tost_margin" in tr_obj else None
     if (
         stop_diff is None
         or stop_holm is None
         or tr_diff is None
         or tr_ci_low is None
+        or tr_ci_high is None
         or tr_holm is None
         or tost_low is None
         or tost_high is None
         or tost_margin is None
-        or abs(tost_margin - 0.02) > 1e-12
+        or Fraction(str(float(tost_margin))) != Fraction(1, 50)
+        or tr_ci_low > tost_low + 1e-12
         or tost_low > tr_diff + 1e-9
         or tost_high < tr_diff - 1e-9
+        or tost_high > tr_ci_high + 1e-12
     ):
         return False
+    if "ci_low" in stop_obj or "ci_high" in stop_obj:
+        s_ci_l = _finite_num(stop_obj, "ci_low")
+        s_ci_h = _finite_num(stop_obj, "ci_high")
+        if s_ci_l is None or s_ci_h is None or s_ci_l > stop_diff + 1e-9 or s_ci_h < stop_diff - 1e-9:
+            return False
+        if "tost_90ci_low" in stop_obj or "tost_90ci_high" in stop_obj:
+            s_tl = _finite_num(stop_obj, "tost_90ci_low")
+            s_th = _finite_num(stop_obj, "tost_90ci_high")
+            if s_tl is None or s_th is None or s_ci_l > s_tl + 1e-12 or s_tl > stop_diff + 1e-9 or s_th < stop_diff - 1e-9 or s_th > s_ci_h + 1e-12:
+                return False
+    if "p_value" in tr_obj or "p_value" in stop_obj:
+        tr_pv = _finite_num(tr_obj, "p_value")
+        stop_pv = _finite_num(stop_obj, "p_value")
+        if tr_pv is None or stop_pv is None or not (0.0 <= tr_pv <= 1.0) or not (0.0 <= stop_pv <= 1.0):
+            return False
+        recomp_holm = holm_bonferroni_adjust(
+            {
+                "co_primary_T_minus_R_math1600": tr_pv,
+                "co_primary_Kchat_minus_Kbare_selfterm_gsm8k": stop_pv,
+            }
+        )
+        if abs(recomp_holm["co_primary_T_minus_R_math1600"] - tr_holm) > 1e-9 or abs(recomp_holm["co_primary_Kchat_minus_Kbare_selfterm_gsm8k"] - stop_holm) > 1e-9:
+            return False
     if type(tr_obj.get("tost_equivalent_90ci")) is not bool:
         return False
     recomp_tost_eq = (tost_low > -tost_margin) and (tost_high < tost_margin)
@@ -3789,6 +4071,8 @@ def is_eligible_for_one_time_31004_extension(outcome_tree_3seed: Dict[str, Any])
         return False
     stop_seeds = [float(x) for x in raw_stop_seeds]
     tr_seeds = [float(x) for x in raw_tr_seeds]
+    if abs((sum(stop_seeds) / 3.0) - stop_diff) > 1e-9 or abs((sum(tr_seeds) / 3.0) - tr_diff) > 1e-9:
+        return False
     if not all(d > 0.0 for d in stop_seeds):
         return False
     if stop_diff < 0.30 or stop_holm >= 0.05:
@@ -3817,18 +4101,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     _startup_preflight_banner(require_datacenter_gpu=True)
     api, tok = _get_private_hf_api()
 
-    rinfo = getattr(api, "_neo_inspected_repo_info", None)
-    if rinfo is None:
-        if not hasattr(api, "repo_info"):
-            raise RuntimeError("Refusing s31004 extension: HF API client lacks repo_info() needed for atomic CAS locking!")
-        rinfo = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model")
-    inspected_rev = str(getattr(rinfo, "sha", "") or "").strip()
-    if not inspected_rev:
-        raise RuntimeError("Refusing s31004 extension: api.repo_info() returned empty revision SHA; cannot enforce atomic CAS lock!")
-
-    lrf_sig = inspect.signature(api.list_repo_files)
-    if "revision" not in lrf_sig.parameters:
-        raise RuntimeError("Refusing s31004 extension: api.list_repo_files lacks explicit mandatory `revision` parameter (`Astra R9 §5.1 / R10 §5.3`)!")
+    inspected_rev = _verify_pinned_hf_client_signatures(api, hf_hub_download, "s31004 extension")
     remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev))
 
     existing_ext_hits = sorted(
@@ -3842,26 +4115,29 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     syn_rel = f"{STEP2_AUDIT_HF_DIR}/final_post_review_statistical_synthesis.json"
     if syn_rel not in remote_files:
         raise RuntimeError("Refusing s31004 extension: 3-seed synthesis does not exist yet on Private HF!")
-    dl_sig = inspect.signature(hf_hub_download)
-    for req_ext_dlp in ("revision", "cache_dir", "force_download"):
-        if req_ext_dlp not in dl_sig.parameters:
-            raise RuntimeError(f"Refusing s31004 extension: hf_hub_download lacks explicit mandatory `{req_ext_dlp}` parameter (`Astra R9 §5.1 / R10 §5.3`)!")
     ext_hub_cache = work_dir / "_ext31004_hf_hub_cache"
     shutil.rmtree(ext_hub_cache, ignore_errors=True)
     ext_hub_cache.mkdir(parents=True, exist_ok=True)
-    syn_3 = json.loads(
-        Path(
+
+    def _ext_pinned_dl(rel_p: str) -> Path:
+        if rel_p not in remote_files:
+            raise RuntimeError(f"Refusing s31004 extension: missing mandatory pinned 3-seed evidence {rel_p} on Private HF (`Astra R11-5/R11-6`)!")
+        return Path(
             hf_hub_download(
                 repo_id=PRIVATE_HF_REPO,
                 repo_type="model",
-                filename=syn_rel,
+                filename=rel_p,
                 token=tok,
                 revision=inspected_rev,
                 cache_dir=str(ext_hub_cache),
                 force_download=True,
             )
-        ).read_text(encoding="utf-8")
-    )
+        )
+
+    def _ext_pull_json(rel_p: str) -> Any:
+        return json.loads(_ext_pinned_dl(rel_p).read_text(encoding="utf-8"))
+
+    syn_3 = _ext_pull_json(syn_rel)
     out_3 = syn_3.get("outcome_tree") or {}
     recomp_elig_3 = is_eligible_for_one_time_31004_extension(out_3)
     if type(syn_3.get("eligible_for_one_time_31004_extension")) is not bool:
@@ -3871,7 +4147,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     if syn_3["eligible_for_one_time_31004_extension"] is not recomp_elig_3:
         raise RuntimeError(
             f"Refusing s31004 extension: stored eligible_for_one_time_31004_extension={syn_3['eligible_for_one_time_31004_extension']!r} "
-            f"contradicts recomputed outcome_tree TOST/boundary eligibility={recomp_elig_3} (`Astra R10-5`)!"
+            f"contradicts recomputed outcome_tree TOST/boundary eligibility={recomp_elig_3} (`Astra R10-5/R11-6`)!"
         )
     if not recomp_elig_3:
         raise RuntimeError(
@@ -3880,100 +4156,249 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     if syn_3.get("outcome_tree_4seed_extension_31004") is not None:
         raise RuntimeError("Refusing s31004 extension: one-time extension was already adjudicated!")
 
-    cc_sig = inspect.signature(api.create_commit)
-    if "parent_commit" not in cc_sig.parameters:
-        raise RuntimeError("Refusing s31004 extension: api.create_commit lacks explicit `parent_commit` atomic CAS parameter (`Astra R10 §5.3`)!")
-
-    # Astra R10-4 Fix: Validate remote 3-seed GPU provenance AND any pre-existing local extension bundles BEFORE acquiring one-time CAS lock!
-    for sd_pre_chk in STEP2_CORE_SEEDS:
-        sd_pre_gpus: Set[Tuple[str, str]] = set()
-        for arm_tag_chk in (
-            f"p2_qwen3_1p7b_armR_source_sft_r8_lr2e-05_s{sd_pre_chk}",
-            f"p2_qwen3_1p7b_armN_nonmath_seqkd_r8_lr2e-05_s{sd_pre_chk}",
-            f"p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s{sd_pre_chk}",
-            f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd_pre_chk}",
-            f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s{sd_pre_chk}",
-        ):
-            am_pre_rel = f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{arm_tag_chk}.json"
-            if am_pre_rel in remote_files:
-                am_pre_doc = json.loads(
-                    Path(
-                        hf_hub_download(
-                            repo_id=PRIVATE_HF_REPO,
-                            repo_type="model",
-                            filename=am_pre_rel,
-                            token=tok,
-                            revision=inspected_rev,
-                            cache_dir=str(ext_hub_cache),
-                            force_download=True,
-                        )
-                    ).read_text(encoding="utf-8")
-                )
-                a_p = _extract_gpu_pair_from_provenance_doc(am_pre_doc.get("hardware_and_stack"), f"ext_prelock_audit:{arm_tag_chk}")
-                thw_p = am_pre_doc.get("training_hardware_and_stack")
-                if not isinstance(thw_p, dict):
-                    raise RuntimeError(f"Missing `training_hardware_and_stack` on 3-seed run {arm_tag_chk} before s31004 lock (`Astra R10-4`)!")
-                t_p = _extract_gpu_pair_from_provenance_doc(thw_p, f"ext_prelock_train:{arm_tag_chk}", require_device_records=True)
-                if t_p != a_p:
-                    raise RuntimeError(f"Training vs audit GPU mismatch on 3-seed run {arm_tag_chk} before s31004 lock (`Astra R10-4`)!")
-                _verify_host_provenance_history_strict(
-                    thw_p.get("host_provenance_history"),
-                    a_p,
-                    f"ext_prelock_history:{arm_tag_chk}",
-                    require_device_records=True,
-                )
-                sd_pre_gpus.add(a_p)
-        if len(sd_pre_gpus) > 1:
-            raise RuntimeError(f"Cross-GPU confounding detected in 3-seed block s{sd_pre_chk} before s31004 lock: {sd_pre_gpus} (`Astra R10-4`)!")
-
+    # Astra R11-5 Fix: Unconditionally require a verified active physical GPU BEFORE acquiring the one-time CAS lock
+    # (never allowing CPU / missing-GPU sessions to consume STEP2_EXTENSION_31004_LOCK.json), and inspect any local bundles first!
+    prelock_cur_gpu = _extract_gpu_pair_from_provenance_doc(
+        _collect_hardware_and_stack_provenance(), "Refusing s31004 extension: ext31004_prelock_current_gpu"
+    )
     ext_specs = build_step2_extension_31004_specs(max_steps=STEP2_TARGET_STEPS)
     runs_dir = work_dir / "runs_step2_ext31004"
     data_dir = work_dir / "data_cache"
     prelock_local_exists = any((runs_dir / sp.run_id).exists() for sp in ext_specs)
-    if torch.cuda.is_available() or prelock_local_exists:
-        prelock_cur_gpu = _extract_gpu_pair_from_provenance_doc(_collect_hardware_and_stack_provenance(), "ext31004_prelock_current_gpu")
-        if prelock_local_exists:
-            prelock_pr_sha = (
-                hashlib.sha256((data_dir / "qwen3_probe.jsonl").read_bytes()).hexdigest()
-                if (data_dir / "qwen3_probe.jsonl").is_file()
-                else CANONICAL_QWEN3_PROBE_SHA256
+    if prelock_local_exists:
+        prelock_pr_sha = (
+            hashlib.sha256((data_dir / "qwen3_probe.jsonl").read_bytes()).hexdigest()
+            if (data_dir / "qwen3_probe.jsonl").is_file()
+            else CANONICAL_QWEN3_PROBE_SHA256
+        )
+        pre_foreign = False
+        pre_all_done = True
+        for sp in ext_specs:
+            _erdir = runs_dir / sp.run_id
+            _edone = is_train_completed(
+                sp.run_id,
+                runs_dir,
+                expected_spec_hash=sp.spec_hash,
+                require_steps_and_weights=True,
+                expected_probe_sha256=prelock_pr_sha,
+                require_probe_trace=True,
+                expected_target_steps=STEP2_TARGET_STEPS,
             )
-            pre_foreign = False
-            pre_all_done = True
-            for sp in ext_specs:
-                _erdir = runs_dir / sp.run_id
-                _edone = is_train_completed(
+            if not _edone:
+                pre_all_done = False
+            try:
+                _ep = _verify_full_local_bundle_gpu_agreement(
+                    _erdir,
                     sp.run_id,
-                    runs_dir,
-                    expected_spec_hash=sp.spec_hash,
-                    require_steps_and_weights=True,
-                    expected_probe_sha256=prelock_pr_sha,
-                    require_probe_trace=True,
-                    expected_target_steps=STEP2_TARGET_STEPS,
+                    expected_gpu_pair=None,
+                    require_complete_three_files=bool(_edone),
                 )
-                if not _edone:
-                    pre_all_done = False
-                try:
-                    _ep = _verify_full_local_bundle_gpu_agreement(
-                        _erdir,
-                        sp.run_id,
-                        expected_gpu_pair=None,
-                        require_complete_three_files=bool(_edone),
-                    )
-                    if _ep is not None and _ep != prelock_cur_gpu:
-                        pre_foreign = True
-                except RuntimeError:
-                    if _edone:
-                        raise
+                if _ep is not None and _ep != prelock_cur_gpu:
                     pre_foreign = True
-            if pre_foreign:
-                if pre_all_done:
-                    raise RuntimeError(
-                        f"Cross-GPU hardware mismatch on pre-existing completed s31004 bundles vs current GPU {prelock_cur_gpu}; "
-                        "refusing lock acquisition and refusing to overwrite training_gpu_provenance.json (`Astra R9-4/R10-4`)!"
-                    )
-                for sp in ext_specs:
-                    shutil.rmtree(runs_dir / sp.run_id, ignore_errors=True)
+            except RuntimeError:
+                if _edone:
+                    raise
+                pre_foreign = True
+        if pre_foreign:
+            if pre_all_done:
+                raise RuntimeError(
+                    f"Refusing s31004 extension: Cross-GPU hardware mismatch on pre-existing completed s31004 bundles vs current GPU {prelock_cur_gpu}; "
+                    "refusing lock acquisition and refusing to overwrite training_gpu_provenance.json (`Astra R9-4/R10-4`)!"
+                )
+            for sp in ext_specs:
+                shutil.rmtree(runs_dir / sp.run_id, ignore_errors=True)
+
+    # Astra R11-5 & R11-6 Fix: Require ALL 15 historical 3-seed Qwen core-arm records + Orig + MATH-Heldout-1600
+    # and independently RECOMPUTE the entire 3-seed outcome_tree from pinned paired evidence BEFORE CAS acquisition!
+    held_man_rel = f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_manifest.json"
+    held_q_rel = f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_questions.jsonl"
+    held_a_rel = f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_answers.jsonl"
+    hm_ext = _ext_pull_json(held_man_rel)
+    if not isinstance(hm_ext, dict) or str(hm_ext.get("benchmark_name") or "") != "MATH-Heldout-1600":
+        raise RuntimeError(f"Refusing s31004 extension: invalid MATH-Heldout-1600 manifest header: {hm_ext!r}!")
+    hm_ext_sha = _require_hex64_sha256(hm_ext.get("manifest_body_sha256"), f"{held_man_rel} manifest_body_sha256")
+    if _canonical_hash({k: v for k, v in hm_ext.items() if k != "manifest_body_sha256"}) != hm_ext_sha:
+        raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 manifest_body_sha256 authentication failed!")
+    exp_ext_hq_sha = _require_hex64_sha256(hm_ext.get("questions_sha256"), held_man_rel)
+    exp_ext_ha_sha = _require_hex64_sha256(hm_ext.get("answers_sha256"), held_man_rel)
+    hq_ext_p = _ext_pinned_dl(held_q_rel)
+    ha_ext_p = _ext_pinned_dl(held_a_rel)
+    if hashlib.sha256(hq_ext_p.read_bytes()).hexdigest() != exp_ext_hq_sha or hashlib.sha256(ha_ext_p.read_bytes()).hexdigest() != exp_ext_ha_sha:
+        raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 question/answer raw SHA-256 mismatch!")
+    hq_ext_rows = [json.loads(ln) for ln in hq_ext_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ha_ext_rows = [json.loads(ln) for ln in ha_ext_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(hq_ext_rows) != 1600 or len(ha_ext_rows) != 1600:
+        raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 expected 1600 question/answer rows!")
+    hq_ext_ids = [str(r.get("id") or "").strip() for r in hq_ext_rows]
+    ha_ext_ids = [str(r.get("id") or "").strip() for r in ha_ext_rows]
+    if any(not x for x in hq_ext_ids) or hq_ext_ids != ha_ext_ids or len(set(hq_ext_ids)) != 1600:
+        raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 1600-ID uniqueness/order mismatch!")
+    if "selected_ids_sha256" in hm_ext:
+        if _canonical_hash(hq_ext_ids) != _require_hex64_sha256(hm_ext.get("selected_ids_sha256"), held_man_rel):
+            raise RuntimeError("Refusing s31004 extension: MATH-Heldout-1600 selected_ids_sha256 mismatch!")
+    ext_math_ids: List[str] = sorted(hq_ext_ids)
+    ext_gsm_ids: List[str] = sorted(CANONICAL_GSM8K_ITEM_IDS)
+
+    orig_am_ext = _ext_pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_qwen3_1p7b_base.json")
+    orig_mcq_ext = _ext_pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json")["mmlu_strat2000"]
+    orig_code_ext = _ext_pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json")["humaneval_plus"]
+    if not isinstance(orig_am_ext, dict) or str(orig_am_ext.get("run_id") or "") != "orig_qwen3_1p7b_base":
+        raise RuntimeError("Refusing s31004 extension: invalid Orig audit_metrics run_id!")
+    o_mmlu_ids_e, o_mmlu_raw_e = _align_and_validate_paired_vector_by_id(
+        [r.get("id") for r in orig_mcq_ext], [r["raw_r0_correct"] for r in orig_mcq_ext], reference_ids=None, expected_count=2000, label="ext_Orig_mmlu_raw"
+    )
+    _, o_mmlu_fair_e = _align_and_validate_paired_vector_by_id(
+        [r.get("id") for r in orig_mcq_ext], [r["semantic_agg_correct"] for r in orig_mcq_ext], reference_ids=o_mmlu_ids_e, expected_count=2000, label="ext_Orig_mmlu_fair"
+    )
+    o_he_raw_c = orig_code_ext["plain_fewshot__offline_default_stops__literal_strict"]
+    o_he_fair_c = orig_code_ext["plain_fewshot__no_early_stops__fence_ast_fair"]
+    o_he_ids_e, o_he_raw_e = _align_and_validate_paired_vector_by_id(
+        o_he_raw_c["item_ids"], o_he_raw_c["per_item_scores"], reference_ids=None, expected_count=164, label="ext_Orig_he_raw"
+    )
+    _, o_he_fair_e = _align_and_validate_paired_vector_by_id(
+        o_he_fair_c["item_ids"], o_he_fair_c["per_item_scores"], reference_ids=o_he_ids_e, expected_count=164, label="ext_Orig_he_fair"
+    )
+
+    def _ext_verify_heldout(rid_e: str, am_e: Dict[str, Any]) -> List[float]:
+        hd_e = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{rid_e}.json")
+        if not isinstance(hd_e, dict) or str(hd_e.get("run_id") or "") != rid_e:
+            raise RuntimeError(f"Refusing s31004 extension: embedded run_id mismatch in paired Heldout for {rid_e}!")
+        _, vec_e = _align_and_validate_paired_vector_by_id(
+            hd_e.get("ids") or (), hd_e.get("fair_first_answer_correct") or (), reference_ids=ext_math_ids, expected_count=1600, label=f"ext_held_{rid_e}"
+        )
+        mhg_e = (am_e.get("gates") or {}).get("math_heldout_1600")
+        if not isinstance(mhg_e, dict):
+            raise RuntimeError(f"Refusing s31004 extension: missing gates.math_heldout_1600 on {rid_e}!")
+        if (
+            _require_hex64_sha256(hd_e.get("questions_sha256"), rid_e) != exp_ext_hq_sha
+            or _require_hex64_sha256(hd_e.get("answers_sha256"), rid_e) != exp_ext_ha_sha
+            or _require_hex64_sha256(mhg_e.get("questions_sha256"), rid_e) != exp_ext_hq_sha
+            or _require_hex64_sha256(mhg_e.get("answers_sha256"), rid_e) != exp_ext_ha_sha
+        ):
+            raise RuntimeError(f"Refusing s31004 extension: Heldout SHA-256 mismatch on {rid_e}!")
+        hg_c = mhg_e.get("contract_fair_concise_boxed_eos_only")
+        if not isinstance(hg_c, dict):
+            raise RuntimeError(f"Refusing s31004 extension: missing Heldout summary object on {rid_e}!")
+        if abs((sum(vec_e) / 1600.0) - _require_finite_float_in(hg_c, "first_answer_accuracy", 0.0, 1.0, rid_e)) > 1e-6:
+            raise RuntimeError(f"Refusing s31004 extension: Heldout mean mismatch on {rid_e}!")
+        _, st_he = _align_and_validate_paired_vector_by_id(
+            hd_e.get("ids") or (), hd_e.get("fair_self_terminated_correct") or (), reference_ids=ext_math_ids, expected_count=1600, label=f"ext_held_st_{rid_e}"
+        )
+        raw_ne_he = hd_e.get("fair_natural_eos_before_next_question")
+        if not isinstance(raw_ne_he, list) or len(raw_ne_he) != 1600:
+            raise RuntimeError(f"Refusing s31004 extension: missing Heldout natural_eos vector on {rid_e}!")
+        ne_num_he = [1.0 if x is True else (0.0 if x is False else float(x)) for x in raw_ne_he]
+        _, nat_he = _align_and_validate_paired_vector_by_id(
+            hd_e.get("ids") or (), ne_num_he, reference_ids=ext_math_ids, expected_count=1600, label=f"ext_held_nat_{rid_e}"
+        )
+        for fa_x, ne_x, st_x in zip(vec_e, nat_he, st_he):
+            if st_x != (1.0 if (fa_x == 1.0 and ne_x == 1.0) else 0.0):
+                raise RuntimeError(f"Refusing s31004 extension: contradictory Heldout termination conjunction on {rid_e}!")
+        return vec_e
+
+    ext_t_m, ext_r_m, ext_n_m, ext_kc_m = [], [], [], []
+    ext_kc_g, ext_kb_g, ext_t_g = [], [], []
+    ext_rec_ratios: List[float] = []
+    for sd_pre_chk in STEP2_CORE_SEEDS:
+        sd_pre_gpus: Set[Tuple[str, str]] = set()
+        sd_arms = {
+            "R": f"p2_qwen3_1p7b_armR_source_sft_r8_lr2e-05_s{sd_pre_chk}",
+            "N": f"p2_qwen3_1p7b_armN_nonmath_seqkd_r8_lr2e-05_s{sd_pre_chk}",
+            "T": f"p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s{sd_pre_chk}",
+            "K_bare": f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd_pre_chk}",
+            "K_chat": f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s{sd_pre_chk}",
+        }
+        sd_ams: Dict[str, Dict[str, Any]] = {}
+        for arm_k_e, arm_tag_chk in sd_arms.items():
+            am_pre_doc = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{arm_tag_chk}.json")
+            if not isinstance(am_pre_doc, dict) or str(am_pre_doc.get("run_id") or "") != arm_tag_chk:
+                raise RuntimeError(f"Refusing s31004 extension: invalid run_id in audit_metrics_{arm_tag_chk}.json!")
+            a_p = _extract_gpu_pair_from_provenance_doc(am_pre_doc.get("hardware_and_stack"), f"ext_prelock_audit:{arm_tag_chk}")
+            thw_p = am_pre_doc.get("training_hardware_and_stack")
+            if not isinstance(thw_p, dict) or str(thw_p.get("run_id") or arm_tag_chk) != arm_tag_chk:
+                raise RuntimeError(f"Refusing s31004 extension: missing or mismatched `training_hardware_and_stack` on {arm_tag_chk} (`Astra R10-4/R11-5`)!")
+            t_p = _extract_gpu_pair_from_provenance_doc(thw_p, f"ext_prelock_train:{arm_tag_chk}", require_device_records=True)
+            if t_p != a_p:
+                raise RuntimeError(f"Refusing s31004 extension: training vs audit GPU mismatch on {arm_tag_chk} (`Astra R10-4`)!")
+            _verify_host_provenance_history_strict(
+                thw_p.get("host_provenance_history"),
+                a_p,
+                f"ext_prelock_history:{arm_tag_chk}",
+                require_device_records=True,
+            )
+            sd_pre_gpus.add(a_p)
+            sd_ams[arm_k_e] = am_pre_doc
+        if len(sd_pre_gpus) != 1:
+            raise RuntimeError(f"Refusing s31004 extension: cross-GPU confounding in 3-seed block s{sd_pre_chk}: {sd_pre_gpus} (`Astra R10-4/R11-5`)!")
+
+        ext_t_m.append(_ext_verify_heldout(sd_arms["T"], sd_ams["T"]))
+        ext_r_m.append(_ext_verify_heldout(sd_arms["R"], sd_ams["R"]))
+        ext_n_m.append(_ext_verify_heldout(sd_arms["N"], sd_ams["N"]))
+        ext_kc_m.append(_ext_verify_heldout(sd_arms["K_chat"], sd_ams["K_chat"]))
+        _ = _ext_verify_heldout(sd_arms["K_bare"], sd_ams["K_bare"])
+
+        for arm_g_k, g_dest in (("K_chat", ext_kc_g), ("K_bare", ext_kb_g), ("T", ext_t_g), ("R", None), ("N", None)):
+            g_rid_e = sd_arms[arm_g_k]
+            _, st_ve, _, _, _ = verify_gsm8k_paired_and_audit_metrics_strict(
+                _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{g_rid_e}.json"),
+                sd_ams[arm_g_k],
+                expected_run_id=g_rid_e,
+                reference_ids=ext_gsm_ids,
+                ctx=f"ext_prelock_gsm:{g_rid_e}",
+            )
+            if g_dest is not None:
+                g_dest.append(st_ve)
+
+        kc_mcq_e = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sd_arms['K_chat']}.json")["mmlu_strat2000"]
+        _, kc_mr_e = _align_and_validate_paired_vector_by_id(
+            [r.get("id") for r in kc_mcq_e], [r["raw_r0_correct"] for r in kc_mcq_e], reference_ids=o_mmlu_ids_e, expected_count=2000, label=f"ext_kc_mmlu_raw_s{sd_pre_chk}"
+        )
+        _, kc_mf_e = _align_and_validate_paired_vector_by_id(
+            [r.get("id") for r in kc_mcq_e], [r["semantic_agg_correct"] for r in kc_mcq_e], reference_ids=o_mmlu_ids_e, expected_count=2000, label=f"ext_kc_mmlu_fair_s{sd_pre_chk}"
+        )
+        rec_m_e = compute_interface_recovery_ratio(
+            o_mmlu_raw_e, kc_mr_e, o_mmlu_fair_e, kc_mf_e,
+            ids_raw_orig=o_mmlu_ids_e, ids_raw_kd=o_mmlu_ids_e, ids_fair_orig=o_mmlu_ids_e, ids_fair_kd=o_mmlu_ids_e, is_code_domain=False,
+        )
+        kc_code_e = _ext_pull_json(f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sd_arms['K_chat']}.json")["humaneval_plus"]
+        _, kc_cr_e = _align_and_validate_paired_vector_by_id(
+            kc_code_e["plain_fewshot__offline_default_stops__literal_strict"]["item_ids"],
+            kc_code_e["plain_fewshot__offline_default_stops__literal_strict"]["per_item_scores"],
+            reference_ids=o_he_ids_e, expected_count=164, label=f"ext_kc_he_raw_s{sd_pre_chk}",
+        )
+        _, kc_cf_e = _align_and_validate_paired_vector_by_id(
+            kc_code_e["plain_fewshot__no_early_stops__fence_ast_fair"]["item_ids"],
+            kc_code_e["plain_fewshot__no_early_stops__fence_ast_fair"]["per_item_scores"],
+            reference_ids=o_he_ids_e, expected_count=164, label=f"ext_kc_he_fair_s{sd_pre_chk}",
+        )
+        rec_c_e = compute_interface_recovery_ratio(
+            o_he_raw_e, kc_cr_e, o_he_fair_e, kc_cf_e,
+            ids_raw_orig=o_he_ids_e, ids_raw_kd=o_he_ids_e, ids_fair_orig=o_he_ids_e, ids_fair_kd=o_he_ids_e, is_code_domain=True,
+        )
+        for r_oe in (rec_m_e, rec_c_e):
+            if r_oe["applicable"] and r_oe["recovery_ratio_R"] is not None:
+                ext_rec_ratios.append(float(r_oe["recovery_ratio_R"]))
+
+    recomp_out_3_full = evaluate_step2_outcome_tree(
+        heldout_math_T_per_seed=ext_t_m,
+        heldout_math_R_per_seed=ext_r_m,
+        heldout_math_N_per_seed=ext_n_m,
+        gsm8k_self_term_Kchat_per_seed=ext_kc_g,
+        gsm8k_self_term_Kbare_per_seed=ext_kb_g,
+        heldout_math_Kchat_per_seed=ext_kc_m,
+        gsm8k_self_term_T_per_seed=ext_t_g,
+        max_interface_recovery_ratio=(max(ext_rec_ratios) if ext_rec_ratios else None),
+        item_ids_math=ext_math_ids,
+        item_ids_gsm=ext_gsm_ids,
+    )
+    if _canonical_hash(recomp_out_3_full) != _canonical_hash(out_3):
+        raise RuntimeError(
+            "Refusing s31004 extension: stored 3-seed `outcome_tree` contradicts independent recomputation from pinned paired evidence (`Astra R11-6` fail-closed)!"
+        )
+    if not is_eligible_for_one_time_31004_extension(recomp_out_3_full):
+        raise RuntimeError(
+            f"Refusing s31004 extension: recomputed 3-seed `outcome_tree` is ineligible for s31004 (`Astra R11-6`): {recomp_out_3_full.get('outcome')!r}"
+        )
 
     with _INPROC_EXT31004_CAS_LOCK:
         cas_key = (id(api), inspected_rev)
@@ -4215,31 +4640,13 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
     verify_frozen_stage2_files_untouched(log_banner=True)
     api, tok = _get_private_hf_api()
 
-    # Astra Round-7 #3 & Round-8 §5.1 Fix: Require non-optional `revision`, `cache_dir`, `force_download`, and
-    # `parent_commit` support with ZERO silent compatibility fallbacks!
-    rinfo_an = getattr(api, "_neo_inspected_repo_info", None)
-    if rinfo_an is None:
-        if not hasattr(api, "repo_info"):
-            raise RuntimeError("Refusing Step-2 synthesis: HF API client lacks repo_info() needed for pinned revision verification!")
-        rinfo_an = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model")
-    inspected_rev = str(getattr(rinfo_an, "sha", "") or "").strip()
-    if not inspected_rev:
-        raise RuntimeError("Refusing Step-2 synthesis: api.repo_info() returned empty revision SHA!")
-
-    lrf_sig_an = inspect.signature(api.list_repo_files)
-    if "revision" not in lrf_sig_an.parameters:
-        raise RuntimeError("Refusing Step-2 synthesis: api.list_repo_files lacks explicit mandatory `revision` parameter (`Astra R10 §5.3`)!")
+    # Astra Round-7 #3, Round-8 §5.1, & Round-11 §5 Fix: Require explicit keyword-accepting `revision`, `cache_dir`,
+    # `force_download`, and `parent_commit` parameter kinds with ZERO silent compatibility fallbacks!
+    inspected_rev = _verify_pinned_hf_client_signatures(api, hf_hub_download, "Step-2 synthesis")
     remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev))
 
     isolated_hub_cache = dl_dir / "hf_hub_cache"
     isolated_hub_cache.mkdir(parents=True, exist_ok=True)
-    dl_sig_an = inspect.signature(hf_hub_download)
-    for req_dl_param in ("revision", "cache_dir", "force_download"):
-        if req_dl_param not in dl_sig_an.parameters:
-            raise RuntimeError(f"Refusing Step-2 synthesis: hf_hub_download lacks explicit mandatory `{req_dl_param}` parameter (`Astra R10 §5.3`)!")
-    cc_sig_an = inspect.signature(api.create_commit)
-    if "parent_commit" not in cc_sig_an.parameters:
-        raise RuntimeError("Refusing Step-2 synthesis: api.create_commit lacks explicit mandatory `parent_commit` CAS parameter (`Astra R10 §5.3`)!")
 
     def _pinned_hf_download(rel_hf_path: str) -> Path:
         return Path(

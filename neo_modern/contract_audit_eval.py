@@ -33,6 +33,7 @@ import torch
 import torch.nn as nn
 
 from .data_pipeline import (
+    _canonical_hash,
     classify_code_error,
     extract_mbpp_target_info,
     format_mbpp_prompt,
@@ -551,13 +552,37 @@ def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer:
     return eos_ids
 
 
-def _is_native_eos_termination(finish_reason: Any, stop_reason: Any, eos_id_set: Optional[Set[int]] = None) -> bool:
-    """Recognize native EOS termination including vLLM secondary `generation_config` EOS token IDs (`P1-8` & `Astra R11-1`)."""
+_FINAL_TOKEN_UNSET = object()
+
+
+def _is_native_eos_termination(
+    finish_reason: Any,
+    stop_reason: Any,
+    eos_id_set: Optional[Set[int]] = None,
+    *,
+    final_token_id: Any = _FINAL_TOKEN_UNSET,
+    num_tokens: Any = _FINAL_TOKEN_UNSET,
+) -> bool:
+    """
+    Recognize native EOS termination including vLLM secondary `generation_config` EOS token IDs
+    (`P1-8`, `Astra R11-1`, & `Astra R12-1`): reconciles `finish_reason`, `stop_reason`, positive `num_tokens`,
+    and terminal `final_token_id` under vLLM's token-recording contract!
+    """
     if type(finish_reason) is not str or finish_reason != "stop":
         return False
+    if num_tokens is not _FINAL_TOKEN_UNSET:
+        if type(num_tokens) is not int or num_tokens <= 0:
+            return False
+    if final_token_id is not _FINAL_TOKEN_UNSET:
+        if type(final_token_id) is not int or final_token_id < 0:
+            return False
+        if eos_id_set and int(final_token_id) not in eos_id_set:
+            return False
     if stop_reason is None:
         return True
     if eos_id_set and (not isinstance(stop_reason, bool)) and isinstance(stop_reason, int) and int(stop_reason) in eos_id_set:
+        if final_token_id is not _FINAL_TOKEN_UNSET and int(final_token_id) != int(stop_reason):
+            return False
         return True
     return False
 
@@ -744,7 +769,15 @@ def score_termination_intervention_records(
         continued_new_problem = hit_delim is not None
         fin_reason = str(gen.get("finish_reason") or "")
         stop_reason = gen.get("stop_reason")
-        final_nat_eos = _is_native_eos_termination(fin_reason, stop_reason, eos_id_set)
+        num_tok = int(gen.get("num_tokens", len(tids)))
+        final_tok = int(tids[-1]) if tids else None
+        final_nat_eos = _is_native_eos_termination(
+            fin_reason,
+            stop_reason,
+            eos_id_set,
+            final_token_id=final_tok,
+            num_tokens=num_tok,
+        )
         cap_exhausted = fin_reason == "length"
         nat_eos_before_delim = final_nat_eos and (not continued_new_problem)
 
@@ -778,8 +811,8 @@ def score_termination_intervention_records(
                 "finish_reason": fin_reason,
                 "final_natural_eos": final_nat_eos,
                 "cap_exhausted": cap_exhausted,
-                "num_tokens": int(gen.get("num_tokens", len(tids))),
-                "final_token_id": (int(tids[-1]) if tids else None),
+                "num_tokens": num_tok,
+                "final_token_id": final_tok,
                 "stop_reason": stop_reason,
                 "parsed_first_answer": p_first,
                 "parsed_full_answer": p_full,
@@ -792,6 +825,7 @@ def score_termination_intervention_records(
         "benchmark": benchmark,
         "protocol": "eos_only_no_external_stops",
         "eos_id_set": sorted(eos_id_set) if eos_id_set else None,
+        "gold_map_sha256": _canonical_hash({str(r["id"]): str(normalizer(str(r["gold"]).strip())) for r in detailed}),
         "n_items": n,
         "first_answer_accuracy": sum(first_ok_list) / n,
         "full_output_accuracy": sum(full_ok_list) / n,
@@ -2539,6 +2573,7 @@ def run_three_score_model_audit(
         "run_id": run_id,
         "model_path": str(model_path),
         "peft_lora_dir": str(peft_lora_dir) if peft_lora_dir else None,
+        "bundle_dir_for_runtime": str(bundle_dir_for_runtime) if bundle_dir_for_runtime else None,
         "weights_sha256": compute_model_dir_weights_sha256(bundle_dir_for_runtime or peft_lora_dir or model_path),
         "frozen_stage2_hashes": frozen_hashes,
         "hardware_and_stack": _collect_hardware_and_stack_provenance(),

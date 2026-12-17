@@ -1728,6 +1728,129 @@ def _collect_injected_modules_and_counts(model: torch.nn.Module) -> Tuple[List[s
     return injected, int(trainable), int(total)
 
 
+_BAD_TRAIN_GPU_PLACEHOLDERS = {
+    "", "n/a", "na", "none", "null", "unknown", "unavailable", "cpu", "mock", "dummy", "fake", "placeholder", "tbd", "-",
+}
+
+
+def _validate_train_gpu_pair_strict(g_obj: Any, ctx_lbl: str) -> Tuple[str, str]:
+    if not isinstance(g_obj, dict):
+        raise RuntimeError(f"Missing or non-dict physical GPU record on {ctx_lbl} (`Astra R10-4`)!")
+    raw_n = g_obj.get("name")
+    raw_u = g_obj.get("uuid")
+    gn = str(raw_n or "").strip() if not isinstance(raw_n, bool) else ""
+    gu = str(raw_u or "").strip() if not isinstance(raw_u, bool) else ""
+    u_body = re.sub(r"^(?:gpu-|mig-)", "", gu, flags=re.IGNORECASE)
+    u_alnum = re.sub(r"[^0-9a-zA-Z]", "", u_body)
+    if (
+        gn.lower() in _BAD_TRAIN_GPU_PLACEHOLDERS
+        or gu.lower() in _BAD_TRAIN_GPU_PLACEHOLDERS
+        or len(gn) < 3
+        or len(gu) < 5
+        or len(u_alnum) < 4
+        or set(u_alnum) <= {"0"}
+        or not any(ch.isdigit() or ch in "abcdefABCDEF" for ch in u_alnum)
+    ):
+        raise RuntimeError(
+            f"Invalid, placeholder, or all-zero GPU identity on {ctx_lbl}: name={gn!r}, uuid={gu!r} (`Astra R10-4`)!"
+        )
+    return (gn, gu)
+
+
+def resolve_and_package_trainer_gpu_provenance(
+    *,
+    run_id: str,
+    local_rank: int,
+    cvd_train: str,
+    smi_gpus: List[Dict[str, str]],
+    train_gpu_devices: List[Dict[str, Any]],
+    train_software_stack: Dict[str, str],
+    git_rev: str,
+    prior_host_history: Sequence[Dict[str, Any]] = (),
+    strict_require_gpu: bool = False,
+    started_at_utc: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Separate PyTorch logical device enumeration (`gpu_devices`) from physical `nvidia-smi` enumeration (`gpus`)
+    (`Astra R12-5`), reconciling `assigned_physical_gpu`, `cuda_runtime_device`, `gpu_devices`, and `gpus` across
+    physical GPU indices `0, 1, 2, ...` and UUID-based `CUDA_VISIBLE_DEVICES`.
+    """
+    assigned_train_gpu: Optional[Dict[str, str]] = None
+    cuda_runtime_gpu: Optional[Dict[str, Any]] = None
+    logical_devs = [dict(d) for d in train_gpu_devices]
+    phys_smi = [dict(g) for g in smi_gpus]
+    cvd_norm = str(cvd_train or "").strip()
+
+    if local_rank < len(logical_devs):
+        _act_dev = logical_devs[local_rank]
+        cuda_runtime_gpu = {"index": int(local_rank), "name": str(_act_dev.get("name") or ""), "uuid": str(_act_dev.get("uuid") or "")}
+
+    smi_candidate: Optional[Dict[str, str]] = None
+    if phys_smi:
+        if cvd_norm and cvd_norm.lower() != "all":
+            _toks = [t.strip() for t in cvd_norm.split(",") if t.strip()]
+            _sel_tok = _toks[local_rank] if local_rank < len(_toks) else _toks[0]
+            _sel_num = str(int(_sel_tok)) if _sel_tok.isdigit() else None
+            for _sg in phys_smi:
+                _sg_idx = str(_sg.get("index") or "").strip()
+                _sg_num = str(int(_sg_idx)) if _sg_idx.isdigit() else None
+                if _sg_idx == _sel_tok or (_sel_num is not None and _sg_num == _sel_num) or _sg.get("uuid") == _sel_tok:
+                    smi_candidate = {"name": str(_sg["name"]), "uuid": str(_sg["uuid"])}
+                    break
+        elif local_rank < len(phys_smi):
+            smi_candidate = {"name": str(phys_smi[local_rank]["name"]), "uuid": str(phys_smi[local_rank]["uuid"])}
+
+    if cuda_runtime_gpu and cuda_runtime_gpu.get("uuid"):
+        _c_uuid = str(cuda_runtime_gpu["uuid"])
+        _c_name = str(cuda_runtime_gpu["name"])
+        if smi_candidate is not None and smi_candidate.get("uuid") and smi_candidate["uuid"] != _c_uuid:
+            raise RuntimeError(
+                f"CUDA runtime device {cuda_runtime_gpu} conflicts with nvidia-smi mapping {smi_candidate} "
+                f"(CUDA_VISIBLE_DEVICES={cvd_norm!r}); refusing contradictory GPU provenance (`Astra R10-4`)!"
+            )
+        _matched_by_uuid = next(({"name": str(g["name"]), "uuid": str(g["uuid"])} for g in phys_smi if g.get("uuid") == _c_uuid), None)
+        if _matched_by_uuid is not None and _matched_by_uuid["name"] != _c_name:
+            raise RuntimeError(
+                f"CUDA runtime device name {_c_name!r} conflicts with nvidia-smi name {_matched_by_uuid['name']!r} for UUID {_c_uuid} (`Astra R10-4`)!"
+            )
+        assigned_train_gpu = _matched_by_uuid if _matched_by_uuid is not None else {"name": _c_name, "uuid": _c_uuid}
+    elif smi_candidate is not None:
+        assigned_train_gpu = smi_candidate
+        if local_rank < len(logical_devs) and not logical_devs[local_rank].get("uuid"):
+            logical_devs[local_rank]["uuid"] = smi_candidate["uuid"]
+        if cuda_runtime_gpu is not None and not cuda_runtime_gpu.get("uuid"):
+            cuda_runtime_gpu["uuid"] = smi_candidate["uuid"]
+
+    if strict_require_gpu:
+        _ap_checked = _validate_train_gpu_pair_strict(assigned_train_gpu, f"{run_id} active CUDA device")
+        if local_rank >= len(logical_devs) or _validate_train_gpu_pair_strict(logical_devs[local_rank], f"{run_id} train_gpu_devices[{local_rank}]") != _ap_checked:
+            raise RuntimeError(f"Active train_gpu_devices[{local_rank}] disagrees with assigned_physical_gpu {_ap_checked} on {run_id} (`Astra R10-4`)!")
+
+    ts_utc = started_at_utc or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    cvd_recorded = cvd_norm or "all"
+    current_host_segment: Dict[str, Any] = {
+        "started_at_utc": ts_utc,
+        "git_rev": git_rev,
+        "segment_start_step": 0,
+        "assigned_physical_gpu": assigned_train_gpu,
+        "cuda_runtime_device": cuda_runtime_gpu,
+        "gpu_devices": logical_devs,
+        "gpus": phys_smi,
+        "cuda_visible_devices": cvd_recorded,
+        "software_stack": dict(train_software_stack),
+    }
+    host_history: List[Dict[str, Any]] = [*list(prior_host_history), current_host_segment]
+    return {
+        "assigned_physical_gpu": assigned_train_gpu,
+        "cuda_runtime_device": cuda_runtime_gpu,
+        "gpu_devices": logical_devs,
+        "gpus": phys_smi,
+        "cuda_visible_devices": cvd_recorded,
+        "current_host_segment": current_host_segment,
+        "host_provenance_history": host_history,
+    }
+
+
 def run_training(
     cfg: TrainKDConfig,
     *,
@@ -1968,39 +2091,10 @@ def run_training(
 
     git_rev = _git_revision()
     training_hash = _compute_training_hash(cfg, dataset_sha256, total_steps)
-    _bad_gpu_placeholders = {
-        "", "n/a", "na", "none", "null", "unknown", "unavailable", "cpu", "mock", "dummy", "fake", "placeholder", "tbd", "-",
-    }
-
-    def _validate_train_gpu_pair_strict(g_obj: Any, ctx_lbl: str) -> Tuple[str, str]:
-        if not isinstance(g_obj, dict):
-            raise RuntimeError(f"Missing or non-dict physical GPU record on {ctx_lbl} (`Astra R10-4`)!")
-        raw_n = g_obj.get("name")
-        raw_u = g_obj.get("uuid")
-        gn = str(raw_n or "").strip() if not isinstance(raw_n, bool) else ""
-        gu = str(raw_u or "").strip() if not isinstance(raw_u, bool) else ""
-        u_body = re.sub(r"^(?:gpu-|mig-)", "", gu, flags=re.IGNORECASE)
-        u_alnum = re.sub(r"[^0-9a-zA-Z]", "", u_body)
-        if (
-            gn.lower() in _bad_gpu_placeholders
-            or gu.lower() in _bad_gpu_placeholders
-            or len(gn) < 3
-            or len(gu) < 5
-            or len(u_alnum) < 4
-            or set(u_alnum) <= {"0"}
-            or not any(ch.isdigit() or ch in "abcdefABCDEF" for ch in u_alnum)
-        ):
-            raise RuntimeError(
-                f"Invalid, placeholder, or all-zero GPU identity on {ctx_lbl}: name={gn!r}, uuid={gu!r} (`Astra R10-4`)!"
-            )
-        return (gn, gu)
-
     train_gpu_devices: List[Dict[str, Any]] = []
-    assigned_train_gpu: Optional[Dict[str, str]] = None
-    cuda_runtime_gpu: Optional[Dict[str, Any]] = None
+    smi_gpus: List[Dict[str, str]] = []
     cvd_train = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if torch.cuda.is_available():
-        smi_gpus: List[Dict[str, str]] = []
         try:
             smi_out = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=index,name,uuid,memory.total", "--format=csv,noheader"],
@@ -2030,48 +2124,14 @@ def run_training(
                     "sm_arch": f"sm_{getattr(p_dev, 'major', 0)}{getattr(p_dev, 'minor', 0)}",
                 }
             )
-        if local_rank < len(train_gpu_devices):
-            _act_dev = train_gpu_devices[local_rank]
-            cuda_runtime_gpu = {"index": int(local_rank), "name": str(_act_dev["name"]), "uuid": str(_act_dev["uuid"])}
-        smi_candidate: Optional[Dict[str, str]] = None
-        if smi_gpus:
-            if cvd_train:
-                _toks = [t.strip() for t in cvd_train.split(",") if t.strip()]
-                _sel_tok = _toks[local_rank] if local_rank < len(_toks) else _toks[0]
-                for _sg in smi_gpus:
-                    if _sg["index"] == _sel_tok or _sg["uuid"] == _sel_tok:
-                        smi_candidate = {"name": _sg["name"], "uuid": _sg["uuid"]}
-                        break
-            elif local_rank < len(smi_gpus):
-                smi_candidate = {"name": smi_gpus[local_rank]["name"], "uuid": smi_gpus[local_rank]["uuid"]}
-        if cuda_runtime_gpu and cuda_runtime_gpu.get("uuid"):
-            _c_uuid = str(cuda_runtime_gpu["uuid"])
-            _c_name = str(cuda_runtime_gpu["name"])
-            if smi_candidate is not None and smi_candidate.get("uuid") and smi_candidate["uuid"] != _c_uuid:
-                raise RuntimeError(
-                    f"CUDA runtime device {cuda_runtime_gpu} conflicts with nvidia-smi mapping {smi_candidate} "
-                    f"(CUDA_VISIBLE_DEVICES={cvd_train!r}); refusing contradictory GPU provenance (`Astra R10-4`)!"
-                )
-            _matched_by_uuid = next(({"name": g["name"], "uuid": g["uuid"]} for g in smi_gpus if g["uuid"] == _c_uuid), None)
-            if _matched_by_uuid is not None and _matched_by_uuid["name"] != _c_name:
-                raise RuntimeError(
-                    f"CUDA runtime device name {_c_name!r} conflicts with nvidia-smi name {_matched_by_uuid['name']!r} for UUID {_c_uuid} (`Astra R10-4`)!"
-                )
-            assigned_train_gpu = _matched_by_uuid if _matched_by_uuid is not None else {"name": _c_name, "uuid": _c_uuid}
-        elif smi_candidate is not None:
-            assigned_train_gpu = smi_candidate
-            if local_rank < len(train_gpu_devices) and not train_gpu_devices[local_rank].get("uuid"):
-                train_gpu_devices[local_rank]["uuid"] = smi_candidate["uuid"]
-        if str(cfg.run_id).startswith("p2_") or os.environ.get("NEO_STRICT_SAME_PHYSICAL_GPU_RESUME", "").strip() == "1":
-            _ap_checked = _validate_train_gpu_pair_strict(assigned_train_gpu, f"{cfg.run_id} active CUDA device")
-            if local_rank >= len(train_gpu_devices) or _validate_train_gpu_pair_strict(train_gpu_devices[local_rank], f"{cfg.run_id} train_gpu_devices[{local_rank}]") != _ap_checked:
-                raise RuntimeError(f"Active train_gpu_devices[{local_rank}] disagrees with assigned_physical_gpu {_ap_checked} on {cfg.run_id} (`Astra R10-4`)!")
     elif os.environ.get("NEO_TEST_MOCK_ASSIGNED_GPU_JSON", "").strip():
         _mock_g = json.loads(os.environ["NEO_TEST_MOCK_ASSIGNED_GPU_JSON"])
-        assigned_train_gpu = {"name": str(_mock_g.get("name") or ""), "uuid": str(_mock_g.get("uuid") or "")}
-        train_gpu_devices = [{"index": 0, "name": assigned_train_gpu["name"], "uuid": assigned_train_gpu["uuid"], "vram_gb": 96.0, "sm_arch": "sm_120"}]
-        if str(cfg.run_id).startswith("p2_") or os.environ.get("NEO_STRICT_SAME_PHYSICAL_GPU_RESUME", "").strip() == "1":
-            _validate_train_gpu_pair_strict(assigned_train_gpu, f"{cfg.run_id} mocked active GPU")
+        _m_name = str(_mock_g.get("name") or "")
+        _m_uuid = str(_mock_g.get("uuid") or "")
+        train_gpu_devices = [{"index": 0, "name": _m_name, "uuid": _m_uuid, "vram_gb": 96.0, "sm_arch": "sm_120"}]
+        if isinstance(_mock_g.get("smi_gpus"), list):
+            smi_gpus = [dict(x) for x in _mock_g["smi_gpus"] if isinstance(x, dict)]
+
     train_software_stack: Dict[str, str] = {
         "torch": str(getattr(torch, "__version__", "unknown")),
         "cuda": str(getattr(torch.version, "cuda", "none")),
@@ -2096,16 +2156,28 @@ def run_training(
                 prior_host_history.extend(_prev_m["host_provenance_history"])
         except Exception:
             pass
-    current_host_segment: Dict[str, Any] = {
-        "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "git_rev": git_rev,
-        "segment_start_step": 0,
-        "assigned_physical_gpu": assigned_train_gpu,
-        "cuda_runtime_device": cuda_runtime_gpu,
-        "gpu_devices": train_gpu_devices,
-        "software_stack": train_software_stack,
-    }
-    host_provenance_history: List[Dict[str, Any]] = [*prior_host_history, current_host_segment]
+
+    _strict_gpu_req = (
+        str(cfg.run_id).startswith("p2_")
+        or os.environ.get("NEO_STRICT_SAME_PHYSICAL_GPU_RESUME", "").strip() == "1"
+    ) and (torch.cuda.is_available() or bool(os.environ.get("NEO_TEST_MOCK_ASSIGNED_GPU_JSON", "").strip()))
+    _gpu_pkg = resolve_and_package_trainer_gpu_provenance(
+        run_id=str(cfg.run_id),
+        local_rank=local_rank,
+        cvd_train=cvd_train,
+        smi_gpus=smi_gpus,
+        train_gpu_devices=train_gpu_devices,
+        train_software_stack=train_software_stack,
+        git_rev=git_rev,
+        prior_host_history=prior_host_history,
+        strict_require_gpu=_strict_gpu_req,
+    )
+    assigned_train_gpu = _gpu_pkg["assigned_physical_gpu"]
+    cuda_runtime_gpu = _gpu_pkg["cuda_runtime_device"]
+    train_gpu_devices = _gpu_pkg["gpu_devices"]
+    smi_gpus = _gpu_pkg["gpus"]
+    current_host_segment = _gpu_pkg["current_host_segment"]
+    host_provenance_history = _gpu_pkg["host_provenance_history"]
     provenance_summary: Dict[str, Any] = {
         "run_id": cfg.run_id,
         "spec_hash": cfg.spec_hash,
@@ -2117,7 +2189,10 @@ def run_training(
         "probe_sha256": probe_sha256,
         "training_hash": training_hash,
         "assigned_physical_gpu": assigned_train_gpu,
+        "cuda_runtime_device": cuda_runtime_gpu,
         "gpu_devices": train_gpu_devices,
+        "gpus": smi_gpus,
+        "cuda_visible_devices": _gpu_pkg["cuda_visible_devices"],
         "software_stack": train_software_stack,
         "host_provenance_history": host_provenance_history,
         "student_eos_token_id": tokenizer.eos_token_id,
@@ -2933,10 +3008,12 @@ def run_training(
                 {
                     "run_id": cfg.run_id,
                     "assigned_physical_gpu": assigned_train_gpu,
-                    "gpus": train_gpu_devices,
+                    "cuda_runtime_device": cuda_runtime_gpu,
+                    "gpu_devices": train_gpu_devices,
+                    "gpus": smi_gpus,
                     "host_provenance_history": host_provenance_history,
                     "software_stack": train_software_stack,
-                    "cuda_visible_devices": cvd_train or "all",
+                    "cuda_visible_devices": _gpu_pkg["cuda_visible_devices"],
                 },
                 indent=2,
             ),

@@ -103,14 +103,14 @@ Prior to executing any campaign phase (`prepare_step2_assets`, `step1_audit`, `s
 
 ```json
 {
-  "addendum_version": "addendum_3_v2.1_locked",
+  "addendum_version": "addendum_3_v2.2_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
-    "neo_modern/contract_audit_eval.py": "d5f4658dd47a8d675424003dc5d7c427c6c584174dadb4c8cde1e25fbea90cc1",
+    "neo_modern/contract_audit_eval.py": "75b6b9b5d18008d8905ab37675a3b0de96d333df324d37ed3c3bd85efe61c43e",
     "neo_modern/step2_supervision_matrix.py": "3d4435444d5863e554181beac6644d9ddb0543e7f4ce3b830296752e1a5769ce",
-    "neo_modern/tools/run_post_review_campaign.py": "8cb1d202d24d55d5eaabf244303a75d41827793e4bf0ce75f0f1b9c95cc56be0",
-    "neo_modern/train_kd.py": "2f0519947658692211cd97cd3d0cdbb72b98bbb6093b82d2815b7e6a55ca0262",
+    "neo_modern/tools/run_post_review_campaign.py": "482b8d5c8b12befb666a63092e028bef7ab6163d9984112ad993a827cb7f3cbf",
+    "neo_modern/train_kd.py": "3cb64a6ca811927e7546c5303bee3324d1e61a08cc11b707bdd1e5bc750d1c30",
     "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7",
     "neo_modern/losses.py": "fdb34787ef617de3b0418cdc384dc22cf369ac196afc90d8b08e5acd938052bd",
     "neo_modern/scaling.py": "bcceba48c5d1b892e46c5d46aee6a6bb1549d283ee35c415bbde0e5d42227883",

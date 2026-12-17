@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -34,6 +35,7 @@ import torch
 from .contract_audit_eval import verify_frozen_stage2_files_untouched
 from .data_pipeline import (
     DEFAULT_SEED_SOURCES,
+    _build_benchmark_index,
     _canonical_hash,
     _extract_ngrams,
     _extract_prompt_from_hf_row,
@@ -358,6 +360,121 @@ def recover_source_response_corpus(
     return aligned_r, aligned_t, report
 
 
+def filter_benchmark_contaminated_pairs(
+    aligned_r: Sequence[Dict[str, Any]],
+    aligned_t: Sequence[Dict[str, Any]],
+    benchmark_suites: Dict[str, List[Dict[str, Any]]],
+    *,
+    ngram_size: int = 13,
+    precomputed_index: Any = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Pre-filter paired `(R_i, T_i)` rows against Core-6 benchmark 13-grams, normalized prompts, AND
+    Python function definitions (`def <func>(` in prompt OR response!) BEFORE joint tokenization
+    (`Fable P0-1`), dropping the **entire pair** whenever either `R_i` or `T_i` hits a benchmark leak
+    and recording exact drop counts by domain.
+    """
+    if len(aligned_r) != len(aligned_t):
+        raise ValueError("aligned_r and aligned_t must have equal length.")
+    idx_obj = precomputed_index if precomputed_index is not None else _build_benchmark_index(benchmark_suites, ngram_size=ngram_size)
+    clean_r: List[Dict[str, Any]] = []
+    clean_t: List[Dict[str, Any]] = []
+    dropped_by_domain: Dict[str, int] = {}
+    dropped_by_side = {"r_hit": 0, "t_hit": 0, "total_pairs_dropped": 0}
+    sample_leaks: List[Dict[str, Any]] = []
+
+    for r_row, t_row in zip(aligned_r, aligned_t):
+        rep_r = verify_zero_benchmark_contamination(
+            [r_row], benchmark_suites, ngram_size=ngram_size, raise_on_leak=False, _precomputed_index=idx_obj
+        )
+        rep_t = verify_zero_benchmark_contamination(
+            [t_row], benchmark_suites, ngram_size=ngram_size, raise_on_leak=False, _precomputed_index=idx_obj
+        )
+        r_leak = rep_r.leaked_count > 0
+        t_leak = rep_t.leaked_count > 0
+        if r_leak or t_leak:
+            dom = str(t_row.get("domain") or r_row.get("domain") or "unknown").strip().lower() or "unknown"
+            dropped_by_domain[dom] = dropped_by_domain.get(dom, 0) + 1
+            if r_leak:
+                dropped_by_side["r_hit"] += 1
+            if t_leak:
+                dropped_by_side["t_hit"] += 1
+            dropped_by_side["total_pairs_dropped"] += 1
+            if len(sample_leaks) < 15:
+                sample_leaks.append(
+                    {
+                        "id": t_row.get("id") or r_row.get("id"),
+                        "domain": dom,
+                        "r_leaks": rep_r.leaked_examples[:2],
+                        "t_leaks": rep_t.leaked_examples[:2],
+                    }
+                )
+            continue
+        clean_r.append(dict(r_row))
+        clean_t.append(dict(t_row))
+
+    return clean_r, clean_t, {
+        "input_pairs": len(aligned_r),
+        "clean_pairs": len(clean_r),
+        "dropped_by_domain": dropped_by_domain,
+        **dropped_by_side,
+        "sample_leaks": sample_leaks,
+    }
+
+
+def filter_benchmark_contaminated_rows(
+    rows: Sequence[Dict[str, Any]],
+    benchmark_suites: Dict[str, List[Dict[str, Any]]],
+    *,
+    ngram_size: int = 13,
+    precomputed_index: Any = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Filter single-arm rows (such as `spare_teacher_rows` for `Arm N`) against prompt AND response
+    benchmark 13-grams / `def <func>(` signatures BEFORE corpus assembly (`Fable P0-1`).
+    """
+    idx_obj = precomputed_index if precomputed_index is not None else _build_benchmark_index(benchmark_suites, ngram_size=ngram_size)
+    clean_rows: List[Dict[str, Any]] = []
+    dropped_by_domain: Dict[str, int] = {}
+    for row in rows:
+        rep = verify_zero_benchmark_contamination(
+            [row], benchmark_suites, ngram_size=ngram_size, raise_on_leak=False, _precomputed_index=idx_obj
+        )
+        if rep.leaked_count > 0:
+            dom = str(row.get("domain") or "unknown").strip().lower() or "unknown"
+            dropped_by_domain[dom] = dropped_by_domain.get(dom, 0) + 1
+            continue
+        clean_rows.append(dict(row))
+    return clean_rows, {
+        "input_rows": len(rows),
+        "clean_rows": len(clean_rows),
+        "total_dropped": len(rows) - len(clean_rows),
+        "dropped_by_domain": dropped_by_domain,
+    }
+
+
+def stratify_reserve_prompts_by_domain(
+    prompts: Sequence[Dict[str, Any]],
+    *,
+    per_domain_cap: int = 200,
+) -> List[Dict[str, Any]]:
+    """
+    Select a domain-stratified reserve prompt pool across `code`, `math`, and `general` (`Fable P0-1`)
+    so code/math drops during response de-contamination or joint tokenization can be replaced like-for-like
+    rather than taking `prompts[:500]` in source order (which previously contained zero code rows).
+    """
+    buckets: Dict[str, List[Dict[str, Any]]] = {"code": [], "math": [], "general": [], "other": []}
+    for r in prompts:
+        dom = str(r.get("domain") or "other").strip().lower()
+        key = dom if dom in ("code", "math", "general") else "other"
+        if len(buckets[key]) < per_domain_cap:
+            buckets[key].append(dict(r))
+    ordered: List[Dict[str, Any]] = []
+    for k in ("code", "math", "general", "other"):
+        ordered.extend(buckets[k])
+    return ordered
+
+
 def enforce_exact_joint_valid_pair_count(
     aligned_r: Sequence[Dict[str, Any]],
     aligned_t: Sequence[Dict[str, Any]],
@@ -368,12 +485,14 @@ def enforce_exact_joint_valid_pair_count(
     reserve_t: Optional[Sequence[Dict[str, Any]]] = None,
     required_count: int = STEP2_REQUIRED_EXAMPLES,
     cutoff_len: int = 4096,
+    target_domain_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """
     Guarantee that `R` and `T` (`align=False` AND `align=True` chat-prefix aligned) ALL survive
     `tokenize_and_validate_sft_examples(..., truncation_policy='drop')` with **zero dropped rows**
     and **exact `required_count` (`10,000`) unique paired examples** (= exact `625` steps at `mb=4, ga=4`),
-    verifying identical student response label sequences across bare-teacher and chat-teacher conditioning!
+    replenishing domain shortfalls like-for-like (`code -> code`, `math -> math`, `general -> general`) first (`Fable P0-1`),
+    and verifying identical student response label sequences across bare-teacher and chat-teacher conditioning!
     """
     if len(aligned_r) != len(aligned_t):
         raise ValueError("aligned_r and aligned_t must have equal length.")
@@ -382,22 +501,23 @@ def enforce_exact_joint_valid_pair_count(
     if len(res_r) != len(res_t):
         raise ValueError("reserve_r and reserve_t must have equal length.")
 
-    combined_pairs = list(zip(aligned_r, aligned_t)) + list(zip(res_r, res_t))
     kept_r: List[Dict[str, Any]] = []
     kept_t: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
     seen_p_hashes: Set[str] = set()
     dropped_tokenization = 0
+    dropped_tokenization_by_domain: Dict[str, int] = {}
+    kept_by_domain: Dict[str, int] = {}
+    replenished_by_domain: Dict[str, int] = {}
 
-    for r_row, t_row in combined_pairs:
-        if len(kept_r) >= required_count:
-            break
+    def _try_accept_pair(r_row: Dict[str, Any], t_row: Dict[str, Any], is_reserve: bool) -> bool:
+        nonlocal dropped_tokenization
         rid = str(t_row.get("id", ""))
         if not rid or rid != str(r_row.get("id", "")) or rid in seen_ids:
-            continue
+            return False
         ph = _prompt_norm_sha256(str(t_row.get("prompt", "")))
         if ph != _prompt_norm_sha256(str(r_row.get("prompt", ""))) or ph in seen_p_hashes:
-            continue
+            return False
 
         proc_r, _ = tokenize_and_validate_sft_examples(
             [r_row], student_tokenizer, cutoff_len=cutoff_len, truncation_policy="drop", teacher_chat_prefix_align=False
@@ -413,9 +533,11 @@ def enforce_exact_joint_valid_pair_count(
             teacher_tokenizer=teacher_tokenizer,
             teacher_chat_prefix_align=True,
         )
+        dom = str(t_row.get("domain") or r_row.get("domain") or "general").strip().lower() or "general"
         if len(proc_r) != 1 or len(proc_t_bare) != 1 or len(proc_t_chat) != 1:
             dropped_tokenization += 1
-            continue
+            dropped_tokenization_by_domain[dom] = dropped_tokenization_by_domain.get(dom, 0) + 1
+            return False
         if proc_t_bare[0]["labels"] != proc_t_chat[0]["labels"] or proc_t_bare[0]["input_ids"] != proc_t_chat[0]["input_ids"]:
             raise RuntimeError(f"Student input/label divergence between bare and chat-aligned tokenization on {rid!r}!")
 
@@ -423,6 +545,38 @@ def enforce_exact_joint_valid_pair_count(
         seen_p_hashes.add(ph)
         kept_r.append(dict(r_row))
         kept_t.append(dict(t_row))
+        kept_by_domain[dom] = kept_by_domain.get(dom, 0) + 1
+        if is_reserve:
+            replenished_by_domain[dom] = replenished_by_domain.get(dom, 0) + 1
+        return True
+
+    primary_domain_totals: Dict[str, int] = {}
+    for r_row, t_row in zip(aligned_r, aligned_t):
+        dom = str(t_row.get("domain") or r_row.get("domain") or "general").strip().lower() or "general"
+        primary_domain_totals[dom] = primary_domain_totals.get(dom, 0) + 1
+        if len(kept_r) >= required_count:
+            continue
+        _try_accept_pair(r_row, t_row, is_reserve=False)
+
+    primary_kept_count = len(kept_r)
+    desired_domains = dict(target_domain_counts) if target_domain_counts else dict(primary_domain_totals)
+    reserve_pairs = list(zip(res_r, res_t))
+
+    # Pass 1 on reserve: domain-matched (`like-for-like`) replenishment for any domain below desired count!
+    if len(kept_r) < required_count and reserve_pairs:
+        for r_row, t_row in reserve_pairs:
+            if len(kept_r) >= required_count:
+                break
+            dom = str(t_row.get("domain") or r_row.get("domain") or "general").strip().lower() or "general"
+            if kept_by_domain.get(dom, 0) < desired_domains.get(dom, 0):
+                _try_accept_pair(r_row, t_row, is_reserve=True)
+
+    # Pass 2 on reserve: fill any remaining global slot if a domain reserve exhausted
+    if len(kept_r) < required_count and reserve_pairs:
+        for r_row, t_row in reserve_pairs:
+            if len(kept_r) >= required_count:
+                break
+            _try_accept_pair(r_row, t_row, is_reserve=True)
 
     if len(kept_r) != required_count:
         raise ValueError(
@@ -434,7 +588,10 @@ def enforce_exact_joint_valid_pair_count(
     return kept_r, kept_t, {
         "joint_valid_examples": len(kept_r),
         "dropped_during_joint_tokenization": dropped_tokenization,
-        "replenished_from_reserve": max(0, len(kept_r) - (len(aligned_r) - dropped_tokenization)),
+        "dropped_during_joint_tokenization_by_domain": dropped_tokenization_by_domain,
+        "replenished_from_reserve": len(kept_r) - primary_kept_count,
+        "replenished_by_domain": replenished_by_domain,
+        "final_domain_counts": kept_by_domain,
         "guaranteed_optimizer_steps_mb4_ga4": steps_at_16,
     }
 
@@ -736,16 +893,26 @@ def build_math_heldout_1600(
         if include_ng8 and ng8:
             forbidden_math_ng8.update(ng8)
 
-    for it in math500_items:
+    math500_id_to_indices: Dict[str, List[int]] = {}
+    math500_ws_to_indices: Dict[str, List[int]] = {}
+    math500_norm_to_indices: Dict[str, List[int]] = {}
+    for m_idx, it in enumerate(math500_items):
         raw_id = str(it.get("unique_id") or it.get("id") or "").strip()
         if raw_id:
             forbidden_ids.add(raw_id)
+            math500_id_to_indices.setdefault(raw_id, []).append(m_idx)
             if raw_id.startswith("math500_"):
-                forbidden_ids.add(raw_id[len("math500_") :])
+                bare_id = raw_id[len("math500_") :]
+                forbidden_ids.add(bare_id)
+                math500_id_to_indices.setdefault(bare_id, []).append(m_idx)
         q_m500 = str(it.get("question") or it.get("problem") or "")
+        ws_m500 = " ".join(q_m500.strip().split())
+        if ws_m500:
+            math500_ws_to_indices.setdefault(ws_m500, []).append(m_idx)
         m_norm, _ = _canonical_math_problem_fingerprint(q_m500)
         if m_norm:
             math500_norms.add(m_norm)
+            math500_norm_to_indices.setdefault(m_norm, []).append(m_idx)
         _register_forbidden_text(q_m500, include_ng8=True)
 
     for it in gsm8k_test_items:
@@ -777,13 +944,22 @@ def build_math_heldout_1600(
         "duplicate_within_pool": 0,
     }
 
+    matched_math500_distinct_indices: Set[int] = set()
+
     for idx, row in enumerate(full_math_test_rows):
         uid = str(row.get("unique_id") or row.get("id") or f"math_test_{idx}").strip()
         prob = str(row.get("problem") or row.get("question") or "").strip()
+        ws_prob = " ".join(prob.split())
         sol = str(row.get("solution") or "")
         norm, ng8 = _canonical_math_problem_fingerprint(prob)
 
-        if uid in forbidden_ids or f"math500_{uid}" in forbidden_ids or (norm and norm in math500_norms):
+        id_hits = math500_id_to_indices.get(uid, []) + math500_id_to_indices.get(f"math500_{uid}", [])
+        ws_hits = math500_ws_to_indices.get(ws_prob, []) if ws_prob else []
+        if uid in forbidden_ids or f"math500_{uid}" in forbidden_ids or ws_hits or (norm and norm in math500_norms):
+            # Credit distinct MATH-500 coverage STRICTLY on exact ID or exact whitespace-normalized problem text
+            # (never on operator-stripped `norm`), while still excluding operator-stripped near-duplicates!
+            if id_hits or ws_hits:
+                matched_math500_distinct_indices.update(id_hits or ws_hits)
             excluded_counts["math500_or_id"] += 1
             continue
 
@@ -833,9 +1009,16 @@ def build_math_heldout_1600(
             }
         )
 
-    if require_exact_500_math500_exclusions and excluded_counts["math500_or_id"] != 500:
+    excluded_counts["math500_distinct_items_matched"] = len(matched_math500_distinct_indices)
+    if require_exact_500_math500_exclusions and (
+        len(math500_items) != 500
+        or len(matched_math500_distinct_indices) != 500
+        or excluded_counts["math500_or_id"] < 500
+    ):
         raise ValueError(
-            f"Expected exactly 500 MATH-500 exclusions from 5,000 MATH test split, got {excluded_counts['math500_or_id']}"
+            f"Expected all 500 distinct MATH-500 items to be matched & excluded from MATH test split, "
+            f"got distinct_matched={len(matched_math500_distinct_indices)}/{len(math500_items)}, "
+            f"total_math500_or_neardup_excluded={excluded_counts['math500_or_id']}"
         )
 
     total_eligible = sum(len(v) for v in eligible_by_stratum.values())
@@ -1483,44 +1666,55 @@ def compute_two_by_two_prefix_eos_factorial(
     if not (len(prefix_only_scores) == n and len(eos_only_scores) == n and len(k_chat_scores) == n) or n == 0:
         raise ValueError("All four 2x2 factorial score sequences must be non-empty and equal length.")
 
-    per_seed_prefix = [
-        0.5 * ((p - kb) + (kc - e))
-        for kb, p, e, kc in zip(k_bare_scores, prefix_only_scores, eos_only_scores, k_chat_scores)
-    ]
-    per_seed_eos = [
-        0.5 * ((e - kb) + (kc - p))
-        for kb, p, e, kc in zip(k_bare_scores, prefix_only_scores, eos_only_scores, k_chat_scores)
-    ]
-    per_seed_inter = [
-        kc - p - e + kb
-        for kb, p, e, kc in zip(k_bare_scores, prefix_only_scores, eos_only_scores, k_chat_scores)
-    ]
-    per_seed_total = [kc - kb for kb, kc in zip(k_bare_scores, k_chat_scores)]
+    # Exact rational arithmetic via `Fraction.limit_denominator` prevents IEEE-754 boundary drift
+    # (e.g., `(100, 800, 800, 1100) / 1319` -> `inter / tot == -400 / 1000 == -0.40` exact, NOT `-0.39999999999999997`, `Astra Round-7 #6`!)
+    kb_r = [Fraction(float(x)).limit_denominator(10_000_000) for x in k_bare_scores]
+    p_r = [Fraction(float(x)).limit_denominator(10_000_000) for x in prefix_only_scores]
+    e_r = [Fraction(float(x)).limit_denominator(10_000_000) for x in eos_only_scores]
+    kc_r = [Fraction(float(x)).limit_denominator(10_000_000) for x in k_chat_scores]
 
-    mean_kb = sum(k_bare_scores) / n
-    mean_p = sum(prefix_only_scores) / n
-    mean_e = sum(eos_only_scores) / n
-    mean_kc = sum(k_chat_scores) / n
-    d_pref = sum(per_seed_prefix) / n
-    d_eos = sum(per_seed_eos) / n
-    inter = sum(per_seed_inter) / n
-    tot = sum(per_seed_total) / n
+    per_seed_prefix_r = [Fraction(1, 2) * ((p - kb) + (kc - e)) for kb, p, e, kc in zip(kb_r, p_r, e_r, kc_r)]
+    per_seed_eos_r = [Fraction(1, 2) * ((e - kb) + (kc - p)) for kb, p, e, kc in zip(kb_r, p_r, e_r, kc_r)]
+    per_seed_inter_r = [kc - p - e + kb for kb, p, e, kc in zip(kb_r, p_r, e_r, kc_r)]
+    per_seed_total_r = [kc - kb for kb, kc in zip(kb_r, kc_r)]
+
+    mean_kb_r = sum(kb_r, Fraction(0)) / n
+    mean_p_r = sum(p_r, Fraction(0)) / n
+    mean_e_r = sum(e_r, Fraction(0)) / n
+    mean_kc_r = sum(kc_r, Fraction(0)) / n
+    d_pref_r = sum(per_seed_prefix_r, Fraction(0)) / n
+    d_eos_r = sum(per_seed_eos_r, Fraction(0)) / n
+    inter_r = sum(per_seed_inter_r, Fraction(0)) / n
+    tot_r = sum(per_seed_total_r, Fraction(0)) / n
+
+    per_seed_prefix = [float(x) for x in per_seed_prefix_r]
+    per_seed_eos = [float(x) for x in per_seed_eos_r]
+    per_seed_inter = [float(x) for x in per_seed_inter_r]
+
+    mean_kb = float(mean_kb_r)
+    mean_p = float(mean_p_r)
+    mean_e = float(mean_e_r)
+    mean_kc = float(mean_kc_r)
+    d_pref = float(d_pref_r)
+    d_eos = float(d_eos_r)
+    inter = float(inter_r)
+    tot = float(tot_r)
 
     dominant = "mixed_or_interaction"
-    if abs(tot) >= 0.01:
-        p_gain_frac = (mean_p - mean_kb) / tot
-        e_gain_frac = (mean_e - mean_kb) / tot
-        inter_frac = inter / tot
-        if p_gain_frac >= 0.70 and e_gain_frac >= 0.70 and inter_frac <= -0.40:
+    if abs(tot_r) >= Fraction(1, 100):
+        p_gain_frac_r = (mean_p_r - mean_kb_r) / tot_r
+        e_gain_frac_r = (mean_e_r - mean_kb_r) / tot_r
+        inter_frac_r = inter_r / tot_r
+        if p_gain_frac_r >= Fraction(70, 100) and e_gain_frac_r >= Fraction(70, 100) and inter_frac_r <= Fraction(-40, 100):
             dominant = "redundant_or_gate_either_fix_suffices"
-        elif p_gain_frac <= 0.35 and e_gain_frac <= 0.35 and inter_frac >= 0.40:
+        elif p_gain_frac_r <= Fraction(35, 100) and e_gain_frac_r <= Fraction(35, 100) and inter_frac_r >= Fraction(40, 100):
             dominant = "synergistic_and_gate_both_fixes_required"
-        elif abs(inter) <= 0.35 * abs(tot):
-            if (d_pref / tot) >= 0.70 and all((x * tot) > 0 for x in per_seed_prefix):
+        elif abs(inter_r) <= Fraction(35, 100) * abs(tot_r):
+            if (d_pref_r / tot_r) >= Fraction(70, 100) and all((x * tot_r) > 0 for x in per_seed_prefix_r):
                 dominant = "predominantly_teacher_prefix_conditioning"
-            elif (d_eos / tot) >= 0.70 and all((x * tot) > 0 for x in per_seed_eos):
+            elif (d_eos_r / tot_r) >= Fraction(70, 100) and all((x * tot_r) > 0 for x in per_seed_eos_r):
                 dominant = "predominantly_terminal_eos_masking"
-            elif (d_pref / tot) >= 0.25 and (d_eos / tot) >= 0.25:
+            elif (d_pref_r / tot_r) >= Fraction(25, 100) and (d_eos_r / tot_r) >= Fraction(25, 100):
                 dominant = "additive_dual_contribution"
 
     return {
@@ -1657,6 +1851,70 @@ def evaluate_step2_outcome_tree(
     ):
         raise ValueError(f"Expected {n_seeds} paired seed sequences for every primary Step-2 arm.")
 
+    # Astra Round-7 #1 Fix: Canonicalize item ordering by `str(item_id)` BEFORE any finite bootstrap resampling
+    # so identical scientific observations under any item-ID permutation produce bit-for-bit identical outcomes!
+    def _canonicalize_by_item_ids(
+        ids_opt: Optional[Sequence[Any]],
+        matrices: Sequence[Optional[Sequence[Sequence[float]]]],
+        label_dom: str,
+    ) -> Tuple[Optional[List[str]], List[Optional[List[List[float]]]]]:
+        if ids_opt is None:
+            return None, [[list(map(float, row)) for row in mat] if mat is not None else None for mat in matrices]
+        norm_ids: List[str] = []
+        for raw_i in ids_opt:
+            if raw_i is None or isinstance(raw_i, bool) or not str(raw_i).strip():
+                raise ValueError(f"{label_dom}: invalid empty/null item ID {raw_i!r} in outcome tree!")
+            norm_ids.append(str(raw_i).strip())
+        if len(set(norm_ids)) != len(norm_ids):
+            raise ValueError(f"{label_dom}: duplicate item IDs in outcome tree!")
+        order = sorted(range(len(norm_ids)), key=lambda k: norm_ids[k])
+        sorted_ids = [norm_ids[k] for k in order]
+        reordered_mats: List[Optional[List[List[float]]]] = []
+        for mat in matrices:
+            if mat is None:
+                reordered_mats.append(None)
+                continue
+            if any(len(row) != len(norm_ids) for row in mat):
+                raise ValueError(f"{label_dom}: seed vector length mismatch against item_ids ({len(norm_ids)})!")
+            reordered_mats.append([[float(row[k]) for k in order] for row in mat])
+        return sorted_ids, reordered_mats
+
+    item_ids_math, (
+        heldout_math_T_per_seed,
+        heldout_math_R_per_seed,
+        heldout_math_N_per_seed,
+        heldout_math_Kchat_per_seed,
+    ) = _canonicalize_by_item_ids(  # type: ignore[assignment]
+        item_ids_math,
+        (heldout_math_T_per_seed, heldout_math_R_per_seed, heldout_math_N_per_seed, heldout_math_Kchat_per_seed),
+        "math_heldout_1600",
+    )
+    item_ids_gsm, (
+        gsm8k_self_term_Kchat_per_seed,
+        gsm8k_self_term_Kbare_per_seed,
+        gsm8k_self_term_T_per_seed,
+    ) = _canonicalize_by_item_ids(  # type: ignore[assignment]
+        item_ids_gsm,
+        (gsm8k_self_term_Kchat_per_seed, gsm8k_self_term_Kbare_per_seed, gsm8k_self_term_T_per_seed),
+        "gsm8k_1319",
+    )
+
+    def _seed_level_student_t_ci95(seed_diffs: Sequence[float]) -> Dict[str, Any]:
+        """Exact two-sided 95% seed-level Student-t interval (`df = S - 1`, `Fable P1-13` co-reporting)."""
+        m_s = len(seed_diffs)
+        mean_d = sum(seed_diffs) / float(m_s)
+        if m_s < 2:
+            return {"df": 0, "se": None, "ci95_low": None, "ci95_high": None}
+        var_s = sum((x - mean_d) ** 2 for x in seed_diffs) / float(m_s - 1)
+        se_s = math.sqrt(var_s / float(m_s))
+        t_crit_95 = {2: 12.7062047364, 3: 4.30265272991, 4: 3.18244630528, 5: 2.7764451052}.get(m_s, 2.57058183661)
+        return {
+            "df": m_s - 1,
+            "se": se_s,
+            "ci95_low": mean_d - t_crit_95 * se_s,
+            "ci95_high": mean_d + t_crit_95 * se_s,
+        }
+
     def _avg_across_seeds(per_seed: Sequence[Sequence[float]], exp_n: Optional[int]) -> List[float]:
         n_items = len(per_seed[0])
         if n_items == 0 or any(len(s) != n_items for s in per_seed):
@@ -1702,6 +1960,7 @@ def evaluate_step2_outcome_tree(
             **hier_tn,
             "pooled_item_bootstrap": boot_tn_pooled,
             "per_seed_diffs": tn_seed_diffs,
+            "seed_level_t_ci95": _seed_level_student_t_ci95(tn_seed_diffs),
         }
     }
 
@@ -1768,12 +2027,14 @@ def evaluate_step2_outcome_tree(
             **hier_tr,
             "pooled_item_bootstrap": boot_tr_pooled,
             "per_seed_diffs": tr_seed_diffs,
+            "seed_level_t_ci95": _seed_level_student_t_ci95(tr_seed_diffs),
             "holm_p_value": holm_primary["co_primary_T_minus_R_math1600"],
         },
         "Kchat_minus_Kbare_selfterm_gsm8k": {
             **hier_stop,
             "pooled_item_bootstrap": boot_stop_pooled,
             "per_seed_diffs": stop_seed_diffs,
+            "seed_level_t_ci95": _seed_level_student_t_ci95(stop_seed_diffs),
             "holm_p_value": holm_primary["co_primary_Kchat_minus_Kbare_selfterm_gsm8k"],
         },
         "secondary_contrasts": secondary_out,

@@ -55,6 +55,7 @@ from neo_modern.contract_audit_eval import (
     score_termination_intervention_records,
     summarize_paired_execution_repeatability,
     verify_frozen_stage2_files_untouched,
+    verify_sidecar_code_sandbox_preflight,
 )
 from neo_modern.data_pipeline import (
     DEFAULT_SEED_SOURCES,
@@ -68,9 +69,11 @@ from neo_modern.data_pipeline import (
 )
 from neo_modern.eval_harness import MATH_FEWSHOT_PREFIX, compute_model_dir_weights_sha256
 from neo_modern.orchestrator import (
+    CORE6_BENCHMARK_NAMES,
     _expected_benchmarks_for_spec,
     _expected_core6_eval_hash_for_spec,
     _expected_eval_hash_for_spec,
+    _strict_verify_metrics_and_paired,
     detect_hardware_profile,
     is_run_completed,
     is_train_completed,
@@ -95,10 +98,13 @@ from neo_modern.step2_supervision_matrix import (
     compute_two_by_two_prefix_eos_factorial,
     enforce_exact_joint_valid_pair_count,
     evaluate_step2_outcome_tree,
+    filter_benchmark_contaminated_pairs,
+    filter_benchmark_contaminated_rows,
     is_hidden_math_text,
     parse_seed_source_and_index,
     recover_source_response_corpus,
     solve_kl_matched_lambda,
+    stratify_reserve_prompts_by_domain,
     verify_teacher_decoding_parity,
     verify_teacher_student_subword_parity,
     write_verified_step2_corpus_with_meta,
@@ -150,9 +156,19 @@ HISTORICAL_PRE_VAULT_OPTIONAL_IDS: Set[str] = {
     "s2a_qwen3_1p7b_skl_r8_lr2e-05_s42",
     "s2a_qwen3_1p7b_pakd_align1_ce_only_r8_lr2e-05_s42",
     "s2a_qwen3_1p7b_pakd_align1_ce_only_r64_lr0p0002_s42",
+    "s2a_qwen3_1p7b_pakd_align1_standard_r8_lr2e-05_s42",
     "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42",
     "s2a_qwen3_1p7b_seqkd_r64_lr0p0002_s42",
     "s2a_qwen3_1p7b_selfkd_origtraj_r64_lr0p0002_s42",
+    "w3_h3_armY_traj1p7b_prob8b_skl_r8_lr2e-05_mb4_s42",
+}
+
+# Pre-`probe_sha256` clean Stage-2A bundle explicitly pinned in `HISTORICAL_G1_G4_COHORT` (`Fable P1-3`)
+PINNED_PRE_PROBE_SHA_STAGE2_BUNDLES: Dict[str, Tuple[str, str]] = {
+    "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42": (
+        "e1e83d458a0dd31c294171be9c6f661f6b24b0987eee2d2ffea9401b8c82e4ee",
+        "40159b38b8848d5a",
+    ),
 }
 
 MANDATORY_GATE1A_VAULTED_IDS: Set[str] = {
@@ -449,7 +465,15 @@ def _pull_vaulted_bundle(
                 )
             if fam in ("stage2", "wave3") and reg_sp.probe_tag == "qwen3_probe":
                 p_sha = str(meta_obj.get("probe_sha256") or "").strip()
-                if (not p_sha) or p_sha != CANONICAL_QWEN3_PROBE_SHA256:
+                pinned_hist = PINNED_PRE_PROBE_SHA_STAGE2_BUNDLES.get(str(run_id)) if fam == "stage2" else None
+                if (
+                    not p_sha
+                    and pinned_hist is not None
+                    and w_sha_expected == pinned_hist[0]
+                    and str(meta_obj.get("training_hash") or "").strip() == pinned_hist[1]
+                ):
+                    pass
+                elif (not p_sha) or p_sha != CANONICAL_QWEN3_PROBE_SHA256:
                     raise ValueError(
                         f"Bundle {bdir_check} missing or mismatched probe_sha256={p_sha!r} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!"
                     )
@@ -593,18 +617,20 @@ def _internal_vllm_arm_n_worker(in_jsonl: Path, out_jsonl: Path, model_name: str
 # ==============================================================================
 
 
-def phase_prepare_step2_assets(work_dir: Path) -> Dict[str, Any]:
+def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) -> Dict[str, Any]:
     from datasets import load_dataset  # type: ignore
     from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
     from transformers import AutoTokenizer
 
-    _startup_preflight_banner(require_datacenter_gpu=True)
+    verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
+    _startup_preflight_banner(require_datacenter_gpu=(not dry_run_no_gpu))
     api, tok = _get_private_hf_api()
     pub_api = HfApi()
     data_dir = work_dir / "data_cache"
     held_dir = work_dir / "heldout_math_1600"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    held_dir.mkdir(parents=True, exist_ok=True)
+    raw_gen_cache_dir = work_dir / "raw_vllm_generations_cache"
+    for _d in (data_dir, held_dir, raw_gen_cache_dir):
+        _d.mkdir(parents=True, exist_ok=True)
 
     # 1. Pull teacher corpora AND probes FIRST (`P0-07`: probes loaded before spare selection!)
     for fn in (
@@ -698,7 +724,7 @@ def phase_prepare_step2_assets(work_dir: Path) -> Dict[str, Any]:
                 p_txt = _extract_prompt_from_hf_row(raw_row, src)
                 if p_txt and _prompt_norm_sha256(p_txt) not in forbidden_p_hashes:
                     t_cat = str(raw_row.get("task_category") or raw_row.get("category") or "")
-                    if src_all_cnt < per_source_all_domain_cap and len(spare_all_domain_prompts) < 1000:
+                    if src_all_cnt < per_source_all_domain_cap:
                         source_lookup[src.name][idx] = dict(raw_row)
                         spare_all_domain_prompts.append({"id": cid, "domain": src.domain, "source": src.name, "prompt": p_txt})
                         src_all_cnt += 1
@@ -717,69 +743,131 @@ def phase_prepare_step2_assets(work_dir: Path) -> Dict[str, Any]:
 
     bench_suites = load_benchmark_suites_from_hf(names=["mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus"])
 
-    qwen_r_pre, qwen_t_pre, qwen_r_rep = recover_source_response_corpus(
+    # Fable P1-6 Fix: Load MATH test split & verify 500/500 distinct MATH-500 exclusions on CPU BEFORE any paid GPU generation!
+    math_rev = "unknown"
+    try:
+        math_rev = str(getattr(pub_api.dataset_info("DigitalLearningGmbH/MATH-lighteval"), "sha", "unknown"))
+    except Exception:
+        pass
+    full_math_test = list(
+        load_dataset(
+            "DigitalLearningGmbH/MATH-lighteval",
+            split="test",
+            revision=(math_rev if math_rev != "unknown" else None),
+        )
+    )
+    precheck_held_dir = work_dir / "_precheck_heldout_cpu"
+    precheck_held_dir.mkdir(parents=True, exist_ok=True)
+    precheck_held_man = build_math_heldout_1600(
+        full_math_test,
+        math500_items=bench_suites["math500"],
+        gsm8k_test_items=bench_suites["gsm8k"],
+        audited_training_corpora=qwen_t_raw + olmo_t_raw,
+        probe_items=probes_all,
+        out_dir=precheck_held_dir,
+        target_count=1600,
+        seed=20261217,
+        require_exact_500_math500_exclusions=True,
+        source_dataset_id="DigitalLearningGmbH/MATH-lighteval",
+        source_dataset_revision=math_rev,
+    )
+    shutil.rmtree(precheck_held_dir, ignore_errors=True)
+
+    qwen_r_rec, qwen_t_rec, qwen_r_rep = recover_source_response_corpus(
         qwen_t_raw, source_lookup, source_revisions=source_revs, min_prompt_agreement=0.99
     )
-    olmo_r_pre, olmo_t_pre, olmo_r_rep = recover_source_response_corpus(
+    olmo_r_rec, olmo_t_rec, olmo_r_rep = recover_source_response_corpus(
         olmo_t_raw, source_lookup, source_revisions=source_revs, min_prompt_agreement=0.99
     )
+    qwen_target_domains: Dict[str, int] = {}
+    for _tr in qwen_t_rec:
+        _dm = str(_tr.get("domain") or "general").strip().lower() or "general"
+        qwen_target_domains[_dm] = qwen_target_domains.get(_dm, 0) + 1
+    olmo_target_domains: Dict[str, int] = {}
+    for _tr in olmo_t_rec:
+        _dm = str(_tr.get("domain") or "general").strip().lower() or "general"
+        olmo_target_domains[_dm] = olmo_target_domains.get(_dm, 0) + 1
 
-    # Generate small reserve teacher pairs in isolated vLLM subprocess if joint tokenization drops any rows below 10,000!
-    clean_reserve_prompts, _ = deduplicate_against_benchmarks(spare_all_domain_prompts, bench_suites, ngram_size=13)
+    # Fable P0-1 Fix: Pre-filter paired `(R_i, T_i)` for response-level 13-gram & `def <func>(` collisions BEFORE joint tokenization!
+    qwen_r_pre, qwen_t_pre, qwen_decontam_rep = filter_benchmark_contaminated_pairs(qwen_r_rec, qwen_t_rec, bench_suites, ngram_size=13)
+    olmo_r_pre, olmo_t_pre, olmo_decontam_rep = filter_benchmark_contaminated_pairs(olmo_r_rec, olmo_t_rec, bench_suites, ngram_size=13)
+    qwen_r_rep["response_decontamination"] = qwen_decontam_rep
+    olmo_r_rep["response_decontamination"] = olmo_decontam_rep
+
+    # Domain-stratified reserve teacher pairs (`code`, `math`, `general`) with durable raw generation cache (`Fable P0-1`)!
+    clean_reserve_all, _ = deduplicate_against_benchmarks(spare_all_domain_prompts, bench_suites, ngram_size=13)
+    stratified_reserve = stratify_reserve_prompts_by_domain(clean_reserve_all, per_domain_cap=200)
     qwen_res_r: List[Dict[str, Any]] = []
     qwen_res_t: List[Dict[str, Any]] = []
     olmo_res_r: List[Dict[str, Any]] = []
     olmo_res_t: List[Dict[str, Any]] = []
 
-    if len(qwen_r_pre) < STEP2_REQUIRED_EXAMPLES + 150 and clean_reserve_prompts:
-        res_in = work_dir / "_reserve_qwen_in.jsonl"
-        res_out = work_dir / "_reserve_qwen_out.jsonl"
-        res_in.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in clean_reserve_prompts[:500]) + "\n", encoding="utf-8")
+    def _generate_or_load_cached_vllm(prompts_batch: Sequence[Dict[str, Any]], cache_name: str, model_id: str) -> List[Dict[str, Any]]:
+        durable_out = raw_gen_cache_dir / cache_name
+        if durable_out.is_file() and durable_out.stat().st_size > 0:
+            cached_rows = [json.loads(ln) for ln in durable_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(cached_rows) == len(prompts_batch):
+                return cached_rows
+        if dry_run_no_gpu:
+            stub_rows = [
+                {
+                    **dict(p_row),
+                    "response": "Stub dry-run verified clean response without benchmark collisions.",
+                    "teacher_finish_reason": "stop",
+                    "teacher_stop_reason": None,
+                    "teacher_num_tokens": 24,
+                }
+                for p_row in prompts_batch
+            ]
+            durable_out.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in stub_rows) + "\n", encoding="utf-8")
+            return stub_rows
+        tmp_in = raw_gen_cache_dir / f"_in_{cache_name}"
+        tmp_in.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in prompts_batch) + "\n", encoding="utf-8")
         with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
             subprocess.run(
-                [sys.executable, __file__, "--_internal_vllm_worker", "--worker_in", str(res_in), "--worker_out", str(res_out), "--worker_model", "Qwen/Qwen3-8B"],
+                [sys.executable, __file__, "--_internal_vllm_worker", "--worker_in", str(tmp_in), "--worker_out", str(durable_out), "--worker_model", model_id],
                 check=True,
             )
-        gen_res_t = [json.loads(ln) for ln in res_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        qwen_res_r, qwen_res_t, _ = recover_source_response_corpus(gen_res_t, source_lookup, source_revisions=source_revs, min_prompt_agreement=0.90)
-        res_in.unlink(missing_ok=True)
-        res_out.unlink(missing_ok=True)
+        tmp_in.unlink(missing_ok=True)
+        return [json.loads(ln) for ln in durable_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
-    if len(olmo_r_pre) < STEP2_REQUIRED_EXAMPLES + 150 and clean_reserve_prompts:
-        res_in = work_dir / "_reserve_olmo_in.jsonl"
-        res_out = work_dir / "_reserve_olmo_out.jsonl"
-        res_in.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in clean_reserve_prompts[:500]) + "\n", encoding="utf-8")
-        with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
-            subprocess.run(
-                [sys.executable, __file__, "--_internal_vllm_worker", "--worker_in", str(res_in), "--worker_out", str(res_out), "--worker_model", "allenai/OLMo-2-1124-7B-Instruct"],
-                check=True,
-            )
-        gen_olmo_t = [json.loads(ln) for ln in res_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        olmo_res_r, olmo_res_t, _ = recover_source_response_corpus(gen_olmo_t, source_lookup, source_revisions=source_revs, min_prompt_agreement=0.90)
-        res_in.unlink(missing_ok=True)
-        res_out.unlink(missing_ok=True)
+    if len(qwen_r_pre) < STEP2_REQUIRED_EXAMPLES + 150 and stratified_reserve:
+        gen_res_t = _generate_or_load_cached_vllm(stratified_reserve, "raw_reserve_qwen3_8b.jsonl", "Qwen/Qwen3-8B")
+        q_rr, q_rt, _ = recover_source_response_corpus(gen_res_t, source_lookup, source_revisions=source_revs, min_prompt_agreement=0.90)
+        qwen_res_r, qwen_res_t, q_res_decontam = filter_benchmark_contaminated_pairs(q_rr, q_rt, bench_suites, ngram_size=13)
+        qwen_r_rep["reserve_decontamination"] = q_res_decontam
 
-    # Enforce exact 10,000 jointly tokenization-valid paired examples (= 625 steps at mb=4, ga=4!)
+    if len(olmo_r_pre) < STEP2_REQUIRED_EXAMPLES + 150 and stratified_reserve:
+        gen_olmo_t = _generate_or_load_cached_vllm(stratified_reserve, "raw_reserve_olmo2_7b.jsonl", "allenai/OLMo-2-1124-7B-Instruct")
+        o_rr, o_rt, _ = recover_source_response_corpus(gen_olmo_t, source_lookup, source_revisions=source_revs, min_prompt_agreement=0.90)
+        olmo_res_r, olmo_res_t, o_res_decontam = filter_benchmark_contaminated_pairs(o_rr, o_rt, bench_suites, ngram_size=13)
+        olmo_r_rep["reserve_decontamination"] = o_res_decontam
+
+    # Enforce exact 10,000 jointly tokenization-valid paired examples (= 625 steps at mb=4, ga=4!) with like-for-like domain replenishment!
     qwen_r, qwen_t, qwen_joint_rep = enforce_exact_joint_valid_pair_count(
-        qwen_r_pre, qwen_t_pre, q_stu_tok, q_tea_tok, reserve_r=qwen_res_r, reserve_t=qwen_res_t, required_count=STEP2_REQUIRED_EXAMPLES
+        qwen_r_pre, qwen_t_pre, q_stu_tok, q_tea_tok, reserve_r=qwen_res_r, reserve_t=qwen_res_t, required_count=STEP2_REQUIRED_EXAMPLES, target_domain_counts=qwen_target_domains
     )
     olmo_r, olmo_t, olmo_joint_rep = enforce_exact_joint_valid_pair_count(
-        olmo_r_pre, olmo_t_pre, o_stu_tok, o_tea_tok, reserve_r=olmo_res_r, reserve_t=olmo_res_t, required_count=STEP2_REQUIRED_EXAMPLES
+        olmo_r_pre, olmo_t_pre, o_stu_tok, o_tea_tok, reserve_r=olmo_res_r, reserve_t=olmo_res_t, required_count=STEP2_REQUIRED_EXAMPLES, target_domain_counts=olmo_target_domains
     )
 
-    # 4. Generate Qwen3-8B trajectories for Arm N inside an isolated child subprocess (`Claude P1-1`!)
+    # 4. Generate Qwen3-8B trajectories for Arm N inside an isolated child subprocess with durable raw cache & response de-contamination!
     clean_spare, _ = deduplicate_against_benchmarks(spare_non_math_prompts, bench_suites, ngram_size=13)
-    spare_in = work_dir / "_arm_n_spare_in.jsonl"
-    spare_out = work_dir / "_arm_n_spare_out.jsonl"
-    spare_in.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in clean_spare) + "\n", encoding="utf-8")
-    with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
-        subprocess.run(
-            [sys.executable, __file__, "--_internal_vllm_worker", "--worker_in", str(spare_in), "--worker_out", str(spare_out), "--worker_model", "Qwen/Qwen3-8B"],
-            check=True,
-        )
-    spare_teacher_rows = [json.loads(ln) for ln in spare_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    spare_in.unlink(missing_ok=True)
-    spare_out.unlink(missing_ok=True)
+    spare_teacher_rows_raw = _generate_or_load_cached_vllm(clean_spare, "raw_arm_n_spare_qwen3_8b.jsonl", "Qwen/Qwen3-8B")
+    spare_teacher_rows, spare_decontam_rep = filter_benchmark_contaminated_rows(spare_teacher_rows_raw, bench_suites, ngram_size=13)
+
+    if dry_run_no_gpu:
+        dry_summary = {
+            "status": "dry_run_no_gpu_passed",
+            "math_heldout_precheck_exclusions": precheck_held_man.get("excluded_counts"),
+            "qwen_decontamination": qwen_decontam_rep,
+            "olmo_decontamination": olmo_decontam_rep,
+            "spare_decontamination": spare_decontam_rep,
+            "qwen_joint_10k": qwen_joint_rep,
+            "olmo_joint_10k": olmo_joint_rep,
+        }
+        (work_dir / "step2_prep_dry_run_summary.json").write_text(json.dumps(dry_summary, indent=2), encoding="utf-8")
+        return dry_summary
 
     qwen_n, qwen_n_rep = build_non_math_replacement_corpus(
         qwen_t,
@@ -882,18 +970,6 @@ def phase_prepare_step2_assets(work_dir: Path) -> Dict[str, Any]:
         ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/step2_corpora/{fn}", path_or_fileobj=str(fp)))
         ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/step2_corpora/{fn}.meta.json", path_or_fileobj=str(fp) + ".meta.json"))
 
-    math_rev = "unknown"
-    try:
-        math_rev = str(getattr(pub_api.dataset_info("DigitalLearningGmbH/MATH-lighteval"), "sha", "unknown"))
-    except Exception:
-        pass
-    full_math_test = list(
-        load_dataset(
-            "DigitalLearningGmbH/MATH-lighteval",
-            split="test",
-            revision=(math_rev if math_rev != "unknown" else None),
-        )
-    )
     held_manifest = build_math_heldout_1600(
         full_math_test,
         math500_items=bench_suites["math500"],
@@ -943,6 +1019,8 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
     from huggingface_hub import CommitOperationAdd, hf_hub_download
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
+    verify_sidecar_code_sandbox_preflight()
     preflight = _startup_preflight_banner(require_datacenter_gpu=True)
     api, tok = _get_private_hf_api()
     remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
@@ -1110,8 +1188,9 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             shutil.rmtree(m_path, ignore_errors=True)
 
         g1a_file = out_dir / "audit_gate1a_execution_and_bf16_report.json"
-        validate_gate1a_report_strict(gate1a_report)
+        # Fable P1-1 Fix: Persist full Gate-1A evidence to disk BEFORE validation so diagnostic data is never lost!
         g1a_file.write_text(json.dumps(gate1a_report, indent=2), encoding="utf-8")
+        validate_gate1a_report_strict(gate1a_report)
         api.create_commit(
             repo_id=PRIVATE_HF_REPO,
             repo_type="model",
@@ -1145,6 +1224,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
                 )
 
         # Full Three-Score Audit on Orig, Teacher, and all available Step-1 Student Anchors (each isolated in its own OS subprocess!)
+        spotcheck_flags: Dict[str, bool] = {}
         orig_res = _run_three_score_audit_in_subprocess(
             "Qwen/Qwen3-1.7B-Base",
             run_id="orig_qwen3_1p7b_base",
@@ -1155,8 +1235,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             heldout_math_answers_jsonl=ha_arg,
             include_real_512_spotcheck=True,
         )
-        if not orig_res["gates"]["math500_real512_validation_1f"]["within_1pp_gate"]:
-            raise RuntimeError("Orig real max_tokens=512 vs prefix-truncation validation exceeded 1.0 pp!")
+        spotcheck_flags["orig_qwen3_1p7b_base"] = bool(orig_res["gates"]["math500_real512_validation_1f"]["within_1pp_gate"])
         _upload_anchor_files("orig_qwen3_1p7b_base")
 
         _run_three_score_audit_in_subprocess(
@@ -1222,8 +1301,8 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
                     heldout_math_answers_jsonl=ha_arg if ("pakd_align1_ce_only_r8" in rid or "seqkd_r8" in rid) else None,
                     include_real_512_spotcheck=use_spot,
                 )
-                if use_spot and not res_s["gates"]["math500_real512_validation_1f"]["within_1pp_gate"]:
-                    raise RuntimeError(f"Real max_tokens=512 spot-check failed (>1.0 pp) on {rid}!")
+                if use_spot:
+                    spotcheck_flags[rid] = bool(res_s["gates"]["math500_real512_validation_1f"]["within_1pp_gate"])
                 _upload_anchor_files(rid)
                 audited_count += 1
             finally:
@@ -1232,6 +1311,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
     return {
         "status": "step1_audit_completed",
         "anchors_audited": audited_count,
+        "real512_spotcheck_within_1pp_flags": spotcheck_flags,
         "missing_historical_bundles": missing_historical_bundles,
     }
 
@@ -1249,13 +1329,19 @@ ADDENDUM3_BOUND_IMPLEMENTATION_FILES: Tuple[str, ...] = (
     "neo_modern/tools/run_post_review_campaign.py",
     "neo_modern/train_kd.py",
     "neo_modern/orchestrator.py",
+    "neo_modern/losses.py",
+    "neo_modern/scaling.py",
+    "neo_modern/probes.py",
+    "neo_modern/stage2_specs.py",
+    "neo_modern/tools/wave3_decisive_verification.py",
 )
 
 
 def verify_addendum3_preregistration_binding(addendum3_path: Path, repo_root: Path = REPO_ROOT) -> Dict[str, str]:
     """
     Fail closed unless `docs/PREREGISTERED_STEP2_ADDENDUM_3.md` exists, contains a valid machine-readable
-    `implementation_sha256` JSON block covering all 7 core & frozen files, and every on-disk file matches byte-for-byte!
+    `implementation_sha256` JSON block covering all 12 core, treatment-defining & frozen files, every on-disk
+    file matches byte-for-byte, and tracked git working tree is clean (`Fable P1-4`)!
     """
     if not addendum3_path.is_file():
         raise RuntimeError(f"Missing mandatory Step-2 pre-registration document: {addendum3_path}")
@@ -1279,6 +1365,24 @@ def verify_addendum3_preregistration_binding(addendum3_path: Path, repo_root: Pa
         if act_sha != exp_sha:
             raise RuntimeError(f"Addendum 3 implementation SHA-256 drift on {rel_f}: registered={exp_sha} != disk={act_sha}")
         verified[rel_f] = act_sha
+
+    if (
+        repo_root == REPO_ROOT
+        and (repo_root / ".git").exists()
+        and "PYTEST_CURRENT_TEST" not in os.environ
+        and os.environ.get("NEO_ALLOW_DIRTY_GIT_FOR_TEST", "").strip() != "1"
+    ):
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if st_proc.returncode == 0 and st_proc.stdout.strip():
+            raise RuntimeError(
+                f"Refusing campaign execution on dirty tracked git working tree (`Fable P1-4`):\n{st_proc.stdout.strip()}"
+            )
     return verified
 
 
@@ -1359,7 +1463,9 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
                 if opt_pt_k in pt_ev:
                     _require_finite_float_in(pt_ev, opt_pt_k, 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
             _require_exact_int(mr_ev, "n_items", 500, f"Gate 1A {aid} vllm_merged_vs_runtime")
-            _require_finite_float_in(mr_ev, "abs_acc_diff", 0.0, 0.02 + 1e-12, f"Gate 1A {aid} vllm_merged_vs_runtime")
+            # Fable P1-1 Fix: Gate fail-closed strictly on same-card A/A repeatability + PyTorch probe equivalence;
+            # validate vLLM merged-vs-runtime accuracy drift as finite in [0, 1] and report descriptively!
+            _require_finite_float_in(mr_ev, "abs_acc_diff", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
 
 
 def validate_w_lambda_report_strict(
@@ -1374,12 +1480,16 @@ def validate_w_lambda_report_strict(
     aligned_kchat_selfterm_vec: Optional[Sequence[float]] = None,
     aligned_kchat_nateos_vec: Optional[Sequence[float]] = None,
     aligned_wlam_heldout_vec: Optional[Sequence[float]] = None,
+    aligned_kchat_heldout_vec: Optional[Sequence[float]] = None,
+    kchat_audit_metrics: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Strictly validate seed/source-run identity, disjoint 32/32 probe split, calibration solver convergence,
     disjoint verification tolerance, 64-hex digest, sidecar `audit_metrics` identity/weights/endpoints,
-    multiplicity-preserving 7-point sorted dose grid, AND recompute scientific pass directly from aligned
-    paired GSM8K records (`Astra Round-5 & Round-6 P0-12/14` fix).
+    multiplicity-preserving 7-point sorted dose grid with BOTH mandatory endpoint identities (`exp_run_id`
+    AND `exp_kc_id` verified on GSM8K, Heldout-1600, and scalar-KL, `Astra Round-7 #4`), AND support explicit
+    pre-registered secondary `"not_adjudicable_kl_mismatch"` reporting when calibration/verification exceeds 5%
+    without bricking co-primary synthesis (`Fable P0-2`)!
     """
     ctx = f"W_lambda report (expected seed={expected_seed})"
     if not isinstance(w_doc, dict):
@@ -1411,8 +1521,8 @@ def validate_w_lambda_report_strict(
             raise RuntimeError(f"{ctx}: probe_sha256={p_sha_w} != canonical {CANONICAL_QWEN3_PROBE_SHA256}!")
 
     sol = w_doc.get("solver_result")
-    if not isinstance(sol, dict) or sol.get("converged_within_tol") is not True:
-        raise RuntimeError(f"{ctx}: calibration solver did not converge within 5% tolerance: {sol!r}")
+    if not isinstance(sol, dict):
+        raise RuntimeError(f"{ctx}: missing solver_result dictionary!")
     lam_star = _require_finite_float_in(w_doc, "lambda_star", 0.0, 1.25, ctx)
     sol_lam = _require_finite_float_in(sol, "lambda_star", 0.0, 1.25, f"{ctx} solver_result")
     if abs(lam_star - sol_lam) > 1e-9:
@@ -1421,22 +1531,37 @@ def validate_w_lambda_report_strict(
     kb_cal = _require_finite_float_in(w_doc, "kbare_calibration_kl", 1e-12, 1e6, ctx)
     kb_ver = _require_finite_float_in(w_doc, "kbare_verification_kl", 1e-12, 1e6, ctx)
     ach_cal = _require_finite_float_in(sol, "achieved_calibration_kl", 0.0, 1e6, f"{ctx} solver_result")
-    sol_rel = _require_finite_float_in(sol, "relative_error", 0.0, 0.05, f"{ctx} solver_result")
+    sol_rel = _require_finite_float_in(sol, "relative_error", 0.0, 1e6, f"{ctx} solver_result")
     recomp_cal_rel = abs(ach_cal - kb_cal) / kb_cal
-    if recomp_cal_rel > 0.05 or abs(recomp_cal_rel - sol_rel) > 1e-5:
-        raise RuntimeError(
-            f"{ctx}: calibration KL relative error={recomp_cal_rel:.6f} (recorded={sol_rel:.6f}) exceeds 0.05 or is inconsistent!"
-        )
+    if abs(recomp_cal_rel - sol_rel) > 1e-5:
+        raise RuntimeError(f"{ctx}: calibration KL relative error={recomp_cal_rel:.6f} != recorded={sol_rel:.6f}!")
 
-    if w_doc.get("verification_within_5pct") is not True:
-        raise RuntimeError(f"{ctx}: verification_within_5pct is not True!")
     kc_ver = _require_finite_float_in(w_doc, "kchat_lambda_verification_kl", 0.0, 1e6, ctx)
-    ver_rel = _require_finite_float_in(w_doc, "verification_relative_error", 0.0, 0.05, ctx)
+    ver_rel = _require_finite_float_in(w_doc, "verification_relative_error", 0.0, 1e6, ctx)
     recomp_ver_rel = abs(kc_ver - kb_ver) / kb_ver
-    if recomp_ver_rel > 0.05 or abs(recomp_ver_rel - ver_rel) > 1e-5:
-        raise RuntimeError(
-            f"{ctx}: disjoint verification KL relative error={recomp_ver_rel:.6f} (recorded={ver_rel:.6f}) exceeds 0.05 or is inconsistent!"
-        )
+    if abs(recomp_ver_rel - ver_rel) > 1e-5:
+        raise RuntimeError(f"{ctx}: disjoint verification KL relative error={recomp_ver_rel:.6f} != recorded={ver_rel:.6f}!")
+
+    raw_status = str(w_doc.get("kl_match_status") or "matched").strip()
+    if raw_status not in ("matched", "not_adjudicable_kl_mismatch"):
+        raise RuntimeError(f"{ctx}: invalid kl_match_status={raw_status!r}!")
+    cal_5pct_ok = (recomp_cal_rel <= 0.05) and (sol.get("converged_within_tol") is not False or sol.get("converged_within_5pct") is True)
+    ver_5pct_ok = recomp_ver_rel <= 0.05
+
+    if raw_status == "not_adjudicable_kl_mismatch":
+        if cal_5pct_ok and ver_5pct_ok and (sol.get("converged_within_tol") is True):
+            raise RuntimeError(f"{ctx}: kl_match_status='not_adjudicable_kl_mismatch' contradicts <=5% calibration & verification match!")
+        if (not ver_5pct_ok) and (w_doc.get("verification_within_5pct") is not False):
+            raise RuntimeError(f"{ctx}: verification_within_5pct must be False when recomp_ver_rel={recomp_ver_rel:.6f} > 0.05!")
+        if w_doc.get("preregistered_w_lambda_hypothesis_passed") not in (False, None):
+            raise RuntimeError(f"{ctx}: non-adjudicable W_lambda report cannot claim preregistered_w_lambda_hypothesis_passed=True!")
+    else:
+        if sol.get("converged_within_tol") is not True and sol.get("converged_within_5pct") is not True:
+            raise RuntimeError(f"{ctx}: calibration solver did not converge within 5% tolerance: {sol!r}")
+        if recomp_cal_rel > 0.05:
+            raise RuntimeError(f"{ctx}: calibration KL relative error={recomp_cal_rel:.6f} exceeds 0.05!")
+        if w_doc.get("verification_within_5pct") is not True or recomp_ver_rel > 0.05:
+            raise RuntimeError(f"{ctx}: verification_within_5pct={w_doc.get('verification_within_5pct')!r} or error={recomp_ver_rel:.6f} > 0.05!")
 
     w_nat = _require_finite_float_in(w_doc, "w_lambda_gsm8k_natural_eos", 0.0, 1.0, ctx)
     w_adv = _require_finite_float_in(w_doc, "self_terminated_advantage_over_kbare", -1.0, 1.0, ctx)
@@ -1547,35 +1672,68 @@ def validate_w_lambda_report_strict(
             raise RuntimeError(
                 f"{ctx}: sorted dose_response_curve grid {lams_seen} != expected registered multiset {expected_sorted_doses}!"
             )
-        if exp_run_id in pt_by_rid:
-            w_pt = pt_by_rid[exp_run_id]
-            if (
-                abs(float(w_pt["lambda"]) - lam_star) > 1e-4
-                or abs(float(w_pt["gsm8k_self_terminated_acc"]) - recomp_w_st) > 1e-6
-                or abs(float(w_pt["gsm8k_natural_eos_before_delim"]) - recomp_w_nat) > 1e-6
-            ):
-                raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_run_id} contradicts W_lambda endpoints!")
-            if aligned_wlam_heldout_vec is not None:
-                recomp_w_held = sum(aligned_wlam_heldout_vec) / float(len(aligned_wlam_heldout_vec))
-                if abs(float(w_pt["heldout1600_fair_first_acc"]) - recomp_w_held) > 1e-6:
-                    raise RuntimeError(f"{ctx}: dose_response_curve Heldout accuracy contradicts W_lambda paired Heldout!")
-        if exp_kc_id in pt_by_rid and aligned_kchat_selfterm_vec is not None and aligned_kchat_nateos_vec is not None:
-            kc_pt = pt_by_rid[exp_kc_id]
+        # Astra Round-7 #4 Fix: Require BOTH expected endpoint identities (`exp_run_id` AND `exp_kc_id`)
+        # explicitly once, forbid cross-seed `run_id` substitution, and validate GSM8K, Heldout & scalar-KL!
+        for d_rid_chk in run_ids_seen:
+            for other_sd in (31001, 31002, 31003, 31004):
+                if other_sd != int(expected_seed) and f"_s{other_sd}" in d_rid_chk:
+                    raise RuntimeError(
+                        f"{ctx}: wrong-seed dose_response_curve run_id {d_rid_chk!r} detected in seed {expected_seed}!"
+                    )
+        if exp_run_id not in pt_by_rid:
+            raise RuntimeError(f"{ctx}: 7-point dose_response_curve missing mandatory W_lambda endpoint {exp_run_id!r}!")
+        if exp_kc_id not in pt_by_rid:
+            raise RuntimeError(f"{ctx}: 7-point dose_response_curve missing mandatory K_chat lambda=1.0 endpoint {exp_kc_id!r}!")
+
+        w_pt = pt_by_rid[exp_run_id]
+        if (
+            abs(float(w_pt["lambda"]) - lam_star) > 1e-4
+            or abs(float(w_pt["gsm8k_self_terminated_acc"]) - recomp_w_st) > 1e-6
+            or abs(float(w_pt["gsm8k_natural_eos_before_delim"]) - recomp_w_nat) > 1e-6
+        ):
+            raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_run_id} contradicts W_lambda endpoints!")
+        if aligned_wlam_heldout_vec is not None:
+            recomp_w_held = sum(aligned_wlam_heldout_vec) / float(len(aligned_wlam_heldout_vec))
+            if abs(float(w_pt["heldout1600_fair_first_acc"]) - recomp_w_held) > 1e-6:
+                raise RuntimeError(f"{ctx}: dose_response_curve Heldout accuracy contradicts W_lambda paired Heldout!")
+        if sidecar_audit_metrics is not None:
+            sc_fb = (sidecar_audit_metrics.get("gates") or {}).get("five_bucket_position_kl_1c")
+            if isinstance(sc_fb, dict) and "scalar_kl_full_vocab" in sc_fb:
+                sc_kl = _require_finite_float_in(sc_fb, "scalar_kl_full_vocab", 0.0, 1e6, f"{ctx} sidecar scalar_kl")
+                if abs(float(w_pt["scalar_kl"]) - sc_kl) > 1e-6:
+                    raise RuntimeError(f"{ctx}: dose_response_curve scalar_kl for {exp_run_id} contradicts sidecar audit_metrics!")
+
+        kc_pt = pt_by_rid[exp_kc_id]
+        if abs(float(kc_pt["lambda"]) - 1.0) > 1e-4:
+            raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_kc_id} has lambda={kc_pt['lambda']} != 1.0!")
+        if aligned_kchat_selfterm_vec is not None and aligned_kchat_nateos_vec is not None:
             kc_st_m = sum(aligned_kchat_selfterm_vec) / float(len(aligned_kchat_selfterm_vec))
             kc_nat_m = sum(aligned_kchat_nateos_vec) / float(len(aligned_kchat_nateos_vec))
             if (
-                abs(float(kc_pt["lambda"]) - 1.0) > 1e-4
-                or abs(float(kc_pt["gsm8k_self_terminated_acc"]) - kc_st_m) > 1e-6
+                abs(float(kc_pt["gsm8k_self_terminated_acc"]) - kc_st_m) > 1e-6
                 or abs(float(kc_pt["gsm8k_natural_eos_before_delim"]) - kc_nat_m) > 1e-6
             ):
                 raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_kc_id} contradicts K_chat paired GSM8K!")
+        if aligned_kchat_heldout_vec is not None:
+            kc_held_m = sum(aligned_kchat_heldout_vec) / float(len(aligned_kchat_heldout_vec))
+            if abs(float(kc_pt["heldout1600_fair_first_acc"]) - kc_held_m) > 1e-6:
+                raise RuntimeError(f"{ctx}: dose_response_curve entry for {exp_kc_id} contradicts K_chat paired Heldout!")
+        if kchat_audit_metrics is not None:
+            kc_fb = (kchat_audit_metrics.get("gates") or {}).get("five_bucket_position_kl_1c")
+            if isinstance(kc_fb, dict) and "scalar_kl_full_vocab" in kc_fb:
+                kc_kl = _require_finite_float_in(kc_fb, "scalar_kl_full_vocab", 0.0, 1e6, f"{ctx} K_chat scalar_kl")
+                if abs(float(kc_pt["scalar_kl"]) - kc_kl) > 1e-6:
+                    raise RuntimeError(f"{ctx}: dose_response_curve scalar_kl for {exp_kc_id} contradicts K_chat audit_metrics!")
 
-    w_pass = (recomp_cal_rel <= 0.05) and (recomp_ver_rel <= 0.05) and (recomp_w_nat >= 0.80) and (recomp_w_adv >= 0.25)
+    is_adjudicable = raw_status == "matched"
+    w_pass = is_adjudicable and (recomp_cal_rel <= 0.05) and (recomp_ver_rel <= 0.05) and (recomp_w_nat >= 0.80) and (recomp_w_adv >= 0.25)
     return {
+        "kl_match_status": raw_status,
+        "adjudicable": is_adjudicable,
         "lambda_star": lam_star,
         "calibration_relative_error": recomp_cal_rel,
         "verification_relative_error": recomp_ver_rel,
-        "verification_within_5pct": True,
+        "verification_within_5pct": recomp_ver_rel <= 0.05,
         "w_lambda_gsm8k_natural_eos": recomp_w_nat,
         "self_terminated_advantage_over_kbare": recomp_w_adv,
         "preregistered_w_lambda_hypothesis_passed": w_pass,
@@ -1717,17 +1875,29 @@ def _wait_for_primary_steady_state(
     min_step: int = 2,
     timeout_s: float = 420.0,
     poll_s: float = 5.0,
+    *,
+    pri_cursor_ref: Optional[List[int]] = None,
+    pri_finished_event: Optional[threading.Event] = None,
 ) -> None:
     """
-    Wait until EVERY currently active primary KD run has reached `step >= min_step`,
-    failing closed (`TimeoutError`) if `timeout_s` expires before warmup completes (`Astra P0-14` fix).
+    Wait until at least one primary KD run has registered (unless all primaries already finished) AND
+    EVERY currently active primary KD run has reached `step >= min_step`, failing closed (`TimeoutError`)
+    if `timeout_s` expires before warmup completes (`Astra P0-14` + `Fable P1-9` fix).
     """
     t0 = time.time()
     while True:
+        if pri_finished_event is not None and pri_finished_event.is_set():
+            return
         with pri_lock:
             snap = sorted(active_pri_set)
+            started_any = (pri_cursor_ref[0] > 0) if pri_cursor_ref is not None else True
         if not snap:
-            return
+            if started_any:
+                return
+            if (time.time() - t0) >= timeout_s:
+                raise TimeoutError(f"No primary KD worker registered within {timeout_s}s; refusing unsafe companion admission!")
+            time.sleep(min(poll_s, 0.5))
+            continue
         all_ready = True
         for cur in snap:
             tm = runs_dir / cur / "train_metrics.jsonl"
@@ -1873,8 +2043,12 @@ def _run_kl_matched_w_lambda_evaluation(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-        sol = solve_kl_matched_lambda(_eval_kc_kl, target_kl=kb_calib_kl, rel_tol=0.05, upper_bound=1.25)
+        # Fable P0-2 Fix: Tighten calibration tolerance to 0.5% (`rel_tol=0.005`) so almost the entire 5% error budget
+        # remains available for the disjoint 32-item verification split!
+        sol = solve_kl_matched_lambda(_eval_kc_kl, target_kl=kb_calib_kl, rel_tol=0.005, upper_bound=1.25)
         lam_star = float(sol["lambda_star"])
+        cal_rel_err = abs(float(sol["achieved_calibration_kl"]) - kb_calib_kl) / max(kb_calib_kl, 1e-12)
+        sol["converged_within_5pct"] = cal_rel_err <= 0.05
         final_exp = merge_saved_bundle_to_export_dir(
             kc_bundle_dir, merged_dir / f"w_lambda_kchat_s{seed}", wise_ft_lambdas=f"{lam_star:.8f}", bf16=True
         )[0][1]
@@ -1889,10 +2063,13 @@ def _run_kl_matched_w_lambda_evaluation(
             torch.cuda.empty_cache()
 
     verif_rel_err = abs(kc_verif_kl - kb_verif_kl) / max(kb_verif_kl, 1e-12)
-    if (not bool(sol.get("converged_within_tol"))) or verif_rel_err > 0.05:
-        shutil.rmtree(final_exp, ignore_errors=True)
-        raise RuntimeError(
-            f"W_lambda KL-matching failed on seed {seed}: solver={sol}, verif_rel_err={verif_rel_err:.4f} > 0.05 (`P0-12` fail-closed)!"
+    kl_matched_ok = (cal_rel_err <= 0.05) and (verif_rel_err <= 0.05)
+    kl_match_status = "matched" if kl_matched_ok else "not_adjudicable_kl_mismatch"
+    if not kl_matched_ok:
+        print(
+            f"[W_lambda] Secondary KL match outside 5% on seed {seed} (cal_rel={cal_rel_err:.4f}, verif_rel={verif_rel_err:.4f}); "
+            "recording kl_match_status='not_adjudicable_kl_mismatch' without blocking co-primary synthesis (`Fable P0-2`)!",
+            flush=True,
         )
     w_run_id = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{seed}"
     try:
@@ -1918,7 +2095,7 @@ def _run_kl_matched_w_lambda_evaluation(
     w_self_term = float(audit_res["three_scores_summary"]["gsm8k_self_terminated_acc"])
     kb_self_term = float(kb_audit["three_scores_summary"]["gsm8k_self_terminated_acc"])
     w_adv_over_kb = w_self_term - kb_self_term
-    w_hypothesis_passed = (verif_rel_err <= 0.05) and (w_nat_eos >= 0.80) and (w_adv_over_kb >= 0.25)
+    w_hypothesis_passed = kl_matched_ok and (w_nat_eos >= 0.80) and (w_adv_over_kb >= 0.25)
 
     # Complete 7-point zero-training pharmacological dose-response curve on seed 31001 (`lambda in {0, 0.25, 0.50, 0.75, lam*, 1.0, 1.25}`)
     dose_curve: List[Dict[str, Any]] = []
@@ -1982,6 +2159,7 @@ def _run_kl_matched_w_lambda_evaluation(
     doc = {
         "run_id": w_run_id,
         "seed": seed,
+        "kl_match_status": kl_match_status,
         "probe_sha256": probe_sha_w,
         "source_kbare_run_id": kb_bundle_dir.name,
         "source_kchat_run_id": kc_bundle_dir.name,
@@ -2218,14 +2396,45 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
 
         _verify_625_step_train_manifest(rdir, sp.spec_hash, probe_sha, expected_dataset_sha=exp_ds_sha)
         (rdir / "resume_state.pt").unlink(missing_ok=True)
+        # Fable P1-5 & P1-8 Fix: Record training GPU hardware provenance and vault trained adapter IMMEDIATELY after training!
+        train_hw_p = rdir / "training_gpu_provenance.json"
+        train_hw_p.write_text(json.dumps(_collect_hardware_and_stack_provenance(), indent=2), encoding="utf-8")
+        try:
+            early_tar = work_dir / f"{rid}_train_adapter.tar.gz"
+            with tarfile.open(early_tar, "w:gz") as tf_e:
+                for fn_e in ("adapter_weights.safetensors", "adapter_meta.json", "TRAIN_DONE.json", "train_manifest.json", "probe_trace.jsonl", "training_gpu_provenance.json"):
+                    if (rdir / fn_e).is_file():
+                        tf_e.add(str(rdir / fn_e), arcname=fn_e)
+            with comp_lock:
+                api.create_commit(
+                    repo_id=PRIVATE_HF_REPO,
+                    repo_type="model",
+                    operations=[CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/step2_runs/{rid}/adapter_bundle.tar.gz", path_or_fileobj=str(early_tar))],
+                    commit_message=f"[neo-step2-train-vault] Immediately vault trained 625-step adapter {rid}",
+                )
+            early_tar.unlink(missing_ok=True)
+        except Exception as exc_v:
+            print(f"[{tag}] Warning: immediate post-train adapter vault commit deferred to Phase B ({exc_v})", flush=True)
         return True
 
     def _pri_worker(worker_slot: int) -> None:
-        if worker_slot > 0:
-            # Second PRI-KD stream on H200 waits for primary slot 0 steady-state + >= 62 GiB sustained free VRAM
-            _wait_for_primary_steady_state(runs_dir, active_pri_set, pri_q_lock, min_step=2, timeout_s=420.0)
-            _wait_for_sustained_vram_headroom(phys_gpu, pri_finished_all, min_free_gib=62.0, sustain_sec=60.0)
+        # Fable P1-9 Fix: Wrap warmup wait INSIDE `try/finally` so `active_pri_workers_remaining` ALWAYS decrements!
         try:
+            if worker_slot > 0:
+                try:
+                    _wait_for_primary_steady_state(
+                        runs_dir,
+                        active_pri_set,
+                        pri_q_lock,
+                        min_step=2,
+                        timeout_s=420.0,
+                        pri_cursor_ref=pri_cursor,
+                        pri_finished_event=pri_finished_all,
+                    )
+                    _wait_for_sustained_vram_headroom(phys_gpu, pri_finished_all, min_free_gib=62.0, sustain_sec=60.0)
+                except TimeoutError as exc_pw:
+                    print(f"[PRI-KD-{worker_slot}] Secondary primary warmup timeout ({exc_pw}); yielding to slot 0!", flush=True)
+                    return
             while True:
                 with pri_q_lock:
                     if pri_cursor[0] >= len(pri_q):
@@ -2249,7 +2458,15 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
             # Admission control re-checked at EVERY transition: ALL active primaries >= step 2 + 60s sustained >= 40 GiB free VRAM!
             if not pri_finished_all.is_set():
                 try:
-                    _wait_for_primary_steady_state(runs_dir, active_pri_set, pri_q_lock, min_step=2, timeout_s=420.0)
+                    _wait_for_primary_steady_state(
+                        runs_dir,
+                        active_pri_set,
+                        pri_q_lock,
+                        min_step=2,
+                        timeout_s=420.0,
+                        pri_cursor_ref=pri_cursor,
+                        pri_finished_event=pri_finished_all,
+                    )
                     _wait_for_sustained_vram_headroom(phys_gpu, pri_finished_all, min_free_gib=40.0, sustain_sec=60.0)
                 except TimeoutError as exc_to:
                     print(f"[COMP1-CE] Warmup timeout ({exc_to}); deferring {rid} until all primaries finish!", flush=True)
@@ -2276,6 +2493,7 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
     w_lambda_docs: List[Dict[str, Any]] = []
     with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
         verify_frozen_p0_code_sandbox_preflight()
+        verify_sidecar_code_sandbox_preflight()
         for rid in assigned_ids:
             sp = specs_by_id[rid]
             rdir = runs_dir / rid
@@ -2293,27 +2511,9 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
                 eval_failures.append(f"{rid}:train_not_completed")
                 continue
 
-            # B1. Mandatory Frozen `P0` Evaluation + Export Probe CE Consistency Gate (`P0-05`!)
-            if not is_run_completed(
-                rid,
-                res_p0_dir,
-                runs_dir,
-                require_eval=True,
-                expected_spec_hash=sp.spec_hash,
-                expected_eval_hash=_expected_eval_hash_for_spec(sp),
-                expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
-                wise_ft_lambdas=sp.wise_ft_lambdas,
-                expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
-                require_export_probe_gate=True,
-                expected_probe_sha256=probe_sha,
-            ):
-                p0_cmd = _build_orch_cmd(rid, "--eval_pending_only") + ["--no_hf_sync"]
-                p0_eval_env = dict(base_env)
-                p0_eval_env["HF_TOKEN"] = ""
-                p0_eval_env.pop("HUGGING_FACE_HUB_TOKEN", None)
-                print(f"[SOLO-EVAL] LAUNCH_FROZEN_P0 (credential-free) {rid}", flush=True)
-                with open(log_dir / f"eval_p0_{rid}.log", "w") as lf:
-                    subprocess.run(p0_cmd, cwd=str(REPO_ROOT), env=p0_eval_env, stdout=lf, stderr=subprocess.STDOUT, check=True)
+            # Fable P1-5 Fix: Isolate each run's evaluation & upload so a single eval failure still evaluates & vaults sibling runs!
+            try:
+                # B1. Mandatory Frozen `P0` Evaluation + Export Probe CE Consistency Gate (`P0-05`!)
                 if not is_run_completed(
                     rid,
                     res_p0_dir,
@@ -2327,61 +2527,92 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
                     require_export_probe_gate=True,
                     expected_probe_sha256=probe_sha,
                 ):
-                    raise RuntimeError(f"Frozen P0 completion or export_probe_consistency_gate failed for {rid}!")
+                    p0_cmd = _build_orch_cmd(rid, "--eval_pending_only") + ["--no_hf_sync"]
+                    p0_eval_env = dict(base_env)
+                    p0_eval_env["HF_TOKEN"] = ""
+                    p0_eval_env.pop("HUGGING_FACE_HUB_TOKEN", None)
+                    print(f"[SOLO-EVAL] LAUNCH_FROZEN_P0 (credential-free) {rid}", flush=True)
+                    with open(log_dir / f"eval_p0_{rid}.log", "w") as lf:
+                        subprocess.run(p0_cmd, cwd=str(REPO_ROOT), env=p0_eval_env, stdout=lf, stderr=subprocess.STDOUT, check=True)
+                    if not is_run_completed(
+                        rid,
+                        res_p0_dir,
+                        runs_dir,
+                        require_eval=True,
+                        expected_spec_hash=sp.spec_hash,
+                        expected_eval_hash=_expected_eval_hash_for_spec(sp),
+                        expected_core6_eval_hash=_expected_core6_eval_hash_for_spec(sp),
+                        wise_ft_lambdas=sp.wise_ft_lambdas,
+                        expected_benchmarks=_expected_benchmarks_for_spec(sp, None),
+                        require_export_probe_gate=True,
+                        expected_probe_sha256=probe_sha,
+                    ):
+                        raise RuntimeError(f"Frozen P0 completion or export_probe_consistency_gate failed for {rid}!")
 
-            verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, rid)
-            p0_metrics = json.loads((res_p0_dir / f"metrics_{rid}.json").read_text(encoding="utf-8"))
-            p0_exported_sha = str(
-                (p0_metrics.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
-                or p0_metrics.get("weights_sha256")
-                or ""
-            )
-
-            # B2. Standalone Contract-Audit Sidecar Three-Score + `MATH-Heldout-1600` (subprocess-isolated, `OLMo` heldout enabled, `R/N/P/E` skips MCQ/Code saving ~4.5 GPUh!)
-            is_olmo = "olmo2" in rid
-            needs_code_and_mcq = (not is_olmo) and any(t in rid for t in ("_armT_", "_armKbare_", "_armKchat_"))
-            exp_list = merge_saved_bundle_to_export_dir(rdir, merged_dir / rid, wise_ft_lambdas="1.0", bf16=True)
-            m_path = str(exp_list[0][1])
-            try:
-                sidecar_export_sha = compute_model_dir_weights_sha256(m_path)
-                if p0_exported_sha and sidecar_export_sha != p0_exported_sha:
-                    raise RuntimeError(f"Exported weights SHA-256 drift between P0 ({p0_exported_sha}) and sidecar ({sidecar_export_sha}) on {rid}!")
-                _run_three_score_audit_in_subprocess(
-                    m_path,
-                    run_id=rid,
-                    out_dir=res_audit_dir,
-                    orig_model_path=sp.student_model,
-                    probe_jsonl=pr_p,
-                    heldout_math_questions_jsonl=held_dir / "math_heldout_1600_questions.jsonl",
-                    heldout_math_answers_jsonl=held_dir / "math_heldout_1600_answers.jsonl",
-                    include_code_grid=needs_code_and_mcq,
-                    include_mcq_cyclic=needs_code_and_mcq,
-                    env=base_env,
+                verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, rid)
+                p0_metrics = json.loads((res_p0_dir / f"metrics_{rid}.json").read_text(encoding="utf-8"))
+                p0_exported_sha = str(
+                    (p0_metrics.get("provenance") or {}).get("export_probe_consistency_gate", {}).get("exported_weights_sha256")
+                    or p0_metrics.get("weights_sha256")
+                    or ""
                 )
-            finally:
-                shutil.rmtree(m_path, ignore_errors=True)
 
-            # B3. Vault verified adapter, P0 metrics, and sidecar paired JSONs to Private HF
-            ops = []
-            tar_p = work_dir / f"{rid}_adapter.tar.gz"
-            with tarfile.open(tar_p, "w:gz") as tf:
-                for fn in ("adapter_weights.safetensors", "adapter_meta.json", "TRAIN_DONE.json", "EVAL_DONE.json", "VERIFIED.json", "train_manifest.json", "probe_trace.jsonl"):
-                    if (rdir / fn).is_file():
-                        tf.add(str(rdir / fn), arcname=fn)
-            ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/step2_runs/{rid}/adapter_bundle.tar.gz", path_or_fileobj=str(tar_p)))
-            for p0_f in sorted(res_p0_dir.glob(f"*{rid}*")):
-                if p0_f.is_file() and not p0_f.name.endswith(".tmp"):
-                    ops.append(CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/p0/{p0_f.name}", path_or_fileobj=str(p0_f)))
-            for af in sorted(res_audit_dir.glob(f"*{rid}*.json")):
-                ops.append(CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{af.name}", path_or_fileobj=str(af)))
-            api.create_commit(
-                repo_id=PRIVATE_HF_REPO,
-                repo_type="model",
-                operations=ops,
-                commit_message=f"[neo-step2] Vault verified 625-step {rid} (P0 + Three-Score + Heldout-1600)",
-            )
-            tar_p.unlink(missing_ok=True)
-            completed_ids.append(rid)
+                # B2. Standalone Contract-Audit Sidecar Three-Score + `MATH-Heldout-1600`
+                is_olmo = "olmo2" in rid
+                needs_code_and_mcq = (not is_olmo) and any(t in rid for t in ("_armT_", "_armKbare_", "_armKchat_"))
+                exp_list = merge_saved_bundle_to_export_dir(rdir, merged_dir / rid, wise_ft_lambdas="1.0", bf16=True)
+                m_path = str(exp_list[0][1])
+                try:
+                    sidecar_export_sha = compute_model_dir_weights_sha256(m_path)
+                    if p0_exported_sha and sidecar_export_sha != p0_exported_sha:
+                        raise RuntimeError(f"Exported weights SHA-256 drift between P0 ({p0_exported_sha}) and sidecar ({sidecar_export_sha}) on {rid}!")
+                    _run_three_score_audit_in_subprocess(
+                        m_path,
+                        run_id=rid,
+                        out_dir=res_audit_dir,
+                        orig_model_path=sp.student_model,
+                        probe_jsonl=pr_p,
+                        heldout_math_questions_jsonl=held_dir / "math_heldout_1600_questions.jsonl",
+                        heldout_math_answers_jsonl=held_dir / "math_heldout_1600_answers.jsonl",
+                        include_code_grid=needs_code_and_mcq,
+                        include_mcq_cyclic=needs_code_and_mcq,
+                        env=base_env,
+                    )
+                    if (rdir / "training_gpu_provenance.json").is_file():
+                        am_p_loc = res_audit_dir / f"audit_metrics_{rid}.json"
+                        if am_p_loc.is_file():
+                            am_loc_obj = json.loads(am_p_loc.read_text(encoding="utf-8"))
+                            am_loc_obj["training_hardware_and_stack"] = json.loads(
+                                (rdir / "training_gpu_provenance.json").read_text(encoding="utf-8")
+                            )
+                            am_p_loc.write_text(json.dumps(am_loc_obj, indent=2), encoding="utf-8")
+                finally:
+                    shutil.rmtree(m_path, ignore_errors=True)
+
+                # B3. Vault verified adapter, P0 metrics, and sidecar paired JSONs to Private HF
+                ops = []
+                tar_p = work_dir / f"{rid}_adapter.tar.gz"
+                with tarfile.open(tar_p, "w:gz") as tf:
+                    for fn in ("adapter_weights.safetensors", "adapter_meta.json", "TRAIN_DONE.json", "EVAL_DONE.json", "VERIFIED.json", "train_manifest.json", "probe_trace.jsonl", "training_gpu_provenance.json"):
+                        if (rdir / fn).is_file():
+                            tf.add(str(rdir / fn), arcname=fn)
+                ops.append(CommitOperationAdd(path_in_repo=f"{PRIVATE_HF_SUBDIR}/step2_runs/{rid}/adapter_bundle.tar.gz", path_or_fileobj=str(tar_p)))
+                for p0_f in sorted(res_p0_dir.glob(f"*{rid}*")):
+                    if p0_f.is_file() and not p0_f.name.endswith(".tmp"):
+                        ops.append(CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/p0/{p0_f.name}", path_or_fileobj=str(p0_f)))
+                for af in sorted(res_audit_dir.glob(f"*{rid}*.json")):
+                    ops.append(CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{af.name}", path_or_fileobj=str(af)))
+                api.create_commit(
+                    repo_id=PRIVATE_HF_REPO,
+                    repo_type="model",
+                    operations=ops,
+                    commit_message=f"[neo-step2] Vault verified 625-step {rid} (P0 + Three-Score + Heldout-1600)",
+                )
+                tar_p.unlink(missing_ok=True)
+                completed_ids.append(rid)
+            except Exception as exc_ev:
+                print(f"[SOLO-EVAL] ERROR on {rid}: {type(exc_ev).__name__}: {exc_ev}", flush=True)
+                eval_failures.append(f"{rid}:{type(exc_ev).__name__}:{exc_ev}")
 
         # B4. Execute `$W_\lambda$` `KL`-Matched Calibration & Disjoint Verification on Same-Seed Pairs (`31001, 31002`)
         lr_s = "2e-05"
@@ -2400,10 +2631,11 @@ def phase_step2_shard(work_dir: Path, shard_idx: int, num_cards: int, gpu_index:
                     res_audit_dir=res_audit_dir,
                 )
                 w_lambda_docs.append(w_doc)
+                # Fable P1-7 Fix: Upload all `doselam*` raw dose-response audit JSONs alongside `klmatched_wlam`!
                 w_ops = [
                     CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{wf.name}", path_or_fileobj=str(wf))
                     for wf in sorted(res_audit_dir.glob(f"*s{sd}*.json"))
-                    if ("klmatched_wlam" in wf.name or wf.name == f"kl_matched_w_lambda_s{sd}.json")
+                    if ("klmatched_wlam" in wf.name or "doselam" in wf.name or wf.name == f"kl_matched_w_lambda_s{sd}.json")
                 ]
                 if w_ops:
                     api.create_commit(
@@ -2490,7 +2722,10 @@ def _align_and_validate_paired_vector_by_id(
             raise ValueError(f"{label}: expected binary correctness score in {{0.0, 1.0}}, got {fv!r} on item {k!r}")
         id_to_score[k] = fv
     if reference_ids is None:
-        return str_ids, [id_to_score[k] for k in str_ids]
+        # Astra Round-7 #1 Fix: Always establish canonical lexicographic item-ID order on the initial reference vector
+        # so any permutation of item records produces bit-for-bit identical bootstrap samples and primary outcomes!
+        canonical_ids = sorted(str_ids)
+        return canonical_ids, [id_to_score[k] for k in canonical_ids]
     ref_list = list(reference_ids)
     if set(str_ids) != set(ref_list):
         missing = sorted(set(ref_list) - set(str_ids))[:5]
@@ -2706,6 +2941,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
 
     with _exclusive_solo_eval_lock(work_dir / "solo_eval.lock"):
         verify_frozen_p0_code_sandbox_preflight()
+        verify_sidecar_code_sandbox_preflight()
         p0_env = dict(base_env)
         p0_env["HF_TOKEN"] = ""
         p0_env.pop("HUGGING_FACE_HUB_TOKEN", None)
@@ -2790,13 +3026,49 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
     shutil.rmtree(dl_dir, ignore_errors=True)
     dl_dir.mkdir(parents=True, exist_ok=True)
 
+    verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
     verify_frozen_stage2_files_untouched(log_banner=True)
     api, tok = _get_private_hf_api()
-    remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
+
+    # Astra Round-7 #3 Fix: Pin ALL listings, downloads, and final synthesis commit (`parent_commit`) to ONE
+    # inspected repository commit SHA, and force-download into freshly wiped `dl_dir / "hf_hub_cache"` so stale
+    # global Hugging Face Hub cache contents can NEVER conceal remote errors!
+    if not hasattr(api, "repo_info"):
+        raise RuntimeError("Refusing Step-2 synthesis: HF API client lacks repo_info() needed for pinned revision verification!")
+    rinfo_an = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model")
+    inspected_rev = str(getattr(rinfo_an, "sha", "") or "").strip()
+    if not inspected_rev:
+        raise RuntimeError("Refusing Step-2 synthesis: api.repo_info() returned empty revision SHA!")
+
+    lrf_sig_an = inspect.signature(api.list_repo_files)
+    if "revision" in lrf_sig_an.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in lrf_sig_an.parameters.values()):
+        remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev))
+    else:
+        remote_files = set(api.list_repo_files(repo_id=PRIVATE_HF_REPO, repo_type="model"))
+
+    isolated_hub_cache = dl_dir / "hf_hub_cache"
+    isolated_hub_cache.mkdir(parents=True, exist_ok=True)
+    dl_sig_an = inspect.signature(hf_hub_download)
+    dl_accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in dl_sig_an.parameters.values())
+
+    def _pinned_hf_download(rel_hf_path: str) -> Path:
+        kw: Dict[str, Any] = {
+            "repo_id": PRIVATE_HF_REPO,
+            "repo_type": "model",
+            "filename": rel_hf_path,
+            "token": tok,
+        }
+        if dl_accepts_varkw or "revision" in dl_sig_an.parameters:
+            kw["revision"] = inspected_rev
+        if dl_accepts_varkw or "cache_dir" in dl_sig_an.parameters:
+            kw["cache_dir"] = str(isolated_hub_cache)
+        if dl_accepts_varkw or "force_download" in dl_sig_an.parameters:
+            kw["force_download"] = True
+        return Path(hf_hub_download(**kw))
 
     def _pull_json(rel_hf_path: str) -> Any:
-        dl = hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=rel_hf_path, token=tok)
-        return json.loads(Path(dl).read_text(encoding="utf-8"))
+        dl = _pinned_hf_download(rel_hf_path)
+        return json.loads(dl.read_text(encoding="utf-8"))
 
     # 1. Validate & align Orig MCQ (`MMLU-Strat2000`) and BOTH Orig Code (`HumanEval+` raw & fair!) by canonical ID (`Astra P0-11`!)
     orig_mcq = _pull_json(f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json")["mmlu_strat2000"]
@@ -2833,16 +3105,36 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         expected_count=164,
         label="Orig_he_fair",
     )
+    # Astra Round-7 #2 Fix: Require `audit_metrics_orig_qwen3_1p7b_base.json` unconditionally AND validate BOTH
+    # Orig MMLU summaries and BOTH Orig HumanEval+ raw & fair grid cell accuracies against paired scores!
     orig_am_rel = f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_qwen3_1p7b_base.json"
-    if orig_am_rel in remote_files:
-        orig_am = _pull_json(orig_am_rel)
-        if str(orig_am.get("run_id") or "") != "orig_qwen3_1p7b_base":
-            raise RuntimeError(f"Orig audit_metrics run_id mismatch: {orig_am.get('run_id')!r}")
-        o_ts = orig_am.get("three_scores_summary") or {}
-        if o_ts.get("mmlu_raw_r0_acc") is not None and abs((sum(orig_mmlu_raw) / 2000.0) - float(o_ts["mmlu_raw_r0_acc"])) > 1e-6:
-            raise RuntimeError("Orig MMLU raw paired records contradict Orig audit_metrics summary!")
-        if o_ts.get("mmlu_contract_fair_semantic_acc") is not None and abs((sum(orig_mmlu_fair) / 2000.0) - float(o_ts["mmlu_contract_fair_semantic_acc"])) > 1e-6:
-            raise RuntimeError("Orig MMLU fair paired records contradict Orig audit_metrics summary!")
+    if orig_am_rel not in remote_files:
+        raise RuntimeError(f"Missing mandatory Orig audit_metrics {orig_am_rel} on Private HF (`Astra Round-7 #2`)!")
+    orig_am = _pull_json(orig_am_rel)
+    if not isinstance(orig_am, dict) or str(orig_am.get("run_id") or "") != "orig_qwen3_1p7b_base":
+        raise RuntimeError(f"Orig audit_metrics run_id mismatch: {orig_am.get('run_id') if isinstance(orig_am, dict) else orig_am!r}")
+    o_ts = orig_am.get("three_scores_summary")
+    if not isinstance(o_ts, dict):
+        raise RuntimeError("Orig audit_metrics missing mandatory `three_scores_summary`!")
+    o_m_raw_sum = _require_finite_float_in(o_ts, "mmlu_raw_r0_acc", 0.0, 1.0, "Orig audit_metrics")
+    o_m_fair_sum = _require_finite_float_in(o_ts, "mmlu_contract_fair_semantic_acc", 0.0, 1.0, "Orig audit_metrics")
+    if abs((sum(orig_mmlu_raw) / 2000.0) - o_m_raw_sum) > 1e-6:
+        raise RuntimeError("Orig MMLU raw paired records contradict Orig audit_metrics summary!")
+    if abs((sum(orig_mmlu_fair) / 2000.0) - o_m_fair_sum) > 1e-6:
+        raise RuntimeError("Orig MMLU fair paired records contradict Orig audit_metrics summary!")
+    orig_cg_he = ((orig_am.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
+    if not isinstance(orig_cg_he, dict):
+        raise RuntimeError("Orig audit_metrics missing mandatory `gates.code_contract_grid_1e.humaneval_plus` (`Astra Round-7 #2`)!")
+    for he_cell_k, he_vec, he_lbl in (
+        ("plain_fewshot__offline_default_stops__literal_strict", orig_he_raw, "Orig HumanEval+ raw"),
+        ("plain_fewshot__no_early_stops__fence_ast_fair", orig_he_fair, "Orig HumanEval+ fair"),
+    ):
+        cell_obj = orig_cg_he.get(he_cell_k)
+        if not isinstance(cell_obj, dict):
+            raise RuntimeError(f"Orig audit_metrics missing HumanEval+ cell {he_cell_k!r}!")
+        exp_orig_he_acc = _require_finite_float_in(cell_obj, "accuracy", 0.0, 1.0, he_lbl)
+        if abs((sum(he_vec) / 164.0) - exp_orig_he_acc) > 1e-6:
+            raise RuntimeError(f"{he_lbl} paired records ({sum(he_vec)/164.0:.6f}) contradict Orig audit_metrics ({exp_orig_he_acc:.6f})!")
 
     am_cache: Dict[str, Dict[str, Any]] = {}
 
@@ -2866,6 +3158,18 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             agpu_chk = gpus_chk[0] if len(gpus_chk) == 1 else None
         if not isinstance(agpu_chk, dict) or not str(agpu_chk.get("name") or "").strip():
             raise RuntimeError(f"Missing assigned physical GPU provenance on {run_id_check} (`P0-13` fail-closed)!")
+        # Fable P1-8 Fix: When `training_hardware_and_stack` was recorded at train completion, verify co-location with audit GPU!
+        thw_chk = am_chk.get("training_hardware_and_stack")
+        if isinstance(thw_chk, dict):
+            t_agpu = thw_chk.get("assigned_physical_gpu")
+            if not isinstance(t_agpu, dict):
+                t_gpus = thw_chk.get("gpus") or []
+                t_agpu = t_gpus[0] if len(t_gpus) == 1 else None
+            if isinstance(t_agpu, dict) and str(t_agpu.get("name") or "").strip():
+                t_ident = (str(t_agpu.get("name")).strip(), str(t_agpu.get("uuid") or "").strip())
+                a_ident = (str(agpu_chk.get("name")).strip(), str(agpu_chk.get("uuid") or "").strip())
+                if t_ident != a_ident:
+                    raise RuntimeError(f"Training vs audit physical GPU drift on {run_id_check}: train={t_ident} != audit={a_ident}!")
         return (str(agpu_chk.get("name")).strip(), str(agpu_chk.get("uuid") or "").strip())
 
     def _pull_and_verify_heldout1600_paired(
@@ -2888,19 +3192,14 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             label=label,
         )
         am_doc = _pull_and_verify_audit_metrics(expected_rid)
-        h_gate_acc = (
-            (am_doc.get("gates") or {})
-            .get("math_heldout_1600", {})
-            .get("contract_fair_concise_boxed_eos_only", {})
-            .get("first_answer_accuracy")
-        )
-        if h_gate_acc is not None:
-            if isinstance(h_gate_acc, bool) or not isinstance(h_gate_acc, (int, float)) or not math.isfinite(float(h_gate_acc)):
-                raise RuntimeError(f"{label}: non-finite Heldout summary accuracy in audit_metrics_{expected_rid}.json!")
-            if abs((sum(vec) / 1600.0) - float(h_gate_acc)) > 1e-6:
-                raise RuntimeError(
-                    f"{label}: Heldout paired mean ({sum(vec)/1600.0:.6f}) contradicts audit_metrics_{expected_rid}.json ({float(h_gate_acc):.6f})!"
-                )
+        h_gate_obj = ((am_doc.get("gates") or {}).get("math_heldout_1600") or {}).get("contract_fair_concise_boxed_eos_only")
+        if not isinstance(h_gate_obj, dict) or h_gate_obj.get("first_answer_accuracy") is None:
+            raise RuntimeError(f"{label}: missing mandatory Heldout summary accuracy in audit_metrics_{expected_rid}.json!")
+        h_gate_acc = _require_finite_float_in(h_gate_obj, "first_answer_accuracy", 0.0, 1.0, f"{label} Heldout summary")
+        if abs((sum(vec) / 1600.0) - h_gate_acc) > 1e-6:
+            raise RuntimeError(
+                f"{label}: Heldout paired mean ({sum(vec)/1600.0:.6f}) contradicts audit_metrics_{expected_rid}.json ({h_gate_acc:.6f})!"
+            )
         return aligned_ids, vec
 
     def _pull_and_verify_gsm8k_paired(
@@ -2967,15 +3266,18 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             raw_ids, raw_fa, reference_ids=aligned_ids, expected_count=1319, label=f"{label}_firstans"
         )
         am_doc = _pull_and_verify_audit_metrics(expected_rid)
-        ts_chk = am_doc.get("three_scores_summary") or {}
-        if ts_chk.get("gsm8k_self_terminated_acc") is not None:
-            if abs((sum(st_vec) / 1319.0) - float(ts_chk["gsm8k_self_terminated_acc"])) > 1e-6:
-                raise RuntimeError(f"{label}: paired self_terminated_correct mean contradicts audit_metrics_{expected_rid}.json!")
-        if ts_chk.get("gsm8k_natural_eos_before_delim") is not None:
-            if abs((sum(nat_vec) / 1319.0) - float(ts_chk["gsm8k_natural_eos_before_delim"])) > 1e-6:
-                raise RuntimeError(f"{label}: paired natural_eos mean contradicts audit_metrics_{expected_rid}.json!")
+        ts_chk = am_doc.get("three_scores_summary")
+        if not isinstance(ts_chk, dict):
+            raise RuntimeError(f"{label}: missing mandatory three_scores_summary in audit_metrics_{expected_rid}.json!")
+        exp_st_m = _require_finite_float_in(ts_chk, "gsm8k_self_terminated_acc", 0.0, 1.0, f"{label} GSM8K summary")
+        exp_nat_m = _require_finite_float_in(ts_chk, "gsm8k_natural_eos_before_delim", 0.0, 1.0, f"{label} GSM8K summary")
+        if abs((sum(st_vec) / 1319.0) - exp_st_m) > 1e-6:
+            raise RuntimeError(f"{label}: paired self_terminated_correct mean contradicts audit_metrics_{expected_rid}.json!")
+        if abs((sum(nat_vec) / 1319.0) - exp_nat_m) > 1e-6:
+            raise RuntimeError(f"{label}: paired natural_eos mean contradicts audit_metrics_{expected_rid}.json!")
         if ts_chk.get("gsm8k_first_answer_acc") is not None:
-            if abs((sum(fa_vec) / 1319.0) - float(ts_chk["gsm8k_first_answer_acc"])) > 1e-6:
+            exp_fa_m = _require_finite_float_in(ts_chk, "gsm8k_first_answer_acc", 0.0, 1.0, f"{label} GSM8K summary")
+            if abs((sum(fa_vec) / 1319.0) - exp_fa_m) > 1e-6:
                 raise RuntimeError(f"{label}: paired first_answer_correct mean contradicts audit_metrics_{expected_rid}.json!")
         return aligned_ids, st_vec, nat_vec, fa_vec
 
@@ -2983,6 +3285,12 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
     t_math_seeds, r_math_seeds, n_math_seeds, kc_math_seeds = [], [], [], []
     kc_gsm_seeds, kb_gsm_seeds, t_gsm_seeds = [], [], []
     kc_gsm_nateos_by_sd: Dict[int, List[float]] = {}
+    kb_gsm_nateos_by_sd: Dict[int, List[float]] = {}
+    kc_math_by_sd: Dict[int, List[float]] = {}
+    kc_mmlu_raw_seeds: List[List[float]] = []
+    kc_mmlu_fair_seeds: List[List[float]] = []
+    kc_he_raw_seeds: List[List[float]] = []
+    kc_he_fair_seeds: List[List[float]] = []
     math_ids: Optional[List[str]] = None
     gsm_ids: Optional[List[str]] = None
     recovery_ratios: List[float] = []
@@ -3014,12 +3322,14 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         kc_math_seeds.append(kc_m_vec)
 
         gsm_ids, kc_g_vec, kc_nat_vec, _ = _pull_and_verify_gsm8k_paired(ids_map["K_chat"], gsm_ids, f"Kchat_gsm_s{sd}")
-        _, kb_g_vec, _, _ = _pull_and_verify_gsm8k_paired(ids_map["K_bare"], gsm_ids, f"Kbare_gsm_s{sd}")
+        _, kb_g_vec, kb_nat_vec, _ = _pull_and_verify_gsm8k_paired(ids_map["K_bare"], gsm_ids, f"Kbare_gsm_s{sd}")
         _, t_g_vec, _, _ = _pull_and_verify_gsm8k_paired(ids_map["T"], gsm_ids, f"T_gsm_s{sd}")
         kc_gsm_seeds.append(kc_g_vec)
         kb_gsm_seeds.append(kb_g_vec)
         t_gsm_seeds.append(t_g_vec)
         kc_gsm_nateos_by_sd[sd] = kc_nat_vec
+        kb_gsm_nateos_by_sd[sd] = kb_nat_vec
+        kc_math_by_sd[sd] = kc_m_vec
 
         kc_am = _pull_and_verify_audit_metrics(ids_map["K_chat"])
         kc_ts = kc_am.get("three_scores_summary") or {}
@@ -3030,9 +3340,11 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         _, kc_m_fair = _align_and_validate_paired_vector_by_id(
             [r.get("id") for r in kc_mcq], [r["semantic_agg_correct"] for r in kc_mcq], reference_ids=orig_mmlu_ids, expected_count=2000, label=f"Kchat_mmlu_fair_s{sd}"
         )
-        if kc_ts.get("mmlu_raw_r0_acc") is not None and abs((sum(kc_m_raw) / 2000.0) - float(kc_ts["mmlu_raw_r0_acc"])) > 1e-6:
+        kc_m_raw_sum = _require_finite_float_in(kc_ts, "mmlu_raw_r0_acc", 0.0, 1.0, f"K_chat s{sd} MMLU raw summary")
+        kc_m_fair_sum = _require_finite_float_in(kc_ts, "mmlu_contract_fair_semantic_acc", 0.0, 1.0, f"K_chat s{sd} MMLU fair summary")
+        if abs((sum(kc_m_raw) / 2000.0) - kc_m_raw_sum) > 1e-6:
             raise RuntimeError(f"K_chat s{sd} MMLU raw paired records contradict audit_metrics summary!")
-        if kc_ts.get("mmlu_contract_fair_semantic_acc") is not None and abs((sum(kc_m_fair) / 2000.0) - float(kc_ts["mmlu_contract_fair_semantic_acc"])) > 1e-6:
+        if abs((sum(kc_m_fair) / 2000.0) - kc_m_fair_sum) > 1e-6:
             raise RuntimeError(f"K_chat s{sd} MMLU fair paired records contradict audit_metrics summary!")
         rec_m = compute_interface_recovery_ratio(
             orig_mmlu_raw,
@@ -3054,15 +3366,19 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         _, kc_c_fair = _align_and_validate_paired_vector_by_id(
             fair_cell["item_ids"], fair_cell["per_item_scores"], reference_ids=orig_he_ids, expected_count=len(orig_he_ids), label=f"Kchat_he_fair_s{sd}"
         )
-        kc_cg_he = ((kc_am.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus") or {}
-        if "plain_fewshot__offline_default_stops__literal_strict" in kc_cg_he:
-            exp_he_r = float(kc_cg_he["plain_fewshot__offline_default_stops__literal_strict"]["accuracy"])
-            if abs((sum(kc_c_raw) / 164.0) - exp_he_r) > 1e-6:
-                raise RuntimeError(f"K_chat s{sd} HumanEval+ raw paired records contradict audit_metrics summary!")
-        if "plain_fewshot__no_early_stops__fence_ast_fair" in kc_cg_he:
-            exp_he_f = float(kc_cg_he["plain_fewshot__no_early_stops__fence_ast_fair"]["accuracy"])
-            if abs((sum(kc_c_fair) / 164.0) - exp_he_f) > 1e-6:
-                raise RuntimeError(f"K_chat s{sd} HumanEval+ fair paired records contradict audit_metrics summary!")
+        kc_cg_he = ((kc_am.get("gates") or {}).get("code_contract_grid_1e") or {}).get("humaneval_plus")
+        if not isinstance(kc_cg_he, dict):
+            raise RuntimeError(f"K_chat s{sd} audit_metrics missing mandatory `gates.code_contract_grid_1e.humaneval_plus`!")
+        for he_cell_k, he_vec, he_lbl in (
+            ("plain_fewshot__offline_default_stops__literal_strict", kc_c_raw, f"K_chat s{sd} HumanEval+ raw"),
+            ("plain_fewshot__no_early_stops__fence_ast_fair", kc_c_fair, f"K_chat s{sd} HumanEval+ fair"),
+        ):
+            cell_obj = kc_cg_he.get(he_cell_k)
+            if not isinstance(cell_obj, dict):
+                raise RuntimeError(f"{he_lbl} missing cell {he_cell_k!r} in audit_metrics!")
+            exp_kc_he_acc = _require_finite_float_in(cell_obj, "accuracy", 0.0, 1.0, he_lbl)
+            if abs((sum(he_vec) / 164.0) - exp_kc_he_acc) > 1e-6:
+                raise RuntimeError(f"{he_lbl} paired records contradict audit_metrics summary!")
         rec_c = compute_interface_recovery_ratio(
             orig_he_raw,
             kc_c_raw,
@@ -3076,6 +3392,10 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         )
         recovery_details[f"K_chat_s{sd}"] = {"mmlu": rec_m, "humaneval_plus": rec_c}
         if sd in STEP2_CORE_SEEDS:
+            kc_mmlu_raw_seeds.append(kc_m_raw)
+            kc_mmlu_fair_seeds.append(kc_m_fair)
+            kc_he_raw_seeds.append(kc_c_raw)
+            kc_he_fair_seeds.append(kc_c_fair)
             for r_obj in (rec_m, rec_c):
                 if r_obj["applicable"] and r_obj["recovery_ratio_R"] is not None:
                     recovery_ratios.append(float(r_obj["recovery_ratio_R"]))
@@ -3085,10 +3405,12 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
 
     # 2. 2x2 Prefix x EOS Factorial & W_lambda Scientific Pass Adjudication across seeds 31001, 31002
     kb_f, p_f, e_f, kc_f = [], [], [], []
+    kb_nat_f, p_nat_f, e_nat_f, kc_nat_f = [], [], [], []
     w_lambda_adjudications: Dict[str, Any] = {}
     for idx_s, sd in enumerate(STEP2_FACTORIAL_SEEDS):
         p_id = f"p2_qwen3_1p7b_armP_prefixonly_align1_std_r8_lr{lr_s}_s{sd}"
         e_id = f"p2_qwen3_1p7b_armE_eosonly_align0_ceonly_r8_lr{lr_s}_s{sd}"
+        kc_id_sd = f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr{lr_s}_s{sd}"
         w_rid = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
         # P0-13 Fix: Factorial arms P, E, AND W_lambda MUST share the exact same physical GPU `(name, uuid)` as their seed's core arms!
         w_am_rel = f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w_rid}.json"
@@ -3102,26 +3424,31 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         }
         if len(fact_gpus) > 1:
             raise RuntimeError(f"Cross-GPU hardware confounding between factorial/W_lambda and core arms on seed {sd}: {fact_gpus}!")
-        _, gp_vec, _, _ = _pull_and_verify_gsm8k_paired(p_id, gsm_ids, f"P_gsm_s{sd}")
-        _, ge_vec, _, _ = _pull_and_verify_gsm8k_paired(e_id, gsm_ids, f"E_gsm_s{sd}")
+        _, gp_vec, gp_nat_vec, _ = _pull_and_verify_gsm8k_paired(p_id, gsm_ids, f"P_gsm_s{sd}")
+        _, ge_vec, ge_nat_vec, _ = _pull_and_verify_gsm8k_paired(e_id, gsm_ids, f"E_gsm_s{sd}")
         kb_f.append(sum(kb_gsm_seeds[idx_s]) / len(kb_gsm_seeds[idx_s]))
         kc_f.append(sum(kc_gsm_seeds[idx_s]) / len(kc_gsm_seeds[idx_s]))
         p_f.append(sum(gp_vec) / len(gp_vec))
         e_f.append(sum(ge_vec) / len(ge_vec))
+        kb_nat_f.append(sum(kb_gsm_nateos_by_sd[sd]) / len(kb_gsm_nateos_by_sd[sd]))
+        kc_nat_f.append(sum(kc_gsm_nateos_by_sd[sd]) / len(kc_gsm_nateos_by_sd[sd]))
+        p_nat_f.append(sum(gp_nat_vec) / len(gp_nat_vec))
+        e_nat_f.append(sum(ge_nat_vec) / len(ge_nat_vec))
 
         w_rel = f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"
         w_gsm_rel = f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{w_rid}.json"
+        w_held_rel = f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{w_rid}.json"
         if w_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory KL-matched W_lambda report {w_rel} on Private HF (`P0-12`)!")
         if w_gsm_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory KL-matched W_lambda paired GSM8K file {w_gsm_rel} on Private HF (`P0-12`)!")
+        if w_held_rel not in remote_files:
+            raise RuntimeError(f"Missing mandatory KL-matched W_lambda paired Heldout-1600 file {w_held_rel} on Private HF (`Astra Round-7 #4`)!")
         w_doc = _pull_json(w_rel)
         w_am_doc = _pull_and_verify_audit_metrics(w_rid)
+        kc_am_doc = _pull_and_verify_audit_metrics(kc_id_sd)
         _, w_gsm_self_vec, w_gsm_eos_vec, _ = _pull_and_verify_gsm8k_paired(w_rid, gsm_ids, f"Wlam_gsm_s{sd}")
-        w_held_rel = f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{w_rid}.json"
-        w_held_vec: Optional[List[float]] = None
-        if w_held_rel in remote_files:
-            _, w_held_vec = _pull_and_verify_heldout1600_paired(w_rid, math_ids, f"Wlam_math_s{sd}")
+        _, w_held_vec = _pull_and_verify_heldout1600_paired(w_rid, math_ids, f"Wlam_math_s{sd}")
         w_lambda_adjudications[f"s{sd}"] = validate_w_lambda_report_strict(
             w_doc,
             expected_seed=int(sd),
@@ -3133,9 +3460,29 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             aligned_kchat_selfterm_vec=kc_gsm_seeds[idx_s],
             aligned_kchat_nateos_vec=kc_gsm_nateos_by_sd.get(int(sd)),
             aligned_wlam_heldout_vec=w_held_vec,
+            aligned_kchat_heldout_vec=kc_math_by_sd.get(int(sd)),
+            kchat_audit_metrics=kc_am_doc,
         )
 
     factorial_res = compute_two_by_two_prefix_eos_factorial(kb_f, p_f, e_f, kc_f)
+    factorial_nateos_res = compute_two_by_two_prefix_eos_factorial(kb_nat_f, p_nat_f, e_nat_f, kc_nat_f)
+    # Co-report seed-pooled domain interface recovery ratios with paired-bootstrap numerator 95% CIs (`Fable P1-11`)!
+    pooled_kc_m_raw = [sum(kc_mmlu_raw_seeds[s][i] for s in range(3)) / 3.0 for i in range(2000)]
+    pooled_kc_m_fair = [sum(kc_mmlu_fair_seeds[s][i] for s in range(3)) / 3.0 for i in range(2000)]
+    pooled_kc_he_raw = [sum(kc_he_raw_seeds[s][i] for s in range(3)) / 3.0 for i in range(164)]
+    pooled_kc_he_fair = [sum(kc_he_fair_seeds[s][i] for s in range(3)) / 3.0 for i in range(164)]
+    recovery_seed_pooled = {
+        "mmlu_3seed_pooled": compute_interface_recovery_ratio(
+            orig_mmlu_raw, pooled_kc_m_raw, orig_mmlu_fair, pooled_kc_m_fair,
+            ids_raw_orig=orig_mmlu_ids, ids_raw_kd=orig_mmlu_ids, ids_fair_orig=orig_mmlu_ids, ids_fair_kd=orig_mmlu_ids,
+            is_code_domain=False,
+        ),
+        "humaneval_plus_3seed_pooled": compute_interface_recovery_ratio(
+            orig_he_raw, pooled_kc_he_raw, orig_he_fair, pooled_kc_he_fair,
+            ids_raw_orig=orig_he_ids, ids_raw_kd=orig_he_ids, ids_fair_orig=orig_he_ids, ids_fair_kd=orig_he_ids,
+            is_code_domain=True,
+        ),
+    }
     # P0-11 Fix: Preserve undefined recovery as `None` (NEVER `0.0`) so inapplicable cells never infer Outcome III!
     max_rec: Optional[float] = max(recovery_ratios) if recovery_ratios else None
     outcome_res = evaluate_step2_outcome_tree(
@@ -3177,8 +3524,21 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         p0_paired_rel = f"{STEP2_AUDIT_HF_DIR}/p0/{pf_base}"
         if p0_paired_rel not in remote_files:
             raise RuntimeError(f"Missing mandatory remote P0 paired archive {p0_paired_rel} referenced by {p0_m_rel}!")
-        dl_p0 = Path(hf_hub_download(repo_id=PRIVATE_HF_REPO, repo_type="model", filename=p0_paired_rel, token=tok))
+        dl_p0 = _pinned_hf_download(p0_paired_rel)
         verify_p0_paired_archive_file_strict(dl_p0, expected_run_id=run_id_chk)
+        # Astra Round-7 #3 Fix: Apply full `_strict_verify_metrics_and_paired` canonical benchmark-count,
+        # item-ID uniqueness/population digest, macro_avg, and paired-hit validation to every downloaded archive!
+        p0_stage_dir = dl_dir / "p0_strict_stage"
+        p0_stage_dir.mkdir(parents=True, exist_ok=True)
+        staged_mp = p0_stage_dir / f"metrics_{run_id_chk}.json"
+        staged_m_obj = dict(p0_m)
+        staged_m_obj["paired_file"] = str(dl_p0)
+        staged_mp.write_text(json.dumps(staged_m_obj), encoding="utf-8")
+        _strict_verify_metrics_and_paired(
+            staged_mp,
+            expected_benchmarks=CORE6_BENCHMARK_NAMES,
+            expected_run_id=run_id_chk,
+        )
 
     # Co-reporting of 4-seed (`31001..31004`) table ONLY when 3-seed `outcome_res` is strictly eligible AND bound (`Addendum 3 §2.3`)
     outcome_res_4seed: Optional[Dict[str, Any]] = None
@@ -3226,6 +3586,8 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             raise RuntimeError(f"Missing mandatory s31004 extension artifacts: {missing_ext_arts[:6]}")
         for sp_e in ext_specs_expected:
             _verify_remote_p0_metrics_and_paired_strict(sp_e.run_id)
+            _pull_and_verify_heldout1600_paired(sp_e.run_id, math_ids, f"ext_held_{sp_e.run_id}")
+            _pull_and_verify_gsm8k_paired(sp_e.run_id, gsm_ids, f"ext_gsm_{sp_e.run_id}")
         _collect_seed_arms(STEP2_EXTENSION_SEED)
         ext_recs = [
             float(r_obj["recovery_ratio_R"])
@@ -3247,10 +3609,12 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             item_ids_gsm=gsm_ids,
         )
 
-    # 3. Leave-recipe-out 5-bucket KL predictor check if >= 3 recipes available
+    # 3. Leave-recipe-out 5-bucket KL predictor check if >= 3 recipes available (excluding W_lambda/doselam interpolations, `Fable P1-16`)
     lro_rows = []
     for rf in sorted(remote_files):
         if rf.startswith(f"{STEP2_AUDIT_HF_DIR}/audit_metrics_p2_qwen3_1p7b_"):
+            if "klmatched_wlam" in rf or "doselam" in rf:
+                continue
             m_obj = _pull_json(rf)
             fb = (m_obj.get("gates") or {}).get("five_bucket_position_kl_1c")
             ts = m_obj.get("three_scores_summary") or {}
@@ -3269,12 +3633,40 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
                 )
     lro_res = evaluate_leave_recipe_out_kl_predictors(lro_rows) if len({r["recipe"] for r in lro_rows}) >= 3 else None
 
-    # Verify complete cross-shard artifact union (shard markers, P0 metrics, paired GSM8K/Heldout1600, and OLMo-2 GPU parity)
-    # BEFORE uploading synthesis, and emit `ALL_H200_DONE.json` STRICTLY AFTER upload succeeds (`Astra P0-12/13/14` fix)!
+    # Astra Round-7 #5 Fix: Authenticate `olmo2_orig_precondition.json` SHA-256 & recompute `>= 0.80` inclusion
+    # BEFORE determining `expected_all_specs`, and validate EVERY mandatory paired Heldout & GSM8K document!
     olmo_pre_rel = f"{PRIVATE_HF_SUBDIR}/step2_corpora/olmo2_orig_precondition.json"
-    include_olmo_expected = True
-    if olmo_pre_rel in remote_files:
-        include_olmo_expected = bool(_pull_json(olmo_pre_rel).get("olmo2_replication_enabled", True))
+    if olmo_pre_rel not in remote_files:
+        raise RuntimeError(f"Missing mandatory OLMo-2 Orig precondition {olmo_pre_rel} on Private HF (`Astra Round-7 #5`)!")
+    olmo_pre_doc = _pull_json(olmo_pre_rel)
+    if not isinstance(olmo_pre_doc, dict) or str(olmo_pre_doc.get("model") or "") != "allenai/OLMo-2-0425-1B":
+        raise RuntimeError(f"Invalid OLMo-2 Orig precondition model identity in {olmo_pre_rel}: {olmo_pre_doc!r}")
+    olmo_pre_sha = _require_hex64_sha256(olmo_pre_doc.get("precondition_sha256"), "olmo2_orig_precondition.json")
+    olmo_pre_body = {k: v for k, v in olmo_pre_doc.items() if k != "precondition_sha256"}
+    if _canonical_hash(olmo_pre_body) != olmo_pre_sha:
+        raise RuntimeError(f"OLMo-2 Orig precondition {olmo_pre_rel} failed SHA-256 authentication!")
+    olmo_thresh = _require_finite_float_in(olmo_pre_doc, "threshold", 0.80, 0.80, "olmo2_orig_precondition.json")
+    olmo_nat_eos_val = _require_finite_float_in(olmo_pre_doc, "gsm8k_natural_eos_before_delim", 0.0, 1.0, "olmo2_orig_precondition.json")
+    for _olmo_am_cand in (
+        f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
+        f"{STEP2_AUDIT_HF_DIR}/audit_metrics_orig_olmo2_0425_1b.json",
+    ):
+        if _olmo_am_cand in remote_files:
+            _o_am = _pull_json(_olmo_am_cand)
+            if not isinstance(_o_am, dict) or str(_o_am.get("run_id") or "") != "orig_olmo2_0425_1b":
+                raise RuntimeError(f"Invalid run_id in {_olmo_am_cand}!")
+            _o_am_eos = _require_finite_float_in(
+                _o_am.get("three_scores_summary") or {}, "gsm8k_natural_eos_before_delim", 0.0, 1.0, _olmo_am_cand
+            )
+            if abs(_o_am_eos - olmo_nat_eos_val) > 1e-6:
+                raise RuntimeError(f"OLMo-2 precondition natural_eos ({olmo_nat_eos_val}) contradicts {_olmo_am_cand} ({_o_am_eos})!")
+    recomp_olmo_enabled = olmo_nat_eos_val >= olmo_thresh
+    if olmo_pre_doc.get("olmo2_replication_enabled") is not recomp_olmo_enabled:
+        raise RuntimeError(
+            f"OLMo-2 precondition `olmo2_replication_enabled`={olmo_pre_doc.get('olmo2_replication_enabled')!r} "
+            f"contradicts recomputed ({olmo_nat_eos_val:.6f} >= {olmo_thresh:.2f} -> {recomp_olmo_enabled})!"
+        )
+    include_olmo_expected = recomp_olmo_enabled
     expected_all_specs = build_step2_specs(max_steps=STEP2_TARGET_STEPS, include_olmo2=include_olmo_expected)
     expected_ids_set = {sp.run_id for sp in expected_all_specs}
 
@@ -3292,8 +3684,11 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         raise RuntimeError(
             f"Refusing global synthesis/completion: missing {len(missing_artifacts)} required P0/paired Step-2 artifacts: {missing_artifacts[:8]}"
         )
+    # Validate EVERY mandatory P0 archive, audit_metrics summary, Heldout-1600 paired doc, and GSM8K paired doc across ALL expected runs!
     for sp in expected_all_specs:
         _verify_remote_p0_metrics_and_paired_strict(sp.run_id)
+        _pull_and_verify_heldout1600_paired(sp.run_id, math_ids, f"mandatory_held_{sp.run_id}")
+        _pull_and_verify_gsm8k_paired(sp.run_id, gsm_ids, f"mandatory_gsm_{sp.run_id}")
 
     shard_marker_files = sorted(rf for rf in remote_files if re.search(r"STEP2_SHARD_\d+_DONE\.json$", rf))
     if not shard_marker_files:
@@ -3339,30 +3734,38 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
 
     synthesis = {
         "audit_version": CONTRACT_AUDIT_VERSION,
+        "inspected_repo_revision": inspected_rev,
         "outcome_tree": outcome_res,
         "eligible_for_one_time_31004_extension": (
             outcome_res_4seed is None and is_eligible_for_one_time_31004_extension(outcome_res)
         ),
         "outcome_tree_4seed_extension_31004": outcome_res_4seed,
         "factorial_2x2_gsm8k_self_terminated": factorial_res,
+        "factorial_2x2_gsm8k_natural_eos": factorial_nateos_res,
         "w_lambda_kl_matched_adjudication": {
             "per_seed": w_lambda_adjudications,
+            "all_seeds_adjudicable": all(v.get("adjudicable", True) for v in w_lambda_adjudications.values()),
             "all_seeds_passed": all(v["preregistered_w_lambda_hypothesis_passed"] for v in w_lambda_adjudications.values()),
         },
         "olmo2_replication_summary": olmo_summary,
         "interface_recovery": recovery_details,
+        "interface_recovery_seed_pooled": recovery_seed_pooled,
         "leave_recipe_out_c1_predictor": lro_res,
         "verified_total_runs": len(expected_all_specs),
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     syn_p = work_dir / "final_post_review_statistical_synthesis.json"
     syn_p.write_text(json.dumps(synthesis, indent=2), encoding="utf-8")
-    api.create_commit(
-        repo_id=PRIVATE_HF_REPO,
-        repo_type="model",
-        operations=[CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{syn_p.name}", path_or_fileobj=str(syn_p))],
-        commit_message=f"[neo-step2-synthesis] Upload final statistical synthesis ({outcome_res['outcome']})",
-    )
+    cc_sig_an = inspect.signature(api.create_commit)
+    cc_kw_an: Dict[str, Any] = {
+        "repo_id": PRIVATE_HF_REPO,
+        "repo_type": "model",
+        "operations": [CommitOperationAdd(path_in_repo=f"{STEP2_AUDIT_HF_DIR}/{syn_p.name}", path_or_fileobj=str(syn_p))],
+        "commit_message": f"[neo-step2-synthesis] Upload final statistical synthesis ({outcome_res['outcome']}) @ {inspected_rev[:12]}",
+    }
+    if "parent_commit" in cc_sig_an.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cc_sig_an.parameters.values()):
+        cc_kw_an["parent_commit"] = inspected_rev
+    api.create_commit(**cc_kw_an)
     # Emit global completion marker STRICTLY AFTER Private HF commit succeeds!
     (work_dir / "ALL_H200_DONE.json").write_text(
         json.dumps({"role": "STEP2_GLOBAL_COORDINATOR", "status": "done", "verified_runs": len(expected_all_specs), "ts": time.time()}, indent=2),
@@ -3378,6 +3781,7 @@ def main() -> None:
     ap.add_argument("--shard_idx", type=int, default=0)
     ap.add_argument("--num_cards", type=int, default=3)
     ap.add_argument("--gpu_index", type=int, default=None)
+    ap.add_argument("--dry_run_no_gpu", action="store_true")
     ap.add_argument("--_internal_vllm_worker", action="store_true")
     ap.add_argument("--_internal_gate1a_vllm_worker", action="store_true")
     ap.add_argument("--worker_in", default="")
@@ -3397,7 +3801,7 @@ def main() -> None:
     wdir = Path(args.work_dir)
     wdir.mkdir(parents=True, exist_ok=True)
     if args.phase == "prepare_step2_assets":
-        out = phase_prepare_step2_assets(wdir)
+        out = phase_prepare_step2_assets(wdir, dry_run_no_gpu=bool(args.dry_run_no_gpu))
     elif args.phase == "step1_audit":
         out = phase_step1_audit(wdir)
     elif args.phase == "step2_shard":

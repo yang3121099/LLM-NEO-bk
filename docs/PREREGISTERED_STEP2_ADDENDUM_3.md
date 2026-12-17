@@ -12,7 +12,8 @@
 
 All paired arms share:
 - **Exact Common Prompt & Tokenization Set (`N_common = 10,000`, `dropped = 0`)**: Verified via `enforce_exact_joint_valid_pair_count` across `R`, `T (align=False)`, and `T (align=True)` before training so every arm trains on the exact same `10,000` prompt orderings for `max_steps = 625` optimizer steps (`per_device_batch_size = 4, grad_accum_steps = 4, world_size = 1`, `LoRA r = 8, alpha = 16, lr = 2e-5`).
-- **Same-Seed Physical GPU Co-Location**: Every seed block (`31001 -> Card 0`, `31002 -> Card 1`, `31003 -> Card 2`) executes **all** paired arms of that seed on the **same physical datacenter GPU** (verified via `hardware_and_stack.gpus[0].name` parity in `phase_step2_analyze`), eliminating cross-card hardware confounding on every primary and secondary contrast.
+- **Same-Seed Physical GPU Co-Location & Host-Reclamation Rule (`Fable P1-8`)**: Every seed block (`31001 -> Card 0`, `31002 -> Card 1`, `31003 -> Card 2`) executes **all** paired arms of that seed (both training and evaluation) on the **same physical datacenter GPU** (verified via `assigned_physical_gpu` `(name, uuid)` parity across `hardware_and_stack` and `training_hardware_and_stack` in `phase_step2_analyze`), eliminating cross-card hardware confounding on every primary and secondary contrast. If a cloud instance is preempted or reclaimed mid-seed before a seed shard completes, the **entire incomplete seed block** is re-executed on a single replacement physical GPU rather than mixing cross-card evaluations within a seed.
+- **Staged Canary Launch Discipline (`Fable §7.6`)**: Step-1 fixed-weight audits + zero-GPU/real-data asset preparation verification run first on `1×` datacenter GPU (`96GB RTX PRO 6000` / `80GB A100`), followed by a single-seed end-to-end canary (`train -> eval -> vault -> validate`) before leasing the remaining multi-seed cards.
 
 ### 1.1 `Qwen3-1.7B-Base <- Qwen3-8B` Core Arms (`3` Seeds: `31001, 31002, 31003` = `15` Runs)
 1. **`Arm R` (`p2_qwen3_1p7b_armR_source_sft_r8_lr2e-05_s*`)**: Standard CE SFT on authentic seed-dataset ground-truth responses (`generator_model = "source_ground_truth:8_seed_datasets"`, strict within-source recovery, `>=99%` prompt hash agreement, zero fabricated `teacher_finish_reason`; transparent disclosure: dataset ground-truth responses terminate naturally and GSM8K train answers carry native `####` formatting).
@@ -37,18 +38,19 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
 ## 2. Exact Co-Primary Endpoints, Statistical Estimator & Outcome Decision Tree
 
 ### 2.1 Exact JSON Endpoint Definitions
-1. **Co-Primary Endpoint 1 — Mathematical Competence Transfer Beyond Source Ground Truth (`T - R`)**:
-   - **Benchmark**: Zero-overlap stratified `MATH-Heldout-1600` (`1,600` single-`\boxed{}` items disjoint from `MATH-500`, `GSM8K`, 4-shot prefixes, probes, and all `R/T/N/OLMo` prompts & responses; phrasing disclosed transparently as *disjoint from fine-tuning and evaluation corpora*).
+1. **Co-Primary Endpoint 1 — Teacher-Trajectory vs. Source-Ground-Truth Mathematical Transfer (`T - R`, Total Trajectory-Replacement Effect, `Fable P1-15`)**:
+   - **Benchmark**: Zero-overlap stratified `MATH-Heldout-1600` (`1,600` single-`\boxed{}` items disjoint from `MATH-500`, `GSM8K`, 4-shot prefixes, probes, and all `R/T/N/OLMo` prompts & responses; phrasing disclosed transparently as *disjoint from fine-tuning and evaluation corpora*, noting that Step-1 seed-42 diagnostics observe Heldout-1600 prior to fresh Step-2 seeds `31001..31003`, `Fable P2`).
    - **Exact Field**: `fair_first_answer_correct` in `audit_heldout1600_paired_<run_id>.json` (concise `\boxed{}` contract-fair prompt, `stop=None`, scored on the first problem solution before any `\nProblem:` delimiter).
+   - **Interpretive Scope (`Fable P1-15`)**: Because `T` and `R` share the exact `10,000` prompts while differing naturally in teacher response length, `\boxed{}` density, and `397 / 10,000` teacher length-truncated rows vs natural ground-truth endings, `T - R` is interpreted transparently as the **total effect of replacing seed-dataset ground-truth responses with chat-teacher trajectories** (co-reporting supervised token counts, response length, natural-EOS rate, and strict-boxed vs fallback accuracy per arm).
 2. **Co-Primary Endpoint 2 — Distillation-Specific Self-Termination Preservation (`K_chat - K_bare`)**:
    - **Benchmark**: Full `GSM8K` test (`1,319` items) under true external stop-string disabling (`stop=None`, recognizing all native EOS IDs in `eos_id_set`).
    - **Exact Field**: `self_terminated_correct` in `audit_gsm8k_paired_<run_id>.json` (`first_answer_correct == 1` AND native EOS emitted prior to any hallucinated `\nQuestion:` delimiter).
    - *(Threshold rationale)*: Step 2 uses `>= +30.0 pp` on `1.7B` (where clean Stage-2A anchored a `~68 pp` self-terminated gap), whereas `Addendum 2` uses `>= +25.0 pp` on `4B` (`H_4B_stop`) to allow modest scale attenuation at larger base capacity.
 
 ### 2.2 Primary Statistical Estimator & Multiple-Testing Rule
-- **Primary Estimator**: Two-level **`(seed × item)` hierarchical paired bootstrap** (`hierarchical_seed_item_bootstrap_diff`, `4,000` resamples, resampling seeds with replacement and benchmark items with replacement so both training-seed variance and item variance are reflected). Item-level pooled bootstrap (`paired_bootstrap_diff` on seed-averaged item scores) is co-reported side-by-side for transparency.
+- **Primary Estimator**: Two-level **`(seed × item)` hierarchical paired bootstrap** (`hierarchical_seed_item_bootstrap_diff`, `4,000` resamples over canonically ID-sorted item vectors so finite resampling is strictly permutation-invariant, `Astra R7 #1`), co-reported side-by-side with **exact seed-level Student-$t$ 95% confidence intervals (`df = S - 1`, `Fable P1-13`)** and item-level pooled bootstrap (`paired_bootstrap_diff` on seed-averaged item scores), plus 3-seed pooled domain interface recovery (`interface_recovery_seed_pooled`, `Fable P1-11`).
 - **Co-Primary Family (`m = 2`)**: Holm-Bonferroni adjustment across the 2 co-primary endpoints (`Outcome I` additionally acts as an intersection-union test requiring **both** endpoints to pass simultaneously).
-- **Equivalence Test for `Outcome II` (`TOST`)**: Two One-Sided Tests (`90%` hierarchical bootstrap confidence interval `[tost_90ci_low, tost_90ci_high]`) strictly inside `[-2.0 pp, +2.0 pp]` (`[-0.02, +0.02]`).
+- **Equivalence Test for `Outcome II` (`TOST`)**: Two One-Sided Tests (`90%` hierarchical bootstrap confidence interval `[tost_90ci_low, tost_90ci_high]`) strictly inside `[-2.0 pp, +2.0 pp]` (`[-0.02, +0.02]`), transparently noting finite-sample power constraints at `1,600` items (`SE ~ 0.9–1.1 pp`, `Fable P1-12`).
 
 ### 2.3 Locked Outcome Tree (`evaluate_step2_outcome_tree`)
 - **`Outcome I` (*Both Mathematical Competence and Interface Contracts Transfer*)**:
@@ -60,8 +62,9 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
   3. Maximum measured MCQ (`MMLU-Strat2000`) or Code (`HumanEval+`) interface recovery ratio `R >= 0.50` across `K_chat` vs `Orig`.
 - **`Outcome III` (*Falsification of Both Stopping and Interface-Recovery Claims*)**:
   - `mean(K_chat - K_bare) < +10.0 pp` (`0.10`) on fresh seeds **AND** `max_interface_recovery_ratio < 0.25`.
-- **`Outcome Undecided` & One-Time Pre-Registered `Seed 31004` Rule**:
-  - If `3`-seed results fall in the boundary zone between `Outcome I` and `Outcome II` (e.g., `+1.5 pp < mean(T - R) < +3.0 pp` or `90%` TOST CI crosses `±2.0 pp` while `ci_low <= 0`), we execute **at most one** pre-registered full-block extension adding seed `31004` across all 5 Qwen core arms (`R, N, T, K_bare, K_chat`) on a single card, re-evaluate once, and report **both** the 3-seed and 4-seed tables verbatim. No further seed additions are permitted.
+- **`Outcome Undecided` & Exact One-Time Pre-Registered `Seed 31004` Sensitivity Rule (`Fable P1-13`)**:
+  - The **3-seed (`31001, 31002, 31003`) outcome table is declared the primary confirmatory adjudication** (without alpha inflation).
+  - Iff `is_eligible_for_one_time_31004_extension(outcome_tree_3seed)` holds — specifically: (1) 3-seed outcome is `Outcome_Undecided...`, (2) co-primary stopping `mean(K_chat - K_bare) >= +30.0 pp`, all 3 seeds `> 0`, Holm `p < 0.05` ALREADY holds, (3) `-2.0 pp <= mean(T - R) < +4.0 pp` (`-0.02 <= diff < 0.04`), AND (4) neither `Outcome I` nor `±2.0 pp` TOST `90%` CI equivalence (`|diff| <= 0.02` & `tost_equivalent_90ci == True`) is already established — we execute **at most one** CAS-locked (`parent_commit`) full-block sensitivity extension adding seed `31004` across all 5 Qwen core arms (`R, N, T, K_bare, K_chat`) on a single card, re-evaluate once, and co-report **both** the primary confirmatory 3-seed table and the 4-seed sensitivity table verbatim. No further seed additions are permitted.
 
 ---
 
@@ -78,9 +81,9 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
      * `predominantly_teacher_prefix_conditioning`: `Delta_prefix / Total >= 0.70` and `|I| <= 0.35 |Total|`;
      * `predominantly_terminal_eos_masking`: `Delta_eos / Total >= 0.70` and `|I| <= 0.35 |Total|`;
      * `additive_dual_contribution`: both `Delta_prefix / Total >= 0.25` and `Delta_eos / Total >= 0.25` with `|I| <= 0.35 |Total|`.
-3. **`$W_\lambda$` `KL`-Matched Displacement Control & Zero-Training Pharmacological Dose-Response Curve**:
-   - On seeds `31001, 31002`, split `qwen3_probe.jsonl` deterministically into disjoint calibration (even indices, `32` items) and verification (odd indices, `32` items) halves; solve `KL(Orig || W_0 + lambda^* Delta W_{K_chat}) == KL(Orig || K_bare)` within `±5%` (`upper_bound = 1.25`), verify disjoint `KL` match (`<= 5%`), and audit `W_{lambda^*}(K_chat)` solo. **Pass criterion**: `W_{lambda^*}(K_chat)` retains `>= 80%` natural EOS rate and `>= +25.0 pp` self-terminated GSM8K advantage over `K_bare` at equal scalar `KL` from `Orig`, falsifying scalar weight-drift magnitude as the cause of non-termination.
-   - On seed `31001`, additionally sweep `lambda in {0.0, 0.25, 0.50, 0.75, lambda^*, 1.0, 1.25}` (zero training cost) to trace the continuous `(KL, natural_EOS, Heldout-1600)` dose-response curve.
+3. **`$W_\lambda$` `KL`-Matched Displacement Control & Zero-Training Pharmacological Dose-Response Curve (`Fable P0-2` & `Astra R7 #4`)**:
+   - On seeds `31001, 31002`, split `qwen3_probe.jsonl` deterministically into disjoint calibration (even indices, `32` items) and verification (odd indices, `32` items) halves; solve `KL(Orig || W_0 + lambda^* Delta W_{K_chat}) == KL(Orig || K_bare)` on calibration using tightened solver tolerance `rel_tol = 0.005` (`0.5%`, `upper_bound = 1.25`), check disjoint `32`-item verification `KL` match (`<= 5%`), and audit `W_{lambda^*}(K_chat)` solo (`GSM8K`, `MATH-Heldout-1600`, `MCQ`, `Code`). **Adjudication & Graceful Secondary Fallback (`Fable P0-2`)**: If both calibration and disjoint verification relative `KL` errors are `<= 5%` (`kl_match_status == "matched"`), `W_{lambda^*}` is adjudicated against the pass criterion (`>= 80%` natural EOS rate and `>= +25.0 pp` self-terminated GSM8K advantage over `K_bare`). If finite-sample `32`-item verification `KL` drift exceeds `5%`, the secondary report records `kl_match_status = "not_adjudicable_kl_mismatch"` (`adjudicable = False`, `preregistered_w_lambda_hypothesis_passed = False`) with all raw `KL`s and `lambda^*` preserved, allowing co-primary Outcome I/II/III synthesis to complete without post-hoc code edits. (`W_lambda` and `doselam*` interpolations are excluded from leave-recipe-out predictor folds to prevent `K_chat` fold leakage, `Fable P1-16`.)
+   - On seed `31001`, additionally sweep `lambda in {0.0, 0.25, 0.50, 0.75, lambda^*, 1.0, 1.25}` (zero training cost, uploading all `doselam*` raw audits, `Fable P1-7`) to trace the continuous `(KL, natural_EOS, Heldout-1600)` dose-response curve.
 
 ---
 
@@ -94,21 +97,26 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
 
 ---
 
-## 5. Cryptographic Implementation Binding (`Fail-Closed` at Step-2 Startup)
+## 5. Cryptographic Implementation Binding (`Fail-Closed` Across All Campaign Phases, `12` Files)
 
-Prior to launching any `p2_*` Step-2 run (`--phase step2_shard` or `--phase step2_extension_31004`), `verify_addendum3_preregistration_binding` parses the JSON block below and verifies that all 7 frozen and Step-2 implementation files on disk match their registered SHA-256 digests byte-for-byte:
+Prior to executing any campaign phase (`prepare_step2_assets`, `step1_audit`, `step2_shard`, `step2_extension_31004`, or `step2_analyze`), `verify_addendum3_preregistration_binding` parses the JSON block below, verifies a clean tracked git working tree, and checks that all **12** frozen, treatment-defining, and runner files on disk match their registered SHA-256 digests byte-for-byte:
 
 ```json
 {
-  "addendum_version": "addendum_3_v1.6_locked",
+  "addendum_version": "addendum_3_v1.7_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
-    "neo_modern/contract_audit_eval.py": "9ba795f8e1924f0a2fb7c218cb373a245fae64fa2ded7c4576c4e673f72bed65",
-    "neo_modern/step2_supervision_matrix.py": "abc5dd92bf16f81c947ba0a3d4cd519a8a37feb7a53f815200a0b8b6569a4720",
-    "neo_modern/tools/run_post_review_campaign.py": "8b4c4432618feea8ae26e8b13f3c169cdfa6413abe78090d02fbaa7fbf8326e5",
+    "neo_modern/contract_audit_eval.py": "385ee70c9f3e79d38d3690a90c963bd3401e5ad8588d372d18ee5e02698d4123",
+    "neo_modern/step2_supervision_matrix.py": "f8602d78fd0f226bed7d7795131f1d857a031a7f6e88aa6dca9a1a42bf52a5d2",
+    "neo_modern/tools/run_post_review_campaign.py": "e1e221fb630ffa8acb7aa17d6fdd6b8fd607943d03200e90e94b5162ce9197b6",
     "neo_modern/train_kd.py": "f9b20725a4a8f93dbe0afd65d5f292887a5dfc77a51ee54b784f547739458173",
-    "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7"
+    "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7",
+    "neo_modern/losses.py": "fdb34787ef617de3b0418cdc384dc22cf369ac196afc90d8b08e5acd938052bd",
+    "neo_modern/scaling.py": "bcceba48c5d1b892e46c5d46aee6a6bb1549d283ee35c415bbde0e5d42227883",
+    "neo_modern/probes.py": "221dd522c0b609c1c141fac9eae8d109ddb5b506bbe061667cfb885ec08ee3ea",
+    "neo_modern/stage2_specs.py": "6033987c89bf14e0ddef25455ea9886e40f0bcf2ce8d5eb46ce4a76ddc4d5676",
+    "neo_modern/tools/wave3_decisive_verification.py": "3953820020caf523f37c2afe8a22e062030bae2adb175d8e98c5a00ef46818cb"
   }
 }
 ```

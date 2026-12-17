@@ -534,6 +534,20 @@ def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer:
                             eos_ids.add(int(x))
             except Exception:
                 pass
+        elif "/" in str(model_path) and not mp.exists():
+            try:
+                from transformers import GenerationConfig
+
+                hub_gcfg = GenerationConfig.from_pretrained(str(model_path))
+                raw_hg = getattr(hub_gcfg, "eos_token_id", None)
+                if isinstance(raw_hg, int):
+                    eos_ids.add(int(raw_hg))
+                elif isinstance(raw_hg, (list, tuple, set)):
+                    for x in raw_hg:
+                        if isinstance(x, int):
+                            eos_ids.add(int(x))
+            except Exception:
+                pass
     return eos_ids
 
 
@@ -1637,6 +1651,11 @@ def _execute_isolated_untrusted_python(
             "CUDA_VISIBLE_DEVICES": "",
             "PYTHONNOUSERSITE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
         }
 
         def _preexec_limits() -> None:
@@ -1649,7 +1668,7 @@ def _execute_isolated_untrusted_python(
                 resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
                 if sys.platform.startswith("linux"):
                     if hasattr(resource, "RLIMIT_AS"):
-                        mem_bytes = 1024 * 1024 * 1024  # 1 GiB virtual address space cap
+                        mem_bytes = 4 * 1024 * 1024 * 1024  # 4 GiB virtual address space cap (supports numpy/OpenBLAS)
                         resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
                     try:
                         import ctypes
@@ -1737,6 +1756,41 @@ def _execute_isolated_untrusted_python(
                 except Exception:
                     pass
             raise RuntimeError(f"Code evaluation sandbox infrastructure error: {type(exc).__name__}: {exc}") from exc
+
+
+def verify_sidecar_code_sandbox_preflight() -> Dict[str, Any]:
+    """
+    Fail-closed canary preflight for the isolated sidecar code sandbox (`Fable P0-3`):
+      1. Positive canary (importing `math`, `collections`, and `numpy` when installed on the host interpreter)
+         MUST execute under the full sandbox resource/thread caps and return `(True, 'passed')`;
+      2. Negative canary (deliberately wrong implementation) MUST return `(False, ...)` without raising or
+         masquerading as infrastructure failure.
+    """
+    import importlib.util
+
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    np_snippet = (
+        "    import numpy as np\n"
+        "    arr = np.asarray(xs, dtype=np.int64)\n"
+        "    return int(arr.sum()) + 1\n"
+        if has_numpy
+        else "    return int(sum(xs)) + 1\n"
+    )
+    pos_code = "import collections\nimport math\ndef _neo_sidecar_canary(xs):\n" + np_snippet
+    pos_test = "def check(candidate):\n    assert candidate([1, 2, 3]) == 7\n"
+    ok_pos, st_pos = _execute_isolated_untrusted_python(pos_code, pos_test, "_neo_sidecar_canary", timeout_sec=6.0)
+    if (not ok_pos) or st_pos != "passed":
+        raise RuntimeError(
+            f"Sidecar code sandbox positive canary failed closed (has_numpy={has_numpy}, ok={ok_pos}, status={st_pos!r})!"
+        )
+
+    neg_code = "def _neo_sidecar_canary(xs):\n    return -999\n"
+    ok_neg, st_neg = _execute_isolated_untrusted_python(neg_code, pos_test, "_neo_sidecar_canary", timeout_sec=6.0)
+    if ok_neg or st_neg == "passed" or str(st_neg).startswith("sandbox_error:"):
+        raise RuntimeError(
+            f"Sidecar code sandbox negative canary did not fail cleanly as expected (ok={ok_neg}, status={st_neg!r})!"
+        )
+    return {"positive_passed": True, "negative_rejected": True, "numpy_verified": has_numpy, "negative_status": st_neg}
 
 
 _P0_SANDBOX_PATCH_LOCK = threading.Lock()
@@ -2424,6 +2478,9 @@ def run_three_score_model_audit(
     if tok.pad_token_id is None and getattr(tok, "eos_token_id", None) is not None:
         tok.pad_token = tok.eos_token
 
+    if include_code_grid:
+        verify_sidecar_code_sandbox_preflight()
+
     bench_names = ["gsm8k", "math500"] + (["humaneval_plus", "mbpp_plus"] if include_code_grid else [])
     suites = load_benchmark_suites_from_hf(names=bench_names)
 
@@ -2617,6 +2674,17 @@ def run_three_score_model_audit(
     # Gate 1D + Gate 1C (PyTorch forward pass)
     if include_mcq_cyclic or (orig_model_path and probe_jsonl):
         dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            for _vram_wait in range(6):
+                free_b, _ = torch.cuda.mem_get_info()
+                if free_b >= 8 * (1024**3):
+                    break
+                time.sleep(1.5)
+                gc.collect()
+                torch.cuda.empty_cache()
         if bundle_dir_for_runtime is not None and (Path(bundle_dir_for_runtime) / "adapter_meta.json").is_file():
             stu_mod, _, _ = load_runtime_unmerged_bundle_model(bundle_dir_for_runtime, device=dev)
         elif peft_lora_dir is not None:

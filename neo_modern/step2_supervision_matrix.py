@@ -178,15 +178,64 @@ def verify_teacher_decoding_parity(
     meta_t: Optional[Dict[str, Any]],
     decoding_n: Dict[str, Any],
 ) -> None:
-    """Assert that Arm `N` teacher decoding parameters match Arm `T` identically."""
-    for key in ("temperature", "top_p", "max_new_tokens", "enable_thinking", "strip_empty_think"):
+    """Assert that Arm `N` and source teacher metadata match `FROZEN_TEACHER_DECODING_CONFIG` across all 6 keys (`Astra R10 §5.1`)."""
+    if not isinstance(decoding_n, dict):
+        raise ValueError(f"Expected dict for decoding_n, got {type(decoding_n).__name__}")
+    frozen_keys = tuple(FROZEN_TEACHER_DECODING_CONFIG.keys())
+    extra_n = set(decoding_n.keys()) - set(frozen_keys)
+    if extra_n:
+        raise ValueError(f"Unexpected extra keys in decoding_n: {sorted(extra_n)}")
+    for key in frozen_keys:
         expected = FROZEN_TEACHER_DECODING_CONFIG[key]
-        if decoding_n.get(key) != expected:
-            raise ValueError(f"Arm N decoding mismatch on {key!r}: {decoding_n.get(key)!r} != frozen {expected!r}")
-        if meta_t and isinstance(meta_t.get("teacher_decoding_config"), dict):
-            t_val = meta_t["teacher_decoding_config"].get(key)
-            if t_val is not None and t_val != decoding_n.get(key):
-                raise ValueError(f"Arm N vs Arm T teacher decoding mismatch on {key!r}: N={decoding_n.get(key)!r} != T={t_val!r}")
+        obs_n = decoding_n.get(key)
+        if isinstance(expected, bool):
+            if type(obs_n) is not bool or obs_n is not expected:
+                raise ValueError(f"Arm N decoding mismatch on {key!r}: {obs_n!r} != frozen {expected!r}")
+        elif isinstance(expected, int):
+            if isinstance(obs_n, bool) or not isinstance(obs_n, int) or obs_n != expected:
+                raise ValueError(f"Arm N decoding mismatch on {key!r}: {obs_n!r} != frozen {expected!r}")
+        else:
+            if isinstance(obs_n, bool) or not isinstance(obs_n, (int, float)) or not math.isfinite(float(obs_n)) or abs(float(obs_n) - float(expected)) > 1e-12:
+                raise ValueError(f"Arm N decoding mismatch on {key!r}: {obs_n!r} != frozen {expected!r}")
+
+    if meta_t is not None:
+        if not isinstance(meta_t, dict):
+            raise ValueError(f"Expected dict for teacher metadata, got {type(meta_t).__name__}")
+
+        def _check_val(k: str, t_val: Any, src_lbl: str) -> None:
+            exp = decoding_n[k]
+            if isinstance(exp, bool):
+                if type(t_val) is not bool or t_val is not exp:
+                    raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
+            elif isinstance(exp, int):
+                if isinstance(t_val, bool) or not isinstance(t_val, int) or t_val != exp:
+                    raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
+            else:
+                if isinstance(t_val, bool) or not isinstance(t_val, (int, float)) or not math.isfinite(float(t_val)) or abs(float(t_val) - float(exp)) > 1e-12:
+                    raise ValueError(f"Arm N vs Arm T ({src_lbl}) teacher decoding mismatch on {k!r}: N={exp!r} != T={t_val!r}")
+
+        seen_cfg_dicts: List[Dict[str, Any]] = []
+        for cfg_field in ("teacher_decoding_config", "decoding_config"):
+            if cfg_field in meta_t and meta_t[cfg_field] is not None:
+                sub = meta_t[cfg_field]
+                if not isinstance(sub, dict):
+                    raise ValueError(f"Source metadata `{cfg_field}` must be a dict when present, got {type(sub).__name__}!")
+                unknown_sub = set(sub.keys()) - set(frozen_keys)
+                if unknown_sub:
+                    raise ValueError(f"Unexpected decoding keys in source `{cfg_field}`: {sorted(unknown_sub)}")
+                for key in frozen_keys:
+                    if key in sub:
+                        if sub[key] is None:
+                            raise ValueError(f"Null value for {key!r} in source `{cfg_field}`!")
+                        _check_val(key, sub[key], cfg_field)
+                seen_cfg_dicts.append(sub)
+        if len(seen_cfg_dicts) == 2 and seen_cfg_dicts[0] != seen_cfg_dicts[1]:
+            raise ValueError(
+                f"Contradictory `teacher_decoding_config` vs `decoding_config` in source metadata: {seen_cfg_dicts[0]} != {seen_cfg_dicts[1]}"
+            )
+        for key in frozen_keys:
+            if key in meta_t and meta_t[key] is not None:
+                _check_val(key, meta_t[key], "top_level_meta")
 
 
 def write_verified_step2_corpus_with_meta(
@@ -1099,6 +1148,7 @@ def build_math_heldout_1600(
         "answers_file": a_file.name,
         "questions_sha256": q_sha,
         "answers_sha256": a_sha,
+        "selected_ids_sha256": _canonical_hash([q["id"] for q in q_records]),
         "audited_corpus_and_probe_sha256": corpus_digests or {},
         "excluded_counts": excluded_counts,
         "stratum_counts": stratum_counts,
@@ -1554,6 +1604,33 @@ def verify_teacher_student_subword_parity(
 # ==============================================================================
 
 
+def exact_kl_relative_error_and_within_tol(
+    achieved_kl: float,
+    target_kl: float,
+    *,
+    tol_fraction: Fraction = Fraction(1, 20),
+) -> Tuple[Fraction, float, bool]:
+    """
+    Single shared exact-rational KL relative-error calculator used by solver, `$W_\\lambda$` writer,
+    and `$W_\\lambda$` validator so exact 5% boundaries (`0.190` vs `0.200`) never diverge (`Astra R10-3`).
+    """
+    if (
+        isinstance(achieved_kl, bool)
+        or isinstance(target_kl, bool)
+        or not isinstance(achieved_kl, (int, float))
+        or not isinstance(target_kl, (int, float))
+        or not math.isfinite(float(achieved_kl))
+        or not math.isfinite(float(target_kl))
+        or float(achieved_kl) < 0.0
+        or float(target_kl) <= 0.0
+    ):
+        raise ValueError(f"Invalid KL values for exact relative error: achieved={achieved_kl!r}, target={target_kl!r}")
+    ach_r = Fraction(str(float(achieved_kl)))
+    tgt_r = Fraction(str(float(target_kl)))
+    rel_r = abs(ach_r - tgt_r) / tgt_r
+    return rel_r, float(rel_r), (rel_r <= tol_fraction)
+
+
 def solve_kl_matched_lambda(
     eval_kl_at_lambda: Callable[[float], float],
     target_kl: float,
@@ -1570,33 +1647,42 @@ def solve_kl_matched_lambda(
         raise ValueError(f"target_kl must be finite and positive, got {target_kl}")
     if not math.isfinite(upper_bound) or upper_bound <= 0.0:
         raise ValueError(f"upper_bound must be finite and positive, got {upper_bound}")
+    if not math.isfinite(rel_tol) or rel_tol <= 0.0:
+        raise ValueError(f"rel_tol must be finite and positive, got {rel_tol}")
 
     ub = float(upper_bound)
+    tol_r = Fraction(str(float(rel_tol)))
     trace: List[Tuple[float, float]] = []
 
     def _eval(lam: float) -> float:
         clamped = min(max(float(lam), 0.0), ub)
         val = float(eval_kl_at_lambda(clamped))
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite KL={val} returned at lambda={clamped}")
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Non-finite or negative KL={val} returned at lambda={clamped}")
         trace.append((clamped, val))
         return val
+
+    def _pack_result(lam_s: float, kl_s: float, bracketed_flag: bool) -> Dict[str, Any]:
+        rel_r, rel_f, ok_tol = exact_kl_relative_error_and_within_tol(kl_s, target_kl, tol_fraction=tol_r)
+        return {
+            "lambda_star": lam_s,
+            "achieved_calibration_kl": kl_s,
+            "target_kl": float(target_kl),
+            "rel_tol": float(rel_tol),
+            "relative_error": rel_f,
+            "bracketed": bool(bracketed_flag),
+            "converged_within_tol": ok_tol,
+            "converged_within_5pct": (rel_r <= Fraction(1, 20)),
+            "iterations": len(trace),
+            "search_trace": trace,
+        }
 
     kl_0 = _eval(0.0)
     init_hi = min(1.0, ub)
     kl_hi = _eval(init_hi)
 
-    if abs(kl_hi - target_kl) / target_kl <= rel_tol:
-        return {
-            "lambda_star": init_hi,
-            "achieved_calibration_kl": kl_hi,
-            "target_kl": target_kl,
-            "relative_error": abs(kl_hi - target_kl) / target_kl,
-            "bracketed": (kl_0 <= target_kl <= kl_hi),
-            "converged_within_tol": True,
-            "iterations": len(trace),
-            "search_trace": trace,
-        }
+    if exact_kl_relative_error_and_within_tol(kl_hi, target_kl, tol_fraction=tol_r)[2]:
+        return _pack_result(init_hi, kl_hi, (kl_0 <= target_kl <= kl_hi))
 
     lo = 0.0
     kl_lo = kl_0
@@ -1607,53 +1693,24 @@ def solve_kl_matched_lambda(
         kl_hi = _eval(hi)
 
     bracketed = (min(kl_lo, kl_hi) - 1e-12) <= target_kl <= (max(kl_lo, kl_hi) + 1e-12)
-    best_lam, best_kl = min(trace, key=lambda pair: abs(pair[1] - target_kl))
+    best_lam, best_kl = min(trace, key=lambda pair: exact_kl_relative_error_and_within_tol(pair[1], target_kl, tol_fraction=tol_r)[0])
 
     if not bracketed:
-        rel_err = abs(best_kl - target_kl) / target_kl
-        return {
-            "lambda_star": best_lam,
-            "achieved_calibration_kl": best_kl,
-            "target_kl": target_kl,
-            "relative_error": rel_err,
-            "bracketed": False,
-            "converged_within_tol": rel_err <= rel_tol,
-            "iterations": len(trace),
-            "search_trace": trace,
-        }
+        return _pack_result(best_lam, best_kl, False)
 
     for _ in range(max_iters):
         mid = 0.5 * (lo + hi)
         kl_mid = _eval(mid)
-        if abs(kl_mid - target_kl) < abs(best_kl - target_kl):
+        if exact_kl_relative_error_and_within_tol(kl_mid, target_kl, tol_fraction=tol_r)[0] < exact_kl_relative_error_and_within_tol(best_kl, target_kl, tol_fraction=tol_r)[0]:
             best_lam, best_kl = mid, kl_mid
-        if abs(kl_mid - target_kl) / target_kl <= rel_tol:
-            return {
-                "lambda_star": mid,
-                "achieved_calibration_kl": kl_mid,
-                "target_kl": target_kl,
-                "relative_error": abs(kl_mid - target_kl) / target_kl,
-                "bracketed": True,
-                "converged_within_tol": True,
-                "iterations": len(trace),
-                "search_trace": trace,
-            }
+        if exact_kl_relative_error_and_within_tol(kl_mid, target_kl, tol_fraction=tol_r)[2]:
+            return _pack_result(mid, kl_mid, True)
         if (kl_lo <= kl_hi and kl_mid < target_kl) or (kl_lo > kl_hi and kl_mid > target_kl):
             lo, kl_lo = mid, kl_mid
         else:
             hi, kl_hi = mid, kl_mid
 
-    rel_err = abs(best_kl - target_kl) / target_kl
-    return {
-        "lambda_star": best_lam,
-        "achieved_calibration_kl": best_kl,
-        "target_kl": target_kl,
-        "relative_error": rel_err,
-        "bracketed": True,
-        "converged_within_tol": rel_err <= rel_tol,
-        "iterations": len(trace),
-        "search_trace": trace,
-    }
+    return _pack_result(best_lam, best_kl, True)
 
 
 def compute_two_by_two_prefix_eos_factorial(

@@ -2410,8 +2410,22 @@ def _vllm_generate_with_tokens(
 def _collect_hardware_and_stack_provenance() -> Dict[str, Any]:
     gpu_info: List[Dict[str, Any]] = []
     assigned_gpu: Optional[Dict[str, Any]] = None
+    cuda_runtime_dev: Optional[Dict[str, Any]] = None
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if torch.cuda.is_available():
+        try:
+            p0 = torch.cuda.get_device_properties(0)
+            r_u = getattr(p0, "uuid", None)
+            c_uuid = (
+                f"GPU-{r_u}"
+                if r_u is not None and str(r_u).strip() and not str(r_u).startswith(("GPU-", "MIG-"))
+                else (str(r_u).strip() if r_u is not None else "")
+            )
+            c_name = str(getattr(p0, "name", "") or "").strip()
+            if c_name:
+                cuda_runtime_dev = {"index": 0, "name": c_name, "uuid": c_uuid}
+        except Exception:
+            pass
         try:
             out = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=index,name,uuid,memory.total", "--format=csv,noheader"],
@@ -2421,17 +2435,29 @@ def _collect_hardware_and_stack_provenance() -> Dict[str, Any]:
                 parts = [p.strip() for p in ln.split(",")]
                 if len(parts) >= 4:
                     gpu_info.append({"index": parts[0], "name": parts[1], "uuid": parts[2], "memory": parts[3]})
-            if gpu_info:
-                if cvd:
-                    first_tok = cvd.split(",")[0].strip()
-                    for g in gpu_info:
-                        if g["index"] == first_tok or g["uuid"] == first_tok:
-                            assigned_gpu = dict(g)
-                            break
-                if assigned_gpu is None:
-                    assigned_gpu = dict(gpu_info[0])
         except Exception:
             pass
+        if cuda_runtime_dev and cuda_runtime_dev.get("uuid"):
+            c_u = str(cuda_runtime_dev["uuid"])
+            matched_smi = next((dict(g) for g in gpu_info if g.get("uuid") == c_u), None)
+            if cvd:
+                first_tok = cvd.split(",")[0].strip()
+                cvd_smi = next((dict(g) for g in gpu_info if g["index"] == first_tok or g["uuid"] == first_tok), None)
+                if cvd_smi is not None and cvd_smi.get("uuid") and cvd_smi["uuid"] != c_u:
+                    raise RuntimeError(
+                        f"CUDA runtime device UUID ({c_u}, name={cuda_runtime_dev['name']!r}) conflicts with "
+                        f"nvidia-smi CUDA_VISIBLE_DEVICES={cvd!r} mapping ({cvd_smi}); refusing ambiguous GPU provenance (`Astra R10-4`)!"
+                    )
+            assigned_gpu = matched_smi if matched_smi is not None else {"name": cuda_runtime_dev["name"], "uuid": c_u}
+        elif gpu_info:
+            if cvd:
+                first_tok = cvd.split(",")[0].strip()
+                for g in gpu_info:
+                    if g["index"] == first_tok or g["uuid"] == first_tok:
+                        assigned_gpu = dict(g)
+                        break
+            if assigned_gpu is None:
+                assigned_gpu = dict(gpu_info[0])
     stack: Dict[str, str] = {"torch": str(torch.__version__), "cuda": str(torch.version.cuda)}
     for pkg in ("transformers", "vllm", "safetensors", "peft"):
         try:
@@ -2443,6 +2469,7 @@ def _collect_hardware_and_stack_provenance() -> Dict[str, Any]:
     return {
         "gpus": gpu_info,
         "assigned_physical_gpu": assigned_gpu,
+        "cuda_runtime_device": cuda_runtime_dev,
         "software_stack": stack,
         "cuda_visible_devices": cvd or "all",
     }

@@ -78,8 +78,8 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
    - Evaluated on paired seeds `31001, 31002` (`K_bare, P, E, K_chat`) over unstopped `GSM8K` `self_terminated_correct` (and co-reported on `natural_eos_before_next_question_rate`). To avoid dividing by near-zero noise (`Astra R8 §5.2`), regime ratios are evaluated iff `|Total| = |mean(K_chat - K_bare)| >= 1.0 pp` (`0.01`, using exact rational arithmetic; if `|Total| < 1.0 pp` or outside the five named regimes below, attribution defaults conservatively to `"mixed_or_interaction"`):
      * `redundant_or_gate_either_fix_suffices`: `(P - K_bare)/Total >= 0.70`, `(E - K_bare)/Total >= 0.70`, and `I / Total <= -0.40` (fixing *either* teacher chat-prefix conditioning *or* terminal EOS KD masking suffices to prevent EOS suppression);
      * `synergistic_and_gate_both_fixes_required`: `(P - K_bare)/Total <= 0.35`, `(E - K_bare)/Total <= 0.35`, and `I / Total >= +0.40`;
-     * `predominantly_teacher_prefix_conditioning`: `Delta_prefix / Total >= 0.70` and `|I| <= 0.35 |Total|`;
-     * `predominantly_terminal_eos_masking`: `Delta_eos / Total >= 0.70` and `|I| <= 0.35 |Total|`;
+     * `predominantly_teacher_prefix_conditioning`: `Delta_prefix / Total >= 0.70`, `|I| <= 0.35 |Total|`, and consistent per-seed effect direction (`Delta_prefix^{(s)} * Total > 0` across all paired seeds, `Astra R9 §5.2`);
+     * `predominantly_terminal_eos_masking`: `Delta_eos / Total >= 0.70`, `|I| <= 0.35 |Total|`, and consistent per-seed effect direction (`Delta_eos^{(s)} * Total > 0` across all paired seeds, `Astra R9 §5.2`);
      * `additive_dual_contribution`: both `Delta_prefix / Total >= 0.25` and `Delta_eos / Total >= 0.25` with `|I| <= 0.35 |Total|`.
 3. **`$W_\lambda$` `KL`-Matched Displacement Control & Zero-Training Pharmacological Dose-Response Curve (`Fable P0-2` & `Astra R7 #4`)**:
    - On seeds `31001, 31002`, split `qwen3_probe.jsonl` deterministically into disjoint calibration (even indices, `32` items) and verification (odd indices, `32` items) halves; solve `KL(Orig || W_0 + lambda^* Delta W_{K_chat}) == KL(Orig || K_bare)` on calibration using tightened solver tolerance `rel_tol = 0.005` (`0.5%`, `upper_bound = 1.25`), check disjoint `32`-item verification `KL` match (`<= 5%`), and audit `W_{lambda^*}(K_chat)` solo (`GSM8K`, `MATH-Heldout-1600`, `MCQ`, `Code`). **Adjudication & Graceful Secondary Fallback (`Fable P0-2`)**: If both calibration and disjoint verification relative `KL` errors are `<= 5%` (`kl_match_status == "matched"`), `W_{lambda^*}` is adjudicated against the pass criterion (`>= 80%` natural EOS rate and `>= +25.0 pp` self-terminated GSM8K advantage over `K_bare`). If finite-sample `32`-item verification `KL` drift exceeds `5%`, the secondary report records `kl_match_status = "not_adjudicable_kl_mismatch"` (`adjudicable = False`, `preregistered_w_lambda_hypothesis_passed = False`) with all raw `KL`s and `lambda^*` preserved, allowing co-primary Outcome I/II/III synthesis to complete without post-hoc code edits. (`W_lambda` and `doselam*` interpolations are excluded from leave-recipe-out predictor folds to prevent `K_chat` fold leakage, `Fable P1-16`.)
@@ -103,14 +103,14 @@ Prior to executing any campaign phase (`prepare_step2_assets`, `step1_audit`, `s
 
 ```json
 {
-  "addendum_version": "addendum_3_v1.8_locked",
+  "addendum_version": "addendum_3_v1.9_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
     "neo_modern/contract_audit_eval.py": "8bc9c43db76c3998b8b05b486dac77093dc254c5db4b1be8d1cf4fa7426f284c",
-    "neo_modern/step2_supervision_matrix.py": "f8602d78fd0f226bed7d7795131f1d857a031a7f6e88aa6dca9a1a42bf52a5d2",
-    "neo_modern/tools/run_post_review_campaign.py": "2c39db17f568168c43f8ad97f2f79d58541d69efdd1efb3c165e3dea2b297f41",
-    "neo_modern/train_kd.py": "f9b20725a4a8f93dbe0afd65d5f292887a5dfc77a51ee54b784f547739458173",
+    "neo_modern/step2_supervision_matrix.py": "50269548c76d774e418c85b6f7b27ba48b8e929b872d0a786f9bb4acefd769b4",
+    "neo_modern/tools/run_post_review_campaign.py": "fd0c7a05a4d584b535d32b54a17827602ff0f5301443ef3e60cd3fcc6cb48aae",
+    "neo_modern/train_kd.py": "d82d8196953b2329454b3ba07b807cdb07c7d2bf8b71c2ba74c5b6e3fd40cc03",
     "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7",
     "neo_modern/losses.py": "fdb34787ef617de3b0418cdc384dc22cf369ac196afc90d8b08e5acd938052bd",
     "neo_modern/scaling.py": "bcceba48c5d1b892e46c5d46aee6a6bb1549d283ee35c415bbde0e5d42227883",

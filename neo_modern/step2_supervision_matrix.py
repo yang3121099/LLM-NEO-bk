@@ -1515,7 +1515,16 @@ def verify_teacher_student_subword_parity(
                 tokenize=True,
                 add_generation_prompt=False,
             )
-            r_list = list(rendered) if isinstance(rendered, (list, tuple)) else []
+            raw_r = rendered
+            if isinstance(raw_r, dict) or hasattr(raw_r, "keys"):
+                raw_r = raw_r.get("input_ids", [])
+            elif hasattr(raw_r, "input_ids"):
+                raw_r = getattr(raw_r, "input_ids")
+            if hasattr(raw_r, "tolist"):
+                raw_r = raw_r.tolist()
+            r_list = list(raw_r) if isinstance(raw_r, (list, tuple)) else []
+            if len(r_list) == 1 and isinstance(r_list[0], (list, tuple)):
+                r_list = list(r_list[0])
             if r_list and t_eos is not None:
                 chat_template_appends_eos = (int(r_list[-1]) == int(t_eos))
         except Exception:

@@ -1969,18 +1969,49 @@ def run_training(
     git_rev = _git_revision()
     training_hash = _compute_training_hash(cfg, dataset_sha256, total_steps)
     train_gpu_devices: List[Dict[str, Any]] = []
+    assigned_train_gpu: Optional[Dict[str, str]] = None
+    cvd_train = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if torch.cuda.is_available():
+        try:
+            smi_out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=index,name,uuid,memory.total", "--format=csv,noheader"],
+                text=True,
+            ).strip()
+            smi_gpus: List[Dict[str, str]] = []
+            for _sln in smi_out.splitlines():
+                _sp = [p.strip() for p in _sln.split(",")]
+                if len(_sp) >= 4 and _sp[1] and _sp[2]:
+                    smi_gpus.append({"index": _sp[0], "name": _sp[1], "uuid": _sp[2], "memory": _sp[3]})
+            if smi_gpus:
+                if cvd_train:
+                    _ftok = cvd_train.split(",")[0].strip()
+                    for _sg in smi_gpus:
+                        if _sg["index"] == _ftok or _sg["uuid"] == _ftok:
+                            assigned_train_gpu = {"name": _sg["name"], "uuid": _sg["uuid"]}
+                            break
+                if assigned_train_gpu is None:
+                    assigned_train_gpu = {"name": smi_gpus[0]["name"], "uuid": smi_gpus[0]["uuid"]}
+        except Exception:
+            pass
         try:
             for d_idx in range(torch.cuda.device_count()):
                 p_dev = torch.cuda.get_device_properties(d_idx)
+                raw_uuid = getattr(p_dev, "uuid", None)
+                dev_uuid = f"GPU-{raw_uuid}" if raw_uuid is not None and not str(raw_uuid).startswith("GPU-") else (str(raw_uuid) if raw_uuid is not None else "")
+                dev_name = str(getattr(p_dev, "name", "") or "").strip()
                 train_gpu_devices.append(
                     {
                         "index": d_idx,
-                        "name": str(getattr(p_dev, "name", "unknown")),
+                        "name": dev_name or "unknown",
+                        "uuid": dev_uuid,
                         "vram_gb": round(float(getattr(p_dev, "total_memory", 0)) / (1024**3), 2),
                         "sm_arch": f"sm_{getattr(p_dev, 'major', 0)}{getattr(p_dev, 'minor', 0)}",
                     }
                 )
+            if assigned_train_gpu is None and local_rank < len(train_gpu_devices):
+                _cand_g = train_gpu_devices[local_rank]
+                if _cand_g.get("name") and _cand_g.get("uuid") and _cand_g["name"].lower() != "unknown":
+                    assigned_train_gpu = {"name": str(_cand_g["name"]), "uuid": str(_cand_g["uuid"])}
         except Exception:
             pass
     train_software_stack: Dict[str, str] = {
@@ -2010,6 +2041,7 @@ def run_training(
     current_host_segment: Dict[str, Any] = {
         "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_rev": git_rev,
+        "assigned_physical_gpu": assigned_train_gpu,
         "gpu_devices": train_gpu_devices,
         "software_stack": train_software_stack,
     }
@@ -2024,6 +2056,7 @@ def run_training(
         "dataset_sha256": dataset_sha256,
         "probe_sha256": probe_sha256,
         "training_hash": training_hash,
+        "assigned_physical_gpu": assigned_train_gpu,
         "gpu_devices": train_gpu_devices,
         "software_stack": train_software_stack,
         "host_provenance_history": host_provenance_history,
@@ -2125,6 +2158,21 @@ def run_training(
         if resume_epoch_samples == 0 and "loader_gen_state" in resume_ckpt:
             loader_gen.set_state(resume_ckpt["loader_gen_state"])
         if isinstance(resume_ckpt.get("host_provenance_history"), list) and resume_ckpt["host_provenance_history"]:
+            if str(cfg.run_id).startswith("p2_") or os.environ.get("NEO_STRICT_SAME_PHYSICAL_GPU_RESUME", "").strip() == "1":
+                cur_pair = (
+                    (str(assigned_train_gpu.get("name") or "").strip(), str(assigned_train_gpu.get("uuid") or "").strip())
+                    if isinstance(assigned_train_gpu, dict)
+                    else ("", "")
+                )
+                for _seg in resume_ckpt["host_provenance_history"]:
+                    if isinstance(_seg, dict) and isinstance(_seg.get("assigned_physical_gpu"), dict):
+                        _pg = _seg["assigned_physical_gpu"]
+                        _ppair = (str(_pg.get("name") or "").strip(), str(_pg.get("uuid") or "").strip())
+                        if _ppair != ("", "") and cur_pair != _ppair:
+                            raise RuntimeError(
+                                f"Cross-GPU mid-run checkpoint resume forbidden on {cfg.run_id} (`Addendum 3 §1` / `Astra R9-4`): "
+                                f"checkpoint trained on {_ppair} != current GPU {cur_pair}!"
+                            )
             host_provenance_history = [
                 *list(resume_ckpt["host_provenance_history"]),
                 {**current_host_segment, "resumed_from_step": global_step},
@@ -2779,6 +2827,24 @@ def run_training(
         tmp_mf = Path(f"{manifest_final_p}.tmp")
         tmp_mf.write_text(json.dumps(final_provenance, indent=2), encoding="utf-8")
         os.replace(str(tmp_mf), str(manifest_final_p))
+
+        train_gpu_prov_p = out_dir / "training_gpu_provenance.json"
+        tmp_tgp = Path(f"{train_gpu_prov_p}.tmp")
+        tmp_tgp.write_text(
+            json.dumps(
+                {
+                    "run_id": cfg.run_id,
+                    "assigned_physical_gpu": assigned_train_gpu,
+                    "gpus": train_gpu_devices,
+                    "host_provenance_history": host_provenance_history,
+                    "software_stack": train_software_stack,
+                    "cuda_visible_devices": cvd_train or "all",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(str(tmp_tgp), str(train_gpu_prov_p))
 
         am_final_p = out_dir / "adapter_meta.json"
         if am_final_p.is_file():

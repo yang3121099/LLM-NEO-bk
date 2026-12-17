@@ -3412,6 +3412,8 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
             student_tokenizer=q_stu_tok,
             cutoff_len=4096,
             max_token_exposure_rel_diff=0.02,
+            max_eos_rate_abs_diff=0.08,
+            max_full_corpus_eos_rate_abs_diff=0.035,
         )
 
         # Screen final complete R, T, N, OLMo corpora (prompts + responses!) against Core-6 benchmarks (`P0-07` & `Astra R9-2`)
@@ -3972,7 +3974,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 # ==============================================================================
 
 
-EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.10_locked"
+EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.11_locked"
 
 ADDENDUM3_BOUND_IMPLEMENTATION_FILES: Tuple[str, ...] = (
     "neo_modern/eval_harness.py",

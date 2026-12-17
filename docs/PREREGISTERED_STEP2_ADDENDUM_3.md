@@ -17,7 +17,7 @@ All paired arms share:
 
 ### 1.1 `Qwen3-1.7B-Base <- Qwen3-8B` Core Arms (`3` Seeds: `31001, 31002, 31003` = `15` Runs)
 1. **`Arm R` (`p2_qwen3_1p7b_armR_source_sft_r8_lr2e-05_s*`)**: Standard CE SFT on authentic seed-dataset ground-truth responses (`generator_model = "source_ground_truth:8_seed_datasets"`, strict within-source recovery, `>=99%` prompt hash agreement, zero fabricated `teacher_finish_reason`; transparent disclosure: dataset ground-truth responses terminate naturally and GSM8K train answers carry native `####` formatting).
-2. **`Arm N` (`p2_qwen3_1p7b_armN_nonmath_seqkd_r8_lr2e-05_s*`)**: Standard CE SFT where all math-domain and hidden-math rows in `T` (including Magpie `task_category in {Math, Reasoning, Data analysis, ...}`) are replaced by stratified multi-source non-math `Qwen3-8B` trajectories matched in post-tokenization supervised label count (`|L_N - L_T| / L_T <= 2%`), natural-EOS rate, and exact teacher decoding parameters (`temperature=0.2, top_p=0.95, max_new_tokens=2048, max_prompt_tokens=1900, enable_thinking=False`).
+2. **`Arm N` (`p2_qwen3_1p7b_armN_nonmath_seqkd_r8_lr2e-05_s*`)**: Standard CE SFT where all math-domain and hidden-math rows in `T` (including Magpie `task_category in {Math, Reasoning, Data analysis, ...}`) are replaced by stratified multi-source non-math `Qwen3-8B` trajectories matched in post-tokenization supervised label count (`|L_N - L_T| / L_T <= 2%`), greedy-first matching of all available `2048`-token truncated non-math trajectories with full-`10,000`-corpus natural-EOS parity `|EOS_full(N) - EOS_full(T)| <= 3.5 pp` (`0.035`) and replaced-subset `|EOS_sel(N) - EOS_rep(T)| <= 8.0 pp` (`0.08` — reflecting the natural domain truncation difference under `Qwen3-8B` `max_new_tokens=2048` between long competition math proofs [`~9.56%`] and general/code responses [`~0.69%–1.07%`] without artificially oversampling pathological runaway non-math truncations), and exact teacher decoding parameters (`temperature=0.2, top_p=0.95, max_new_tokens=2048, max_prompt_tokens=1900, enable_thinking=False`).
 3. **`Arm T` (`p2_qwen3_1p7b_armT_teacher_seqkd_r8_lr2e-05_s*`)**: Standard CE SFT (`SeqKD`) on `Qwen3-8B` trajectories over the exact `10,000` prompts of `R`.
 4. **`Arm K_bare` (`p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s*`)**: Token-level Skew-KL (`kd_ratio=0.5, skew_alpha=0.1`) on `T` with `teacher_chat_prefix_align=False, eos_kd_mode="standard"`.
 5. **`Arm K_chat` (`p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s*`)**: Token-level Skew-KL (`kd_ratio=0.5, skew_alpha=0.1`) on `T` with `teacher_chat_prefix_align=True, eos_kd_mode="ce_only"`.
@@ -103,13 +103,13 @@ Prior to executing any campaign phase (`prepare_step2_assets`, `step1_audit`, `s
 
 ```json
 {
-  "addendum_version": "addendum_3_v2.10_locked",
+  "addendum_version": "addendum_3_v2.11_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
     "neo_modern/contract_audit_eval.py": "93ab11f08120c78da907c5404520a6b0652d0651088987d5f728c2e9f9c42d44",
-    "neo_modern/step2_supervision_matrix.py": "3d4435444d5863e554181beac6644d9ddb0543e7f4ce3b830296752e1a5769ce",
-    "neo_modern/tools/run_post_review_campaign.py": "677f9f324f2880b85cbbfc6d154a2396ab73d2386082646ba745825e5eaf5bbc",
+    "neo_modern/step2_supervision_matrix.py": "8df96829af7279cb934b7ba30cdf9e5a625cfa3fcc8bb57c341ace3d92ab4f48",
+    "neo_modern/tools/run_post_review_campaign.py": "33728a254756d793985cd7d02da115ae3a4daf38122b404b9d430d427a090c0f",
     "neo_modern/train_kd.py": "a04fdef31b78e3aaf7eca8ffa63e8aba7cca36dafb1438749b118b32290c32fe",
     "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7",
     "neo_modern/losses.py": "fdb34787ef617de3b0418cdc384dc22cf369ac196afc90d8b08e5acd938052bd",

@@ -689,6 +689,7 @@ def build_non_math_replacement_corpus(
     cutoff_len: int = 4096,
     max_token_exposure_rel_diff: float = 0.02,
     max_eos_rate_abs_diff: float = 0.02,
+    max_full_corpus_eos_rate_abs_diff: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Construct the Non-Math Teacher-Text control corpus `N`:
@@ -840,6 +841,15 @@ def build_non_math_replacement_corpus(
         src_k = str(out_n[r_idx].get("source") or (parse_seed_source_and_index(str(out_n[r_idx].get("id", ""))) or ("unknown", 0))[0])
         src_dist[src_k] = src_dist.get(src_k, 0) + 1
 
+    replace_idx_set = set(replace_indices)
+    retained_t_stops = sum(
+        1 for idx_t, r_t in enumerate(aligned_t_rows) if idx_t not in replace_idx_set and _is_stop_row(r_t)
+    )
+    total_corpus_cnt = max(len(out_n), 1)
+    full_t_eos_rate = (retained_t_stops + replaced_t_stops) / float(total_corpus_cnt)
+    full_n_eos_rate = (retained_t_stops + selected_n_stops) / float(total_corpus_cnt)
+    full_eos_abs_diff = abs(full_n_eos_rate - full_t_eos_rate)
+
     n_rep_cnt = max(len(replace_indices), 1)
     rep_t_eos_rate = replaced_t_stops / float(n_rep_cnt)
     sel_n_eos_rate = selected_n_stops / float(n_rep_cnt)
@@ -847,6 +857,15 @@ def build_non_math_replacement_corpus(
         raise ValueError(
             f"Non-math corpus N natural-EOS rate mismatch |{sel_n_eos_rate:.4f} - {rep_t_eos_rate:.4f}| "
             f"> allowed {max_eos_rate_abs_diff:.4f}; refusing termination-confounded replacement pool."
+        )
+    if (
+        len(replace_indices) > 0
+        and max_full_corpus_eos_rate_abs_diff is not None
+        and full_eos_abs_diff > float(max_full_corpus_eos_rate_abs_diff) + 1e-12
+    ):
+        raise ValueError(
+            f"Non-math corpus N full-corpus natural-EOS rate mismatch |{full_n_eos_rate:.4f} - {full_t_eos_rate:.4f}| "
+            f"({full_eos_abs_diff:.4f}) > allowed {float(max_full_corpus_eos_rate_abs_diff):.4f}."
         )
 
     report = {
@@ -858,6 +877,9 @@ def build_non_math_replacement_corpus(
         "replacement_source_distribution": src_dist,
         "replaced_t_natural_eos_rate": rep_t_eos_rate,
         "selected_n_natural_eos_rate": sel_n_eos_rate,
+        "full_t_natural_eos_rate": full_t_eos_rate,
+        "full_n_natural_eos_rate": full_n_eos_rate,
+        "full_corpus_eos_rate_abs_diff": full_eos_abs_diff,
         "t_total_supervised_tokens": t_total_tokens,
         "n_total_supervised_tokens": n_total_tokens,
         "relative_token_exposure_diff": rel_diff,

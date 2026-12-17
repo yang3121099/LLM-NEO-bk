@@ -5990,7 +5990,7 @@ def test_26_round10_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     bound12_r10 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r10) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked" and len(bound12_r10) == 12
 
     # --- 2. R10-1: `continued_into_new_question=True` with `hit_delimiter=None`, `threshold=NaN`, and gate discrepancy ---
     clean_olmo_rows = [
@@ -6646,7 +6646,7 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r11 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r11) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked" and len(bound12_r11) == 12
 
     # --- 1. R11-1: Actual `score_termination_intervention_records` with `stop_reason=100257` under `{100257}` vs `{101}` ---
     gsm_items_1319 = [{"id": f"gsm8k_{i}", "question": f"Q{i}?", "answer": "42"} for i in range(1319)]
@@ -7552,7 +7552,7 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r12 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r12) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked" and len(bound12_r12) == 12
     assert camp.CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256 == "9a3cdc38c270c378066dc26cf3561b1024241bbb9918c91eaa1242631af13d62"
 
     # --- 1. R12-5: Complete Producer -> 3-File Bundle -> Strict Reader across Physical GPUs 0, 1, and 2! ---
@@ -8416,7 +8416,7 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r13 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r13) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked" and len(bound12_r13) == 12
 
     # --- 1. R13-1 Scorer-level strict EOS-only generation contract ---
     one_item = [{"id": "gsm8k_0", "question": "6*7?", "answer": "42"}]
@@ -9119,7 +9119,7 @@ def test_30_round14_dual_all_blockers_closed(
     from neo_modern.train_kd import tokenize_and_validate_sft_examples
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked"
     assert camp.CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256 == "06b04dd98152fbc036362b18a7d595577bc57589915f31bc640f9a692c7fa820"
     assert camp.CANONICAL_QWEN3_PROBE_SHA256 == "e1d7ccb2723d2ef8c5ebfe7e885ce370af5c1c193db86345772fce219ad891a5"
     bound12_r14 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
@@ -10064,7 +10064,7 @@ def test_31_round15_dual_all_blockers_closed(
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r15 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r15) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked" and len(bound12_r15) == 12
 
     # --- 1. Opus R15-1 + Astra R15-4 + Astra R15-8B: Real historical metadata & reachable fallback vs falsy/Step-2 tamper ---
     s2a_seq_sp = next(s for s in build_stage2_manifest() if s.run_id == "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42")
@@ -10841,7 +10841,7 @@ def test_32_round16_dual_all_blockers_closed(
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r16 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked" and len(bound12_r16) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked" and len(bound12_r16) == 12
 
     # --- 1. Opus R16-1 + Astra R16-1 + Astra R16-2: Stop-string vLLM batches, partial UTF-8 on length, & leading-newline strictness ---
     q_tok16 = _DummyByteUTF8Tokenizer()
@@ -11462,7 +11462,7 @@ def test_33_round17_dual_all_blockers_closed(
     from neo_modern.data_pipeline import _canonical_hash
     from neo_modern.train_kd import TrainKDConfig, _compute_training_hash
 
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked"
     bound17 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
@@ -12197,7 +12197,7 @@ def test_34_round18_dual_all_blockers_closed(
     from neo_modern.step2_supervision_matrix import build_dual_stream_gpu_schedule, build_step2_specs
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked"
     bound18 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
     assert len(bound18) == 12
 
@@ -12979,7 +12979,7 @@ def test_35_round19_dual_all_blockers_closed(
     from neo_modern.step2_supervision_matrix import build_dual_stream_gpu_schedule, build_step2_specs
     from neo_modern.tools.wave3_decisive_verification import CANONICAL_QWEN3_PROBE_SHA256
 
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.10_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.11_locked"
     bound19 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
@@ -13505,6 +13505,28 @@ def test_35_round19_dual_all_blockers_closed(
     monkeypatch.setattr(camp.subprocess, "run", _plant_bad_raw_sha)
     with pytest.raises(RuntimeError, match="failed input/model authentication"):
         camp.phase_prepare_step2_assets(w_prep19, dry_run_no_gpu=False)
+
+    # Addendum 3 v2.11: Full-corpus vs replaced-subset natural-EOS parity gate in `build_non_math_replacement_corpus`!
+    t_mix = [
+        {"id": f"gen_{i}", "domain": "general", "source": "openhermes_2_5", "prompt": f"Gen {i}?", "response": "Clean answer " * 4, "teacher_finish_reason": "stop", "teacher_stop_reason": None}
+        for i in range(6)
+    ] + [
+        {"id": f"m_{i}", "domain": "math", "source": "gsm8k_train", "prompt": f"Math {i}?", "response": "Proof " * 4, "teacher_finish_reason": ("length" if i == 0 else "stop"), "teacher_stop_reason": None}
+        for i in range(4)
+    ]
+    n_cands = [
+        {"id": f"sp_{i}", "domain": "general", "source": "slimorca", "prompt": f"Spare {i}?", "response": "Spare clean " * 4, "teacher_finish_reason": "stop", "teacher_stop_reason": None}
+        for i in range(8)
+    ]
+    # Here replaced math subset has `rep_t = 3/4 = 0.75` vs `sel_n = 1.00` (`|diff| = 0.25`), while full 10-row corpus has `full_t = 0.90` vs `full_n = 1.00` (`|diff| = 0.10`):
+    with pytest.raises(ValueError, match="full-corpus natural-EOS rate mismatch"):
+        camp.build_non_math_replacement_corpus(
+            t_mix, n_cands, token_length_fn=len, max_token_exposure_rel_diff=0.50, max_eos_rate_abs_diff=0.30, max_full_corpus_eos_rate_abs_diff=0.035
+        )
+    out_n_ok, rep_n_ok = camp.build_non_math_replacement_corpus(
+        t_mix, n_cands, token_length_fn=len, max_token_exposure_rel_diff=0.50, max_eos_rate_abs_diff=0.30, max_full_corpus_eos_rate_abs_diff=0.12
+    )
+    assert len(out_n_ok) == 10 and abs(rep_n_ok["full_corpus_eos_rate_abs_diff"] - 0.10) < 1e-9
 
 
 

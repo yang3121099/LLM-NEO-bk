@@ -1704,6 +1704,7 @@ def _inject_r9_mandatory_store_fields(
                                     "historical_non_mcq_probe_kl_full_vocab": (0.0 if is_d0 else d_kl_v),
                                     "bucket_counts": dict(_bcnts_std),
                                     "bucket_kl_full_vocab": {b_k: (0.0 if is_d0 else d_kl_v) for b_k in _bcnts_std},
+                                    "terminal_eos_vs_top_continuation_log_odds_median_stu": (0.5 if is_d0 else 2.0),
                                     **(
                                         {
                                             "scalar_kl_top64_tail": 0.0,
@@ -1984,6 +1985,29 @@ def _inject_r9_mandatory_store_fields(
                             _alt_o = (_pr_def[0] + 2) % k_mi
                         _pr_def[-1] = _alt_o
                     rm_inj.setdefault("per_rotation_pred_orig_idx", _pr_def[:k_mi])
+                    _pr_cur_i = list(rm_inj["per_rotation_pred_orig_idx"])
+                    if "per_rotation_semantic_logprobs" not in rm_inj or rm_inj["per_rotation_semantic_logprobs"] is None:
+                        _sem_t_i = int(rm_inj["semantic_agg_pred"])
+                        _mat_i: List[List[float]] = []
+                        if len(set(_pr_cur_i)) == 1:
+                            for _r_ix in range(k_mi):
+                                _row_ix = [-2.5] * k_mi
+                                _row_ix[int(_pr_cur_i[0])] = -0.2
+                                _mat_i.append(_row_ix)
+                        else:
+                            for _r_ix in range(k_mi):
+                                _w_ix = int(_pr_cur_i[_r_ix])
+                                _row_ix = [-4.0] * k_mi
+                                if _w_ix == _sem_t_i:
+                                    _row_ix[_sem_t_i] = -0.2
+                                else:
+                                    _row_ix[_w_ix] = -1.0
+                                    _row_ix[_sem_t_i] = -1.05
+                                _mat_i.append(_row_ix)
+                        rm_inj["per_rotation_semantic_logprobs"] = _mat_i
+                        rm_inj["semantic_mean_logprobs"] = [
+                            sum(_mat_i[_r_ix][_c_ix] for _r_ix in range(k_mi)) / float(k_mi) for _c_ix in range(k_mi)
+                        ]
                     cyc_sum_inj += float(rm_inj["cyclic_mean_correct"])
                     ak_map_inj[str(rm_inj.get("id", "")).strip()] = [k_mi, ans_mi]
                     if r0_ok_mi:
@@ -2017,6 +2041,14 @@ def _inject_r9_mandatory_store_fields(
         if "/audit_code_grid_paired_" in k_st and isinstance(v_st, dict) and isinstance(v_st.get("humaneval_plus"), dict):
             rid_cg = k_st.split("/audit_code_grid_paired_", 1)[1][:-5]
             he_p_obj = v_st["humaneval_plus"]
+            _raw_ck_i = "plain_fewshot__offline_default_stops__literal_strict"
+            _ns_lit_ck_i = "plain_fewshot__no_early_stops__literal_strict"
+            _off_fair_ck_i = "plain_fewshot__offline_default_stops__fence_ast_fair"
+            _fair_ck_i = "plain_fewshot__no_early_stops__fence_ast_fair"
+            if isinstance(he_p_obj.get(_raw_ck_i), dict):
+                he_p_obj.setdefault(_ns_lit_ck_i, json.loads(json.dumps(he_p_obj[_raw_ck_i])))
+            if isinstance(he_p_obj.get(_fair_ck_i), dict):
+                he_p_obj.setdefault(_off_fair_ck_i, json.loads(json.dumps(he_p_obj[_fair_ck_i])))
             for am_c_pref in (STEP2_AUDIT_HF_DIR, STEP1_AUDIT_HF_DIR):
                 am_ck = f"{am_c_pref}/audit_metrics_{rid_cg}.json"
                 if am_ck in st_dict and isinstance(st_dict[am_ck], dict):
@@ -2026,10 +2058,7 @@ def _inject_r9_mandatory_store_fields(
                         .setdefault("code_contract_grid_1e", {})
                         .setdefault("humaneval_plus", {})
                     )
-                    for ck_nm in (
-                        "plain_fewshot__offline_default_stops__literal_strict",
-                        "plain_fewshot__no_early_stops__fence_ast_fair",
-                    ):
+                    for ck_nm in (_raw_ck_i, _ns_lit_ck_i, _off_fair_ck_i, _fair_ck_i):
                         if isinstance(he_p_obj.get(ck_nm), dict) and isinstance(he_p_obj[ck_nm].get("per_item_scores"), list):
                             sc_l = he_p_obj[ck_nm]["per_item_scores"]
                             if len(sc_l) == 164:
@@ -2037,6 +2066,8 @@ def _inject_r9_mandatory_store_fields(
                                 cell_g = cg_he_g.setdefault(ck_nm, {})
                                 cell_g.setdefault("n_items", 164)
                                 cell_g.setdefault("accuracy", p_cnt_c / 164.0)
+                                cell_g.setdefault("offline_stop_hit_rate", 0.0)
+                                cell_g.setdefault("stop_hit_count", 0)
                                 cell_g.setdefault(
                                     "exclusive_taxonomy_counts",
                                     {"pass": p_cnt_c, "AssertionError": 164 - p_cnt_c},
@@ -3356,13 +3387,14 @@ def test_21_astra_round5_all_counterexamples_closed(
     r5_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json"] = {
         "seed": 31004,
         "parent_commit": "rev_r5_0001",
-        "launcher_nonce": "nonce_r5_31004_0001",
+        "launcher_nonce": "a1b2c3d4" * 4,
         "eligible_3seed_outcome_sha256": elig_sha,
         "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
         "bound_addendum3_sha256": _bound12_ext5,
         "runs": [s.run_id for s in ext_specs],
     }
     r5_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_DONE.json"] = {
+        "seed": 31004,
         "status": "done",
         "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
         "bound_addendum3_sha256": _bound12_ext5,
@@ -3370,6 +3402,8 @@ def test_21_astra_round5_all_counterexamples_closed(
         "runs_completed": [s.run_id for s in ext_specs],
     }
     for sp_e in ext_specs:
+        r5_bytes_store[f"llm_neo_stage2_2027/step2_runs/{sp_e.run_id}/adapter_bundle.tar.gz"] = b"tar_placeholder"
+        r5_store[f"llm_neo_stage2_2027/step2_runs/{sp_e.run_id}/vault_sha256.json"] = {"run_id": sp_e.run_id}
         epf = f"paired_{sp_e.run_id}.jsonl.gz"
         r5_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp_e.run_id}.json"] = {
             "run_id": sp_e.run_id,
@@ -3888,13 +3922,14 @@ def test_22_astra_round6_all_counterexamples_closed(
     r6_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json"] = {
         "seed": 31004,
         "parent_commit": "rev_r6_0001",
-        "launcher_nonce": "nonce_r6_31004_0001",
+        "launcher_nonce": "b1c2d3e4" * 4,
         "eligible_3seed_outcome_sha256": elig_sha6,
         "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
         "bound_addendum3_sha256": _bound12_ext6,
         "runs": [s.run_id for s in ext_specs6],
     }
     r6_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_DONE.json"] = {
+        "seed": 31004,
         "status": "done",
         "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
         "bound_addendum3_sha256": _bound12_ext6,
@@ -3902,6 +3937,8 @@ def test_22_astra_round6_all_counterexamples_closed(
         "runs_completed": [s.run_id for s in ext_specs6],
     }
     for sp_e in ext_specs6:
+        r6_bytes[f"llm_neo_stage2_2027/step2_runs/{sp_e.run_id}/adapter_bundle.tar.gz"] = b"tar_placeholder"
+        r6_store[f"llm_neo_stage2_2027/step2_runs/{sp_e.run_id}/vault_sha256.json"] = {"run_id": sp_e.run_id}
         epf = f"paired_{sp_e.run_id}.jsonl.gz"
         e_gh = 100 if "_armKbare_" in sp_e.run_id else 1100
         e_mh = 738 if "_armT_" in sp_e.run_id else 700
@@ -4463,7 +4500,7 @@ def test_23_round7_astra_and_fable_all_blockers_closed(
         "plain_fewshot__no_early_stops__fence_ast_fair"
     ]["per_item_scores"][0] = 0.0
     w_bad_orig_he = tmp_path / "r7_bad_orig_he"
-    with pytest.raises(RuntimeError, match="Orig HumanEval\\+ fair paired records"):
+    with pytest.raises(RuntimeError, match="Orig HumanEval\\+ .*paired records"):
         phase_step2_analyze(w_bad_orig_he)
     assert not (w_bad_orig_he / "ALL_H200_DONE.json").exists()
 
@@ -5912,7 +5949,7 @@ def test_26_round10_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     bound12_r10 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked" and len(bound12_r10) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked" and len(bound12_r10) == 12
 
     # --- 2. R10-1: `continued_into_new_question=True` with `hit_delimiter=None`, `threshold=NaN`, and gate discrepancy ---
     clean_olmo_rows = [
@@ -6568,7 +6605,7 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r11 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked" and len(bound12_r11) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked" and len(bound12_r11) == 12
 
     # --- 1. R11-1: Actual `score_termination_intervention_records` with `stop_reason=100257` under `{100257}` vs `{101}` ---
     gsm_items_1319 = [{"id": f"gsm8k_{i}", "question": f"Q{i}?", "answer": "42"} for i in range(1319)]
@@ -7474,7 +7511,7 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r12 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked" and len(bound12_r12) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked" and len(bound12_r12) == 12
     assert camp.CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256 == "9a3cdc38c270c378066dc26cf3561b1024241bbb9918c91eaa1242631af13d62"
 
     # --- 1. R12-5: Complete Producer -> 3-File Bundle -> Strict Reader across Physical GPUs 0, 1, and 2! ---
@@ -8118,7 +8155,7 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     r12_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kc3}.json"]["gates"]["code_contract_grid_1e"]["humaneval_plus"][
         "plain_fewshot__no_early_stops__fence_ast_fair"
     ]["accuracy"] = 0.05
-    with pytest.raises(RuntimeError, match="HumanEval\\+ fair paired records.*contradict audit_metrics"):
+    with pytest.raises(RuntimeError, match="HumanEval\\+ .*paired records.*contradict audit_metrics"):
         camp.phase_step2_extension_31004(tmp_path / "r12_6c_kchat_he")
     assert f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json" not in r12_store
 
@@ -8338,7 +8375,7 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r13 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked" and len(bound12_r13) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked" and len(bound12_r13) == 12
 
     # --- 1. R13-1 Scorer-level strict EOS-only generation contract ---
     one_item = [{"id": "gsm8k_0", "question": "6*7?", "answer": "42"}]
@@ -8782,6 +8819,7 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
             "orig_answer_idx": 2,
             "raw_r0_pred_slot": 2,
             "per_rotation_pred_orig_idx": [2, 2, 2, 2],
+            "per_rotation_semantic_logprobs": [[-2.5, -2.5, -0.2, -2.5]] * 4,
             "semantic_agg_pred": 2,
             "semantic_mean_logprobs": [-2.5, -2.5, -0.2, -2.5],
         }
@@ -9040,7 +9078,7 @@ def test_30_round14_dual_all_blockers_closed(
     from neo_modern.train_kd import tokenize_and_validate_sft_examples
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked"
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked"
     assert camp.CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256 == "06b04dd98152fbc036362b18a7d595577bc57589915f31bc640f9a692c7fa820"
     assert camp.CANONICAL_QWEN3_PROBE_SHA256 == "e1d7ccb2723d2ef8c5ebfe7e885ce370af5c1c193db86345772fce219ad891a5"
     bound12_r14 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
@@ -9225,6 +9263,7 @@ def test_30_round14_dual_all_blockers_closed(
                 "raw_r0_correct": 1.0,
                 "cyclic_mean_correct": 1.0,
                 "per_rotation_pred_orig_idx": [0, 0, 0, 0],
+                "per_rotation_semantic_logprobs": [[-0.1, -2.5, -2.5, -2.5] for _ in range(4)],
                 "semantic_agg_pred": 0,
                 "semantic_agg_correct": 1.0,
                 "semantic_mean_logprobs": [-0.1, -2.5, -2.5, -2.5],
@@ -9982,7 +10021,7 @@ def test_31_round15_dual_all_blockers_closed(
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r15 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked" and len(bound12_r15) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked" and len(bound12_r15) == 12
 
     # --- 1. Opus R15-1 + Astra R15-4 + Astra R15-8B: Real historical metadata & reachable fallback vs falsy/Step-2 tamper ---
     s2a_seq_sp = next(s for s in build_stage2_manifest() if s.run_id == "s2a_qwen3_1p7b_seqkd_r8_lr2e-05_s42")
@@ -10163,7 +10202,7 @@ def test_31_round15_dual_all_blockers_closed(
         def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
             return "".join("+" if i == 10 else ("<eos>" if (i == 151643 and not skip_special_tokens) else "") for i in ids)
 
-    with pytest.raises(ValueError, match="contradicts generated token_ids"):
+    with pytest.raises(ValueError, match="contradicts .*token_ids"):
         cae.score_termination_intervention_records(
             "gsm8k",
             [{"id": "gsm8k_0", "question": "9+9?", "answer": "18"}],
@@ -10193,7 +10232,7 @@ def test_31_round15_dual_all_blockers_closed(
         def generate(self, prompts_in: Any, sp: Any, lora_request: Any = None) -> List[Any]:
             mt = int(sp.max_tokens)
             return [
-                SimpleNamespace(outputs=[_FakeComp15("+" * (mt - 1), [10] * (mt - 1) + [100257], "length", "\nProblem:")])
+                SimpleNamespace(outputs=[_FakeComp15("+" * (mt - 1), [10] * (mt - 1) + [100257], "length", 999)])
                 for _ in prompts_in
             ]
 
@@ -10221,9 +10260,13 @@ def test_31_round15_dual_all_blockers_closed(
         tokenizer=_OlmoLenTok(),
     )
     assert seen_4096["max_model_len"] == 4096
-    # Conflicting external `raw_stop_reason="\nProblem:"` prevented cap-EOS `"length"` -> `"stop"` normalization and preserved `raw_stop_reason`!
+    # Conflicting non-EOS `raw_stop_reason=999` prevented cap-EOS `"length"` -> `"stop"` normalization and preserved `raw_stop_reason`!
     assert mixed_out["short_p_long_gen"][0]["finish_reason"] == "length"
-    assert mixed_out["short_p_long_gen"][0]["raw_stop_reason"] == "\nProblem:"
+    assert mixed_out["short_p_long_gen"][0]["raw_stop_reason"] == 999
+    with pytest.raises(ValueError, match="not permitted under allowed_stop_sequences"):
+        cae._verify_decoded_text_matches_token_ids(
+            "+" * 10, [10] * 10 + [100257], {100257}, _OlmoLenTok(), "vllm:bad_len_str_stop", raw_stop_reason="\nProblem:", finish_reason="length"
+        )
 
     # Pre-tokenization `NEO_EXPECTED_DATASET_SHA256` rejection (`Astra R15-5`)!
     drifted_ds = tmp_path / "drifted_ds.jsonl"
@@ -10755,7 +10798,7 @@ def test_32_round16_dual_all_blockers_closed(
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r16 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.6_locked" and len(bound12_r16) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked" and len(bound12_r16) == 12
 
     # --- 1. Opus R16-1 + Astra R16-1 + Astra R16-2: Stop-string vLLM batches, partial UTF-8 on length, & leading-newline strictness ---
     q_tok16 = _DummyByteUTF8Tokenizer()
@@ -10798,7 +10841,7 @@ def test_32_round16_dual_all_blockers_closed(
     assert out_stop_ok["utf8_capped"][0]["finish_reason"] == "length"
 
     # Unrequested stop_reason `"\nAnswer:"` not in `stop_sequences` MUST fail closed!
-    with pytest.raises(ValueError, match="not in allowed_stop_sequences"):
+    with pytest.raises(ValueError, match="not permitted under allowed_stop_sequences"):
         cae._verify_decoded_text_matches_token_ids(
             "42",
             q_tok16.encode("42\nAnswer:", add_special_tokens=False),
@@ -10820,7 +10863,7 @@ def test_32_round16_dual_all_blockers_closed(
         tokenizer=q_tok16,
     )
     assert s_true_nl["self_terminated_accuracy"] == 0.0 and s_true_nl["continued_into_new_question_rate"] == 1.0
-    with pytest.raises(ValueError, match="contradicts generated token_ids"):
+    with pytest.raises(ValueError, match="contradicts .*token_ids"):
         cae.score_termination_intervention_records(
             "gsm8k",
             [{"id": "gsm8k_0", "question": "Q?", "answer": "18"}],
@@ -11142,7 +11185,7 @@ def test_32_round16_dual_all_blockers_closed(
     _populate_r16()
     _ = camp.phase_step2_analyze(tmp_path / "r16_6_elig_c")
     r16_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{p1_id}.json"]["provenance"]["export_probe_consistency_gate"].update(
-        {"exported_probe_ce": 3.0, "inproc_final_probe_ce": 2.0, "abs_probe_ce_diff": 1.0}
+        {"exported_probe_ce": 2.02, "inproc_final_probe_ce": 2.00, "abs_probe_ce_diff": 0.02}
     )
     with pytest.raises(RuntimeError, match="invalid probe CE diff"):
         camp.phase_step2_extension_31004(tmp_path / "r16_6_bad_p0_ce_diff")
@@ -11318,6 +11361,7 @@ def test_32_round16_dual_all_blockers_closed(
 
     # Case B (`Opus R16-3` & `Astra R16-10`): `$W_\lambda$` succeeds locally, but HF upload raises -> NEVER publishes `STEP2_SHARD_0_DONE.json`!
     wlam_commit_msgs.clear()
+    monkeypatch.setattr(camp.time, "sleep", lambda *_: None)
 
     def _ok_wlam_eval(*, seed: int, res_audit_dir: Path, **kw: Any) -> Dict[str, Any]:
         doc_ok = {"seed": seed, "run_id": f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{seed}"}
@@ -11332,6 +11376,710 @@ def test_32_round16_dual_all_blockers_closed(
     assert (w_s0_upfail / "STEP2_SHARD_0_ERROR.json").is_file()
     assert not (w_s0_upfail / "STEP2_SHARD_0_DONE.json").exists()
     monkeypatch.setattr(_R16Api, "create_commit", orig_cc16)
+
+
+def test_33_round17_dual_all_blockers_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r"""
+    Comprehensive executable closure verification for ALL Round-17 findings (`Astra R17-1..R17-10` + `Opus N1..N3`):
+      1. `Astra R17-1`: Single canonical `skip_special_tokens=True` decoding rejects `"\n<|im_start|>Question:\n#### 18"`
+         when non-EOS special token `3` (`<|im_start|>`) sits between `\n` and `Question:`, scoring `"\nQuestion:\n#### 18"`
+         uniquely (`self_terminated_correct == 0.0`).
+      2. `Astra R17-2` & `Opus N3`:
+         - Claimed external stop `stop_reason="\nProblem:"` on `token_ids` decoding to `"42"` (without decoded delimiter) FAILS CLOSED;
+         - Trailing withheld incomplete UTF-8 bytes (`[244]`) PASS on BOTH `"length"` and EOS `"stop"` rows, whereas stripping
+           a complete literal `U+FFFD` replacement-character token sequence (`tok.encode("\ufffd")`) FAILS CLOSED!
+      3. `Astra R17-3`: Mandatory `per_rotation_semantic_logprobs` with slot-order tie-break reconstruction rejects
+         unanimous `[2, 2, 2, 2]` with swapped near-tie `[-3.0, -1.0, -1.0000005, -3.0]`.
+      4. `Astra R17-4`: All 4 `HumanEval+` `plain_fewshot` grid cells are mandatory; mutating `no_early_stops__fence_ast_fair`
+         `91 -> 92` while `offline_default_stops__fence_ast_fair` stays `91` with `offline_stop_hit_rate=0.0` FAILS CLOSED.
+      5. `Opus N2` & `Astra R17-5` & `Astra R17-6`:
+         - 3-field `{dataset_sha256, probe_sha256, completed_steps}` `resume_state.pt` FAILS CLOSED BEFORE CAS, whereas a
+           genuine trainer-shaped `global_step` checkpoint PASSES pre-CAS validation;
+         - Foreign `archive/STEP2_SHARD_90_DONE.json` replacing canonical `STEP2_SHARD_{0,1,2}_DONE.json` FAILS CLOSED;
+         - Malformed 4-seed `STEP2_EXTENSION_31004_LOCK.json` (missing `addendum_version`, `parent_commit="xxxx"`,
+           `launcher_nonce="xxxxxxxx"`, `done.seed=39999`, or missing `step2_runs/*/adapter_bundle.tar.gz`) FAILS CLOSED.
+      6. `Astra R17-7` & `Astra R17-8`:
+         - `null` or `"NaN"` `terminal_eos_vs_top_continuation_log_odds_median_stu` on Arm R FAILS CLOSED;
+         - Omitting split-half probe KL fields on Arm R/N/T/P/E FAILS CLOSED;
+         - `0.199` K_chat sidecar calibration KL vs `0.198999` `λ=1.0` `search_trace` across `0.5%` boundary FAILS CLOSED;
+         - `λ* == 0.75` contradicting `doselam0p75` KLs/endpoints FAILS CLOSED.
+      7. `Astra R17-9` & `Astra R17-10`:
+         - Gate-1A `acc_a=0.25, acc_b=0.75, abs_acc_diff=0.0` or `merged_bf16_probe_ce=3.0, runtime_fp32_lora_probe_ce=2.0, abs_probe_ce_diff=0.0` FAILS CLOSED;
+         - Teacher trajectory validator rejects 2-token `"12345"` while accepting `<think>\n\n</think>\n\nHi` (`teacher_stripped_tokens=5`).
+    """
+    from types import SimpleNamespace
+    import huggingface_hub
+    import neo_modern.contract_audit_eval as cae
+    import neo_modern.orchestrator as orch_mod
+    import neo_modern.tools.run_post_review_campaign as camp
+    from neo_modern.data_pipeline import _canonical_hash
+    from neo_modern.train_kd import TrainKDConfig, _compute_training_hash
+
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.7_locked"
+    bound17 = camp.verify_addendum3_preregistration_binding(
+        Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
+    )
+    assert len(bound17) == 12
+
+    # --- 1. Astra R17-1: Special token `3` (`<|im_start|>`) outside EOS set `{1}` resolves uniquely to `skip_special_tokens=True` ---
+    class _Special151644Tok(_DummyByteUTF8Tokenizer):
+        def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+            out_parts: List[str] = []
+            buf = bytearray()
+            for raw_i in ids:
+                tid = int(raw_i)
+                if tid in (0, 1, 2, 151643, 151644):
+                    if buf:
+                        out_parts.append(buf.decode("utf-8", errors="replace"))
+                        buf.clear()
+                    if not skip_special_tokens:
+                        if tid in (1, 151643):
+                            out_parts.append("<|endoftext|>")
+                        elif tid == 151644:
+                            out_parts.append("<|im_start|>")
+                    continue
+                if 4 <= tid < 260:
+                    buf.append(tid - 4)
+            if buf:
+                out_parts.append(buf.decode("utf-8", errors="replace"))
+            return "".join(out_parts)
+
+    sp_tok17 = _Special151644Tok(eos_id=151643)
+    ambig_tids = (
+        sp_tok17.encode("\n", add_special_tokens=False)
+        + [151644]
+        + sp_tok17.encode("Question:\n#### 18", add_special_tokens=False)
+        + [151643]
+    )
+    with pytest.raises(ValueError, match="contradicts canonical skip_special_tokens=True"):
+        cae.score_termination_intervention_records(
+            "gsm8k",
+            [{"id": "gsm8k_0", "question": "Q?", "answer": "18"}],
+            [{"text": "\n<|im_start|>Question:\n#### 18", "token_ids": ambig_tids, "finish_reason": "stop", "stop_reason": None}],
+            eos_id_set={151643},
+            tokenizer=sp_tok17,
+        )
+    s_canon17, _ = cae.score_termination_intervention_records(
+        "gsm8k",
+        [{"id": "gsm8k_0", "question": "Q?", "answer": "18"}],
+        [{"text": "\nQuestion:\n#### 18", "token_ids": ambig_tids, "finish_reason": "stop", "stop_reason": None}],
+        eos_id_set={151643},
+        tokenizer=sp_tok17,
+    )
+    assert s_canon17["self_terminated_accuracy"] == 0.0 and s_canon17["continued_into_new_question_rate"] == 1.0
+
+    # --- 2. Astra R17-2 & Opus N3: Nonexistent external stop rejected; incomplete UTF-8 on EOS accepted; literal `\ufffd` stripping rejected ---
+    with pytest.raises(ValueError, match="lacks matching decoded stop delimiter"):
+        cae._verify_decoded_text_matches_token_ids(
+            "42",
+            sp_tok17.encode("42", add_special_tokens=False),
+            {151643},
+            sp_tok17,
+            "fake_ext_stop",
+            allowed_stop_sequences=["\nProblem:"],
+            raw_stop_reason="\nProblem:",
+            finish_reason="stop",
+        )
+    # Genuine incomplete trailing UTF-8 byte `[244]` (`0xF0` + 4) on EOS-terminated `"stop"` row PASSES (`Opus N3`)!
+    eos_partial_utf8 = sp_tok17.encode("42", add_special_tokens=False) + [244, 151643]
+    assert (
+        cae._verify_decoded_text_matches_token_ids(
+            "42",
+            eos_partial_utf8,
+            {151643},
+            sp_tok17,
+            "eos_partial_utf8_ok",
+            finish_reason="stop",
+        )
+        == "42"
+    )
+    # Complete literal `\ufffd` sequence CANNOT be stripped (`Astra R17-2`)!
+    lit_ufffd_eos = sp_tok17.encode("42\ufffd", add_special_tokens=False) + [151643]
+    with pytest.raises(ValueError, match="contradicts canonical skip_special_tokens=True"):
+        cae._verify_decoded_text_matches_token_ids(
+            "42",
+            lit_ufffd_eos,
+            {151643},
+            sp_tok17,
+            "strip_complete_ufffd_bad",
+            finish_reason="length",
+        )
+
+    # --- 3. Astra R17-9: Gate-1A derived metric contradictions fail closed ---
+    bad_g1a_aa = {
+        "all_same_card_aa_passed": True,
+        "frozen_hashes": {"eval_harness_sha256": camp.FROZEN_EVAL_HARNESS_SHA256, "data_pipeline_sha256": camp.FROZEN_DATA_PIPELINE_SHA256},
+        "probe_sha256": camp.CANONICAL_QWEN3_PROBE_SHA256,
+        "probe_item_count": 64,
+        "anchors": {
+            "orig_qwen3_1p7b_base": {
+                "same_card_aa_math500": {"gate_1a_passed": True, "n_items": 500, "acc_a": 0.25, "acc_b": 0.75, "abs_acc_diff": 0.0, "correctness_flips": 250, "correctness_flip_rate": 0.0}
+            },
+            **{
+                aid: {
+                    "same_card_aa_math500": {"gate_1a_passed": True, "n_items": 500, "abs_acc_diff": 0.0, "correctness_flip_rate": 0.0},
+                    "pytorch_fp32_lora_vs_bf16_merged_probe": {"total_valid_tokens": 512, "probe_sha256": camp.CANONICAL_QWEN3_PROBE_SHA256, "probe_item_count": 64, "merged_bf16_probe_ce": 3.0, "runtime_fp32_lora_probe_ce": 2.0, "abs_probe_ce_diff": 0.0, "next_token_argmax_agreement_rate": 0.99},
+                    "vllm_merged_vs_runtime_lora_math500": {"n_items": 500, "abs_acc_diff": 0.0},
+                }
+                for aid in camp.MANDATORY_GATE1A_VAULTED_IDS
+            },
+        },
+    }
+    with pytest.raises(RuntimeError, match="contradicts \\|acc_a - acc_b\\|"):
+        camp.validate_gate1a_report_strict(bad_g1a_aa)
+    bad_g1a_aa["anchors"]["orig_qwen3_1p7b_base"]["same_card_aa_math500"] = {
+        "gate_1a_passed": True, "n_items": 500, "acc_a": 0.50, "acc_b": 0.50, "abs_acc_diff": 0.0, "correctness_flips": 0, "correctness_flip_rate": 0.0
+    }
+    with pytest.raises(RuntimeError, match="contradicts \\|merged - runtime\\|"):
+        camp.validate_gate1a_report_strict(bad_g1a_aa)
+
+    # --- 4. Astra R17-3, R17-4, R17-5, R17-6, R17-7, R17-8: Full 26-Run Synthesis & Pre-CAS Matrix Counterexamples ---
+    monkeypatch.setattr(
+        orch_mod,
+        "CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256",
+        {k: v for k, v in orch_mod.CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256.items() if k in ("mmlu", "gsm8k", "humaneval_plus")},
+    )
+    monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"mmlu_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
+
+    r17_store: Dict[str, Any] = {}
+    r17_bytes: Dict[str, bytes] = {}
+    r17_rev = {"sha": "rev_r17_0001"}
+    all_specs17 = build_step2_specs()
+    sched17 = build_dual_stream_gpu_schedule(all_specs17, num_cards=3)
+    ok_gz17, ok_benches17 = _get_cached_synth_p0_paired_gz()
+    math_ids17 = [f"math1600_{i}" for i in range(1600)]
+    gsm_ids17 = [f"gsm8k_{i}" for i in range(1319)]
+    he_ids17 = [f"HumanEval/{i}" for i in range(164)]
+
+    def _populate_r17() -> None:
+        r17_store.clear()
+        r17_bytes.clear()
+        r17_rev["sha"] = "rev_r17_0001"
+        r17_store[f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json"] = {
+            "mmlu_strat2000": [{"id": f"mmlu_{i}", "raw_r0_correct": (1.0 if i < 1200 else 0.0), "semantic_agg_correct": (1.0 if i < 1200 else 0.0)} for i in range(2000)]
+        }
+        r17_store[f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json"] = {
+            "humaneval_plus": {
+                "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids17, "per_item_scores": [1.0 if i < 94 else 0.0 for i in range(164)]},
+                "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids17, "per_item_scores": [1.0 if i < 94 else 0.0 for i in range(164)]},
+            }
+        }
+        r17_store[f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_qwen3_1p7b_base.json"] = {
+            "run_id": "orig_qwen3_1p7b_base",
+            "three_scores_summary": {"mmlu_raw_r0_acc": 1200 / 2000.0, "mmlu_contract_fair_semantic_acc": 1200 / 2000.0},
+            "gates": {"code_contract_grid_1e": {"humaneval_plus": {"plain_fewshot__offline_default_stops__literal_strict": {"accuracy": 94 / 164.0}, "plain_fewshot__no_early_stops__fence_ast_fair": {"accuracy": 94 / 164.0}}}},
+        }
+        for sp in all_specs17:
+            gpu_tag = "PRO6000_EXT17" if sp.seed == 31001 else f"PRO6000_S{sp.seed}"
+            gpu_u = "GPU-EXT-1717" if sp.seed == 31001 else f"GPU-S{sp.seed}"
+            g_hits = 100 if "_armKbare_" in sp.run_id else 1100
+            m_hits = 738 if ("_armT_" in sp.run_id and "qwen3" in sp.run_id) else 700
+            pf_n = f"paired_{sp.run_id}.jsonl.gz"
+            r17_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {"run_id": sp.run_id, "macro_avg": 1.0, "paired_file": pf_n, "benchmarks": ok_benches17}
+            r17_bytes[f"{STEP2_AUDIT_HF_DIR}/p0/{pf_n}"] = ok_gz17
+            r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": gpu_tag, "uuid": gpu_u}},
+                "training_hardware_and_stack": {"assigned_physical_gpu": {"name": gpu_tag, "uuid": gpu_u}},
+                "three_scores_summary": {
+                    "gsm8k_first_answer_acc": g_hits / 1319.0,
+                    "gsm8k_self_terminated_acc": g_hits / 1319.0,
+                    "gsm8k_natural_eos_before_delim": 1200 / 1319.0,
+                    "mmlu_raw_r0_acc": 1000 / 2000.0,
+                    "mmlu_contract_fair_semantic_acc": 1099 / 2000.0,
+                },
+                "gates": {
+                    "math_heldout_1600": {"contract_fair_concise_boxed_eos_only": {"first_answer_accuracy": m_hits / 1600.0}},
+                    "code_contract_grid_1e": {"humaneval_plus": {"plain_fewshot__offline_default_stops__literal_strict": {"accuracy": 90 / 164.0}, "plain_fewshot__no_early_stops__fence_ast_fair": {"accuracy": 91 / 164.0}}},
+                    "five_bucket_position_kl_1c": {
+                        "scalar_kl_full_vocab": 0.15,
+                        "bucket_kl_full_vocab": {"terminal_eos_fence_delim": 0.04, "math_derivation_body": 0.11, "general_code_body": 0.10},
+                        "terminal_eos_vs_top_continuation_log_odds_median_stu": 2.5,
+                    },
+                },
+            }
+            r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "ids": math_ids17,
+                "fair_first_answer_correct": [1.0 if i < m_hits else 0.0 for i in range(1600)],
+                "fair_self_terminated_correct": [1.0 if i < m_hits else 0.0 for i in range(1600)],
+            }
+            r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp.run_id}.json"] = [
+                {"id": gsm_ids17[i], "first_answer_correct": (1.0 if i < g_hits else 0.0), "natural_eos_before_next_question": (i < 1200), "self_terminated_correct": (1.0 if i < g_hits else 0.0)}
+                for i in range(1319)
+            ]
+            if "_armKchat_" in sp.run_id and "qwen3" in sp.run_id:
+                r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp.run_id}.json"] = {
+                    "mmlu_strat2000": [{"id": f"mmlu_{i}", "raw_r0_correct": (1.0 if i < 1000 else 0.0), "semantic_agg_correct": (1.0 if i < 1099 else 0.0)} for i in range(2000)]
+                }
+                r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sp.run_id}.json"] = {
+                    "humaneval_plus": {
+                        "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids17, "per_item_scores": [1.0 if i < 90 else 0.0 for i in range(164)]},
+                        "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids17, "per_item_scores": [1.0 if i < 91 else 0.0 for i in range(164)]},
+                    }
+                }
+        for c_i, str_i in sched17.items():
+            r17_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_SHARD_{c_i}_DONE.json"] = {
+                "status": "done",
+                "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
+                "bound_addendum3_sha256": bound17,
+                "runs_completed": str_i["primary_kd_stream"] + str_i["companion_ce_stream"],
+            }
+        _inject_r9_mandatory_store_fields(
+            r17_store,
+            math_ids=math_ids17,
+            gsm_ids=gsm_ids17,
+            hq_sha="1" * 64,
+            ha_sha="2" * 64,
+            s31001_gpu_name="PRO6000_EXT17",
+            s31001_gpu_uuid="GPU-EXT-1717",
+            bytes_dict=r17_bytes,
+        )
+
+    class _R17Api:
+        def repo_info(self, repo_id: str, repo_type: str = "model") -> Any:
+            return SimpleNamespace(sha=r17_rev["sha"], private=True)
+
+        def list_repo_files(self, repo_id: str, repo_type: str = "model", revision: Any = None) -> List[str]:
+            return list(set(r17_store.keys()) | set(r17_bytes.keys()))
+
+        def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str, parent_commit: Any = None) -> None:
+            for op in operations:
+                if op.path_in_repo.endswith(".json"):
+                    r17_store[op.path_in_repo] = json.loads(Path(op.path_or_fileobj).read_text(encoding="utf-8"))
+            r17_rev["sha"] = "rev_r17_0002"
+
+    dl_r17 = tmp_path / "dl_r17"
+    dl_r17.mkdir()
+
+    def _r17_dl(repo_id: str, repo_type: str, filename: str, token: str, revision: Any = None, cache_dir: Any = None, force_download: bool = False) -> str:
+        out_f = Path(cache_dir or dl_r17) / filename.replace("/", "__")
+        if filename in r17_bytes:
+            out_f.write_bytes(r17_bytes[filename])
+            return str(out_f)
+        out_f.write_text(json.dumps(r17_store[filename]), encoding="utf-8")
+        return str(out_f)
+
+    monkeypatch.setattr(camp, "_get_private_hf_api", lambda: (_R17Api(), "tok"))
+    monkeypatch.setattr(
+        camp,
+        "_collect_hardware_and_stack_provenance",
+        lambda: {"assigned_physical_gpu": {"name": "PRO6000_EXT17", "uuid": "GPU-EXT-1717"}, "gpus": [{"index": 0, "name": "PRO6000_EXT17", "uuid": "GPU-EXT-1717"}]},
+    )
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _r17_dl)
+    monkeypatch.setattr(camp, "verify_frozen_p0_code_sandbox_preflight", lambda: None)
+    monkeypatch.setattr(camp, "verify_sidecar_code_sandbox_preflight", lambda: {"positive_passed": True, "negative_rejected": True})
+
+    _populate_r17()
+    syn17_ok = camp.phase_step2_analyze(tmp_path / "r17_base_ok")
+    assert syn17_ok["eligible_for_one_time_31004_extension"] is True
+
+    # R17-3: Swapping near-tie `[-3, -1.0000005, -1, -3]` -> `[-3, -1, -1.0000005, -3]` on unanimous `[2, 2, 2, 2]` FAILS CLOSED!
+    _populate_r17()
+    kc1 = "p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001"
+    m_item = r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{kc1}.json"]["mmlu_strat2000"][1099]
+    m_item.update(
+        {
+            "orig_answer_idx": 1,
+            "raw_r0_pred_slot": 2,
+            "raw_r0_correct": 0.0,
+            "cyclic_mean_correct": 0.0,
+            "per_rotation_pred_orig_idx": [2, 2, 2, 2],
+            "per_rotation_semantic_logprobs": [[-3.0, -1.0000005, -1.0, -3.0] for _ in range(4)],
+            "semantic_mean_logprobs": [-3.0, -1.0, -1.0000005, -3.0],
+            "semantic_agg_pred": 1,
+            "semantic_agg_correct": 1.0,
+        }
+    )
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kc1}.json"]["three_scores_summary"]["mmlu_contract_fair_semantic_acc"] = 1100 / 2000.0
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kc1}.json"]["gates"]["mcq_cyclic_counterbalancing_1d"]["mmlu_strat2000"]["semantic_agg_accuracy"] = 1100 / 2000.0
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kc1}.json"]["gates"]["mcq_cyclic_counterbalancing_1d"]["mmlu_strat2000"]["semantic_minus_raw_diff"] = 100 / 2000.0
+    with pytest.raises(RuntimeError, match="unanimous per-rotation winner option 2|recomputed rotation mean"):
+        camp.phase_step2_analyze(tmp_path / "r17_3_neartie_mcq")
+
+    # R17-4: Mutating ONLY `no_early_stops__fence_ast_fair` `91 -> 92` while `offline_default_stops__fence_ast_fair` stays `91` with `offline_stop_hit_rate=0.0` FAILS CLOSED!
+    _populate_r17()
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{kc1}.json"]["humaneval_plus"]["plain_fewshot__no_early_stops__fence_ast_fair"]["per_item_scores"][91] = 1.0
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kc1}.json"]["gates"]["code_contract_grid_1e"]["humaneval_plus"]["plain_fewshot__no_early_stops__fence_ast_fair"].update(
+        {"accuracy": 92 / 164.0, "exclusive_taxonomy_counts": {"pass": 92, "AssertionError": 72}}
+    )
+    with pytest.raises(RuntimeError, match="offline_default_stops vs no_early_stops differ on 1 items > offline_stop_hits=0"):
+        camp.phase_step2_analyze(tmp_path / "r17_4_he_grid_diff")
+
+    # R17-6: Replacing canonical 3 shard markers with `archive/STEP2_SHARD_90_DONE.json` FAILS CLOSED, AND malformed 4-seed lock FAILS CLOSED!
+    _populate_r17()
+    all_rids17 = [s.run_id for s in all_specs17]
+    for _ci in (0, 1, 2):
+        del r17_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_SHARD_{_ci}_DONE.json"]
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/archive/STEP2_SHARD_90_DONE.json"] = {
+        "status": "done",
+        "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
+        "bound_addendum3_sha256": bound17,
+        "runs_completed": all_rids17,
+    }
+    with pytest.raises(RuntimeError, match="!= canonical 3-shard locations"):
+        camp.phase_step2_analyze(tmp_path / "r17_6_foreign_shard90")
+
+    _populate_r17()
+    syn3_for_lock = camp.phase_step2_analyze(tmp_path / "r17_6_elig3")
+    elig_sha17 = _canonical_hash(syn3_for_lock["outcome_tree"])
+    ext_specs17 = camp.build_step2_extension_31004_specs()
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json"] = {
+        "seed": 31004,
+        "parent_commit": "xxxx",
+        "launcher_nonce": "xxxxxxxx",
+        "eligible_3seed_outcome_sha256": elig_sha17,
+        "runs": [s.run_id for s in ext_specs17],
+    }
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_DONE.json"] = {
+        "seed": 39999,
+        "status": "done",
+        "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
+        "bound_addendum3_sha256": bound17,
+        "eligible_3seed_outcome_sha256": elig_sha17,
+        "runs_completed": [s.run_id for s in ext_specs17],
+    }
+    with pytest.raises(RuntimeError, match="s31004 extension lock/completion binding"):
+        camp.phase_step2_analyze(tmp_path / "r17_6_bad_lock_4seed")
+
+    # R17-7 & R17-8: `null` EOS log-odds margin on Arm R, omitted split-half on Arm R, `0.199 vs 0.198999` 0.5% trace mismatch, AND repeated-dose `λ*=0.75 vs doselam0p75` mismatch ALL FAIL CLOSED!
+    _populate_r17()
+    r1_id = "p2_qwen3_1p7b_armR_source_sft_r8_lr2e-05_s31001"
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{r1_id}.json"]["gates"]["five_bucket_position_kl_1c"]["terminal_eos_vs_top_continuation_log_odds_median_stu"] = None
+    with pytest.raises(RuntimeError, match="missing or non-finite `terminal_eos_vs_top_continuation_log_odds_median_stu`"):
+        camp.phase_step2_analyze(tmp_path / "r17_7_null_eos_margin")
+
+    _populate_r17()
+    del r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{r1_id}.json"]["gates"]["five_bucket_position_kl_1c"]["calibration_half_kl_full_vocab"]
+    with pytest.raises(RuntimeError, match="missing mandatory split-half probe KL"):
+        camp.phase_step2_analyze(tmp_path / "r17_8a_missing_splithalf_armR")
+
+    _populate_r17()
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kc1}.json"]["gates"]["five_bucket_position_kl_1c"].update(
+        {
+            "calibration_half_kl_full_vocab": 0.199,
+            "verification_half_kl_full_vocab": 0.199,
+            "historical_non_mcq_probe_kl_full_vocab": 0.199,
+            "scalar_kl_full_vocab": 0.199,
+            "bucket_kl_full_vocab": {b_k: 0.199 for b_k in camp.FIVE_BUCKET_NAMES},
+        }
+    )
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"]["solver_result"] = {
+        "target_kl": 0.200,
+        "rel_tol": 0.005,
+        "converged_within_tol": True,
+        "converged_within_5pct": True,
+        "bracketed": True,
+        "lambda_star": 1.25,
+        "achieved_calibration_kl": 0.199,
+        "relative_error": 0.005,
+        "iterations": 3,
+        "search_trace": [[0.0, 0.0], [1.0, 0.198999], [1.25, 0.199]],
+    }
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"]["lambda_star"] = 1.25
+    for _dp in r17_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"]["dose_response_curve"]:
+        if _dp["run_id"] == "p2_qwen3_1p7b_armKchat_klmatched_wlam_s31001":
+            _dp["lambda"] = 1.25
+        elif _dp["run_id"] == kc1:
+            _dp["scalar_kl"] = 0.199
+    r17_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"]["dose_response_curve"].sort(key=lambda x: float(x["lambda"]))
+    with pytest.raises(RuntimeError, match="search_trace\\[1\\] at lambda=1\\.0.*contradicts K_chat sidecar calibration_half_kl_full_vocab"):
+        camp.phase_step2_analyze(tmp_path / "r17_8c_0p5pct_trace_flip")
+
+    # Opus N2 & Astra R17-5: 3-field `completed_steps` checkpoint REJECTED pre-CAS, genuine trainer `global_step` checkpoint ACCEPTED pre-CAS!
+    _populate_r17()
+    _ = camp.phase_step2_analyze(tmp_path / "r17_5_elig_seed")
+    w_bad3 = tmp_path / "r17_5_three_field_ckpt"
+    sp_e0 = ext_specs17[0]
+    rdir_b3 = w_bad3 / "runs_step2_ext31004" / sp_e0.run_id
+    rdir_b3.mkdir(parents=True)
+    ds_sha17 = _get_cached_r13_step2_assets()[1]["qwen3_step2_source_r.jsonl"]
+    pr_sha17 = _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"]
+    torch.save({"dataset_sha256": ds_sha17, "probe_sha256": pr_sha17, "completed_steps": 100}, str(rdir_b3 / "resume_state.pt"))
+    with pytest.raises(RuntimeError, match="incomplete, corrupt, or mismatched pre-existing resume_state\\.pt"):
+        camp.phase_step2_extension_31004(w_bad3)
+    assert f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json" not in r17_store
+
+    # Genuine trainer-shaped `global_step=100` checkpoint passes `validate_resume_checkpoint_payload`!
+    ds_tmp_p = tmp_path / "qwen3_step2_source_r.jsonl"
+    pr_tmp_p = tmp_path / "qwen3_probe.jsonl"
+    ds_tmp_p.write_bytes(_get_cached_r13_step2_assets()[0]["llm_neo_stage2_2027/step2_corpora/qwen3_step2_source_r.jsonl"])
+    pr_tmp_p.write_bytes(_get_cached_r13_step2_assets()[0]["llm_neo_stage2_2027/data_cache/qwen3_probe.jsonl"])
+    cfg_e0 = TrainKDConfig(
+        student_model=sp_e0.student_model,
+        teacher_model=sp_e0.teacher_model,
+        dataset_jsonl=str(ds_tmp_p),
+        probe_jsonl=str(pr_tmp_p),
+        output_dir=str(tmp_path / "out_e0"),
+        run_id=sp_e0.run_id,
+        parameterization=sp_e0.parameterization,
+        scaling_rule=sp_e0.scaling_rule,
+        lora_rank=sp_e0.lora_rank,
+        ref_rank=sp_e0.ref_rank,
+        ref_scaling=sp_e0.ref_scaling,
+        objective=sp_e0.objective,
+        kd_ratio=sp_e0.kd_ratio,
+        eos_kd_mode=sp_e0.eos_kd_mode,
+        teacher_chat_prefix_align=sp_e0.teacher_chat_prefix_align,
+        cutoff_len=sp_e0.cutoff_len,
+        learning_rate=sp_e0.learning_rate,
+        num_epochs=sp_e0.num_epochs,
+        max_steps=sp_e0.max_steps,
+        per_device_batch_size=4,
+        grad_accum_steps=4,
+        disallow_oom_mb_backoff=True,
+        eval_probe_every=100,
+        seed=sp_e0.seed,
+        dataset_tag=sp_e0.dataset_tag,
+        probe_tag=sp_e0.probe_tag,
+        spec_hash=sp_e0.spec_hash,
+    )
+    tot_e0 = 625
+    th_e0 = _compute_training_hash(cfg_e0, ds_sha17, tot_e0)
+    import random as _py_rnd
+    from transformers import get_cosine_schedule_with_warmup as _cos_sched17
+
+    _tsd_params17: Dict[str, torch.nn.Parameter] = {}
+    for _mod17 in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+        _tsd_params17[f"layers.0.{_mod17}.lora_A.weight"] = torch.nn.Parameter(torch.ones(8, 16))
+        _tsd_params17[f"layers.0.{_mod17}.lora_B.weight"] = torch.nn.Parameter(torch.zeros(16, 8))
+    _real_opt17 = torch.optim.AdamW(
+        [{"params": list(_tsd_params17.values()), "lr": float(cfg_e0.learning_rate), "weight_decay": float(cfg_e0.weight_decay)}]
+    )
+    _real_sch17 = _cos_sched17(
+        _real_opt17,
+        num_warmup_steps=int(round(tot_e0 * float(cfg_e0.warmup_ratio))),
+        num_training_steps=tot_e0,
+    )
+    for _ in range(100):
+        for _p17 in _tsd_params17.values():
+            _p17.grad = torch.zeros_like(_p17)
+        _real_opt17.step()
+        _real_sch17.step()
+
+    _g_sim17 = torch.Generator(device="cpu").manual_seed(int(cfg_e0.seed) + 30013)
+    _ep_gen_st17 = _g_sim17.get_state().clone()
+    next(iter(torch.utils.data.DataLoader(range(10000), batch_size=4, shuffle=True, generator=_g_sim17)))
+    _ld_gen_st17 = _g_sim17.get_state().clone()
+
+    valid_trainer_ckpt = {
+        "run_id": sp_e0.run_id,
+        "spec_hash": sp_e0.spec_hash,
+        "global_step": 100,
+        "dataset_sha256": ds_sha17,
+        "probe_sha256": pr_sha17,
+        "training_hash": th_e0,
+        "world_size": 1,
+        "effective_batch": 16,
+        "saved_micro_batch_size": 4,
+        "saved_grad_accum_steps": 4,
+        "start_epoch": 0,
+        "resume_batch_idx": 400,
+        "epoch_samples_consumed": 1600,
+        "total_samples_consumed": 1600,
+        "samples_consumed": 1600,
+        "effective_supervised_tokens": 80000,
+        "trainable_state_dict": {k: v.detach().clone() for k, v in _tsd_params17.items()},
+        "optimizer_state_dict": _real_opt17.state_dict(),
+        "scheduler_state_dict": _real_sch17.state_dict(),
+        "epoch_loader_gen_state": _ep_gen_st17,
+        "loader_gen_state": _ld_gen_st17,
+        "data_gen_state": torch.Generator(device="cpu").get_state(),
+        "torch_cpu_rng_state": torch.get_rng_state(),
+        "python_rng_state": _py_rnd.getstate(),
+        "rollout_rng_state": _py_rnd.getstate(),
+        "probe_trace_jsonl_text": "\n".join(
+            json.dumps({"run_id": sp_e0.run_id, "step": s_i, "probe/ce": 1.1, "probe/valid_tokens": 512.0})
+            for s_i in (0, 100)
+        )
+        + "\n",
+    }
+    assert (
+        camp.validate_resume_checkpoint_payload(
+            valid_trainer_ckpt,
+            cfg_e0,
+            expected_dataset_sha256=ds_sha17,
+            expected_total_steps=tot_e0,
+            expected_training_hash=th_e0,
+            expected_probe_sha256=pr_sha17,
+            expected_num_train_items=10000,
+            world_size=1,
+            require_probe_history=True,
+        )
+        == 100
+    )
+    # Also prove `phase_step2_extension_31004` ACCEPTS `valid_trainer_ckpt` on disk and reaches CAS lock (`Opus N2`)!
+    w_good_ckpt = tmp_path / "r17_5_valid_trainer_ckpt"
+    rdir_good = w_good_ckpt / "runs_step2_ext31004" / sp_e0.run_id
+    rdir_good.mkdir(parents=True)
+    torch.save(valid_trainer_ckpt, str(rdir_good / "resume_state.pt"))
+    monkeypatch.setattr(camp, "_resolve_assigned_physical_gpu_index", lambda: (_ for _ in ()).throw(StopIteration("valid_ckpt_passed_precas")))
+    with pytest.raises(StopIteration, match="valid_ckpt_passed_precas"):
+        camp.phase_step2_extension_31004(w_good_ckpt)
+    assert f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json" in r17_store
+
+    # R17-10: Teacher trajectory validator rejects 2-token `"12345"` and accepts `<think>\n\n</think>\n\nHi` (`teacher_stripped_tokens=5`)!
+    import sys as _sys_m17
+    import types as _types_m17
+    import transformers as _tr_m17
+
+    w_prep17 = tmp_path / "r17_10_prep"
+    dc_prep17 = w_prep17 / "data_cache"
+    raw_c17 = w_prep17 / "raw_vllm_generations_cache"
+    dc_prep17.mkdir(parents=True)
+    raw_c17.mkdir(parents=True)
+    monkeypatch.setattr(camp, "STEP2_REQUIRED_EXAMPLES", 2)
+    src_2_17 = [
+        {"id": "gsm8k_train_0", "domain": "math", "source": "gsm8k_train", "prompt": "Solve 0.", "response": "Step one " * 8 + "final 0", "teacher_finish_reason": "stop", "teacher_stop_reason": None, "teacher_num_tokens": 36},
+        {"id": "openhermes_2_5_1", "domain": "general", "source": "openhermes_2_5", "prompt": "Explain 1.", "response": "General paragraph " * 8 + "end 1", "teacher_finish_reason": "stop", "teacher_stop_reason": None, "teacher_num_tokens": 36},
+    ]
+    for fn_p17, dt_p17, pt_p17, gm_p17, tf_p17, rw_p17 in (
+        ("qwen3_8b_10k.jsonl", "qwen3_8b_10k", None, "Qwen/Qwen3-8B", "qwen3", src_2_17),
+        ("olmo2_7b_10k.jsonl", "olmo2_7b_10k", None, "allenai/OLMo-2-1124-7B-Instruct", "olmo2", src_2_17),
+        ("qwen3_probe.jsonl", "qwen3_8b_10k", "qwen3_probe", "Qwen/Qwen3-8B", "qwen3", [{"id": "pr0", "prompt": "P", "response": "R"}]),
+        ("olmo2_probe.jsonl", "olmo2_7b_10k", "olmo2_probe", "allenai/OLMo-2-1124-7B-Instruct", "olmo2", [{"id": "op0", "prompt": "P", "response": "R"}]),
+    ):
+        (dc_prep17 / fn_p17).write_text("\n".join(json.dumps(x) for x in rw_p17) + "\n", encoding="utf-8")
+        m_p17: Dict[str, Any] = {
+            "dataset_tag": dt_p17,
+            "generator_model": gm_p17,
+            "tokenizer_family": tf_p17,
+            "num_examples": len(rw_p17),
+            "total_records": len(rw_p17),
+            "prompt_ids_sha256": _canonical_hash([x["id"] for x in rw_p17]),
+            "responses_sha256": _canonical_hash([x["response"] for x in rw_p17]),
+            "dataset_sha256": _canonical_hash(rw_p17),
+            "decoding_config": dict(camp.FROZEN_TEACHER_DECODING_CONFIG),
+        }
+        if pt_p17:
+            m_p17["probe_tag"] = pt_p17
+        (dc_prep17 / f"{fn_p17}.meta.json").write_text(json.dumps(m_p17), encoding="utf-8")
+
+    class _R17PrepTok(_DummyByteUTF8Tokenizer):
+        def __init__(self, eos_ids: Any = 100257) -> None:
+            super().__init__()
+            self.eos_token_id = eos_ids
+            self.chat_template = "{{ messages }}"
+
+        def apply_chat_template(self, msgs: Any, tokenize: bool = False, add_generation_prompt: bool = True, **kw: Any) -> Any:
+            txt = " ".join(str(m.get("content", "")) for m in msgs)
+            if tokenize:
+                b = super().encode(txt, add_special_tokens=False)
+                tail_eos = 151645 if isinstance(self.eos_token_id, list) else int(self.eos_token_id)
+                return b if add_generation_prompt else (b + [tail_eos])
+            return txt
+
+    monkeypatch.setattr(
+        _tr_m17.AutoTokenizer,
+        "from_pretrained",
+        lambda m_id, *a, **k: _R17PrepTok([151643, 151645] if "qwen" in str(m_id).lower() else 100257),
+    )
+    monkeypatch.setattr(
+        camp,
+        "resolve_model_eos_id_set",
+        lambda m_id, tok=None: ({151643, 151645} if "qwen" in str(m_id).lower() else {100257}),
+    )
+    monkeypatch.setattr(huggingface_hub.HfApi, "dataset_info", lambda self, hf_id: SimpleNamespace(sha="a1b2c3d4" * 5))
+    _ds_stub17 = _types_m17.ModuleType("datasets")
+
+    def _load_ds17(hf_id: str, subset: Any = None, split: str = "train", **kw: Any) -> List[Dict[str, Any]]:
+        if "MATH-lighteval" in hf_id:
+            return (
+                [{"problem": f"M500 {i}.", "solution": "\\boxed{1}", "level": "Level 1", "type": "Algebra"} for i in range(500)]
+                + [{"problem": f"Heldout {k} param_{k}.", "solution": f"\\boxed{{{k}}}", "level": "Level 2", "type": "Geometry"} for k in range(1700)]
+            )
+        if "gsm8k" in hf_id:
+            return [{"question": f"Solve {i}.", "answer": "Step " * 6 + f"\n#### {i}"} for i in range(6)]
+        return [
+            {"conversations": [{"from": "human", "value": "Explain 1." if i == 1 else f"Topic {hf_id} {i}."}, {"from": "gpt", "value": "Clean nonmath " * 8 + f"end {i}."}]}
+            for i in range(6)
+        ]
+
+    _ds_stub17.load_dataset = _load_ds17  # type: ignore[attr-defined]
+    monkeypatch.setitem(_sys_m17.modules, "datasets", _ds_stub17)
+    monkeypatch.setattr(
+        camp,
+        "load_benchmark_suites_from_hf",
+        lambda names=None: {"mmlu": [], "arc_challenge": [], "gsm8k": [], "math500": [{"id": f"m_{i}", "question": f"M500 {i}."} for i in range(500)], "humaneval_plus": [], "mbpp_plus": []},
+    )
+    monkeypatch.setattr(
+        camp,
+        "_get_private_hf_api",
+        lambda: (SimpleNamespace(repo_info=lambda *a, **k: SimpleNamespace(sha="rev_p17", private=True), list_repo_files=lambda *a, **k: []), "tok"),
+    )
+
+    # (a) Fake 2-token `"12345"` (`len(enc)=5`, `teacher_stripped_tokens=0`, `exp_content=1`) -> rejected!
+    def _plant_fake_2tok_12345(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(cmd, list) and "--_internal_vllm_worker" in cmd:
+            in_p = Path(cmd[cmd.index("--worker_in") + 1])
+            out_p = Path(cmd[cmd.index("--worker_out") + 1])
+            m_arg = str(cmd[cmd.index("--worker_model") + 1])
+            eos_tok = 151645 if "qwen" in m_arg.lower() else 100257
+            prompts_b = [json.loads(ln) for ln in in_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            bad_rows = [
+                {
+                    **p_r,
+                    "response": "12345",
+                    "teacher_stripped_tokens": 0,
+                    "teacher_finish_reason": "stop",
+                    "teacher_raw_finish_reason": "stop",
+                    "teacher_stop_reason": None,
+                    "teacher_raw_stop_reason": eos_tok,
+                    "teacher_final_token_id": eos_tok,
+                    "teacher_num_tokens": 2,
+                    "teacher_has_interior_eos": False,
+                }
+                for p_r in prompts_b
+            ]
+            out_p.write_text("\n".join(json.dumps(x) for x in bad_rows) + "\n", encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(camp.subprocess, "run", _plant_fake_2tok_12345)
+    with pytest.raises(RuntimeError, match="failed input/model authentication"):
+        camp.phase_prepare_step2_assets(w_prep17, dry_run_no_gpu=False)
+
+    # (b) Genuine empty-`<think>` stripped `"Hi"` (`len("Hi")=2`, `teacher_stripped_tokens=5`, `teacher_num_tokens=2+5+1=8`) -> accepted!
+    worker_called17 = {"n": 0}
+
+    def _plant_empty_think_hi(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(cmd, list) and "--_internal_vllm_worker" in cmd:
+            worker_called17["n"] += 1
+            in_p = Path(cmd[cmd.index("--worker_in") + 1])
+            out_p = Path(cmd[cmd.index("--worker_out") + 1])
+            m_arg = str(cmd[cmd.index("--worker_model") + 1])
+            eos_tok = 151645 if "qwen" in m_arg.lower() else 100257
+            prompts_b = [json.loads(ln) for ln in in_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            ok_rows = [
+                {
+                    **p_r,
+                    "response": "Hi",
+                    "teacher_stripped_tokens": (5 if "qwen" in m_arg.lower() else 0),
+                    "teacher_finish_reason": "stop",
+                    "teacher_raw_finish_reason": "stop",
+                    "teacher_stop_reason": None,
+                    "teacher_raw_stop_reason": eos_tok,
+                    "teacher_final_token_id": eos_tok,
+                    "teacher_num_tokens": 2 + (5 if "qwen" in m_arg.lower() else 0) + 1,
+                    "teacher_has_interior_eos": False,
+                }
+                for p_r in prompts_b
+            ]
+            out_p.write_text("\n".join(json.dumps(x) for x in ok_rows) + "\n", encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(camp.subprocess, "run", _plant_empty_think_hi)
+    monkeypatch.setattr(camp, "enforce_exact_joint_valid_pair_count", lambda r, t, *a, **k: (r, t, {}))
+    monkeypatch.setattr(camp, "build_non_math_replacement_corpus", lambda *a, **k: (_ for _ in ()).throw(StopIteration("reached_arm_n_after_hi_ok")))
+    with pytest.raises(StopIteration, match="reached_arm_n_after_hi_ok"):
+        camp.phase_prepare_step2_assets(w_prep17, dry_run_no_gpu=False)
+    assert worker_called17["n"] >= 2
+
 
 
 

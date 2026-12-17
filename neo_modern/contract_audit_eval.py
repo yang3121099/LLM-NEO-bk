@@ -561,6 +561,12 @@ def resolve_model_eos_id_set(
                         family_hint = f"{family_hint} {nop}".strip()
                     if cfg_model_type:
                         family_hint = f"{family_hint} model_type:{cfg_model_type}".strip()
+                    if "eos_token_id" in cfg_obj:
+                        if cfg_obj.get("eos_token_id") is None:
+                            raise ValueError(
+                                f"Explicit null eos_token_id in config.json at {cfg_p} (`Astra R17 §8` fail-closed)!"
+                            )
+                        eos_ids |= _collect_strict_eos_ints(cfg_obj.get("eos_token_id"), f"config.json ({cfg_p})")
             gc_p = mp / "generation_config.json"
             if gc_p.is_file():
                 gcfg = json.loads(gc_p.read_text(encoding="utf-8"))
@@ -809,6 +815,42 @@ def _split_at_first_delimiter(text: str, delims: Sequence[str]) -> Tuple[str, Op
     return text[:best_pos], hit_delim
 
 
+def _decode_canonical_skip_special(tokenizer: Any, token_ids: Sequence[int]) -> str:
+    """Single canonical deterministic decoder (`skip_special_tokens=True`) pinning one unique string per token sequence (`Astra R17-1`)."""
+    tlist = [int(x) for x in token_ids]
+    try:
+        return str(tokenizer.decode(tlist, skip_special_tokens=True))
+    except TypeError:
+        return str(tokenizer.decode(tlist))
+
+
+def _is_incomplete_trailing_utf8_withholding(
+    text: str,
+    canonical_dec: str,
+    content_tids: Sequence[int],
+    tokenizer: Any,
+) -> bool:
+    """
+    Distinguish genuine vLLM trailing incomplete-UTF-8 byte withholding (1..3 trailing `\\ufffd` in `tokenizer.decode`,
+    absent in `text`) from stripping a complete literal `U+FFFD` replacement-character token such as Qwen token `5691`
+    (`Opus N3` & `Astra R17-2` fail-closed).
+    """
+    if not canonical_dec.startswith(text) or text.endswith("\ufffd"):
+        return False
+    rem = canonical_dec[len(text) :]
+    if not (1 <= len(rem) <= 3 and set(rem) == {"\ufffd"}):
+        return False
+    if hasattr(tokenizer, "encode"):
+        try:
+            lit_ufffd_ids = [int(x) for x in tokenizer.encode("\ufffd", add_special_tokens=False)]
+        except TypeError:
+            lit_ufffd_ids = [int(x) for x in tokenizer.encode("\ufffd")]
+        if lit_ufffd_ids and len(content_tids) >= len(lit_ufffd_ids):
+            if list(content_tids[-len(lit_ufffd_ids) :]) == lit_ufffd_ids:
+                return False
+    return True
+
+
 def _verify_decoded_text_matches_token_ids(
     text: str,
     tids: Sequence[int],
@@ -819,50 +861,51 @@ def _verify_decoded_text_matches_token_ids(
     allowed_stop_sequences: Optional[Sequence[str]] = None,
     raw_stop_reason: Any = None,
     finish_reason: Optional[str] = None,
-) -> None:
+) -> str:
     """
-    Reconcile decoded `text` against `token_ids` under `tokenizer` without `.strip()` whitespace erasure
-    (`Opus R16-1`, `Astra R16-1`, & `Astra R16-2` fail-closed):
-      - Preserves leading/trailing newlines (`"\\nQuestion:\\n#### 18"` vs `"Question:\\n#### 18"` rejected!),
-      - Authenticates legitimate vLLM external stop-string truncation (`text` + `raw_stop_reason` prefix of decoded tokens)
-        ONLY when `allowed_stop_sequences` enabled that exact stop string,
-      - Tolerates trailing withheld partial UTF-8 bytes (`\\ufffd`) on `"length"` capped generations.
+    Reconcile decoded `text` against `token_ids` under a SINGLE canonical `skip_special_tokens=True` representation
+    without `.strip()` whitespace erasure (`Astra R17-1`, `Astra R17-2`, & `Opus N3` fail-closed):
+      - Rejects dual `skip_special_tokens=False` vs `True` interpretations (`[198, 151644, ...]` resolves uniquely!),
+      - Requires genuine delimiter presence `canonical_dec[len(text):].startswith(raw_stop_reason)` on external stops
+        (never allowing `canonical_dec == text` when an external stop string is claimed!),
+      - Tolerates trailing withheld incomplete UTF-8 bytes on both `"length"` and EOS `"stop"` rows while rejecting
+        removal of complete `U+FFFD` replacement-character tokens (e.g. Qwen token `5691`).
     """
     if tokenizer is None or not hasattr(tokenizer, "decode"):
-        return
+        return text
     content_tids = list(tids[:-1]) if (len(tids) >= 1 and int(tids[-1]) in eos_set_norm) else list(tids)
-    exact_candidates: List[str] = []
-    for cand_ids in (content_tids, list(tids)):
-        for skip_sp in (False, True):
-            try:
-                dec = str(tokenizer.decode(cand_ids, skip_special_tokens=skip_sp))
-                if dec not in exact_candidates:
-                    exact_candidates.append(dec)
-            except Exception:
-                pass
-    if type(raw_stop_reason) is str and (bool(allowed_stop_sequences) or finish_reason != "length"):
+    canonical_dec = _decode_canonical_skip_special(tokenizer, content_tids)
+    if type(raw_stop_reason) is str:
         allowed_stops = tuple(str(s) for s in (allowed_stop_sequences or ()) if s)
-        if not allowed_stops or raw_stop_reason not in allowed_stops:
+        if (
+            not raw_stop_reason
+            or finish_reason != "stop"
+            or not allowed_stops
+            or raw_stop_reason not in allowed_stops
+        ):
             raise ValueError(
-                f"External stop_reason={raw_stop_reason!r} not in allowed_stop_sequences={allowed_stops!r} on {ctx_lbl!r} (`Opus R16-1 / Astra R16-1` fail-closed)!"
+                f"External stop_reason={raw_stop_reason!r} (finish_reason={finish_reason!r}) not permitted under "
+                f"allowed_stop_sequences={allowed_stops!r} on {ctx_lbl!r} (`Opus R16-1 / Astra R17-2` fail-closed)!"
             )
-        matched_stop_trunc = any(
-            dec_c == text or (dec_c.startswith(text) and dec_c[len(text) :].startswith(raw_stop_reason))
-            for dec_c in exact_candidates
-        )
-        if not matched_stop_trunc:
+        if not (
+            canonical_dec.startswith(text)
+            and len(canonical_dec) > len(text)
+            and canonical_dec[len(text) :].startswith(raw_stop_reason)
+        ):
             raise ValueError(
-                f"Stopped decoded text={text!r} + stop_reason={raw_stop_reason!r} contradicts generated token_ids "
-                f"(len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Opus R16-1 / Astra R16-1` fail-closed)!"
+                f"Stopped decoded text={text!r} + stop_reason={raw_stop_reason!r} lacks matching decoded stop delimiter in "
+                f"token_ids (decoded={canonical_dec!r}, len={len(tids)}) on {ctx_lbl!r} (`Astra R17-2` fail-closed)!"
             )
-        return
-    if text in exact_candidates:
-        return
-    if finish_reason == "length":
-        if any(dec_c.endswith("\ufffd") and text == dec_c.rstrip("\ufffd") for dec_c in exact_candidates):
-            return
+        return text
+    if text == canonical_dec:
+        return canonical_dec
+    if finish_reason in ("length", "stop", None) and _is_incomplete_trailing_utf8_withholding(
+        text, canonical_dec, content_tids, tokenizer
+    ):
+        return text
     raise ValueError(
-        f"Decoded text={text!r} contradicts generated token_ids (len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Astra R15-2B/R16-2` fail-closed)!"
+        f"Decoded text={text!r} contradicts canonical skip_special_tokens=True token_ids decode={canonical_dec!r} "
+        f"(len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Astra R15-2B/R16-2/R17-1` fail-closed)!"
     )
 
 
@@ -975,7 +1018,7 @@ def score_termination_intervention_records(
                     f"Conflicting non-EOS raw_stop_reason={raw_sr_v!r} on {iid_lbl!r} (`Astra R15-9` fail-closed)!"
                 )
         if raw_tids is not None and tokenizer is not None:
-            _verify_decoded_text_matches_token_ids(
+            text = _verify_decoded_text_matches_token_ids(
                 text,
                 tids,
                 eos_set_norm,
@@ -2403,6 +2446,7 @@ def score_unstopped_code_generations_grid(
         cells[key] = {
             "accuracy": sum(passes) / n,
             "n_items": n,
+            "stop_hit_count": int(stop_hit_count),
             "unique_sandbox_executions": len(unique_args),
             "offline_stop_hit_rate": stop_hit_count / n,
             "exclusive_taxonomy_counts": tax_counts,
@@ -2707,12 +2751,31 @@ def _vllm_generate_multi_batches(
                 if proto == "chat_template"
                 else list(prompts)
             )
-            sp = SamplingParams(
-                temperature=0.0,
-                top_p=1.0,
-                max_tokens=max_t,
-                stop=list(stops) if stops else None,
-            )
+            sp_kwargs: Dict[str, Any] = {
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "max_tokens": max_t,
+                "stop": list(stops) if stops else None,
+            }
+            try:
+                import inspect as _insp_sp
+
+                _sp_params = _insp_sp.signature(SamplingParams).parameters
+                if "skip_special_tokens" in _sp_params or any(
+                    p.kind == _insp_sp.Parameter.VAR_KEYWORD for p in _sp_params.values()
+                ):
+                    sp_kwargs["skip_special_tokens"] = True
+                if "spaces_between_special_tokens" in _sp_params or any(
+                    p.kind == _insp_sp.Parameter.VAR_KEYWORD for p in _sp_params.values()
+                ):
+                    sp_kwargs["spaces_between_special_tokens"] = False
+                if "include_stop_str_in_output" in _sp_params or any(
+                    p.kind == _insp_sp.Parameter.VAR_KEYWORD for p in _sp_params.values()
+                ):
+                    sp_kwargs["include_stop_str_in_output"] = False
+            except Exception:
+                pass
+            sp = SamplingParams(**sp_kwargs)
             outs = llm.generate(p_in, sp, lora_request=lora_req) if lora_req is not None else llm.generate(p_in, sp)
             if len(outs) != len(prompts):
                 raise RuntimeError(f"vLLM output count mismatch on batch {tag!r}: {len(outs)} != {len(prompts)}")

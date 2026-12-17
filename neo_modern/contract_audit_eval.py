@@ -514,38 +514,37 @@ def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer:
     eos_ids: Set[int] = set()
     if tokenizer is not None:
         raw_t = getattr(tokenizer, "eos_token_id", None)
-        if isinstance(raw_t, int):
+        if type(raw_t) is int and raw_t >= 0:
             eos_ids.add(int(raw_t))
         elif isinstance(raw_t, (list, tuple, set)):
             for x in raw_t:
-                if isinstance(x, int):
+                if type(x) is int and x >= 0:
                     eos_ids.add(int(x))
     if model_path is not None:
         mp = Path(model_path)
         gc_p = mp / "generation_config.json" if mp.is_dir() else None
         if gc_p is not None and gc_p.is_file():
-            try:
-                gcfg = json.loads(gc_p.read_text(encoding="utf-8"))
-                raw_g = gcfg.get("eos_token_id")
-                if isinstance(raw_g, int):
-                    eos_ids.add(int(raw_g))
-                elif isinstance(raw_g, list):
-                    for x in raw_g:
-                        if isinstance(x, int):
-                            eos_ids.add(int(x))
-            except Exception:
-                pass
+            gcfg = json.loads(gc_p.read_text(encoding="utf-8"))
+            if not isinstance(gcfg, dict):
+                raise ValueError(f"Malformed non-object generation_config.json at {gc_p} (`Astra R14-3`)!")
+            raw_g = gcfg.get("eos_token_id")
+            if type(raw_g) is int and raw_g >= 0:
+                eos_ids.add(int(raw_g))
+            elif isinstance(raw_g, list):
+                for x in raw_g:
+                    if type(x) is int and x >= 0:
+                        eos_ids.add(int(x))
         elif "/" in str(model_path) and not mp.exists():
             try:
                 from transformers import GenerationConfig
 
                 hub_gcfg = GenerationConfig.from_pretrained(str(model_path))
                 raw_hg = getattr(hub_gcfg, "eos_token_id", None)
-                if isinstance(raw_hg, int):
+                if type(raw_hg) is int and raw_hg >= 0:
                     eos_ids.add(int(raw_hg))
                 elif isinstance(raw_hg, (list, tuple, set)):
                     for x in raw_hg:
-                        if isinstance(x, int):
+                        if type(x) is int and x >= 0:
                             eos_ids.add(int(x))
             except Exception:
                 pass
@@ -753,6 +752,15 @@ def score_termination_intervention_records(
         raise ValueError(f"Items ({len(items)}) != raw_generations ({len(raw_generations)})")
     if type(max_new_tokens) is not int or max_new_tokens < 1:
         raise ValueError(f"Invalid max_new_tokens={max_new_tokens!r} in score_termination_intervention_records")
+    if (
+        not isinstance(eos_id_set, (set, frozenset, list, tuple))
+        or len(eos_id_set) == 0
+        or any(type(x) is not int or x < 0 for x in eos_id_set)
+    ):
+        raise ValueError(
+            f"score_termination_intervention_records requires an explicit non-empty eos_id_set of non-negative ints, got {eos_id_set!r} (`Astra R14-1`)!"
+        )
+    eos_set_norm: Set[int] = {int(x) for x in eos_id_set}
 
     delims = _GSM8K_NEXT_Q_DELIMS if benchmark == "gsm8k" else _MATH_NEXT_Q_DELIMS
     extractor = extract_gsm8k_answer if benchmark == "gsm8k" else (lambda t: extract_boxed_answer(t) or extract_gsm8k_answer(t))
@@ -805,23 +813,34 @@ def score_termination_intervention_records(
         final_tok = tids[-1] if tids else gen.get("final_token_id")
         if final_tok is not None and (type(final_tok) is not int or final_tok < 0):
             raise ValueError(f"Invalid final_token_id={final_tok!r} on {iid_lbl!r} (`Astra R13-1`)!")
+        if gen.get("has_interior_eos") is True:
+            raise ValueError(f"Generation continued past interior native EOS token on {iid_lbl!r} (`Astra R14-1B` fail-closed)!")
+        if tids and any(t in eos_set_norm for t in tids[:-1]):
+            raise ValueError(
+                f"Interior native EOS token detected before terminal position in token_ids on {iid_lbl!r} (`Astra R14-1B` fail-closed)!"
+            )
 
         if fin_reason == "stop":
             if final_tok is None:
                 raise ValueError(f"finish_reason='stop' missing terminal token ID on {iid_lbl!r} (`Astra R13-1`)!")
-            if eos_id_set and final_tok not in eos_id_set:
+            if final_tok not in eos_set_norm:
                 raise ValueError(
-                    f"finish_reason='stop' carries non-EOS final_token_id={final_tok} not in {sorted(eos_id_set)} on {iid_lbl!r} (`Astra R13-1`)!"
+                    f"finish_reason='stop' carries non-EOS final_token_id={final_tok} not in {sorted(eos_set_norm)} on {iid_lbl!r} (`Astra R13-1`)!"
                 )
             if stop_reason is not None:
-                if eos_id_set and stop_reason not in eos_id_set:
+                if stop_reason not in eos_set_norm:
                     raise ValueError(
-                        f"finish_reason='stop' carries non-EOS stop_reason={stop_reason} not in {sorted(eos_id_set)} on {iid_lbl!r} (`Astra R13-1`)!"
+                        f"finish_reason='stop' carries non-EOS stop_reason={stop_reason} not in {sorted(eos_set_norm)} on {iid_lbl!r} (`Astra R13-1`)!"
                     )
                 if final_tok != stop_reason:
                     raise ValueError(
                         f"finish_reason='stop' stop_reason={stop_reason} != final_token_id={final_tok} on {iid_lbl!r} (`Astra R13-1`)!"
                     )
+            non_eos_tok_cnt = num_tok - 1
+            if non_eos_tok_cnt == 0 and text.strip() != "":
+                raise ValueError(
+                    f"1-token native-EOS completion (final_token_id={final_tok}) cannot carry non-empty content text={text!r} on {iid_lbl!r} (`Astra R14-1A` fail-closed)!"
+                )
         else:
             if stop_reason is not None:
                 raise ValueError(f"finish_reason='length' carries non-null stop_reason={stop_reason!r} on {iid_lbl!r} (`Astra R13-1`)!")
@@ -829,17 +848,18 @@ def score_termination_intervention_records(
                 raise ValueError(
                     f"finish_reason='length' carries num_tokens={num_tok} != max_new_tokens={max_new_tokens} on {iid_lbl!r} (`Astra R13-1`)!"
                 )
-            if eos_id_set and final_tok is not None and final_tok in eos_id_set:
+            if final_tok is not None and final_tok in eos_set_norm:
                 raise ValueError(
-                    f"finish_reason='length' carries native EOS final_token_id={final_tok} in {sorted(eos_id_set)} on {iid_lbl!r} (`Astra R13-1`)!"
+                    f"finish_reason='length' carries native EOS final_token_id={final_tok} in {sorted(eos_set_norm)} on {iid_lbl!r} (`Astra R13-1`)!"
                 )
+            non_eos_tok_cnt = num_tok
 
         first_seg, hit_delim = _split_at_first_delimiter(text, delims)
         continued_new_problem = hit_delim is not None
         final_nat_eos = _is_native_eos_termination(
             fin_reason,
             stop_reason,
-            eos_id_set,
+            eos_set_norm,
             final_token_id=final_tok,
             num_tokens=num_tok,
         )
@@ -877,6 +897,8 @@ def score_termination_intervention_records(
                 "final_natural_eos": final_nat_eos,
                 "cap_exhausted": cap_exhausted,
                 "num_tokens": num_tok,
+                "non_eos_num_tokens": non_eos_tok_cnt,
+                "has_interior_eos": False,
                 "final_token_id": final_tok,
                 "stop_reason": stop_reason,
                 "parsed_first_answer": p_first,
@@ -889,7 +911,7 @@ def score_termination_intervention_records(
     summary = {
         "benchmark": benchmark,
         "protocol": "eos_only_no_external_stops",
-        "eos_id_set": sorted(eos_id_set) if eos_id_set else None,
+        "eos_id_set": sorted(eos_set_norm),
         "gold_map_sha256": _canonical_hash({str(r["id"]): str(normalizer(str(r["gold"]).strip())) for r in detailed}),
         "n_items": n,
         "first_answer_accuracy": sum(first_ok_list) / n,
@@ -1459,6 +1481,7 @@ def aggregate_cyclic_mcq_predictions(
     sem_diff = (sum(sem_acc_vals) - sum(r0_acc_vals)) / n
     summary = {
         "n_items": n,
+        "answer_key_sha256": _canonical_hash({str(r["id"]): [int(r["k"]), int(r["orig_answer_idx"])] for r in item_records}),
         "raw_r0_accuracy": sum(r0_acc_vals) / n,
         "raw_first_label_rate": sum(r0_slot0_vals) / n,
         "cyclic_mean_accuracy": sum(cyc_acc_vals) / n,
@@ -2408,20 +2431,45 @@ def _vllm_generate_multi_batches(
     Initialize `vLLM` ONCE for `(model_path, peft_lora_dir)` and evaluate multiple prompt batches
     with independent `(protocol, max_tokens, stop_sequences)` settings, eliminating repeated engine startup overhead.
     """
-    from transformers import AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
     from vllm import LLM, SamplingParams  # type: ignore
 
     if not batch_requests:
         return {}
     tok = tokenizer or AutoTokenizer.from_pretrained(model_path)
+    eos_id_set = resolve_model_eos_id_set(model_path, tok)
     max_tok_overall = max(int(req.get("max_tokens", 2048)) for req in batch_requests)
+    max_prompt_toks = 0
+    for req in batch_requests:
+        is_chat = req.get("protocol", "plain_fewshot") == "chat_template"
+        for p_txt in req["prompts"]:
+            p_len = len(tok.encode(str(p_txt), add_special_tokens=(not is_chat)))
+            if p_len > max_prompt_toks:
+                max_prompt_toks = p_len
+    cfg_max_pos: Optional[int] = None
+    try:
+        m_cfg = AutoConfig.from_pretrained(model_path)
+        raw_mpos = getattr(m_cfg, "max_position_embeddings", None)
+        if isinstance(raw_mpos, int) and raw_mpos > 0:
+            cfg_max_pos = int(raw_mpos)
+    except Exception:
+        cfg_max_pos = None
+    needed_model_len = max(max_prompt_toks + max_tok_overall + 64, max_tok_overall + 1536, 4096)
+    if cfg_max_pos is not None:
+        if max_prompt_toks + max_tok_overall > cfg_max_pos:
+            raise ValueError(
+                f"Prompt + max_tokens ({max_prompt_toks} + {max_tok_overall}) exceeds model max_position_embeddings={cfg_max_pos} on {model_path!r} (`Opus R14-6`)!"
+            )
+        resolved_model_len = min(cfg_max_pos, max(needed_model_len, 8192))
+    else:
+        resolved_model_len = needed_model_len
 
     llm_kwargs: Dict[str, Any] = {
         "model": model_path,
         "dtype": "bfloat16",
         "tensor_parallel_size": 1,
         "gpu_memory_utilization": gpu_memory_utilization,
-        "max_model_len": max(max_tok_overall + 1536, 4096),
+        "max_model_len": resolved_model_len,
     }
     lora_req = None
     if peft_lora_dir is not None:
@@ -2458,13 +2506,33 @@ def _vllm_generate_multi_batches(
             for out in outs:
                 comp = out.outputs[0]
                 tids = [int(x) for x in comp.token_ids]
+                raw_fin = comp.finish_reason
+                raw_sr = getattr(comp, "stop_reason", None)
+                has_interior_eos = bool(len(tids) > 1 and eos_id_set and any(t in eos_id_set for t in tids[:-1]))
+                # Opus R14-1 Fix: If a genuine native EOS lands on exact boundary token `max_t` (`2048`), vLLM can emit
+                # `finish_reason="length"`; normalize to `"stop"` while recording `"raw_finish_reason"` for audit provenance!
+                if (
+                    raw_fin == "length"
+                    and len(tids) == max_t
+                    and len(tids) >= 1
+                    and eos_id_set
+                    and tids[-1] in eos_id_set
+                    and not has_interior_eos
+                ):
+                    eff_fin = "stop"
+                    eff_sr = None
+                else:
+                    eff_fin = raw_fin
+                    eff_sr = raw_sr
                 recs.append(
                     {
                         "text": comp.text,
                         "token_ids": tids,
                         "num_tokens": len(tids),
-                        "finish_reason": comp.finish_reason,
-                        "stop_reason": getattr(comp, "stop_reason", None),
+                        "has_interior_eos": has_interior_eos,
+                        "finish_reason": eff_fin,
+                        "raw_finish_reason": raw_fin,
+                        "stop_reason": eff_sr,
                     }
                 )
             outputs_by_tag[tag] = recs

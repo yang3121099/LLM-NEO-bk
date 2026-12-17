@@ -13,7 +13,7 @@
 All paired arms share:
 - **Exact Common Prompt & Tokenization Set (`N_common = 10,000`, `dropped = 0`)**: Verified via `enforce_exact_joint_valid_pair_count` across `R`, `T (align=False)`, and `T (align=True)` before training so every arm trains on the exact same `10,000` prompt orderings for `max_steps = 625` optimizer steps (`per_device_batch_size = 4, grad_accum_steps = 4, world_size = 1`, `LoRA r = 8, alpha = 16, lr = 2e-5`).
 - **Same-Seed Physical GPU Co-Location & Host-Reclamation Rule (`Fable P1-8` & `Astra R8 §5.3`)**: Every within-family seed block (`Qwen3-1.7B: 31001 -> Card 0, 31002 -> Card 1, 31003 -> Card 2`; `OLMo-2-1B: 31001 -> Card 0, 31002 -> Card 2` to balance 3-card wall-clock because `Qwen 31003` lacks `P/E/W_lambda`) executes **all** paired arms of that `(family, seed)` block (both training and evaluation) on the **same physical datacenter GPU** (verified via non-empty `assigned_physical_gpu` `(name, uuid)` parity across `hardware_and_stack` and `training_hardware_and_stack` in `phase_step2_analyze`), eliminating cross-card hardware confounding on every primary and secondary within-family contrast. If a cloud instance is preempted or reclaimed mid-seed before a seed shard completes, the **entire incomplete seed block** is re-executed on a single replacement physical GPU rather than mixing cross-card evaluations within a seed.
-- **Staged Canary Launch Discipline (`Fable §7.6`)**: Step-1 fixed-weight audits + zero-GPU/real-data asset preparation verification run first on `1×` datacenter GPU (`96GB RTX PRO 6000` / `80GB A100`), followed by a single-seed end-to-end canary (`train -> eval -> vault -> validate`) before leasing the remaining multi-seed cards.
+- **Staged Canary Launch Discipline (`Fable §7.6` & `Astra R14 §5.4`)**: Step-1 fixed-weight audits + zero-GPU/real-data asset preparation verification run first on `1×` datacenter GPU (`96GB RTX PRO 6000` / `80GB A100`), followed by the exact single-seed (`s31001`) end-to-end canary shard (`--phase step2_shard --num_cards 3 --shard_idx 0`, `11` runs when `OLMo-2` is enabled or `7` runs when skipped; NEVER `--num_cards 1`, which spans all 3 seeds!) AND independent remote Private HF vault readback verification (`train -> eval -> vault -> remote readback validate`) before leasing the remaining multi-seed cards (`--num_cards 3 --shard_idx 1` and `--shard_idx 2`).
 
 ### 1.1 `Qwen3-1.7B-Base <- Qwen3-8B` Core Arms (`3` Seeds: `31001, 31002, 31003` = `15` Runs)
 1. **`Arm R` (`p2_qwen3_1p7b_armR_source_sft_r8_lr2e-05_s*`)**: Standard CE SFT on authentic seed-dataset ground-truth responses (`generator_model = "source_ground_truth:8_seed_datasets"`, strict within-source recovery, `>=99%` prompt hash agreement, zero fabricated `teacher_finish_reason`; transparent disclosure: dataset ground-truth responses terminate naturally and GSM8K train answers carry native `####` formatting).
@@ -103,14 +103,14 @@ Prior to executing any campaign phase (`prepare_step2_assets`, `step1_audit`, `s
 
 ```json
 {
-  "addendum_version": "addendum_3_v2.3_locked",
+  "addendum_version": "addendum_3_v2.4_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
-    "neo_modern/contract_audit_eval.py": "a0b404af1c206d1c2e12fd017818039d67e795854e4b2bf94e98c83c89cabd4a",
+    "neo_modern/contract_audit_eval.py": "6a6130cd6b6552232962c3fd1c8e9b1d38cc3525905015f45f70022b63dfa13c",
     "neo_modern/step2_supervision_matrix.py": "3d4435444d5863e554181beac6644d9ddb0543e7f4ce3b830296752e1a5769ce",
-    "neo_modern/tools/run_post_review_campaign.py": "2198f75aa28a9473ff401cdd31ffa5d634417b63777ad5da70e601a06ed7679b",
-    "neo_modern/train_kd.py": "47691656820eb7b2c80dbed16246e8baff0b4c1bbbd6eeb710c05e56de0beab3",
+    "neo_modern/tools/run_post_review_campaign.py": "4330f0b7a5868ddd13d7bda39cb8fbb7c65b92718f272562081f082e434512ff",
+    "neo_modern/train_kd.py": "b7ebc255f9e00d3005c31bb937868430f696ff85b95e9e11e838b16f369ce807",
     "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7",
     "neo_modern/losses.py": "fdb34787ef617de3b0418cdc384dc22cf369ac196afc90d8b08e5acd938052bd",
     "neo_modern/scaling.py": "bcceba48c5d1b892e46c5d46aee6a6bb1549d283ee35c415bbde0e5d42227883",

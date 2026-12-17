@@ -134,16 +134,20 @@ def tokenize_and_validate_sft_examples(
         response_text = str(ex.get("response", ""))
         p_ids = list(tokenizer.encode(prompt_text, add_special_tokens=True))
         r_raw = list(tokenizer.encode(response_text, add_special_tokens=False))
-        had_text_eos = bool(r_raw and r_raw[-1] == eos_id)
         t_fin = ex.get("teacher_finish_reason")
         t_stop_reason = ex.get("teacher_stop_reason")
         teacher_len_trunc = (t_fin == "length")
+        if teacher_len_trunc and r_raw and r_raw[-1] == eos_id:
+            raise ValueError(
+                f"Contradictory teacher_finish_reason='length' with re-encoded trailing EOS token ({eos_id}) on id={ex.get('id')!r} (`Astra R14-3B` fail-closed)!"
+            )
+        had_text_eos = bool(r_raw and r_raw[-1] == eos_id) and (not teacher_len_trunc)
         had_teacher_native_stop = (t_fin == "stop") and (t_stop_reason is None)
 
-        if had_text_eos:
+        if teacher_len_trunc:
+            # Never fabricate, force-supervise, or classify a trailing literal EOS token as native EOS on length-truncated teacher answers (`Astra R14-3B`)!
             r_ids = list(r_raw)
-        elif teacher_len_trunc:
-            # Never fabricate or force-supervise a fake EOS on length-truncated teacher answers
+        elif had_text_eos:
             r_ids = list(r_raw)
         else:
             r_ids = list(r_raw) + [int(eos_id)]
@@ -192,13 +196,13 @@ def tokenize_and_validate_sft_examples(
             dropped += 1
             continue
 
-        if r_ids and r_ids[-1] == eos_id:
+        if r_ids and r_ids[-1] == eos_id and not teacher_len_trunc:
             eos_present += 1
             if not was_truncated and (had_text_eos or had_teacher_native_stop):
                 native_eos += 1
-        if had_text_eos or had_teacher_native_stop:
+        if not teacher_len_trunc and (had_text_eos or had_teacher_native_stop):
             teacher_native_eos_count += 1
-        if teacher_len_trunc and not had_text_eos:
+        if teacher_len_trunc:
             teacher_length_truncated_count += 1
         elif not had_text_eos:
             appended_eos_count += 1
@@ -212,7 +216,7 @@ def tokenize_and_validate_sft_examples(
         }
 
         if teacher_chat_prefix_align and tp_ids is not None:
-            has_trailing_eos = bool(r_ids and r_ids[-1] == eos_id)
+            has_trailing_eos = bool(r_ids and r_ids[-1] == eos_id and not teacher_len_trunc)
             r_content_ids = r_ids[:-1] if has_trailing_eos else list(r_ids)
             tr_raw = list(t_tok.encode(response_text, add_special_tokens=False))
             if len(tr_raw) < len(r_content_ids) or tr_raw[: len(r_content_ids)] != r_content_ids:
@@ -1906,8 +1910,10 @@ def run_training(
     raw_teacher_eos_id = getattr(teacher_tokenizer, "eos_token_id", tokenizer.eos_token_id)
     eff_teacher_eos_id = raw_teacher_eos_id if cfg.remap_teacher_eos else None
 
-    raw_train = _load_jsonl(cfg.dataset_jsonl)
-    dataset_sha256 = _file_sha256(cfg.dataset_jsonl)
+    ds_raw_bytes = Path(cfg.dataset_jsonl).read_bytes()
+    dataset_sha256 = hashlib.sha256(ds_raw_bytes).hexdigest()
+    raw_train = [json.loads(ln) for ln in ds_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+    del ds_raw_bytes
     train_items, integrity = tokenize_and_validate_sft_examples(
         raw_train,
         tokenizer,
@@ -1924,8 +1930,10 @@ def run_training(
     probe_batches: List[Dict[str, torch.Tensor]] = []
     probe_sha256: Optional[str] = None
     if cfg.probe_jsonl:
-        probe_sha256 = _file_sha256(cfg.probe_jsonl)
-        raw_probe = _load_jsonl(cfg.probe_jsonl)
+        pr_raw_bytes = Path(cfg.probe_jsonl).read_bytes()
+        probe_sha256 = hashlib.sha256(pr_raw_bytes).hexdigest()
+        raw_probe = [json.loads(ln) for ln in pr_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+        del pr_raw_bytes
         probe_items, _ = tokenize_and_validate_sft_examples(
             raw_probe,
             tokenizer,

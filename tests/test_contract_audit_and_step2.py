@@ -1335,6 +1335,7 @@ def _inject_r9_mandatory_store_fields(
     for sd in (31001, 31002):
         wk = f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"
         if wk in st_dict:
+            st_dict[wk]["probe_sha256"] = camp.CANONICAL_QWEN3_PROBE_SHA256
             st_dict[wk]["calibration_probe_ids"] = list(camp.CANONICAL_QWEN3_CALIBRATION_PROBE_IDS)
             st_dict[wk]["verification_probe_ids"] = list(camp.CANONICAL_QWEN3_VERIFICATION_PROBE_IDS)
             st_dict[wk].setdefault("calibration_non_mcq_tokens", 1600)
@@ -1349,7 +1350,7 @@ def _inject_r9_mandatory_store_fields(
                 ach_c = float(sol_w.get("achieved_calibration_kl", kb_c))
                 _, _, ok_tol_w = camp.exact_kl_relative_error_and_within_tol(ach_c, kb_c, tol_fraction=_FracR11(1, 200))
                 if lam_c == 0.0:
-                    _fn_w = lambda _l: ach_c
+                    _fn_w = lambda _l: 0.0 if _l == 0.0 else (kb_c * 3.0)
                 elif lam_c == 1.0:
                     _fn_w = (lambda _l: ach_c * _l) if ok_tol_w else (lambda _l: 0.0 if _l == 0.0 else (ach_c if _l == 1.0 else ach_c * 0.8))
                 elif lam_c == 1.25:
@@ -1368,23 +1369,61 @@ def _inject_r9_mandatory_store_fields(
                 _gen_sol = _solve_r12(_fn_w, target_kl=kb_c, rel_tol=0.005, upper_bound=1.25)
                 st_dict[wk]["solver_result"] = dict(_gen_sol)
                 st_dict[wk]["lambda_star"] = float(_gen_sol["lambda_star"])
+                if float(_gen_sol["lambda_star"]) == 0.0:
+                    st_dict[wk]["kchat_lambda_verification_kl"] = 0.0
+                    _, _vrel0, _vok0 = camp.exact_kl_relative_error_and_within_tol(0.0, float(st_dict[wk].get("kbare_verification_kl", 0.200)))
+                    st_dict[wk]["verification_relative_error"] = _vrel0
+                    st_dict[wk]["verification_within_5pct"] = _vok0
             _w_rid_expected = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
             _w_am_k = f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{_w_rid_expected}.json"
+            _ncal_i = int(st_dict[wk]["calibration_non_mcq_tokens"])
+            _nver_i = int(st_dict[wk]["verification_non_mcq_tokens"])
+            _non_mcq_tot_i = _ncal_i + _nver_i
+            _tot_tok_i = _non_mcq_tot_i + 64
+            _bcnts_std = {
+                "mcq_label": 64,
+                "math_final_boxed": 320,
+                "math_derivation_body": 1280,
+                "general_code_body": 1280,
+                "terminal_eos_fence_delim": _non_mcq_tot_i - 2880,
+            }
             if _w_am_k in st_dict and isinstance(st_dict[_w_am_k], dict):
-                _ncal_i = int(st_dict[wk]["calibration_non_mcq_tokens"])
-                _nver_i = int(st_dict[wk]["verification_non_mcq_tokens"])
                 _ach_i = float((st_dict[wk].get("solver_result") or {}).get("achieved_calibration_kl", 0.199))
                 _ver_i = float(st_dict[wk].get("kchat_lambda_verification_kl", _ach_i))
-                _non_mcq_kl = ((_ncal_i * _ach_i) + (_nver_i * _ver_i)) / float(_ncal_i + _nver_i)
-                _tot_tok_i = _ncal_i + _nver_i + 64
+                _non_mcq_kl = ((_ncal_i * _ach_i) + (_nver_i * _ver_i)) / float(_non_mcq_tot_i)
                 _fb_w = st_dict[_w_am_k].setdefault("gates", {}).setdefault("five_bucket_position_kl_1c", {})
-                _fb_w["non_mcq_total_tokens"] = _ncal_i + _nver_i
+                _fb_w["non_mcq_total_tokens"] = _non_mcq_tot_i
                 _fb_w["total_tokens"] = _tot_tok_i
                 _fb_w["historical_non_mcq_probe_kl_full_vocab"] = _non_mcq_kl
-                _fb_w["scalar_kl_full_vocab"] = max(
-                    float(_fb_w.get("scalar_kl_full_vocab", _non_mcq_kl)),
-                    (_non_mcq_kl * float(_ncal_i + _nver_i)) / float(_tot_tok_i),
+                _min_sc = (_non_mcq_kl * float(_non_mcq_tot_i)) / float(_tot_tok_i)
+                _sc_kl_val = (
+                    0.0
+                    if float(st_dict[wk]["lambda_star"]) == 0.0
+                    else max(float(_fb_w.get("scalar_kl_full_vocab", _non_mcq_kl)), _min_sc)
                 )
+                _fb_w["scalar_kl_full_vocab"] = _sc_kl_val
+                _mcq_kl_val = max(0.0, ((_sc_kl_val * float(_tot_tok_i)) - (_non_mcq_kl * float(_non_mcq_tot_i))) / 64.0)
+                _fb_w["bucket_counts"] = dict(_bcnts_std)
+                _fb_w["bucket_kl_full_vocab"] = {
+                    "mcq_label": _mcq_kl_val,
+                    "math_final_boxed": _non_mcq_kl,
+                    "math_derivation_body": _non_mcq_kl,
+                    "general_code_body": _non_mcq_kl,
+                    "terminal_eos_fence_delim": _non_mcq_kl,
+                }
+            _kb_rid_sd = f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd}"
+            _kb_am_k = f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{_kb_rid_sd}.json"
+            if _kb_am_k in st_dict and isinstance(st_dict[_kb_am_k], dict):
+                _kbc_i = float(st_dict[wk].get("kbare_calibration_kl", 0.200))
+                _kbv_i = float(st_dict[wk].get("kbare_verification_kl", 0.200))
+                _kb_non_mcq_kl = ((_ncal_i * _kbc_i) + (_nver_i * _kbv_i)) / float(_non_mcq_tot_i)
+                _fb_kb = st_dict[_kb_am_k].setdefault("gates", {}).setdefault("five_bucket_position_kl_1c", {})
+                _fb_kb["non_mcq_total_tokens"] = _non_mcq_tot_i
+                _fb_kb["total_tokens"] = _tot_tok_i
+                _fb_kb["historical_non_mcq_probe_kl_full_vocab"] = _kb_non_mcq_kl
+                _fb_kb["scalar_kl_full_vocab"] = _kb_non_mcq_kl
+                _fb_kb["bucket_counts"] = dict(_bcnts_std)
+                _fb_kb["bucket_kl_full_vocab"] = {b_k: _kb_non_mcq_kl for b_k in _bcnts_std}
             if sd == 31001 and isinstance(st_dict[wk].get("dose_response_curve"), list):
                 for _dp_fix in st_dict[wk]["dose_response_curve"]:
                     if str(_dp_fix.get("run_id") or "") == _w_rid_expected:
@@ -1404,6 +1443,7 @@ def _inject_r9_mandatory_store_fields(
                         d_pt["gsm8k_natural_eos_before_delim"] = d_nat_hits / 1319.0
                         d_pt["gsm8k_self_terminated_acc"] = d_st_hits / 1319.0
                         d_pt["heldout1600_fair_first_acc"] = d_held_hits / 1600.0
+                        d_kl_v = float(d_pt["scalar_kl"])
                         d_am_obj: Dict[str, Any] = {
                             "run_id": d_rid,
                             "hardware_and_stack": {
@@ -1425,7 +1465,14 @@ def _inject_r9_mandatory_store_fields(
                                         "natural_eos_before_next_question_rate": 1.0,
                                     },
                                 },
-                                "five_bucket_position_kl_1c": {"scalar_kl_full_vocab": float(d_pt["scalar_kl"])},
+                                "five_bucket_position_kl_1c": {
+                                    "total_tokens": _tot_tok_i,
+                                    "non_mcq_total_tokens": _non_mcq_tot_i,
+                                    "scalar_kl_full_vocab": d_kl_v,
+                                    "historical_non_mcq_probe_kl_full_vocab": (0.0 if is_d0 else d_kl_v),
+                                    "bucket_counts": dict(_bcnts_std),
+                                    "bucket_kl_full_vocab": {b_k: (0.0 if is_d0 else d_kl_v) for b_k in _bcnts_std},
+                                },
                             },
                         }
                         if is_d0:
@@ -1521,8 +1568,30 @@ def _inject_r9_mandatory_store_fields(
                         "mean_tokens": _mtok_g,
                     }
 
+        if "/p0/metrics_" in k_st and isinstance(v_st, dict):
+            rid_p0 = str(v_st.get("run_id") or k_st.split("/p0/metrics_", 1)[1][:-5])
+            am_p0_k = f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{rid_p0}.json"
+            def_w_sha = hashlib.sha256(f"exported_weights:{rid_p0}".encode("utf-8")).hexdigest()
+            if am_p0_k in st_dict and isinstance(st_dict[am_p0_k], dict):
+                am_w_s = st_dict[am_p0_k].setdefault("weights_sha256", def_w_sha)
+            else:
+                am_w_s = def_w_sha
+            v_st.setdefault("weights_sha256", am_w_s)
+            v_st.setdefault("provenance", {}).setdefault("export_probe_consistency_gate", {}).setdefault(
+                "exported_weights_sha256", v_st["weights_sha256"]
+            )
+
         if "/audit_metrics_" in k_st and isinstance(v_st, dict):
             rid_m = str(v_st.get("run_id") or "")
+            if rid_m not in ("orig_qwen3_1p7b_base", "orig_olmo2_0425_1b"):
+                p0_mk = f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{rid_m}.json"
+                def_wm = hashlib.sha256(f"exported_weights:{rid_m}".encode("utf-8")).hexdigest()
+                v_st.setdefault("weights_sha256", def_wm)
+                if p0_mk in st_dict and isinstance(st_dict[p0_mk], dict):
+                    st_dict[p0_mk].setdefault("weights_sha256", v_st["weights_sha256"])
+                    st_dict[p0_mk].setdefault("provenance", {}).setdefault("export_probe_consistency_gate", {}).setdefault(
+                        "exported_weights_sha256", v_st["weights_sha256"]
+                    )
             if rid_m == "orig_qwen3_1p7b_base":
                 v_st.setdefault("model_path", "Qwen/Qwen3-1.7B-Base")
                 v_st.setdefault("peft_lora_dir", None)
@@ -1561,6 +1630,8 @@ def _inject_r9_mandatory_store_fields(
             rid_mcq = k_st.split("/audit_mcq_paired_", 1)[1][:-5]
             m_rows_inj = v_st["mmlu_strat2000"]
             r0_cnt_inj = sem_cnt_inj = 0
+            cyc_sum_inj = 0.0
+            ak_map_inj: Dict[str, List[int]] = {}
             for rm_inj in m_rows_inj:
                 if isinstance(rm_inj, dict):
                     rm_inj.setdefault("k", 4)
@@ -1575,13 +1646,16 @@ def _inject_r9_mandatory_store_fields(
                     lps_mi = [-2.5] * k_mi
                     lps_mi[int(rm_inj["semantic_agg_pred"])] = -0.2
                     rm_inj.setdefault("semantic_mean_logprobs", lps_mi)
-                    rm_inj.setdefault("cyclic_mean_correct", (1.0 if sem_ok_mi else 0.0))
+                    rm_inj.setdefault("cyclic_mean_correct", (1.0 if r0_ok_mi else (0.75 if sem_ok_mi else 0.0)))
+                    cyc_sum_inj += float(rm_inj["cyclic_mean_correct"])
+                    ak_map_inj[str(rm_inj.get("id", "")).strip()] = [k_mi, ans_mi]
                     if r0_ok_mi:
                         r0_cnt_inj += 1
                     if sem_ok_mi:
                         sem_cnt_inj += 1
             if m_rows_inj:
                 n_mi = len(m_rows_inj)
+                ak_sha_inj = _canonical_hash(ak_map_inj)
                 for am_m_pref in (STEP2_AUDIT_HF_DIR, STEP1_AUDIT_HF_DIR):
                     am_mk = f"{am_m_pref}/audit_metrics_{rid_mcq}.json"
                     if am_mk in st_dict and isinstance(st_dict[am_mk], dict):
@@ -1592,8 +1666,12 @@ def _inject_r9_mandatory_store_fields(
                             .setdefault("mmlu_strat2000", {})
                         )
                         mcq_g_obj.setdefault("n_items", n_mi)
+                        mcq_g_obj.setdefault("answer_key_sha256", ak_sha_inj)
                         mcq_g_obj.setdefault("raw_r0_accuracy", r0_cnt_inj / float(n_mi))
+                        mcq_g_obj.setdefault("cyclic_mean_accuracy", cyc_sum_inj / float(n_mi))
                         mcq_g_obj.setdefault("semantic_agg_accuracy", sem_cnt_inj / float(n_mi))
+                        mcq_g_obj.setdefault("cyclic_minus_raw_diff", (cyc_sum_inj - r0_cnt_inj) / float(n_mi))
+                        mcq_g_obj.setdefault("semantic_minus_raw_diff", (sem_cnt_inj - r0_cnt_inj) / float(n_mi))
             mhg_top = (v_st.get("gates") or {}).get("math_heldout_1600")
             if isinstance(mhg_top, dict):
                 mhg_top["questions_sha256"] = eff_hq_sha
@@ -1696,8 +1774,33 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
     w_sha = compute_model_dir_weights_sha256(w_p)
 
     # Missing probe_sha256 & training_hash -> ValueError!
+    from neo_modern.scaling import resolve_scaling_spec as _res_sc_t20
+
+    _g3_sc20 = _res_sc_t20(
+        g3_sp.parameterization,
+        g3_sp.scaling_rule,
+        lora_rank=g3_sp.lora_rank,
+        ref_rank=g3_sp.ref_rank,
+        ref_scaling=g3_sp.ref_scaling,
+        init_lora_weights=g3_sp.init_lora_weights,
+        target_modules=g3_sp.target_modules,
+    )
+    _g3_exec_meta20 = {
+        "is_lora": True,
+        "weights_file": "adapter_weights.safetensors",
+        "student_model": g3_sp.student_model,
+        "parameterization": g3_sp.parameterization,
+        "scaling_rule": g3_sp.scaling_rule,
+        "lora_rank": g3_sp.lora_rank,
+        "ref_rank": g3_sp.ref_rank,
+        "ref_scaling": g3_sp.ref_scaling,
+        "lora_alpha": float(_g3_sc20.lora_alpha),
+        "scaling_s": float(_g3_sc20.expected_scaling),
+        "init_lora_weights": g3_sp.init_lora_weights,
+        "target_modules": g3_sp.target_modules,
+    }
     (b_dir / "adapter_meta.json").write_text(
-        json.dumps({"run_id": g3_sp.run_id, "weights_sha256": w_sha, "spec_hash": g3_sp.spec_hash}),
+        json.dumps({"run_id": g3_sp.run_id, "weights_sha256": w_sha, "spec_hash": g3_sp.spec_hash, **_g3_exec_meta20}),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="probe_sha256"):
@@ -1711,6 +1814,7 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
         "probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
         "training_hash": g3_th,
         "dataset_sha256": CANONICAL_QWEN3_DATASET_SHA256,
+        **_g3_exec_meta20,
     }
     (b_dir / "adapter_meta.json").write_text(json.dumps(good_meta), encoding="utf-8")
     (b_dir / "train_manifest.json").write_text(
@@ -1782,6 +1886,8 @@ def test_20_astra_round4_end_to_end_synthesis_and_sandbox_boot_guards(
     _ok_p0_benches = {_bn: {"n_items": _c6_counts[_bn], "accuracy": 1.0} for _bn in orch_mod.CORE6_BENCHMARK_NAMES}
 
     def _populate_store(n_mmlu: int = 2000, kchat_gsm_hits: int = 1100, kbare_gsm_hits: int = 100) -> None:
+        monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _ch_r4_top({f"mmlu_{i}": [4, 1] for i in range(2000)}))
+        monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
         store.clear()
         bytes_store.clear()
         store[f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json"] = {
@@ -2258,6 +2364,11 @@ def test_21_astra_round5_all_counterexamples_closed(
                 "fair_self_terminated_correct": _mv_c,
                 "fair_natural_eos_before_next_question": [True for _ in range(1600)],
             }
+            cas_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{_rid_c}.json"] = {
+                "run_id": _rid_c,
+                "macro_avg": 1.0,
+                "paired_file": f"paired_{_rid_c}.jsonl.gz",
+            }
             cas_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{_rid_c}.json"] = {
                 "run_id": _rid_c,
                 "hardware_and_stack": {"assigned_physical_gpu": _gpu_c, "gpus": [{"index": 0, **_gpu_c}]},
@@ -2330,6 +2441,8 @@ def test_21_astra_round5_all_counterexamples_closed(
         s31001_gpu_uuid="GPU-CAS-31001",
         bytes_dict=cas_bytes,
     )
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", dp._canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     _cas_rec_m = camp.compute_interface_recovery_ratio(
         [1.0 if i < 1200 else 0.0 for i in range(2000)],
         [1.0 if i < 1000 else 0.0 for i in range(2000)],
@@ -2945,7 +3058,10 @@ def test_22_astra_round6_all_counterexamples_closed(
     import huggingface_hub
     import neo_modern.tools.run_post_review_campaign as camp
     from neo_modern.data_pipeline import _canonical_hash
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     from neo_modern.step2_supervision_matrix import build_step2_extension_31004_specs
     from neo_modern.tools.wave3_decisive_verification import CANONICAL_QWEN3_PROBE_SHA256
 
@@ -3490,7 +3606,10 @@ def test_23_round7_astra_and_fable_all_blockers_closed(
     import neo_modern.tools.run_post_review_campaign as camp
     from neo_modern.contract_audit_eval import verify_sidecar_code_sandbox_preflight
     from neo_modern.data_pipeline import _canonical_hash
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     from neo_modern.step2_supervision_matrix import (
         filter_benchmark_contaminated_pairs,
         filter_benchmark_contaminated_rows,
@@ -3990,7 +4109,11 @@ def test_23_round7_astra_and_fable_all_blockers_closed(
     _w2_ach_r7 = float(w2_nonadj["solver_result"]["achieved_calibration_kl"])
     _w2_nm_kl_r7 = (_w2_ach_r7 + 0.216) / 2.0
     r7_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_p2_qwen3_1p7b_armKchat_klmatched_wlam_s31002.json"]["gates"]["five_bucket_position_kl_1c"].update(
-        {"historical_non_mcq_probe_kl_full_vocab": _w2_nm_kl_r7, "scalar_kl_full_vocab": _w2_nm_kl_r7}
+        {
+            "historical_non_mcq_probe_kl_full_vocab": _w2_nm_kl_r7,
+            "scalar_kl_full_vocab": _w2_nm_kl_r7,
+            "bucket_kl_full_vocab": {b_k: _w2_nm_kl_r7 for b_k in camp.FIVE_BUCKET_NAMES},
+        }
     )
     syn_nonadj = phase_step2_analyze(tmp_path / "r7_nonadj_w2")
     assert syn_nonadj["w_lambda_kl_matched_adjudication"]["all_seeds_adjudicable"] is False
@@ -4038,7 +4161,10 @@ def test_24_round8_astra_all_blockers_closed(
     import neo_modern.tools.run_post_review_campaign as camp
     from neo_modern.contract_audit_eval import verify_sidecar_code_sandbox_preflight
     from neo_modern.data_pipeline import _canonical_hash
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     from neo_modern.tools.wave3_decisive_verification import CANONICAL_QWEN3_PROBE_SHA256
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -4627,7 +4753,9 @@ def test_25_round9_astra_all_blockers_closed(
     import neo_modern.orchestrator as orch_r9
     import neo_modern.tools.run_post_review_campaign as camp
     from neo_modern.data_pipeline import _canonical_hash
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
     from neo_modern.eval_harness import compute_model_dir_weights_sha256
     from neo_modern.step2_supervision_matrix import (
         build_step2_extension_31004_specs,
@@ -4974,6 +5102,7 @@ def test_25_round9_astra_all_blockers_closed(
         "_collect_hardware_and_stack_provenance",
         lambda: {"assigned_physical_gpu": {"name": "PRO6000_GPU_B", "uuid": "GPU-BBBB2222"}},
     )
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", probe_sha_e)
     with pytest.raises(RuntimeError, match="refusing to overwrite training_gpu_provenance.json"):
         camp.phase_step2_extension_31004(w_ext_gpu)
     for sp_x in build_step2_extension_31004_specs():
@@ -4981,6 +5110,7 @@ def test_25_round9_astra_all_blockers_closed(
         assert preserved["assigned_physical_gpu"] == {"name": "PRO6000_GPU_A", "uuid": "GPU-AAAA1111"}
 
     # --- Full 26-Run `phase_step2_analyze` Verification for `R9-1`, `R9-3`, `R9-4`, & `R9-5` ---
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(
         orch_r9,
         "CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256",
@@ -5326,7 +5456,9 @@ def test_26_round10_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     import neo_modern.orchestrator as orch_r10
     import neo_modern.tools.run_post_review_campaign as camp
     from neo_modern.data_pipeline import _canonical_hash
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
     from neo_modern.eval_harness import compute_model_dir_weights_sha256
     from neo_modern.step2_supervision_matrix import (
         FROZEN_TEACHER_DECODING_CONFIG,
@@ -5348,7 +5480,7 @@ def test_26_round10_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     bound12_r10 = camp.verify_addendum3_preregistration_binding(
         Path(__file__).resolve().parents[1] / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md"
     )
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.3_locked" and len(bound12_r10) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.4_locked" and len(bound12_r10) == 12
 
     # --- 2. R10-1: `continued_into_new_question=True` with `hit_delimiter=None`, `threshold=NaN`, and gate discrepancy ---
     clean_olmo_rows = [
@@ -5981,7 +6113,10 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     import neo_modern.tools.run_post_review_campaign as camp
     from neo_modern.contract_audit_eval import score_termination_intervention_records
     from neo_modern.data_pipeline import _canonical_hash
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     from neo_modern.step2_supervision_matrix import (
         FROZEN_TEACHER_DECODING_CONFIG,
         build_dual_stream_gpu_schedule,
@@ -5999,7 +6134,7 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r11 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.3_locked" and len(bound12_r11) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.4_locked" and len(bound12_r11) == 12
 
     # --- 1. R11-1: Actual `score_termination_intervention_records` with `stop_reason=100257` under `{100257}` vs `{101}` ---
     gsm_items_1319 = [{"id": f"gsm8k_{i}", "question": f"Q{i}?", "answer": "42"} for i in range(1319)]
@@ -6559,7 +6694,11 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     )
     _w2_nm_r11 = (0.1899999999 + 0.199) / 2.0
     r11_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_p2_qwen3_1p7b_armKchat_klmatched_wlam_s31002.json"]["gates"]["five_bucket_position_kl_1c"].update(
-        {"historical_non_mcq_probe_kl_full_vocab": _w2_nm_r11, "scalar_kl_full_vocab": _w2_nm_r11}
+        {
+            "historical_non_mcq_probe_kl_full_vocab": _w2_nm_r11,
+            "scalar_kl_full_vocab": _w2_nm_r11,
+            "bucket_kl_full_vocab": {b_k: _w2_nm_r11 for b_k in camp.FIVE_BUCKET_NAMES},
+        }
     )
     syn_honest_trace = phase_step2_analyze(tmp_path / "r11_4_honest_trace")
     assert syn_honest_trace["w_lambda_kl_matched_adjudication"]["all_seeds_passed"] is False
@@ -6750,19 +6889,21 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
         (dc_r11 / f"{fn_p}.meta.json").write_text(json.dumps(m_p), encoding="utf-8")
 
     class _R11Tok(_DummyByteUTF8Tokenizer):
-        def __init__(self) -> None:
+        def __init__(self, m_id: str = "") -> None:
             super().__init__()
-            self.eos_token_id = 100257
+            is_q = "qwen" in str(m_id).lower()
+            self.eos_token_id = [151643, 151645] if is_q else 100257
+            self._term_eos = 151645 if is_q else 100257
             self.chat_template = "{{ messages }}"
 
         def apply_chat_template(self, msgs: Any, tokenize: bool = False, add_generation_prompt: bool = True, **kw: Any) -> Any:
             txt = " ".join(str(m.get("content", "")) for m in msgs)
             if tokenize:
                 b = super().encode(txt, add_special_tokens=False)
-                return b if add_generation_prompt else (b + [100257])
+                return b if add_generation_prompt else (b + [self._term_eos])
             return txt
 
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _R11Tok())
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda m_id="", *a, **k: _R11Tok(str(m_id)))
     monkeypatch.setattr(huggingface_hub.HfApi, "dataset_info", lambda self, hf_id: SimpleNamespace(sha="a1b2c3d4" * 5))
     _ds11 = types.ModuleType("datasets")
 
@@ -6807,9 +6948,11 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
                 for p_r in prompts_b
             ]
             out_p.write_text("\n".join(json.dumps(x) for x in bad_2080_rows) + "\n", encoding="utf-8")
+            eos_l12 = [151643, 151645] if "qwen" in mod_id.lower() else [100257]
             ord_sha = _canonical_hash(
                 {
                     "model_id": mod_id,
+                    "eos_id_set": eos_l12,
                     "decoding_config": FROZEN_TEACHER_DECODING_CONFIG,
                     "ordered_prompts": [{"id": str(p.get("id") or ""), "prompt": str(p.get("prompt") or "")} for p in prompts_b],
                 }
@@ -6819,6 +6962,7 @@ def test_27_round11_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
                     {
                         "is_dry_run": False,
                         "model_id": mod_id,
+                        "eos_id_set": eos_l12,
                         "decoding_config": FROZEN_TEACHER_DECODING_CONFIG,
                         "ordered_prompts_sha256": ord_sha,
                         "output_file_sha256": hashlib.sha256(out_p.read_bytes()).hexdigest(),
@@ -6886,7 +7030,7 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r12 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.3_locked" and len(bound12_r12) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.4_locked" and len(bound12_r12) == 12
     assert camp.CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256 == "9a3cdc38c270c378066dc26cf3561b1024241bbb9918c91eaa1242631af13d62"
 
     # --- 1. R12-5: Complete Producer -> 3-File Bundle -> Strict Reader across Physical GPUs 0, 1, and 2! ---
@@ -6976,6 +7120,8 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     syn_gold42_sha = _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)})
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", syn_gold42_sha)
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
 
     # R12-1 & R13-1 Scorer-level + Reader-level check: zero-token `stop` and `stop_reason=100257, final_token_id=101` fail closed at BOTH scorer AND reader!
     for bad_gen_1055, bad_row_patch in (
@@ -7594,19 +7740,21 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
         (dc_r12 / f"{fn_p}.meta.json").write_text(json.dumps(m_p12), encoding="utf-8")
 
     class _R12Tok(_DummyByteUTF8Tokenizer):
-        def __init__(self) -> None:
+        def __init__(self, m_id: str = "") -> None:
             super().__init__()
-            self.eos_token_id = 100257
+            is_q = "qwen" in str(m_id).lower()
+            self.eos_token_id = [151643, 151645] if is_q else 100257
+            self._term_eos = 151645 if is_q else 100257
             self.chat_template = "{{ messages }}"
 
         def apply_chat_template(self, msgs: Any, tokenize: bool = False, add_generation_prompt: bool = True, **kw: Any) -> Any:
             txt = " ".join(str(m.get("content", "")) for m in msgs)
             if tokenize:
                 b = super().encode(txt, add_special_tokens=False)
-                return b if add_generation_prompt else (b + [100257])
+                return b if add_generation_prompt else (b + [self._term_eos])
             return txt
 
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _R12Tok())
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda m_id="", *a, **k: _R12Tok(str(m_id)))
     monkeypatch.setattr(huggingface_hub.HfApi, "dataset_info", lambda self, hf_id: SimpleNamespace(sha="a1b2c3d4" * 5))
     _ds12 = types.ModuleType("datasets")
 
@@ -7653,9 +7801,11 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
                 for p_r in prompts_b
             ]
             out_p.write_text("\n".join(json.dumps(x) for x in bad_2011_rows) + "\n", encoding="utf-8")
+            eos_l12 = [151643, 151645] if "qwen" in mod_id.lower() else [100257]
             ord_sha = _canonical_hash(
                 {
                     "model_id": mod_id,
+                    "eos_id_set": eos_l12,
                     "decoding_config": FROZEN_TEACHER_DECODING_CONFIG,
                     "ordered_prompts": [{"id": str(p.get("id") or ""), "prompt": str(p.get("prompt") or "")} for p in prompts_b],
                 }
@@ -7665,6 +7815,7 @@ def test_28_round12_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
                     {
                         "is_dry_run": False,
                         "model_id": mod_id,
+                        "eos_id_set": eos_l12,
                         "decoding_config": FROZEN_TEACHER_DECODING_CONFIG,
                         "ordered_prompts_sha256": ord_sha,
                         "output_file_sha256": hashlib.sha256(out_p.read_bytes()).hexdigest(),
@@ -7743,7 +7894,7 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
 
     repo_root = Path(__file__).resolve().parents[1]
     bound12_r13 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
-    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.3_locked" and len(bound12_r13) == 12
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.4_locked" and len(bound12_r13) == 12
 
     # --- 1. R13-1 Scorer-level strict EOS-only generation contract ---
     one_item = [{"id": "gsm8k_0", "question": "6*7?", "answer": "42"}]
@@ -7767,12 +7918,33 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     save_file({"q_proj.lora_A.weight": torch.ones(64, 16)}, str(b_dir13 / "adapter_weights.safetensors"))
     w_sha_meta13 = compute_model_dir_weights_sha256(b_dir13 / "adapter_weights.safetensors")
     raw_w_sha13 = hashlib.sha256((b_dir13 / "adapter_weights.safetensors").read_bytes()).hexdigest()
+    from neo_modern.scaling import resolve_scaling_spec as _res_sc_t29
+
+    _g3_sc29 = _res_sc_t29(
+        g3_sp.parameterization,
+        g3_sp.scaling_rule,
+        lora_rank=g3_sp.lora_rank,
+        ref_rank=g3_sp.ref_rank,
+        ref_scaling=g3_sp.ref_scaling,
+        init_lora_weights=g3_sp.init_lora_weights,
+        target_modules=g3_sp.target_modules,
+    )
     (b_dir13 / "adapter_meta.json").write_text(
         json.dumps(
             {
                 "run_id": g3_sp.run_id,
                 "is_lora": True,
                 "weights_file": "adapter_weights.safetensors",
+                "student_model": g3_sp.student_model,
+                "parameterization": g3_sp.parameterization,
+                "scaling_rule": g3_sp.scaling_rule,
+                "lora_rank": g3_sp.lora_rank,
+                "ref_rank": g3_sp.ref_rank,
+                "ref_scaling": g3_sp.ref_scaling,
+                "lora_alpha": float(_g3_sc29.lora_alpha),
+                "scaling_s": float(_g3_sc29.expected_scaling),
+                "init_lora_weights": g3_sp.init_lora_weights,
+                "target_modules": g3_sp.target_modules,
                 "weights_sha256": w_sha_meta13,
                 "spec_hash": g3_sp.spec_hash,
                 "training_hash": g3_th,
@@ -7812,7 +7984,10 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     assert _pull_vaulted_bundle(g3_sp.run_id, b_root13, api=SimpleNamespace(), tok="tok", remote_files={vtar_rel13, vsha_rel13}) == b_dir13
 
     # §5.1: Verify `_publish_or_reuse_olmo2_orig_evidence_cas` passes raw `bytes` directly to `CommitOperationAdd`!
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
     seen_op_types: List[type] = []
 
     class _BytesCheckApi:
@@ -8217,7 +8392,7 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     for _dp0 in r13_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"]["dose_response_curve"]:
         if _dp0["run_id"] == w1_id:
             _dp0["scalar_kl"] = 0.0
-    with pytest.raises(RuntimeError, match="physically smaller than non-MCQ probe KL mass|contradicts token-weighted"):
+    with pytest.raises(RuntimeError, match="physically smaller than non-MCQ probe KL mass|contradicts token-weighted|contradicts 5-bucket mass"):
         phase_step2_analyze(tmp_path / "r13_6_zero_sidecar_kl")
 
     _populate_r13()
@@ -8267,19 +8442,24 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
         (dc_r13 / f"{fn_p}.meta.json").write_text(json.dumps(m_p13), encoding="utf-8")
 
     class _R13Tok(_DummyByteUTF8Tokenizer):
-        def __init__(self) -> None:
+        def __init__(self, eos_ids: Any = 100257) -> None:
             super().__init__()
-            self.eos_token_id = 100257
+            self.eos_token_id = eos_ids
             self.chat_template = "{{ messages }}"
 
         def apply_chat_template(self, msgs: Any, tokenize: bool = False, add_generation_prompt: bool = True, **kw: Any) -> Any:
             txt = " ".join(str(m.get("content", "")) for m in msgs)
             if tokenize:
                 b = super().encode(txt, add_special_tokens=False)
-                return b if add_generation_prompt else (b + [100257])
+                tail_eos = 151645 if isinstance(self.eos_token_id, list) else int(self.eos_token_id)
+                return b if add_generation_prompt else (b + [tail_eos])
             return txt
 
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _R13Tok())
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda m_id, *a, **k: _R13Tok([151643, 151645] if "qwen" in str(m_id).lower() else 100257),
+    )
     monkeypatch.setattr(huggingface_hub.HfApi, "dataset_info", lambda self, hf_id: SimpleNamespace(sha="a1b2c3d4" * 5))
     _ds13 = types.ModuleType("datasets")
 
@@ -8340,5 +8520,914 @@ def test_29_round13_astra_all_blockers_closed(tmp_path: Path, monkeypatch: pytes
     assert seen_non_eos_stop["called"] is True
     monkeypatch.setattr(camp.subprocess, "run", real_sp13)
     monkeypatch.setattr(camp, "STEP2_REQUIRED_EXAMPLES", 10000)
+
+
+def test_30_round14_dual_all_blockers_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Comprehensive closure verification for ALL `Astra-6.3 @ ultra` (`47_*`) AND `Opus-5.5 @ high` (`48_*`) Round-14 items:
+      1. `Opus R14-1/R14-6` + `Astra R14-1A/1B`:
+         - `_vllm_generate_multi_batches` normalizes exact cap-token (`2,048`) native-EOS `"length"` -> `"stop"` (`raw_finish_reason="length"`),
+           and computes safe `max_model_len` (`8192` on Qwen3 `max_position_embeddings=32768`, `4096` on OLMo-2 `4096`, failing closed if prompt+cap > max_pos);
+         - `score_termination_intervention_records` requires non-empty `eos_id_set`, rejects interior native EOS in `token_ids[:-1]`,
+           and rejects 1-token native-EOS completions carrying non-empty content text / parsed answers;
+         - `verify_gsm8k_paired_and_audit_metrics_strict` rejects `num_tokens=1, finish_reason="stop"` carrying answers/correctness AND `has_interior_eos=True`.
+      2. `Astra R14-2A & R14-2B`:
+         - Unpatched `CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256` (`06b04dd98152fbc036362b18a7d595577bc57589915f31bc640f9a692c7fa820`)
+           rejects forged uniform `orig_answer_idx = 0`;
+         - Rejects impossible rotation-0 vs `cyclic_mean_correct` combinations (`raw_r0_correct=0, cyclic_mean_correct=1.0` and `raw_r0_correct=1, cyclic_mean_correct=0.0`)
+           and mismatched `gates.mcq_cyclic_counterbalancing_1d.mmlu_strat2000.cyclic_mean_accuracy`.
+      3. `Opus R14-2` + `Astra R14-3A & R14-3B`:
+         - `tokenize_and_validate_sft_examples` rejects `teacher_finish_reason="length"` re-encoding with trailing `eos_id`;
+         - Qwen3 teachers unconditionally require `{151643, 151645}` and OLMo-2 teachers require `{100257}`;
+         - `"length"` completions containing literal `<|endoftext|>`/`<|im_end|>` or re-encoded `t_eos` fail closed,
+           while 1 empty/`<think>` row in a 20-row spare batch (`95% >= 90%`) is cleanly filtered!
+      4. `Opus R14-5` + `Astra R14-4A/4B` + Direct `phase_step2_shard` Execution (`Astra §2.2` & `§5.3`):
+         - `_stage_and_authenticate_step2_assets_from_pinned_rev` writes strictly to private `snap_root` (zero shared-cache race),
+           rejects null/non-string `(id, prompt, response)`, and enforces `CANONICAL_QWEN3_PROBE_SHA256`;
+         - Direct `phase_step2_shard` execution succeeds with authenticated `staged["ds_sha_by_tag"]` + P0/sidecar `weights_sha256` reconciliation,
+           and fails closed on P0 vs sidecar `weights_sha256` mismatch!
+      5. `Astra R14-5A/5B` & `§5.3`:
+         - Pre-CAS `phase_step2_extension_31004` wipes an incomplete local `runs_step2_ext31004` bundle carrying `{}` `TRAIN_DONE.json`
+           (instead of burning the one-time CAS lock!), and rejects P0 vs sidecar `weights_sha256` mismatch on `K_bare s31003` BEFORE CAS and in synthesis!
+      6. `Opus R14-3` + `Astra R14-6A/6B/6C`:
+         - `validate_w_lambda_report_strict` rejects `search_trace=[[0.0, 0.199]]`, `lambda_star=0` with positive KL,
+           `K_bare` probe KL mismatch, missing MCQ tokens / 5-bucket mass mismatch, and `doselam0p0` missing `bundle_dir_for_runtime` or non-zero bucket/historical KL.
+      7. `Opus R14-4` + `Astra R14-7A/7B`:
+         - `_pull_vaulted_bundle` rejects `8x` `ref_rank: 8 -> 64, lora_alpha: 16 -> 128, scaling_s: 0.25 -> 2.0` metadata tamper on `w3_g3_*_fixedalpha16_*`,
+           verifies fallback remote `TRAIN_DONE.json` `weights_sha256` when `vault_sha256.json` is absent, and pins `revision=inspected_rev, force_download=True`.
+    """
+    import gzip
+    import hashlib
+    import io
+    import sys
+    import types
+    from types import SimpleNamespace
+    import huggingface_hub
+    import transformers
+    from safetensors.torch import save_file
+
+    import neo_modern.contract_audit_eval as cae
+    import neo_modern.orchestrator as orch_r14
+    import neo_modern.tools.run_post_review_campaign as camp
+    from neo_modern.data_pipeline import _canonical_hash
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+    from neo_modern.scaling import resolve_scaling_spec
+    from neo_modern.step2_supervision_matrix import (
+        FROZEN_TEACHER_DECODING_CONFIG,
+        build_dual_stream_gpu_schedule,
+        build_step2_extension_31004_specs,
+        build_step2_specs,
+    )
+    from neo_modern.tools.run_post_review_campaign import STEP1_AUDIT_HF_DIR, STEP2_AUDIT_HF_DIR
+    from neo_modern.tools.wave3_decisive_verification import (
+        CANONICAL_QWEN3_DATASET_SHA256,
+        CANONICAL_QWEN3_PROBE_SHA256,
+        build_wave3_specs,
+        expected_training_hash_for_wave3_spec,
+    )
+    from neo_modern.train_kd import tokenize_and_validate_sft_examples
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert camp.EXPECTED_ADDENDUM3_VERSION == "addendum_3_v2.4_locked"
+    assert camp.CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256 == "06b04dd98152fbc036362b18a7d595577bc57589915f31bc640f9a692c7fa820"
+    assert camp.CANONICAL_QWEN3_PROBE_SHA256 == "e1d7ccb2723d2ef8c5ebfe7e885ce370af5c1c193db86345772fce219ad891a5"
+    bound12_r14 = camp.verify_addendum3_preregistration_binding(repo_root / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
+    assert len(bound12_r14) == 12
+
+    # --- 1. Opus R14-1/R14-6 + Astra R14-1A/1B: Producer cap-EOS normalization, max_model_len safety, & scorer/reader EOS checks ---
+    seen_llm_kwargs: List[Dict[str, Any]] = []
+
+    class _MockVllmComp:
+        def __init__(self, text: str, tids: List[int], fin: str, sr: Any = None) -> None:
+            self.text = text
+            self.token_ids = tids
+            self.finish_reason = fin
+            self.stop_reason = sr
+
+    class _MockVllmLLM:
+        def __init__(self, **kw: Any) -> None:
+            seen_llm_kwargs.append(dict(kw))
+
+        def generate(self, prompts_in: Any, sp: Any, lora_request: Any = None) -> List[Any]:
+            # Boundary case: exact 2,048 tokens ending in native EOS 151643 where vLLM reported finish_reason="length"!
+            return [SimpleNamespace(outputs=[_MockVllmComp("#### 42", [10] * 2047 + [151643], "length", None)]) for _ in prompts_in]
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.LLM = _MockVllmLLM  # type: ignore[attr-defined]
+    fake_vllm.SamplingParams = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+
+    q_tok_mock = _DummyByteUTF8Tokenizer()
+    q_tok_mock.eos_token_id = [151643, 151645]  # type: ignore[assignment]
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda mp, *a, **k: SimpleNamespace(max_position_embeddings=(4096 if "olmo" in str(mp).lower() else 32768)),
+    )
+    cap_outs = cae._vllm_generate_multi_batches(
+        "Qwen/Qwen3-1.7B-Base",
+        [{"tag": "gsm", "prompts": ["Question: 6*7?\nAnswer:"], "max_tokens": 2048, "stop_sequences": None}],
+        tokenizer=q_tok_mock,
+    )
+    assert seen_llm_kwargs[-1]["max_model_len"] == 8192
+    assert cap_outs["gsm"][0]["finish_reason"] == "stop"
+    assert cap_outs["gsm"][0]["raw_finish_reason"] == "length"
+    assert cap_outs["gsm"][0]["has_interior_eos"] is False
+
+    # OLMo-2 (`max_position_embeddings=4096`) caps `max_model_len=4096` and fails closed if prompt + max_tokens > 4096!
+    _ = cae._vllm_generate_multi_batches(
+        "allenai/OLMo-2-0425-1B",
+        [{"tag": "gsm", "prompts": ["Short prompt"], "max_tokens": 2048, "stop_sequences": None}],
+        tokenizer=q_tok_mock,
+    )
+    assert seen_llm_kwargs[-1]["max_model_len"] == 4096
+    with pytest.raises(ValueError, match="exceeds model max_position_embeddings=4096"):
+        cae._vllm_generate_multi_batches(
+            "allenai/OLMo-2-0425-1B",
+            [{"tag": "long", "prompts": ["x" * 2200], "max_tokens": 2048, "stop_sequences": None}],
+            tokenizer=q_tok_mock,
+        )
+
+    # Scorer checks: missing/empty eos_id_set, interior native EOS, and 1-token native EOS with `"#### 42"` ALL raise ValueError!
+    one_g = [{"id": "gsm8k_0", "question": "6*7?", "answer": "42"}]
+    with pytest.raises(ValueError, match="explicit non-empty eos_id_set"):
+        cae.score_termination_intervention_records("gsm8k", one_g, [{"text": "#### 42", "token_ids": [10, 1], "finish_reason": "stop"}])
+    with pytest.raises(ValueError, match="Interior native EOS token"):
+        cae.score_termination_intervention_records(
+            "gsm8k", one_g, [{"text": "#### 42", "token_ids": [151643, 10, 151643], "finish_reason": "stop", "stop_reason": None}], eos_id_set={151643, 151645}
+        )
+    with pytest.raises(ValueError, match="1-token native-EOS completion.*cannot carry non-empty content"):
+        cae.score_termination_intervention_records(
+            "gsm8k", one_g, [{"text": "#### 42", "token_ids": [151643], "finish_reason": "stop", "stop_reason": None}], eos_id_set={151643, 151645}
+        )
+    # Valid 1-token empty EOS completion scores 0.0 accuracy and 1.0 natural EOS!
+    s_empty1, r_empty1 = cae.score_termination_intervention_records(
+        "gsm8k", one_g, [{"text": "", "token_ids": [151643], "finish_reason": "stop", "stop_reason": None}], eos_id_set={151643}
+    )
+    assert s_empty1["self_terminated_accuracy"] == 0.0 and s_empty1["natural_eos_before_next_question_rate"] == 1.0
+    assert r_empty1[0]["non_eos_num_tokens"] == 0 and r_empty1[0]["has_interior_eos"] is False
+
+    # --- 2. Astra R14-3B: `train_kd.py` rejects `teacher_finish_reason="length"` with re-encoded trailing EOS token ---
+    class _TrailingEosTok(_DummyByteUTF8Tokenizer):
+        def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+            if text.endswith("<|endoftext|>"):
+                base_ids = super().encode(text[: -len("<|endoftext|>")], add_special_tokens=add_special_tokens)
+                return base_ids + [int(self.eos_token_id)]
+            return super().encode(text, add_special_tokens=add_special_tokens)
+
+    stu_tok_3b = _TrailingEosTok()
+    with pytest.raises(ValueError, match="teacher_finish_reason='length' with re-encoded trailing EOS"):
+        tokenize_and_validate_sft_examples(
+            [{"id": "trunc_eos", "prompt": "P", "response": "hello<|endoftext|>", "teacher_finish_reason": "length"}],
+            stu_tok_3b,
+            cutoff_len=128,
+        )
+
+    # --- 3. Opus R14-4 + Astra R14-7A/7B: `8x` `ref_rank`/`scaling_s` metadata tamper & remote `TRAIN_DONE.json` fallback ---
+    g3_sp14 = next(s for s in build_wave3_specs() if s.run_id == "w3_g3_qwen3_1p7b_skl_r64_fixedalpha16_lr2e-05_mb4_s42")
+    g3_th14 = expected_training_hash_for_wave3_spec(g3_sp14, dataset_sha256=CANONICAL_QWEN3_DATASET_SHA256)
+    g3_sc14 = resolve_scaling_spec(
+        g3_sp14.parameterization, g3_sp14.scaling_rule, lora_rank=g3_sp14.lora_rank, ref_rank=g3_sp14.ref_rank, ref_scaling=g3_sp14.ref_scaling
+    )
+    b_root14 = tmp_path / "vault_r14"
+    b_dir14 = b_root14 / g3_sp14.run_id
+    b_dir14.mkdir(parents=True)
+    w_p14 = b_dir14 / "adapter_weights.safetensors"
+    save_file({"q_proj.lora_A.weight": torch.ones(4, 4)}, str(w_p14))
+    w_sha14 = compute_model_dir_weights_sha256(w_p14)
+    raw_w14 = hashlib.sha256(w_p14.read_bytes()).hexdigest()
+    valid_meta14 = {
+        "run_id": g3_sp14.run_id,
+        "is_lora": True,
+        "weights_file": "adapter_weights.safetensors",
+        "student_model": g3_sp14.student_model,
+        "parameterization": g3_sp14.parameterization,
+        "scaling_rule": g3_sp14.scaling_rule,
+        "lora_rank": g3_sp14.lora_rank,
+        "ref_rank": g3_sp14.ref_rank,  # 8
+        "ref_scaling": g3_sp14.ref_scaling,
+        "lora_alpha": float(g3_sc14.lora_alpha),  # 16.0
+        "scaling_s": float(g3_sc14.expected_scaling),  # 0.25
+        "init_lora_weights": g3_sp14.init_lora_weights,
+        "target_modules": g3_sp14.target_modules,
+        "weights_sha256": w_sha14,
+        "spec_hash": g3_sp14.spec_hash,
+        "training_hash": g3_th14,
+        "dataset_sha256": CANONICAL_QWEN3_DATASET_SHA256,
+        "probe_sha256": CANONICAL_QWEN3_PROBE_SHA256,
+    }
+    # Exact Astra R14-7A attack: tamper `ref_rank: 8 -> 64`, `lora_alpha: 16.0 -> 128.0`, `scaling_s: 0.25 -> 2.0` (`8x` multiplier)!
+    (b_dir14 / "adapter_meta.json").write_text(
+        json.dumps({**valid_meta14, "ref_rank": 64, "lora_alpha": 128.0, "scaling_s": 2.0}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="ref_rank=64 != registered 8"):
+        camp._pull_vaulted_bundle(g3_sp14.run_id, b_root14, api=None, tok="dummy", remote_files=set())
+
+    # Restore valid meta and verify pinned-revision vault pull + immutable in-memory digest dictionary!
+    (b_dir14 / "adapter_meta.json").write_text(json.dumps(valid_meta14), encoding="utf-8")
+    raw_m14 = hashlib.sha256((b_dir14 / "adapter_meta.json").read_bytes()).hexdigest()
+    vsha_rel14 = f"llm_neo_stage2_2027/vaulted_step1_adapters/{g3_sp14.run_id}/vault_sha256.json"
+    vtar_rel14 = f"llm_neo_stage2_2027/vaulted_step1_adapters/{g3_sp14.run_id}/adapter_bundle.tar.gz"
+
+    class _VaultApi14:
+        def repo_info(self, repo_id: str, repo_type: str = "model") -> Any:
+            return SimpleNamespace(sha="rev_vault_14", private=True)
+
+        def list_repo_files(self, repo_id: str, repo_type: str = "model", revision: Any = None) -> List[str]:
+            assert revision == "rev_vault_14"
+            return [vtar_rel14, vsha_rel14]
+
+        def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str, parent_commit: Any = None) -> None:
+            pass
+
+    def _vault_dl14(repo_id: str, repo_type: str, filename: str, token: str, revision: Any = None, cache_dir: Any = None, force_download: bool = False) -> str:
+        assert revision == "rev_vault_14" and force_download is True and cache_dir is not None
+        out_p = Path(cache_dir) / "vsha.json"
+        out_p.write_text(json.dumps({"adapter_weights_sha256": raw_w14, "adapter_meta_sha256": raw_m14}), encoding="utf-8")
+        return str(out_p)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _vault_dl14)
+    mem_digests14: Dict[str, Tuple[str, str, str]] = {}
+    assert (
+        camp._pull_vaulted_bundle(
+            g3_sp14.run_id, b_root14, api=_VaultApi14(), tok="tok", inspected_rev="rev_vault_14", verified_digests_out=mem_digests14
+        )
+        == b_dir14
+    )
+    assert mem_digests14[g3_sp14.run_id] == (w_sha14, raw_w14, raw_m14)
+
+    # --- 4. Unpatched Canonical MMLU Answer-Key Digest (`Astra R14-2B`) & Unpatched Canonical Probe Digest (`Astra R14-5B`) ---
+    forged_mmlu_0 = {
+        "mmlu_strat2000": [
+            {
+                "id": f"mmlu_{i}",
+                "k": 4,
+                "orig_answer_idx": 0,
+                "raw_r0_pred_slot": 0,
+                "raw_r0_correct": 1.0,
+                "cyclic_mean_correct": 1.0,
+                "semantic_agg_pred": 0,
+                "semantic_agg_correct": 1.0,
+                "semantic_mean_logprobs": [-0.1, -2.5, -2.5, -2.5],
+            }
+            for i in range(2000)
+        ]
+    }
+    forged_am_0 = {
+        "run_id": "orig_qwen3_1p7b_base",
+        "three_scores_summary": {"mmlu_raw_r0_acc": 1.0, "mmlu_contract_fair_semantic_acc": 1.0},
+        "gates": {"mcq_cyclic_counterbalancing_1d": {"mmlu_strat2000": {"n_items": 2000, "raw_r0_accuracy": 1.0, "cyclic_mean_accuracy": 1.0, "semantic_agg_accuracy": 1.0}}},
+    }
+    with pytest.raises(RuntimeError, match="MMLU-Strat2000 answer-key SHA-256.*!= pinned canonical digest"):
+        camp.verify_mcq_paired_and_audit_metrics_strict(forged_mmlu_0, forged_am_0, expected_run_id="orig_qwen3_1p7b_base")
+
+    # Also test unpatched `CANONICAL_QWEN3_PROBE_SHA256` rejection in `_stage_and_authenticate_step2_assets_from_pinned_rev`!
+    syn_assets_b, _ = _get_cached_r13_step2_assets()
+    q_math_b = ("\n".join(json.dumps({"id": f"m_{i}", "question": f"Q{i}"}) for i in range(1600)) + "\n").encode("utf-8")
+    a_math_b = ("\n".join(json.dumps({"id": f"m_{i}", "answer": "42", "normalized_answer": "42"}) for i in range(1600)) + "\n").encode("utf-8")
+    hm_unp = {
+        "benchmark_name": "MATH-Heldout-1600",
+        "target_count": 1600,
+        "questions_sha256": hashlib.sha256(q_math_b).hexdigest(),
+        "answers_sha256": hashlib.sha256(a_math_b).hexdigest(),
+        "selected_ids_sha256": _canonical_hash([f"m_{i}" for i in range(1600)]),
+        "audited_corpus_and_probe_sha256": {fn_k.split("/")[-1]: hashlib.sha256(bv).hexdigest() for fn_k, bv in syn_assets_b.items() if not fn_k.endswith(".meta.json")},
+    }
+    hm_unp["manifest_body_sha256"] = _canonical_hash(hm_unp)
+    stage_blobs_unp = {
+        **syn_assets_b,
+        "llm_neo_stage2_2027/heldout_math_1600/math_heldout_1600_questions.jsonl": q_math_b,
+        "llm_neo_stage2_2027/heldout_math_1600/math_heldout_1600_answers.jsonl": a_math_b,
+        "llm_neo_stage2_2027/heldout_math_1600/math_heldout_1600_manifest.json": json.dumps(hm_unp).encode("utf-8"),
+    }
+
+    class _StageApi14:
+        def repo_info(self, repo_id: str, repo_type: str = "model") -> Any:
+            return SimpleNamespace(sha="rev_stage_14", private=True)
+
+        def list_repo_files(self, repo_id: str, repo_type: str = "model", revision: Any = None) -> List[str]:
+            return list(stage_blobs_unp.keys())
+
+        def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str, parent_commit: Any = None) -> None:
+            pass
+
+    def _stage_dl14(repo_id: str, repo_type: str, filename: str, token: str, revision: Any = None, cache_dir: Any = None, force_download: bool = False) -> str:
+        out_f = Path(cache_dir) / filename.replace("/", "__")
+        out_f.write_bytes(stage_blobs_unp[filename])
+        return str(out_f)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _stage_dl14)
+    with pytest.raises(RuntimeError, match="staged qwen3_probe\\.jsonl SHA-256.*!= pinned canonical"):
+        camp._stage_and_authenticate_step2_assets_from_pinned_rev(api=_StageApi14(), tok="tok", work_dir=tmp_path / "unp_probe_w")
+    # Opus R14-5: Verify shared `work_dir/data_cache` was NEVER populated!
+    assert list((tmp_path / "unp_probe_w" / "data_cache").iterdir()) == []
+
+    # --- 5. Full 26-Run Synthesis + Pre-CAS `s31004` + Direct `phase_step2_shard` Replays ---
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
+    monkeypatch.setattr(camp, "CANONICAL_GSM8K_NORMALIZED_GOLD_MAP_SHA256", _canonical_hash({f"gsm8k_{i}": "42" for i in range(1319)}))
+    monkeypatch.setattr(camp, "CANONICAL_MMLU_STRAT2000_ANSWER_KEY_SHA256", _canonical_hash({f"m_{i}": [4, 1] for i in range(2000)}))
+    monkeypatch.setattr(camp, "CANONICAL_QWEN3_PROBE_SHA256", _get_cached_r13_step2_assets()[1]["qwen3_probe.jsonl"])
+    monkeypatch.setattr(
+        orch_r14,
+        "CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256",
+        {k: v for k, v in orch_r14.CANONICAL_BENCHMARK_ITEM_ID_SET_SHA256.items() if k in ("mmlu", "gsm8k", "humaneval_plus")},
+    )
+
+    r14_store: Dict[str, Any] = {}
+    r14_bytes: Dict[str, bytes] = {}
+    r14_rev = {"sha": "rev_r14_0001"}
+    all_specs14 = build_step2_specs(include_olmo2=True)
+    sched14 = build_dual_stream_gpu_schedule(all_specs14, num_cards=3)
+    he_ids14 = [f"HumanEval/{i}" for i in range(164)]
+    c6_cnts14 = orch_r14.CANONICAL_BENCHMARK_ITEM_COUNTS
+    buf14 = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf14, mode="wb") as gzf14:
+        for bn in orch_r14.CORE6_BENCHMARK_NAMES:
+            for idx in range(c6_cnts14[bn]):
+                iid = f"HumanEval/{idx}" if bn == "humaneval_plus" else f"{bn}_{idx}"
+                gzf14.write((json.dumps({"benchmark": bn, "id": iid, "correct": 1.0, "exec_status": "passed"}) + "\n").encode("utf-8"))
+    ok_gz14 = buf14.getvalue()
+    ok_benches14 = {bn: {"accuracy": 1.0, "n_items": c6_cnts14[bn]} for bn in orch_r14.CORE6_BENCHMARK_NAMES}
+    math_ids14 = [f"m1600_{i:04d}" for i in range(1600)]
+    gsm_ids14 = [f"gsm8k_{i}" for i in range(1319)]
+
+    def _populate_r14() -> None:
+        r14_store.clear()
+        r14_bytes.clear()
+        r14_store[f"{STEP1_AUDIT_HF_DIR}/audit_mcq_paired_orig_qwen3_1p7b_base.json"] = {
+            "mmlu_strat2000": [{"id": f"m_{i}", "raw_r0_correct": (1.0 if i < 1200 else 0.0), "semantic_agg_correct": (1.0 if i < 1200 else 0.0)} for i in range(2000)]
+        }
+        r14_store[f"{STEP1_AUDIT_HF_DIR}/audit_code_grid_paired_orig_qwen3_1p7b_base.json"] = {
+            "humaneval_plus": {
+                "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids14, "per_item_scores": [1.0 if i < 100 else 0.0 for i in range(164)]},
+                "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids14, "per_item_scores": [1.0 if i < 100 else 0.0 for i in range(164)]},
+            }
+        }
+        r14_store[f"{STEP1_AUDIT_HF_DIR}/audit_metrics_orig_qwen3_1p7b_base.json"] = {
+            "run_id": "orig_qwen3_1p7b_base",
+            "three_scores_summary": {"mmlu_raw_r0_acc": 1200 / 2000.0, "mmlu_contract_fair_semantic_acc": 1200 / 2000.0},
+            "gates": {
+                "code_contract_grid_1e": {
+                    "humaneval_plus": {
+                        "plain_fewshot__offline_default_stops__literal_strict": {"accuracy": 100 / 164.0},
+                        "plain_fewshot__no_early_stops__fence_ast_fair": {"accuracy": 100 / 164.0},
+                    }
+                }
+            },
+        }
+        for sp in all_specs14:
+            gh = 100 if "_armKbare_" in sp.run_id else (800 if ("_armKchat_" in sp.run_id and "qwen3" in sp.run_id) else 900)
+            mh = 740 if ("_armT_" in sp.run_id and "qwen3" in sp.run_id) else 700
+            pf_n = f"paired_{sp.run_id}.jsonl.gz"
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{sp.run_id}.json"] = {
+                "run_id": sp.run_id, "macro_avg": 1.0, "paired_file": pf_n, "benchmarks": ok_benches14
+            }
+            r14_bytes[f"{STEP2_AUDIT_HF_DIR}/p0/{pf_n}"] = ok_gz14
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "ids": math_ids14,
+                "fair_first_answer_correct": [1.0 if i < mh else 0.0 for i in range(1600)],
+                "fair_self_terminated_correct": [1.0 if i < mh else 0.0 for i in range(1600)],
+                "fair_natural_eos_before_next_question": [True for _ in range(1600)],
+            }
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{sp.run_id}.json"] = {
+                "run_id": sp.run_id,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": f"PRO6000_{sp.seed}", "uuid": f"GPU-R14-{sp.seed}"}},
+                "training_hardware_and_stack": {"assigned_physical_gpu": {"name": f"PRO6000_{sp.seed}", "uuid": f"GPU-R14-{sp.seed}"}},
+                "three_scores_summary": {
+                    "gsm8k_first_answer_acc": max(gh, 500) / 1319.0,
+                    "gsm8k_self_terminated_acc": gh / 1319.0,
+                    "gsm8k_natural_eos_before_delim": gh / 1319.0,
+                    "mmlu_raw_r0_acc": 1000 / 2000.0,
+                    "mmlu_contract_fair_semantic_acc": 1150 / 2000.0,
+                },
+                "gates": {
+                    "math_heldout_1600": {
+                        "contract_fair_concise_boxed_eos_only": {
+                            "first_answer_accuracy": mh / 1600.0,
+                            "self_terminated_accuracy": mh / 1600.0,
+                            "natural_eos_before_next_question_rate": 1.0,
+                        },
+                    },
+                    "code_contract_grid_1e": {
+                        "humaneval_plus": {
+                            "plain_fewshot__offline_default_stops__literal_strict": {"accuracy": 88 / 164.0},
+                            "plain_fewshot__no_early_stops__fence_ast_fair": {"accuracy": 96 / 164.0},
+                        }
+                    },
+                    "five_bucket_position_kl_1c": {
+                        "scalar_kl_full_vocab": 0.15,
+                        "bucket_kl_full_vocab": {"terminal_eos_fence_delim": 0.04, "math_derivation_body": 0.11, "general_code_body": 0.10},
+                        "terminal_eos_vs_top_continuation_log_odds_median_stu": 2.5,
+                    },
+                },
+            }
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{sp.run_id}.json"] = [
+                {
+                    "id": gsm_ids14[i],
+                    "first_answer_correct": (1.0 if i < max(gh, 500) else 0.0),
+                    "final_natural_eos": (i < gh),
+                    "continued_into_new_question": False,
+                    "hit_delimiter": None,
+                    "cap_exhausted": (i >= gh),
+                    "natural_eos_before_next_question": (i < gh),
+                    "self_terminated_correct": (1.0 if i < gh else 0.0),
+                }
+                for i in range(1319)
+            ]
+            if "_armKchat_" in sp.run_id and "qwen3" in sp.run_id:
+                r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{sp.run_id}.json"] = {
+                    "mmlu_strat2000": [{"id": f"m_{i}", "raw_r0_correct": (1.0 if i < 1000 else 0.0), "semantic_agg_correct": (1.0 if i < 1150 else 0.0)} for i in range(2000)]
+                }
+                r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_code_grid_paired_{sp.run_id}.json"] = {
+                    "humaneval_plus": {
+                        "plain_fewshot__offline_default_stops__literal_strict": {"item_ids": he_ids14, "per_item_scores": [1.0 if i < 88 else 0.0 for i in range(164)]},
+                        "plain_fewshot__no_early_stops__fence_ast_fair": {"item_ids": he_ids14, "per_item_scores": [1.0 if i < 96 else 0.0 for i in range(164)]},
+                    }
+                }
+        for c_idx, streams in sched14.items():
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/STEP2_SHARD_{c_idx}_DONE.json"] = {
+                "status": "done",
+                "addendum_version": camp.EXPECTED_ADDENDUM3_VERSION,
+                "bound_addendum3_sha256": bound12_r14,
+                "runs_completed": streams["primary_kd_stream"] + streams["companion_ce_stream"],
+            }
+        for sd in (31001, 31002):
+            w_rid = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{sd}"
+            kc_rid = f"p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s{sd}"
+            w_h = 950
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w_rid}.json"] = {
+                "run_id": w_rid,
+                "weights_sha256": "f" * 64,
+                "hardware_and_stack": {"assigned_physical_gpu": {"name": f"PRO6000_{sd}", "uuid": f"GPU-R14-{sd}"}},
+                "three_scores_summary": {
+                    "gsm8k_first_answer_acc": w_h / 1319.0,
+                    "gsm8k_self_terminated_acc": w_h / 1319.0,
+                    "gsm8k_natural_eos_before_delim": 1200 / 1319.0,
+                },
+                "gates": {
+                    "math_heldout_1600": {
+                        "contract_fair_concise_boxed_eos_only": {
+                            "first_answer_accuracy": 700 / 1600.0,
+                            "self_terminated_accuracy": 700 / 1600.0,
+                            "natural_eos_before_next_question_rate": 1.0,
+                        },
+                    },
+                    "five_bucket_position_kl_1c": {"scalar_kl_full_vocab": 0.199},
+                },
+            }
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_heldout1600_paired_{w_rid}.json"] = {
+                "run_id": w_rid,
+                "ids": math_ids14,
+                "fair_first_answer_correct": [1.0 if i < 700 else 0.0 for i in range(1600)],
+                "fair_self_terminated_correct": [1.0 if i < 700 else 0.0 for i in range(1600)],
+                "fair_natural_eos_before_next_question": [True for _ in range(1600)],
+            }
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{w_rid}.json"] = [
+                {
+                    "id": gsm_ids14[i],
+                    "first_answer_correct": (1.0 if i < w_h else 0.0),
+                    "final_natural_eos": (i < 1200),
+                    "continued_into_new_question": False,
+                    "hit_delimiter": None,
+                    "cap_exhausted": (i >= 1200),
+                    "natural_eos_before_next_question": (i < 1200),
+                    "self_terminated_correct": (1.0 if (i < w_h and i < 1200) else 0.0),
+                }
+                for i in range(1319)
+            ]
+            r14_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s{sd}.json"] = {
+                "run_id": w_rid,
+                "seed": sd,
+                "kl_match_status": "matched",
+                "probe_sha256": camp.CANONICAL_QWEN3_PROBE_SHA256,
+                "source_kbare_run_id": f"p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s{sd}",
+                "source_kchat_run_id": kc_rid,
+                "calibration_probe_ids": list(camp.CANONICAL_QWEN3_CALIBRATION_PROBE_IDS),
+                "verification_probe_ids": list(camp.CANONICAL_QWEN3_VERIFICATION_PROBE_IDS),
+                "kbare_calibration_kl": 0.200,
+                "kbare_verification_kl": 0.200,
+                "solver_result": {
+                    "target_kl": 0.200,
+                    "rel_tol": 0.005,
+                    "converged_within_tol": True,
+                    "converged_within_5pct": True,
+                    "lambda_star": 0.875,
+                    "achieved_calibration_kl": 0.199,
+                    "relative_error": 0.005,
+                    "iterations": 3,
+                    "search_trace": [[0.0, 0.0], [1.0, 0.22742857], [0.875, 0.199]],
+                },
+                "lambda_star": 0.875,
+                "kchat_lambda_verification_kl": 0.199,
+                "verification_relative_error": 0.005,
+                "verification_within_5pct": True,
+                "w_lambda_gsm8k_natural_eos": 1200 / 1319.0,
+                "w_lambda_gsm8k_self_terminated_acc": w_h / 1319.0,
+                "kbare_gsm8k_self_terminated_acc": 100 / 1319.0,
+                "self_terminated_advantage_over_kbare": (w_h - 100) / 1319.0,
+                "preregistered_w_lambda_hypothesis_passed": True,
+                "exported_weights_sha256": "f" * 64,
+                "dose_response_curve": (
+                    [
+                        {
+                            "lambda": lv,
+                            "run_id": (
+                                w_rid
+                                if lv == 0.875
+                                else (kc_rid if lv == 1.0 else f"p2_qwen3_1p7b_armKchat_doselam{str(lv).replace('.', 'p')}_s31001")
+                            ),
+                            "scalar_kl": 0.15 * lv,
+                            "gsm8k_natural_eos_before_delim": (1200 / 1319.0 if lv == 0.875 else (800 / 1319.0 if lv == 1.0 else 0.90)),
+                            "gsm8k_self_terminated_acc": (w_h / 1319.0 if lv == 0.875 else (800 / 1319.0 if lv == 1.0 else 0.72)),
+                            "heldout1600_fair_first_acc": 700 / 1600.0,
+                        }
+                        for lv in (0.0, 0.25, 0.5, 0.75, 0.875, 1.0, 1.25)
+                    ]
+                    if sd == 31001
+                    else []
+                ),
+            }
+        _inject_r9_mandatory_store_fields(
+            r14_store,
+            math_ids=math_ids14,
+            gsm_ids=gsm_ids14,
+            hq_sha="1" * 64,
+            ha_sha="2" * 64,
+            s31001_gpu_name="PRO6000_31001",
+            s31001_gpu_uuid="GPU-R14-31001",
+            bytes_dict=r14_bytes,
+        )
+
+    class _R14Api:
+        def repo_info(self, repo_id: str, repo_type: str = "model") -> Any:
+            return SimpleNamespace(sha=r14_rev["sha"], private=True)
+
+        def list_repo_files(self, repo_id: str, repo_type: str = "model", revision: Any = None) -> List[str]:
+            assert revision == r14_rev["sha"]
+            return list(set(r14_store.keys()) | set(r14_bytes.keys()))
+
+        def create_commit(self, repo_id: str, repo_type: str, operations: List[Any], commit_message: str, parent_commit: Any = None) -> None:
+            for op in operations:
+                raw_b = (
+                    bytes(op.path_or_fileobj)
+                    if isinstance(op.path_or_fileobj, (bytes, bytearray))
+                    else Path(op.path_or_fileobj).read_bytes()
+                )
+                if op.path_in_repo.endswith(".json"):
+                    r14_store[op.path_in_repo] = json.loads(raw_b.decode("utf-8"))
+                else:
+                    r14_bytes[op.path_in_repo] = raw_b
+
+    def _r14_dl(repo_id: str, repo_type: str, filename: str, token: str, revision: Any = None, cache_dir: Any = None, force_download: bool = False) -> str:
+        assert revision == r14_rev["sha"] and force_download is True and cache_dir is not None
+        out_f = Path(cache_dir) / filename.replace("/", "__")
+        if filename in r14_bytes:
+            out_f.write_bytes(r14_bytes[filename])
+            return str(out_f)
+        if filename not in r14_store:
+            raise FileNotFoundError(filename)
+        out_f.write_text(json.dumps(r14_store[filename]), encoding="utf-8")
+        return str(out_f)
+
+    monkeypatch.setattr(camp, "_get_private_hf_api", lambda: (_R14Api(), "tok"))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _r14_dl)
+    monkeypatch.setattr(camp, "_startup_preflight_banner", lambda *a, **k: {})
+    monkeypatch.setattr(
+        camp,
+        "_collect_hardware_and_stack_provenance",
+        lambda: {"assigned_physical_gpu": {"name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"}, "gpus": [{"index": 0, "name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"}]},
+    )
+
+    _populate_r14()
+    syn_ok_14 = camp.phase_step2_analyze(tmp_path / "r14_baseline_ok")
+    assert syn_ok_14["eligible_for_one_time_31004_extension"] is True
+
+    # R14-1A/1B Reader checks: 1-token native EOS carrying parsed answer `"42"` AND `has_interior_eos=True` BOTH fail closed!
+    kb1_id = "p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s31001"
+    _populate_r14()
+    g_kb1 = r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{kb1_id}.json"]
+    g_kb1[0]["num_tokens"] = 1
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kb1_id}.json"]["gates"]["gsm8k_termination_1b"]["mean_tokens"] = (
+        sum(int(x["num_tokens"]) for x in g_kb1) / 1319.0
+    )
+    with pytest.raises(RuntimeError, match="impossible 1-token native-EOS completion"):
+        camp.phase_step2_analyze(tmp_path / "r14_1a_1tok_eos_ans")
+
+    _populate_r14()
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_gsm8k_paired_{kb1_id}.json"][0]["has_interior_eos"] = True
+    with pytest.raises(RuntimeError, match="interior native EOS token"):
+        camp.phase_step2_analyze(tmp_path / "r14_1b_interior_eos")
+
+    # R14-2A: `raw_r0_correct=0.0` with `cyclic_mean_correct=1.0` fails closed!
+    kc1_id = "p2_qwen3_1p7b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001"
+    _populate_r14()
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_mcq_paired_{kc1_id}.json"]["mmlu_strat2000"][1050]["cyclic_mean_correct"] = 1.0
+    with pytest.raises(RuntimeError, match="impossible cyclic_mean_correct=1\\.0.*raw_r0_correct=0\\.0"):
+        camp.phase_step2_analyze(tmp_path / "r14_2a_imp_cyc")
+
+    # R14-6A/6B/6C: `search_trace=[[0.0, 0.199]]`, `K_bare` probe KL mismatch, 5-bucket mass mismatch, AND `doselam0p0` non-zero historical KL ALL fail closed!
+    _populate_r14()
+    w1_doc_bad0 = r14_store[f"{STEP2_AUDIT_HF_DIR}/kl_matched_w_lambda_s31001.json"]
+    w1_doc_bad0["lambda_star"] = 0.0
+    w1_doc_bad0["solver_result"] = {
+        "target_kl": 0.200, "rel_tol": 0.005, "converged_within_tol": True, "converged_within_5pct": True,
+        "lambda_star": 0.0, "achieved_calibration_kl": 0.199, "relative_error": 0.005, "iterations": 1, "search_trace": [[0.0, 0.199]],
+    }
+    with pytest.raises(RuntimeError, match="KL\\(Orig \\|\\| W_0\\) must equal 0\\.0 at lambda=0\\.0"):
+        camp.phase_step2_analyze(tmp_path / "r14_6a_lam0_pos_kl")
+
+    _populate_r14()
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{kb1_id}.json"]["gates"]["five_bucket_position_kl_1c"]["historical_non_mcq_probe_kl_full_vocab"] = 0.999
+    with pytest.raises(RuntimeError, match="K_bare sidecar `historical_non_mcq_probe_kl_full_vocab`"):
+        camp.phase_step2_analyze(tmp_path / "r14_6b_kbare_kl_mismatch")
+
+    _populate_r14()
+    w1_id = "p2_qwen3_1p7b_armKchat_klmatched_wlam_s31001"
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{w1_id}.json"]["gates"]["five_bucket_position_kl_1c"]["bucket_kl_full_vocab"]["mcq_label"] = 5.0
+    with pytest.raises(RuntimeError, match="contradicts 5-bucket mass"):
+        camp.phase_step2_analyze(tmp_path / "r14_6b_5bucket_mass")
+
+    _populate_r14()
+    d0_id = "p2_qwen3_1p7b_armKchat_doselam0p0_s31001"
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/audit_metrics_{d0_id}.json"]["gates"]["five_bucket_position_kl_1c"]["historical_non_mcq_probe_kl_full_vocab"] = 0.01
+    with pytest.raises(RuntimeError, match="doselam0p0.*non-zero historical_non_mcq_probe_kl_full_vocab"):
+        camp.phase_step2_analyze(tmp_path / "r14_6c_d0_hist_kl")
+
+    # §5.3: Contradictory P0 `exported_weights_sha256` vs sidecar `weights_sha256` on `K_bare s31003` fails closed in BOTH synthesis & pre-CAS s31004!
+    kb3_id = "p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s31003"
+    _populate_r14()
+    _ = camp.phase_step2_analyze(tmp_path / "r14_53_elig")
+    r14_store[f"{STEP2_AUDIT_HF_DIR}/p0/metrics_{kb3_id}.json"]["provenance"]["export_probe_consistency_gate"]["exported_weights_sha256"] = "9" * 64
+    with pytest.raises(RuntimeError, match="P0 vs sidecar exported weights SHA-256 contradiction"):
+        camp.phase_step2_analyze(tmp_path / "r14_53_p0_w_syn")
+    with pytest.raises(RuntimeError, match="P0 exported_weights_sha256.*contradicts sidecar weights_sha256"):
+        camp.phase_step2_extension_31004(tmp_path / "r14_53_p0_w_ext")
+    assert f"{STEP2_AUDIT_HF_DIR}/STEP2_EXTENSION_31004_LOCK.json" not in r14_store
+
+    # R14-5A: Incomplete local `runs_step2_ext31004` bundle carrying `{}` `TRAIN_DONE.json` is wiped BEFORE CAS
+    # (instead of burning `STEP2_EXTENSION_31004_LOCK.json` and crashing post-CAS)!
+    _populate_r14()
+    _ = camp.phase_step2_analyze(tmp_path / "r14_5a_elig")
+    w_ext_5a = tmp_path / "r14_5a_prelock_wipe"
+    ext_sp0 = build_step2_extension_31004_specs()[0]
+    corrupt_local_d = w_ext_5a / "runs_step2_ext31004" / ext_sp0.run_id
+    corrupt_local_d.mkdir(parents=True)
+    (corrupt_local_d / "TRAIN_DONE.json").write_text("{}", encoding="utf-8")
+    # Force CAS commit itself to stop right after pre-CAS validation so we verify `corrupt_local_d` was wiped BEFORE CAS!
+    orig_create_commit = _R14Api.create_commit
+
+    def _stop_at_cas(self: Any, repo_id: str, repo_type: str, operations: List[Any], commit_message: str, parent_commit: Any = None) -> None:
+        assert not corrupt_local_d.exists(), "Stray `{}` TRAIN_DONE.json bundle was NOT wiped before CAS acquisition!"
+        raise RuntimeError("PRE_CAS_WIPE_VERIFIED_STOP")
+
+    monkeypatch.setattr(_R14Api, "create_commit", _stop_at_cas)
+    with pytest.raises(RuntimeError, match="PRE_CAS_WIPE_VERIFIED_STOP"):
+        camp.phase_step2_extension_31004(w_ext_5a)
+    monkeypatch.setattr(_R14Api, "create_commit", orig_create_commit)
+
+    # --- 6. Direct End-to-End `phase_step2_shard` Execution Test (`Astra §2.2` + `R14-4A` + `§5.3`) ---
+    _populate_r14()
+    monkeypatch.setattr(camp, "STEP1_GATE1A_ANCHOR_IDS", ())
+    monkeypatch.setattr(camp, "MANDATORY_GATE1A_VAULTED_IDS", set())
+    r14_store[f"{STEP1_AUDIT_HF_DIR}/audit_gate1a_execution_and_bf16_report.json"] = {
+        "all_same_card_aa_passed": True,
+        "frozen_hashes": {"eval_harness_sha256": camp.FROZEN_EVAL_HARNESS_SHA256, "data_pipeline_sha256": camp.FROZEN_DATA_PIPELINE_SHA256},
+        "probe_sha256": camp.CANONICAL_QWEN3_PROBE_SHA256,
+        "probe_item_count": 64,
+        "anchors": {
+            "orig_qwen3_1p7b_base": {
+                "same_card_aa_math500": {"gate_1a_passed": True, "n_items": 500, "abs_acc_diff": 0.0, "correctness_flip_rate": 0.0}
+            }
+        },
+    }
+    monkeypatch.setattr(camp, "_gpu_total_gib", lambda *a, **k: 96.0)
+    monkeypatch.setattr(camp, "_gpu_free_gib", lambda *a, **k: 64.0)
+    monkeypatch.setattr(camp, "_wait_for_primary_steady_state", lambda *a, **k: None)
+    monkeypatch.setattr(camp, "_wait_for_sustained_vram_headroom", lambda *a, **k: True)
+    monkeypatch.setattr(camp, "verify_frozen_p0_code_sandbox_preflight", lambda: None)
+    monkeypatch.setattr(camp, "verify_sidecar_code_sandbox_preflight", lambda: {"positive_passed": True, "negative_rejected": True})
+
+    def _mock_merge_bundle(bdir: Path, exp_dir: Path, **kw: Any) -> List[Tuple[float, Path]]:
+        out_m = Path(exp_dir)
+        out_m.mkdir(parents=True, exist_ok=True)
+        save_file({"model.weight": torch.ones(2, 2)}, str(out_m / "model.safetensors"))
+        return [(1.0, out_m)]
+
+    monkeypatch.setattr(camp, "merge_saved_bundle_to_export_dir", _mock_merge_bundle)
+    p0_sha_override: Dict[str, str] = {}
+
+    def _mock_shard_subproc_run(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(cmd, list) and "neo_modern.orchestrator" in cmd:
+            rid_s = cmd[cmd.index("--single_run_id") + 1]
+            sp_s = json.loads(cmd[cmd.index("--spec_json") + 1])
+            out_root_s = Path(cmd[cmd.index("--output_root") + 1])
+            res_dir_s = Path(cmd[cmd.index("--results_dir") + 1])
+            ds_p_s = Path(cmd[cmd.index("--dataset_jsonl") + 1])
+            pr_p_s = Path(cmd[cmd.index("--probe_jsonl") + 1])
+            ds_sha_s = hashlib.sha256(ds_p_s.read_bytes()).hexdigest()
+            pr_sha_s = hashlib.sha256(pr_p_s.read_bytes()).hexdigest()
+            rdir_s = out_root_s / rid_s
+            rdir_s.mkdir(parents=True, exist_ok=True)
+            if "--train_only_no_eval" in cmd:
+                wf_s = rdir_s / "adapter_weights.safetensors"
+                save_file({"q_proj.lora_A.weight": torch.ones(2, 2)}, str(wf_s))
+                w_sha_s = compute_model_dir_weights_sha256(wf_s)
+                tr_hash_s = "0123456789abcdef"
+                pt_f_s = rdir_s / "probe_trace.jsonl"
+                pt_f_s.write_text(
+                    "\n".join(
+                        json.dumps({"run_id": rid_s, "step": st_i, "probe/ce": 1.0, "probe/valid_tokens": 512.0})
+                        for st_i in (0, 100, 200, 300, 400, 500, 600, 625)
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                pt_sha_s = hashlib.sha256(pt_f_s.read_bytes()).hexdigest()
+                gpu_doc_s = {
+                    "run_id": rid_s,
+                    "spec_hash": sp_s["spec_hash"],
+                    "training_hash": tr_hash_s,
+                    "dataset_sha256": ds_sha_s,
+                    "probe_sha256": pr_sha_s,
+                    "probe_trace_sha256": pt_sha_s,
+                    "target_steps": 625,
+                    "weights_sha256": w_sha_s,
+                    "assigned_physical_gpu": {"name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"},
+                    "gpus": [{"index": 0, "name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"}],
+                    "gpu_devices": [{"index": 0, "name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"}],
+                    "host_provenance_history": [
+                        {
+                            "segment_start_step": 0,
+                            "assigned_physical_gpu": {"name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"},
+                            "gpu_devices": [{"index": 0, "name": "PRO6000_EXT14", "uuid": "GPU-EXT-1414"}],
+                        }
+                    ],
+                }
+                (rdir_s / "adapter_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "run_id": rid_s,
+                            "is_lora": True,
+                            "weights_file": "adapter_weights.safetensors",
+                            "spec_hash": sp_s["spec_hash"],
+                            "training_hash": tr_hash_s,
+                            "dataset_sha256": ds_sha_s,
+                            "weights_sha256": w_sha_s,
+                            "probe_sha256": pr_sha_s,
+                            "probe_trace_sha256": pt_sha_s,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (rdir_s / "train_metrics.jsonl").write_text(json.dumps({"step": 625, "loss": 1.0}) + "\n", encoding="utf-8")
+                (rdir_s / "training_gpu_provenance.json").write_text(json.dumps(gpu_doc_s), encoding="utf-8")
+                (rdir_s / "train_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            **gpu_doc_s,
+                            "completed_steps": 625,
+                            "world_size": 1,
+                            "samples_consumed": 10000,
+                            "effective_supervised_tokens": 500000,
+                            "config": {"per_device_batch_size": 4, "grad_accum_steps": 4, "eval_probe_every": 100},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (rdir_s / "TRAIN_DONE.json").write_text(
+                    json.dumps(
+                        {
+                            "status": "train_completed",
+                            "run_id": rid_s,
+                            "spec_hash": sp_s["spec_hash"],
+                            "training_hash": tr_hash_s,
+                            "dataset_sha256": ds_sha_s,
+                            "probe_sha256": pr_sha_s,
+                            "probe_trace_sha256": pt_sha_s,
+                            "target_steps": 625,
+                            "completed_steps": 625,
+                            "steps": 625,
+                            "weights_sha256": w_sha_s,
+                            "provenance": gpu_doc_s,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            elif "--eval_pending_only" in cmd:
+                res_dir_s.mkdir(parents=True, exist_ok=True)
+                src_w_sha = compute_model_dir_weights_sha256(rdir_s / "adapter_weights.safetensors")
+                tr_hash_s = "0123456789abcdef"
+                tmp_m = tmp_path / f"_exp_sha_probe_{rid_s}"
+                exp_m_p = _mock_merge_bundle(rdir_s, tmp_m)[0][1]
+                real_exp_sha = compute_model_dir_weights_sha256(exp_m_p)
+                rec_exp_sha = p0_sha_override.get(rid_s, real_exp_sha)
+                sp_obj = next(s for s in all_specs14 if s.run_id == rid_s)
+                eh_s = camp._expected_eval_hash_for_spec(sp_obj)
+                c6_s = camp._expected_core6_eval_hash_for_spec(sp_obj)
+                pf_s = res_dir_s / f"paired_{rid_s}.jsonl.gz"
+                pf_s.write_bytes(ok_gz14)
+                pf_sha_s = hashlib.sha256(ok_gz14).hexdigest()
+                m_doc_s = {
+                    "run_id": rid_s,
+                    "macro_avg": 1.0,
+                    "weights_sha256": rec_exp_sha,
+                    "source_weights_sha256": src_w_sha,
+                    "training_hash": tr_hash_s,
+                    "paired_file": str(pf_s),
+                    "benchmarks": ok_benches14,
+                    "provenance": {
+                        "spec_hash": sp_obj.spec_hash,
+                        "eval_hash": eh_s,
+                        "core6_eval_hash": c6_s,
+                        "training_hash": tr_hash_s,
+                        "source_weights_sha256": src_w_sha,
+                        "weights_sha256": rec_exp_sha,
+                        "wise_ft_scale": 1.0,
+                        "export_probe_consistency_gate": {
+                            "passed": True,
+                            "run_id": rid_s,
+                            "probe_sha256": pr_sha_s,
+                            "exported_weights_sha256": rec_exp_sha,
+                            "source_weights_sha256": src_w_sha,
+                            "training_hash": tr_hash_s,
+                            "inproc_final_step": 625,
+                            "exported_probe_ce": 1.0,
+                            "inproc_final_probe_ce": 1.0,
+                            "exported_valid_tokens": 512.0,
+                            "inproc_valid_tokens": 512.0,
+                            "abs_probe_ce_diff": 0.0,
+                        },
+                    },
+                }
+                mp_s = res_dir_s / f"metrics_{rid_s}.json"
+                mp_s.write_text(json.dumps(m_doc_s), encoding="utf-8")
+                mp_sha_s = hashlib.sha256(mp_s.read_bytes()).hexdigest()
+                ev_prov_s = {
+                    "spec_hash": sp_obj.spec_hash,
+                    "eval_hash": eh_s,
+                    "core6_eval_hash": c6_s,
+                    "training_hash": tr_hash_s,
+                    "source_weights_sha256": src_w_sha,
+                    "weights_sha256": rec_exp_sha,
+                }
+                (rdir_s / "EVAL_DONE.json").write_text(
+                    json.dumps({"run_id": rid_s, "status": "completed", **ev_prov_s, "provenance": ev_prov_s}),
+                    encoding="utf-8",
+                )
+                (rdir_s / "VERIFIED.json").write_text(
+                    json.dumps(
+                        {
+                            "run_id": rid_s,
+                            "status": "verified",
+                            **ev_prov_s,
+                            "provenance": ev_prov_s,
+                            "variants": [
+                                {
+                                    "run_id": rid_s,
+                                    "metrics_file": str(mp_s),
+                                    "metrics_sha256": mp_sha_s,
+                                    "paired_sha256": pf_sha_s,
+                                    **ev_prov_s,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    def _mock_shard_three_score(model_path: str, *, run_id: str, out_dir: Path, **kw: Any) -> Dict[str, Any]:
+        am_s = {
+            "run_id": run_id,
+            "weights_sha256": compute_model_dir_weights_sha256(model_path),
+            "hardware_and_stack": camp._collect_hardware_and_stack_provenance(),
+            "three_scores_summary": {"gsm8k_first_answer_acc": 0.7, "gsm8k_self_terminated_acc": 0.7, "gsm8k_natural_eos_before_delim": 0.9},
+        }
+        (out_dir / f"audit_metrics_{run_id}.json").write_text(json.dumps(am_s), encoding="utf-8")
+        return am_s
+
+    monkeypatch.setattr(camp.subprocess, "run", _mock_shard_subproc_run)
+    monkeypatch.setattr(camp.subprocess, "call", lambda cmd, *a, **kw: _mock_shard_subproc_run(cmd, *a, **kw).returncode)
+    monkeypatch.setattr(camp, "_run_three_score_audit_in_subprocess", _mock_shard_three_score)
+
+    # Shard 2 (`Qwen 31003` + `OLMo 31002` = 8 runs, zero W_lambda) executes end-to-end and emits `STEP2_SHARD_2_DONE.json`!
+    w_shard2_ok = tmp_path / "r14_shard2_ok"
+    shard2_res = camp.phase_step2_shard(w_shard2_ok, shard_idx=2, num_cards=3)
+    assert shard2_res["status"] == "done" and len(shard2_res["runs_completed"]) == 8
+    assert (w_shard2_ok / "STEP2_SHARD_2_DONE.json").is_file()
+    assert not (w_shard2_ok / "ALL_H200_DONE.json").exists()
+
+    # Forcing a P0 vs sidecar `exported_weights_sha256` mismatch inside `phase_step2_shard` MUST fail closed (`STEP2_SHARD_2_ERROR.json`)!
+    p0_sha_override["p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s31003"] = "0" * 64
+    w_shard2_bad = tmp_path / "r14_shard2_bad_p0sha"
+    with pytest.raises(RuntimeError, match="incomplete shard checklist"):
+        camp.phase_step2_shard(w_shard2_bad, shard_idx=2, num_cards=3)
+    assert (w_shard2_bad / "STEP2_SHARD_2_ERROR.json").is_file()
+    assert not (w_shard2_bad / "STEP2_SHARD_2_DONE.json").exists()
+
 
 

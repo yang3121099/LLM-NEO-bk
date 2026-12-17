@@ -43,6 +43,7 @@ from neo_modern.contract_audit_eval import (
     FROZEN_EVAL_HARNESS_SHA256,
     _collect_hardware_and_stack_provenance,
     _is_native_eos_termination,
+    _resolve_canonical_decode_and_utf8_tail,
     _verify_decoded_text_matches_token_ids,
     _vllm_generate_with_tokens,
     build_true_stop_disabled_prompts,
@@ -90,7 +91,7 @@ from neo_modern.orchestrator import (
     validate_wave3_datacenter_hardware,
 )
 from neo_modern.stage2_specs import build_stage2_manifest
-from neo_modern.scaling import resolve_scaling_spec
+from neo_modern.scaling import apply_parameterization, resolve_scaling_spec
 from neo_modern.step2_supervision_matrix import (
     FROZEN_TEACHER_DECODING_CONFIG,
     MATH_SEED_SOURCE_NAMES,
@@ -1321,6 +1322,19 @@ def verify_code_grid_paired_and_audit_metrics_strict(
         if "__no_early_stops__" in ck_name and sh_int != 0:
             raise RuntimeError(f"{cell_lbl} no_early_stops cell cannot report non-zero offline_stop_hit_rate={obs_stop_rate!r} (`Astra R17-4` fail-closed)!")
         stop_hits_by_cell[ck_name] = sh_int
+        if "stop_hit_item_ids" in c_obj and c_obj["stop_hit_item_ids"] is not None:
+            raw_sh_ids = c_obj["stop_hit_item_ids"]
+            if (
+                not isinstance(raw_sh_ids, list)
+                or len(raw_sh_ids) != sh_int
+                or any(type(x) is not str or not x.strip() for x in raw_sh_ids)
+                or len(set(raw_sh_ids)) != len(raw_sh_ids)
+                or raw_sh_ids != sorted(raw_sh_ids)
+                or not set(raw_sh_ids).issubset(set(aligned_ids))
+            ):
+                raise RuntimeError(
+                    f"{cell_lbl} invalid `stop_hit_item_ids`={raw_sh_ids!r} vs stop_hit_count={sh_int} (`Astra R18-2` fail-closed)!"
+                )
         tax_obj = c_obj.get("exclusive_taxonomy_counts")
         if not isinstance(tax_obj, dict) or len(tax_obj) == 0:
             raise RuntimeError(
@@ -1353,6 +1367,34 @@ def verify_code_grid_paired_and_audit_metrics_strict(
             f"{ctx}: inconsistent offline stop_hit_count across literal_strict ({stop_hits_by_cell[raw_ck]}) vs fence_ast_fair ({stop_hits_by_cell[off_fair_ck]}) on {expected_run_id} (`Astra R17-4` fail-closed)!"
         )
     off_sh = stop_hits_by_cell[raw_ck]
+    raw_sh_list = cg_he[raw_ck].get("stop_hit_item_ids")
+    fair_sh_list = cg_he[off_fair_ck].get("stop_hit_item_ids")
+    if (raw_sh_list is not None) != (fair_sh_list is not None) or (
+        raw_sh_list is not None and list(raw_sh_list) != list(fair_sh_list)
+    ):
+        raise RuntimeError(
+            f"{ctx}: inconsistent `stop_hit_item_ids` across literal_strict vs fence_ast_fair on {expected_run_id} (`Astra R18-2` fail-closed)!"
+        )
+    lit_diff_ids = {
+        aligned_ids[i]
+        for i, (a_v, b_v) in enumerate(zip(aligned_vecs[raw_ck], aligned_vecs[nostop_lit_ck]))
+        if a_v != b_v
+    }
+    fair_diff_ids = {
+        aligned_ids[i]
+        for i, (a_v, b_v) in enumerate(zip(aligned_vecs[off_fair_ck], aligned_vecs[fair_ck]))
+        if a_v != b_v
+    }
+    union_diff_ids = lit_diff_ids | fair_diff_ids
+    if len(union_diff_ids) > off_sh:
+        raise RuntimeError(
+            f"{ctx}: HumanEval+ cross-mode union of differing items ({len(union_diff_ids)}: {sorted(union_diff_ids)[:5]}) > offline_stop_hits={off_sh} "
+            f"(literal_diff={len(lit_diff_ids)}, fair_diff={len(fair_diff_ids)}) on {expected_run_id} (`Astra R18-2` fail-closed)!"
+        )
+    if raw_sh_list is not None and not union_diff_ids.issubset(set(raw_sh_list)):
+        raise RuntimeError(
+            f"{ctx}: HumanEval+ differing items {sorted(union_diff_ids - set(raw_sh_list))[:5]} lie outside `stop_hit_item_ids` on {expected_run_id} (`Astra R18-2` fail-closed)!"
+        )
     for off_k, ns_k, ext_lbl in (
         (raw_ck, nostop_lit_ck, "literal_strict"),
         (off_fair_ck, fair_ck, "fence_ast_fair"),
@@ -1762,10 +1804,11 @@ def _extract_and_verify_p0_exported_weights_sha256(
     exp_ce_v = _require_finite_float_in(epg, "exported_probe_ce", 0.0, 1e6, f"{ctx} {expected_run_id} exported_probe_ce (`Astra R16-6`)")
     inp_ce_v = _require_finite_float_in(epg, "inproc_final_probe_ce", 0.0, 1e6, f"{ctx} {expected_run_id} inproc_final_probe_ce (`Astra R16-6`)")
     abs_ce_d = _require_finite_float_in(epg, "abs_probe_ce_diff", 0.0, 1e6, f"{ctx} {expected_run_id} abs_probe_ce_diff (`Astra R16-6`)")
-    if abs(abs_ce_d - abs(exp_ce_v - inp_ce_v)) > 1e-5 or abs_ce_d > 0.01 + 1e-12:
+    recomp_ce_d = abs(exp_ce_v - inp_ce_v)
+    if abs(abs_ce_d - recomp_ce_d) > 1e-8 or recomp_ce_d > 0.01 or abs_ce_d > 0.01:
         raise RuntimeError(
             f"{ctx}: {expected_run_id} P0 export_probe_consistency_gate invalid probe CE diff "
-            f"(exported={exp_ce_v}, inproc={inp_ce_v}, abs_diff={abs_ce_d} > 0.01; `Astra R16-6/R17-5` fail-closed)!"
+            f"(exported={exp_ce_v}, inproc={inp_ce_v}, recomp_diff={recomp_ce_d}, abs_diff={abs_ce_d} > 0.01; `Astra R16-6/R17-5/R18-3` fail-closed)!"
         )
     exp_vtok = _require_finite_float_in(epg, "exported_valid_tokens", 1.0, 1e9, f"{ctx} {expected_run_id} exported_valid_tokens (`Astra R16-6`)")
     inp_vtok = _require_finite_float_in(epg, "inproc_valid_tokens", 1.0, 1e9, f"{ctx} {expected_run_id} inproc_valid_tokens (`Astra R16-6`)")
@@ -2615,7 +2658,7 @@ def _pull_vaulted_bundle(
                             raise ValueError(
                                 f"Remote TRAIN_DONE.json nested provenance.{_id_k} contradicts top-level {_id_k} on {run_id!r} (`Astra R17-9` fail-closed)!"
                             )
-                        _meta_id_v = meta_doc.get(_id_k)
+                        _meta_id_v = meta_v_obj.get(_id_k)
                         for _obs_id_v in (_top_id_v, _prv_id_v):
                             if _meta_id_v is not None and _obs_id_v is not None and str(_meta_id_v).strip() != str(_obs_id_v).strip():
                                 raise ValueError(
@@ -2743,8 +2786,14 @@ def _internal_vllm_arm_n_worker(in_jsonl: Path, out_jsonl: Path, model_name: str
             eff_fin = raw_fin
             eff_raw_sr = raw_sr
             norm_sr = None if raw_sr_clean_or_eos else raw_sr
-        _verify_decoded_text_matches_token_ids(
-            comp.text,
+        comp_text_t = comp.text
+        if type(eff_raw_sr) is not str:
+            _t_content_ids = list(tids[:-1]) if (len(tids) >= 1 and final_tid in t_eos_set) else list(tids)
+            _uniq_t_dec, _dang_t_utf8 = _resolve_canonical_decode_and_utf8_tail(_t_content_ids, tok)
+            if (not _dang_t_utf8) and _uniq_t_dec.endswith("\ufffd") and _uniq_t_dec.rstrip("\ufffd") == comp_text_t:
+                comp_text_t = _uniq_t_dec
+        verified_raw_text = _verify_decoded_text_matches_token_ids(
+            comp_text_t,
             tids,
             t_eos_set,
             tok,
@@ -2753,8 +2802,8 @@ def _internal_vllm_arm_n_worker(in_jsonl: Path, out_jsonl: Path, model_name: str
             raw_stop_reason=eff_raw_sr,
             finish_reason=eff_fin,
         )
-        norm_resp = _strip_empty_think_prefix(comp.text).strip()
-        raw_content_toks = len(list(tok.encode(comp.text, add_special_tokens=False)))
+        norm_resp = _strip_empty_think_prefix(verified_raw_text).strip()
+        raw_content_toks = len(list(tok.encode(verified_raw_text, add_special_tokens=False)))
         norm_content_toks = len(list(tok.encode(norm_resp, add_special_tokens=False)))
         stripped_prefix_toks = max(0, raw_content_toks - norm_content_toks)
         recs.append(
@@ -2765,8 +2814,9 @@ def _internal_vllm_arm_n_worker(in_jsonl: Path, out_jsonl: Path, model_name: str
                 "task_category": row.get("task_category", ""),
                 "prompt": row["prompt"],
                 "response": norm_resp,
+                "teacher_token_ids": tids,
                 "teacher_stripped_tokens": int(stripped_prefix_toks),
-                "teacher_raw_text_sha256": hashlib.sha256(comp.text.encode("utf-8")).hexdigest(),
+                "teacher_raw_text_sha256": hashlib.sha256(verified_raw_text.encode("utf-8")).hexdigest(),
                 "teacher_finish_reason": eff_fin,
                 "teacher_raw_finish_reason": raw_fin,
                 "teacher_stop_reason": norm_sr,
@@ -3170,12 +3220,19 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
                     return None
             enc_tea = list(tea_tok_v.encode(resp_txt, add_special_tokens=False))
             enc_stu = list(stu_tok_v.encode(resp_txt, add_special_tokens=False))
-            exp_content_ntok = (ntok_r - 1) if fin_r == "stop" else ntok_r
-            stripped_toks = c_row.get("teacher_stripped_tokens", 0)
-            if type(stripped_toks) is not int or not (0 <= stripped_toks <= 32):
+            raw_t_ids = c_row.get("teacher_token_ids")
+            if (
+                not isinstance(raw_t_ids, list)
+                or len(raw_t_ids) != ntok_r
+                or any(type(x) is not int or x < 0 for x in raw_t_ids)
+                or int(raw_t_ids[-1]) != ftok_r
+                or any(int(x) in t_eos for x in raw_t_ids[:-1])
+            ):
                 return None
-            max_bpe_boundary_slack = 2 if stripped_toks > 0 else 1
-            if abs((len(enc_tea) + stripped_toks) - exp_content_ntok) > max_bpe_boundary_slack:
+            content_t_ids = [int(x) for x in (raw_t_ids[:-1] if fin_r == "stop" else raw_t_ids)]
+            unique_raw_dec, _ = _resolve_canonical_decode_and_utf8_tail(content_t_ids, tea_tok_v)
+            expected_norm_resp = _strip_empty_think_prefix(unique_raw_dec).strip()
+            if expected_norm_resp != resp_txt:
                 return None
             has_special_tok_in_text = (
                 any(tid in t_eos for tid in enc_tea)
@@ -3535,7 +3592,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
     from huggingface_hub import CommitOperationAdd, hf_hub_download
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
+    bound_shas_s1 = verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
     verify_sidecar_code_sandbox_preflight()
     preflight = _startup_preflight_banner(require_datacenter_gpu=True)
     probe_p = work_dir / "data_cache" / "qwen3_probe.jsonl"
@@ -3584,19 +3641,41 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 
         held_q = work_dir / "heldout_math_1600" / "math_heldout_1600_questions.jsonl"
         held_a = work_dir / "heldout_math_1600" / "math_heldout_1600_answers.jsonl"
-        if f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_questions.jsonl" in remote_files:
-            held_q.parent.mkdir(parents=True, exist_ok=True)
-            for hfn, hp in (("math_heldout_1600_questions.jsonl", held_q), ("math_heldout_1600_answers.jsonl", held_a)):
-                dl_h = hf_hub_download(
-                    repo_id=PRIVATE_HF_REPO,
-                    repo_type="model",
-                    filename=f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/{hfn}",
-                    token=tok,
-                    revision=inspected_rev,
-                    cache_dir=str(s1_dl_cache),
-                    force_download=True,
-                )
-                Path(hp).write_bytes(Path(dl_h).read_bytes())
+        held_m = work_dir / "heldout_math_1600" / "math_heldout_1600_manifest.json"
+        req_held_remote = [
+            f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_questions.jsonl",
+            f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_answers.jsonl",
+            f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/math_heldout_1600_manifest.json",
+        ]
+        if not all(rf_h in remote_files for rf_h in req_held_remote):
+            raise RuntimeError(
+                "Step-1 audit requires `--phase prepare_step2_assets` to publish `MATH-Heldout-1600` on Private HF FIRST (`Opus N1 / R18` fail-closed)!"
+            )
+        held_q.parent.mkdir(parents=True, exist_ok=True)
+        for hfn, hp in (
+            ("math_heldout_1600_questions.jsonl", held_q),
+            ("math_heldout_1600_answers.jsonl", held_a),
+            ("math_heldout_1600_manifest.json", held_m),
+        ):
+            dl_h = hf_hub_download(
+                repo_id=PRIVATE_HF_REPO,
+                repo_type="model",
+                filename=f"{PRIVATE_HF_SUBDIR}/heldout_math_1600/{hfn}",
+                token=tok,
+                revision=inspected_rev,
+                cache_dir=str(s1_dl_cache),
+                force_download=True,
+            )
+            Path(hp).write_bytes(Path(dl_h).read_bytes())
+        hman_s1 = json.loads(held_m.read_text(encoding="utf-8"))
+        if (
+            not isinstance(hman_s1, dict)
+            or hman_s1.get("benchmark_name") != "MATH-Heldout-1600"
+            or hashlib.sha256(held_q.read_bytes()).hexdigest() != hman_s1.get("questions_sha256")
+            or hashlib.sha256(held_a.read_bytes()).hexdigest() != hman_s1.get("answers_sha256")
+            or _canonical_hash({k: v for k, v in hman_s1.items() if k != "manifest_body_sha256"}) != hman_s1.get("manifest_body_sha256")
+        ):
+            raise RuntimeError("Step-1 audit MATH-Heldout-1600 manifest/file SHA-256 authentication failed (`Opus N1 / R18`)!")
     finally:
         shutil.rmtree(s1_dl_cache, ignore_errors=True)
 
@@ -3636,6 +3715,8 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 
         gate1a_report: Dict[str, Any] = {
             "audit_version": CONTRACT_AUDIT_VERSION,
+            "addendum_version": EXPECTED_ADDENDUM3_VERSION,
+            "bound_addendum3_sha256": bound_shas_s1,
             "hardware_and_stack": preflight["hardware"],
             "frozen_hashes": preflight["frozen_hashes"],
             "probe_sha256": actual_probe_sha256,
@@ -3772,8 +3853,10 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
             commit_message="[neo-step1-gate1a] Upload Gate 1A repeatability & BF16/runtime-LoRA report",
         )
 
-        hq_arg = str(held_q) if held_q.is_file() else None
-        ha_arg = str(held_a) if held_a.is_file() else None
+        if not (held_q.is_file() and held_a.is_file()):
+            raise RuntimeError("Step-1 audit missing verified MATH-Heldout-1600 question/answer files (`Opus N1 / R18` fail-closed)!")
+        hq_arg = str(held_q)
+        ha_arg = str(held_a)
 
         def _upload_anchor_files(tag_id: str) -> None:
             anchor_files = [
@@ -3872,7 +3955,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 # ==============================================================================
 
 
-EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.7_locked"
+EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.8_locked"
 
 ADDENDUM3_BOUND_IMPLEMENTATION_FILES: Tuple[str, ...] = (
     "neo_modern/eval_harness.py",
@@ -3981,6 +4064,14 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
     fh = g1a_rep.get("frozen_hashes")
     if not isinstance(fh, dict) or fh.get("eval_harness_sha256") != FROZEN_EVAL_HARNESS_SHA256 or fh.get("data_pipeline_sha256") != FROZEN_DATA_PIPELINE_SHA256:
         raise RuntimeError("Gate 1A report lacks matching frozen Stage-2 SHA-256 hashes!")
+    local_bound_g1a = verify_addendum3_preregistration_binding(REPO_ROOT / "docs" / "PREREGISTERED_STEP2_ADDENDUM_3.md")
+    if (
+        g1a_rep.get("addendum_version") != EXPECTED_ADDENDUM3_VERSION
+        or g1a_rep.get("bound_addendum3_sha256") != local_bound_g1a
+    ):
+        raise RuntimeError(
+            f"Gate 1A report implementation binding mismatch against {EXPECTED_ADDENDUM3_VERSION} 12-file SHA-256 lock (`Astra R17-9/R18` fail-closed)!"
+        )
     rep_probe_sha = _require_hex64_sha256(g1a_rep.get("probe_sha256"), "Gate 1A report probe_sha256")
     if rep_probe_sha != CANONICAL_QWEN3_PROBE_SHA256:
         raise RuntimeError(
@@ -4004,19 +4095,17 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
         _require_exact_int(aa, "n_items", 500, f"Gate 1A {aid} same_card_aa_math500")
         aa_abs_d = _require_finite_float_in(aa, "abs_acc_diff", 0.0, 0.01 + 1e-12, f"Gate 1A {aid} same_card_aa_math500")
         aa_flip_r = _require_finite_float_in(aa, "correctness_flip_rate", 0.0, 0.03 + 1e-12, f"Gate 1A {aid} same_card_aa_math500")
-        if "acc_a" in aa or "acc_b" in aa:
-            aa_a = _require_finite_float_in(aa, "acc_a", 0.0, 1.0, f"Gate 1A {aid} same_card_aa_math500")
-            aa_b = _require_finite_float_in(aa, "acc_b", 0.0, 1.0, f"Gate 1A {aid} same_card_aa_math500")
-            if abs(aa_abs_d - abs(aa_a - aa_b)) > 1e-6:
-                raise RuntimeError(
-                    f"Gate 1A {aid} same_card_aa_math500 abs_acc_diff={aa_abs_d} contradicts |acc_a - acc_b|={abs(aa_a - aa_b)} (`Astra R17-9` fail-closed)!"
-                )
-        if "correctness_flips" in aa:
-            aa_flips = aa.get("correctness_flips")
-            if type(aa_flips) is not int or not (0 <= aa_flips <= 500) or abs(aa_flip_r - (aa_flips / 500.0)) > 1e-6:
-                raise RuntimeError(
-                    f"Gate 1A {aid} same_card_aa_math500 correctness_flip_rate={aa_flip_r} contradicts correctness_flips={aa_flips!r}/500 (`Astra R17-9` fail-closed)!"
-                )
+        aa_a = _require_finite_float_in(aa, "acc_a", 0.0, 1.0, f"Gate 1A {aid} same_card_aa_math500")
+        aa_b = _require_finite_float_in(aa, "acc_b", 0.0, 1.0, f"Gate 1A {aid} same_card_aa_math500")
+        if abs(aa_abs_d - abs(aa_a - aa_b)) > 1e-6:
+            raise RuntimeError(
+                f"Gate 1A {aid} same_card_aa_math500 abs_acc_diff={aa_abs_d} contradicts |acc_a - acc_b|={abs(aa_a - aa_b)} (`Astra R17-9/R18` fail-closed)!"
+            )
+        aa_flips = aa.get("correctness_flips")
+        if type(aa_flips) is not int or not (0 <= aa_flips <= 500) or abs(aa_flip_r - (aa_flips / 500.0)) > 1e-6:
+            raise RuntimeError(
+                f"Gate 1A {aid} same_card_aa_math500 correctness_flip_rate={aa_flip_r} contradicts correctness_flips={aa_flips!r}/500 (`Astra R17-9/R18` fail-closed)!"
+            )
         if aid != "orig_qwen3_1p7b_base":
             pt_ev = a_rec.get("pytorch_fp32_lora_vs_bf16_merged_probe")
             mr_ev = a_rec.get("vllm_merged_vs_runtime_lora_math500")
@@ -4031,34 +4120,31 @@ def validate_gate1a_report_strict(g1a_rep: Dict[str, Any]) -> None:
             _require_exact_int(pt_ev, "probe_item_count", 64, f"Gate 1A {aid} pytorch_probe")
             pt_abs_ce = _require_finite_float_in(pt_ev, "abs_probe_ce_diff", 0.0, 0.05, f"Gate 1A {aid} pytorch_probe")
             _require_finite_float_in(pt_ev, "next_token_argmax_agreement_rate", 0.90, 1.0, f"Gate 1A {aid} pytorch_probe")
-            for opt_pt_k in ("merged_bf16_probe_ce", "runtime_fp32_lora_probe_ce", "kl_runtime_fp32_to_merged_bf16", "terminal_eos_prob_abs_diff_median"):
+            for opt_pt_k in ("kl_runtime_fp32_to_merged_bf16", "terminal_eos_prob_abs_diff_median"):
                 if opt_pt_k in pt_ev:
                     _require_finite_float_in(pt_ev, opt_pt_k, 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
-            if "merged_bf16_probe_ce" in pt_ev or "runtime_fp32_lora_probe_ce" in pt_ev:
-                pt_m_ce = _require_finite_float_in(pt_ev, "merged_bf16_probe_ce", 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
-                pt_r_ce = _require_finite_float_in(pt_ev, "runtime_fp32_lora_probe_ce", 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
-                if abs(pt_abs_ce - abs(pt_m_ce - pt_r_ce)) > 1e-6:
-                    raise RuntimeError(
-                        f"Gate 1A {aid} pytorch_probe abs_probe_ce_diff={pt_abs_ce} contradicts |merged - runtime|={abs(pt_m_ce - pt_r_ce)} (`Astra R17-9` fail-closed)!"
-                    )
+            pt_m_ce = _require_finite_float_in(pt_ev, "merged_bf16_probe_ce", 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
+            pt_r_ce = _require_finite_float_in(pt_ev, "runtime_fp32_lora_probe_ce", 0.0, 1e6, f"Gate 1A {aid} pytorch_probe")
+            if abs(pt_abs_ce - abs(pt_m_ce - pt_r_ce)) > 1e-6:
+                raise RuntimeError(
+                    f"Gate 1A {aid} pytorch_probe abs_probe_ce_diff={pt_abs_ce} contradicts |merged - runtime|={abs(pt_m_ce - pt_r_ce)} (`Astra R17-9/R18` fail-closed)!"
+                )
             _require_exact_int(mr_ev, "n_items", 500, f"Gate 1A {aid} vllm_merged_vs_runtime")
             # Fable P1-1 Fix: Gate fail-closed strictly on same-card A/A repeatability + PyTorch probe equivalence;
             # validate vLLM merged-vs-runtime accuracy drift as finite in [0, 1] and report descriptively!
             mr_abs_d = _require_finite_float_in(mr_ev, "abs_acc_diff", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
-            if "acc_a" in mr_ev or "acc_b" in mr_ev:
-                mr_a = _require_finite_float_in(mr_ev, "acc_a", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
-                mr_b = _require_finite_float_in(mr_ev, "acc_b", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
-                if abs(mr_abs_d - abs(mr_a - mr_b)) > 1e-6:
-                    raise RuntimeError(
-                        f"Gate 1A {aid} vllm_merged_vs_runtime abs_acc_diff={mr_abs_d} contradicts |acc_a - acc_b|={abs(mr_a - mr_b)} (`Astra R17-9` fail-closed)!"
-                    )
-            if "correctness_flips" in mr_ev or "correctness_flip_rate" in mr_ev:
-                mr_flips = mr_ev.get("correctness_flips")
-                mr_fr = _require_finite_float_in(mr_ev, "correctness_flip_rate", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
-                if type(mr_flips) is not int or not (0 <= mr_flips <= 500) or abs(mr_fr - (mr_flips / 500.0)) > 1e-6:
-                    raise RuntimeError(
-                        f"Gate 1A {aid} vllm_merged_vs_runtime correctness_flip_rate={mr_fr} contradicts correctness_flips={mr_flips!r}/500 (`Astra R17-9` fail-closed)!"
-                    )
+            mr_a = _require_finite_float_in(mr_ev, "acc_a", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
+            mr_b = _require_finite_float_in(mr_ev, "acc_b", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
+            if abs(mr_abs_d - abs(mr_a - mr_b)) > 1e-6:
+                raise RuntimeError(
+                    f"Gate 1A {aid} vllm_merged_vs_runtime abs_acc_diff={mr_abs_d} contradicts |acc_a - acc_b|={abs(mr_a - mr_b)} (`Astra R17-9/R18` fail-closed)!"
+                )
+            mr_flips = mr_ev.get("correctness_flips")
+            mr_fr = _require_finite_float_in(mr_ev, "correctness_flip_rate", 0.0, 1.0, f"Gate 1A {aid} vllm_merged_vs_runtime")
+            if type(mr_flips) is not int or not (0 <= mr_flips <= 500) or abs(mr_fr - (mr_flips / 500.0)) > 1e-6:
+                raise RuntimeError(
+                    f"Gate 1A {aid} vllm_merged_vs_runtime correctness_flip_rate={mr_fr} contradicts correctness_flips={mr_flips!r}/500 (`Astra R17-9/R18` fail-closed)!"
+                )
 
 
 def validate_w_lambda_report_strict(
@@ -4605,6 +4691,17 @@ def validate_w_lambda_report_strict(
                         raise RuntimeError(
                             f"{ctx}: intermediate dose {int_rid} {mk_i}={int_pt[mk_i]} contradicts raw sidecar audit {ev_int[mk_i]} (`Astra R9-3`)!"
                         )
+                if "calibration_half_kl" in ev_int:
+                    ev_cal_kl = float(ev_int["calibration_half_kl"])
+                    _, _, ev_indep_tol_ok = exact_kl_relative_error_and_within_tol(ev_cal_kl, kb_cal, tol_fraction=sol_tol_r)
+                    for t_idx_i, (tl_r_i, tk_r_i, _) in enumerate(parsed_trace):
+                        if tl_r_i == Fraction(str(exp_int_lam)):
+                            _, _, tr_i_tol_ok = exact_kl_relative_error_and_within_tol(float(tk_r_i), kb_cal, tol_fraction=sol_tol_r)
+                            if abs(float(tk_r_i) - ev_cal_kl) > 1e-8 or ev_indep_tol_ok is not tr_i_tol_ok:
+                                raise RuntimeError(
+                                    f"{ctx}: search_trace[{t_idx_i}] at grid dose lambda={exp_int_lam} ({float(tk_r_i):.9f}, tol_ok={tr_i_tol_ok}) "
+                                    f"contradicts {int_rid} sidecar calibration_half_kl_full_vocab ({ev_cal_kl:.9f}, tol_ok={ev_indep_tol_ok}; `Astra R17-8/R18` fail-closed)!"
+                                )
                 if Fraction(str(exp_int_lam)) == sol_lam_r:
                     if "calibration_half_kl" in ev_int and abs(float(ev_int["calibration_half_kl"]) - ach_cal) > 1e-8:
                         raise RuntimeError(
@@ -5096,24 +5193,65 @@ def _run_kl_matched_w_lambda_evaluation(
             "recording kl_match_status='not_adjudicable_kl_mismatch' without blocking co-primary synthesis (`Fable P0-2`)!",
             flush=True,
         )
-    w_run_id = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{seed}"
-    try:
-        audit_res = _run_three_score_audit_in_subprocess(
-            str(final_exp),
-            run_id=w_run_id,
-            out_dir=res_audit_dir,
-            orig_model_path="Qwen/Qwen3-1.7B-Base",
-            probe_jsonl=imm_probe_p,
-            heldout_math_questions_jsonl=held_q,
-            heldout_math_answers_jsonl=held_a,
-            include_code_grid=True,
-            include_mcq_cyclic=True,
-        )
-    finally:
-        shutil.rmtree(final_exp, ignore_errors=True)
+    def _clone_identical_weight_sidecar_audit(
+        src_rid: str,
+        dst_rid: str,
+        expected_w_sha: str,
+        *,
+        include_code_and_mcq: bool,
+    ) -> Dict[str, Any]:
+        src_am_p = res_audit_dir / f"audit_metrics_{src_rid}.json"
+        src_am = json.loads(src_am_p.read_text(encoding="utf-8"))
+        if str(src_am.get("weights_sha256") or "").strip() != expected_w_sha:
+            raise RuntimeError(
+                f"Refusing identical-weight sidecar clone {src_rid} -> {dst_rid}: weights_sha256 mismatch ({src_am.get('weights_sha256')} != {expected_w_sha})!"
+            )
+        dst_am = json.loads(json.dumps(src_am))
+        dst_am["run_id"] = dst_rid
+        (res_audit_dir / f"audit_metrics_{dst_rid}.json").write_text(json.dumps(dst_am, indent=2), encoding="utf-8")
+        for pref_fn in (
+            "audit_gsm8k_paired_",
+            "audit_math500_paired_",
+            "audit_math500_prefix_paired_",
+            "audit_heldout1600_paired_",
+            *(("audit_code_grid_paired_", "audit_mcq_paired_") if include_code_and_mcq else ()),
+        ):
+            src_pf = res_audit_dir / f"{pref_fn}{src_rid}.json"
+            if src_pf.is_file():
+                pf_obj = json.loads(src_pf.read_text(encoding="utf-8"))
+                if isinstance(pf_obj, dict) and "run_id" in pf_obj:
+                    pf_obj["run_id"] = dst_rid
+                (res_audit_dir / f"{pref_fn}{dst_rid}.json").write_text(json.dumps(pf_obj), encoding="utf-8")
+        return dst_am
 
     kb_audit_p = res_audit_dir / f"audit_metrics_{kb_bundle_dir.name}.json"
     kc_audit_p = res_audit_dir / f"audit_metrics_{kc_bundle_dir.name}.json"
+    w_run_id = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{seed}"
+    try:
+        if (
+            Fraction(str(float(lam_star))) == Fraction(1)
+            and kc_audit_p.is_file()
+            and str(json.loads(kc_audit_p.read_text(encoding="utf-8")).get("weights_sha256") or "").strip() == w_sha
+        ):
+            # Opus R18-B3 Fix: Reuse verified identical-weight K_chat sidecar audit at lambda*=1.0 (zero duplicate vLLM jitter)!
+            audit_res = _clone_identical_weight_sidecar_audit(
+                kc_bundle_dir.name, w_run_id, w_sha, include_code_and_mcq=True
+            )
+        else:
+            audit_res = _run_three_score_audit_in_subprocess(
+                str(final_exp),
+                run_id=w_run_id,
+                out_dir=res_audit_dir,
+                orig_model_path="Qwen/Qwen3-1.7B-Base",
+                probe_jsonl=imm_probe_p,
+                heldout_math_questions_jsonl=held_q,
+                heldout_math_answers_jsonl=held_a,
+                include_code_grid=True,
+                include_mcq_cyclic=True,
+            )
+    finally:
+        shutil.rmtree(final_exp, ignore_errors=True)
+
     kb_audit = json.loads(kb_audit_p.read_text(encoding="utf-8"))
     kc_audit = json.loads(kc_audit_p.read_text(encoding="utf-8"))
     w_nat_eos = float(audit_res["three_scores_summary"]["gsm8k_natural_eos_before_delim"])
@@ -5159,27 +5297,46 @@ def _run_kl_matched_w_lambda_evaluation(
         )
         d0_pt = _extract_dose_point(0.0, orig_d_rid, orig_d_res)
         dose_curve.append(d0_pt)
-        inshard_interm_ev[orig_d_rid] = {k: float(d0_pt[k]) for k in ("scalar_kl", "gsm8k_natural_eos_before_delim", "gsm8k_self_terminated_acc", "heldout1600_fair_first_acc")}
+        d0_fb = (orig_d_res.get("gates") or {}).get("five_bucket_position_kl_1c", {})
+        inshard_interm_ev[orig_d_rid] = {
+            **{k: float(d0_pt[k]) for k in ("scalar_kl", "gsm8k_natural_eos_before_delim", "gsm8k_self_terminated_acc", "heldout1600_fair_first_acc")},
+            "calibration_half_kl": float(d0_fb.get("calibration_half_kl_full_vocab", 0.0)),
+            "verification_half_kl": float(d0_fb.get("verification_half_kl_full_vocab", 0.0)),
+        }
 
         for d_lam in (0.25, 0.50, 0.75, 1.25):
             d_tag = str(d_lam).replace(".", "p")
             d_rid = f"p2_qwen3_1p7b_armKchat_doselam{d_tag}_s{seed}"
-            d_exp = _verified_wlam_merge(kc_bundle_dir.name, merged_dir / f"w_dose_{d_tag}_s{seed}", f"{d_lam:.4f}")
+            d_exp = _verified_wlam_merge(kc_bundle_dir.name, merged_dir / f"w_dose_{d_tag}_s{seed}", f"{d_lam:.8f}")
             try:
-                d_res = _run_three_score_audit_in_subprocess(
-                    str(d_exp),
-                    run_id=d_rid,
-                    out_dir=res_audit_dir,
-                    orig_model_path="Qwen/Qwen3-1.7B-Base",
-                    probe_jsonl=imm_probe_p,
-                    heldout_math_questions_jsonl=held_q,
-                    heldout_math_answers_jsonl=held_a,
-                    include_code_grid=False,
-                    include_mcq_cyclic=False,
-                )
+                if (
+                    Fraction(str(float(d_lam))) == Fraction(str(float(lam_star)))
+                    and compute_model_dir_weights_sha256(d_exp) == w_sha
+                ):
+                    # Opus R18-B3 Fix: Reuse verified identical-weight W_lambda sidecar audit on repeated grid dose!
+                    d_res = _clone_identical_weight_sidecar_audit(
+                        w_run_id, d_rid, w_sha, include_code_and_mcq=False
+                    )
+                else:
+                    d_res = _run_three_score_audit_in_subprocess(
+                        str(d_exp),
+                        run_id=d_rid,
+                        out_dir=res_audit_dir,
+                        orig_model_path="Qwen/Qwen3-1.7B-Base",
+                        probe_jsonl=imm_probe_p,
+                        heldout_math_questions_jsonl=held_q,
+                        heldout_math_answers_jsonl=held_a,
+                        include_code_grid=False,
+                        include_mcq_cyclic=False,
+                    )
                 d_pt_cur = _extract_dose_point(d_lam, d_rid, d_res)
                 dose_curve.append(d_pt_cur)
-                inshard_interm_ev[d_rid] = {k: float(d_pt_cur[k]) for k in ("scalar_kl", "gsm8k_natural_eos_before_delim", "gsm8k_self_terminated_acc", "heldout1600_fair_first_acc")}
+                d_fb_cur = (d_res.get("gates") or {}).get("five_bucket_position_kl_1c", {})
+                inshard_interm_ev[d_rid] = {
+                    **{k: float(d_pt_cur[k]) for k in ("scalar_kl", "gsm8k_natural_eos_before_delim", "gsm8k_self_terminated_acc", "heldout1600_fair_first_acc")},
+                    "calibration_half_kl": float(d_fb_cur.get("calibration_half_kl_full_vocab", d_pt_cur["scalar_kl"])),
+                    "verification_half_kl": float(d_fb_cur.get("verification_half_kl_full_vocab", d_pt_cur["scalar_kl"])),
+                }
             finally:
                 shutil.rmtree(d_exp, ignore_errors=True)
 
@@ -5596,6 +5753,71 @@ def _stage_and_authenticate_step2_assets_from_pinned_rev(
     except BaseException:
         shutil.rmtree(snap_root, ignore_errors=True)
         raise
+
+
+def _build_registered_meta_trainable_shapes(cfg: TrainKDConfig) -> Dict[str, Tuple[int, ...]]:
+    """
+    Construct the exact `model.named_parameters()` trainable shape map on PyTorch `meta` device (zero VRAM/RAM,
+    zero network download via registered architecture specs) so pre-CAS `validate_resume_checkpoint_payload`
+    enforces full-model recoverability identical to `train_kd.py:2299-2310` (`Astra R18-3` fail-closed).
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM, Olmo2Config, Qwen3Config
+
+    m_id = str(cfg.student_model).strip()
+    if m_id == "Qwen/Qwen3-1.7B-Base":
+        arch_cfg = Qwen3Config(
+            hidden_size=2048,
+            intermediate_size=6144,
+            num_hidden_layers=28,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+            vocab_size=151936,
+        )
+    elif m_id == "Qwen/Qwen3-4B-Base":
+        arch_cfg = Qwen3Config(
+            hidden_size=2560,
+            intermediate_size=9728,
+            num_hidden_layers=36,
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            head_dim=128,
+            vocab_size=151936,
+        )
+    elif m_id == "allenai/OLMo-2-0425-1B":
+        arch_cfg = Olmo2Config(
+            hidden_size=2048,
+            intermediate_size=8192,
+            num_hidden_layers=16,
+            num_attention_heads=16,
+            num_key_value_heads=16,
+            vocab_size=100352,
+        )
+    else:
+        try:
+            arch_cfg = AutoConfig.from_pretrained(cfg.student_model, local_files_only=True)
+        except Exception:
+            arch_cfg = AutoConfig.from_pretrained(cfg.student_model)
+
+    sc_spec = resolve_scaling_spec(
+        cfg.parameterization,
+        cfg.scaling_rule,
+        lora_rank=cfg.lora_rank,
+        ref_rank=cfg.ref_rank,
+        ref_scaling=cfg.ref_scaling,
+        init_lora_weights=cfg.init_lora_weights,
+        target_modules=cfg.target_modules,
+    )
+    with torch.device("meta"):
+        meta_stu = AutoModelForCausalLM.from_config(arch_cfg)
+        meta_stu = apply_parameterization(
+            meta_stu,
+            mode=cfg.parameterization,
+            spec=sc_spec,
+            cast_lora_to_fp32=False,
+            target_modules=cfg.target_modules,
+        )
+    return {k: tuple(p.shape) for k, p in meta_stu.named_parameters() if p.requires_grad}
 
 
 def _verify_step2_training_provenance_corpus_digests_strict(
@@ -7071,7 +7293,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                             per_device_batch_size=4,
                             grad_accum_steps=4,
                             disallow_oom_mb_backoff=True,
-                            eval_probe_every=100,
+                            eval_probe_every=50,
                             seed=sp_loc_pre.seed,
                             dataset_tag=sp_loc_pre.dataset_tag,
                             probe_tag=sp_loc_pre.probe_tag,
@@ -7080,6 +7302,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                         )
                         _exp_tot_pre = int(sp_loc_pre.max_steps or STEP2_TARGET_STEPS)
                         _exp_th_pre = _compute_training_hash(_cfg_pre, _exp_ds_pre, _exp_tot_pre)
+                        _exp_shapes_pre = _build_registered_meta_trainable_shapes(_cfg_pre)
                         for _ckpt_p in _ckpt_cands:
                             try:
                                 _rs_pre = torch.load(str(_ckpt_p), map_location="cpu", weights_only=False)
@@ -7091,6 +7314,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
                                     expected_training_hash=_exp_th_pre,
                                     expected_probe_sha256=_exp_pr_pre,
                                     expected_num_train_items=STEP2_REQUIRED_EXAMPLES,
+                                    expected_trainable_shapes=_exp_shapes_pre,
                                     world_size=1,
                                     require_probe_history=True,
                                 )
@@ -7367,6 +7591,7 @@ def phase_step2_extension_31004(work_dir: Path, gpu_index: Optional[int] = None)
     ext_done_doc = {
         "seed": STEP2_EXTENSION_SEED,
         "status": "done",
+        "launcher_nonce": launcher_nonce,
         "addendum_version": EXPECTED_ADDENDUM3_VERSION,
         "bound_addendum3_sha256": ext_bound_shas,
         "eligible_3seed_outcome_sha256": eligible_out_sha,
@@ -7960,6 +8185,8 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             or len(set(str(lock_doc.get("parent_commit")).strip())) < 3
             or type(lock_doc.get("launcher_nonce")) is not str
             or re.fullmatch(r"[0-9a-f]{32}", str(lock_doc.get("launcher_nonce")).strip()) is None
+            or type(done_doc.get("launcher_nonce")) is not str
+            or str(done_doc.get("launcher_nonce")).strip() != str(lock_doc.get("launcher_nonce")).strip()
             or not isinstance(lock_doc.get("runs"), list)
             or list(lock_doc.get("runs")) != ext_ordered_ids_expected
             or lock_doc.get("addendum_version") != EXPECTED_ADDENDUM3_VERSION
@@ -7989,8 +8216,38 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         ]
         if missing_ext_arts:
             raise RuntimeError(f"Missing mandatory s31004 extension artifacts: {missing_ext_arts[:6]}")
+        ext_remote_sibs: Dict[str, Any] = {}
+        try:
+            _ext_ri_meta = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev, files_metadata=True)
+            for _sib in (getattr(_ext_ri_meta, "siblings", None) or ()):
+                if getattr(_sib, "rfilename", None):
+                    ext_remote_sibs[str(_sib.rfilename)] = _sib
+        except Exception:
+            ext_remote_sibs = {}
         for sp_e in ext_specs_expected:
             _extract_verified_gpu_identity(sp_e.run_id, require_training_provenance=True)
+            _ext_vsha_doc = _pull_json(f"{PRIVATE_HF_SUBDIR}/step2_runs/{sp_e.run_id}/vault_sha256.json")
+            if not isinstance(_ext_vsha_doc, dict) or str(_ext_vsha_doc.get("run_id") or "").strip() != sp_e.run_id:
+                raise RuntimeError(f"s31004 {sp_e.run_id} invalid or mismatched vault_sha256.json run_id (`Astra R17-6/R18` fail-closed)!")
+            _require_hex64_sha256(_ext_vsha_doc.get("adapter_weights_sha256"), f"s31004 {sp_e.run_id} vault adapter_weights_sha256")
+            _require_hex64_sha256(_ext_vsha_doc.get("adapter_meta_sha256"), f"s31004 {sp_e.run_id} vault adapter_meta_sha256")
+            _exp_tar_sha = _require_hex64_sha256(_ext_vsha_doc.get("bundle_tar_gz_sha256"), f"s31004 {sp_e.run_id} vault bundle_tar_gz_sha256")
+            _tar_rel_e = f"{PRIVATE_HF_SUBDIR}/step2_runs/{sp_e.run_id}/adapter_bundle.tar.gz"
+            if _tar_rel_e in ext_remote_sibs:
+                _sib_e = ext_remote_sibs[_tar_rel_e]
+                _sib_sz = getattr(_sib_e, "size", None)
+                if type(_sib_sz) is int and _sib_sz <= 0:
+                    raise RuntimeError(f"s31004 {sp_e.run_id} empty remote adapter_bundle.tar.gz (size={_sib_sz}; `Astra R17-6/R18` fail-closed)!")
+                _sib_lfs = getattr(_sib_e, "lfs", None)
+                _lfs_sha = (
+                    _sib_lfs.get("sha256")
+                    if isinstance(_sib_lfs, dict)
+                    else getattr(_sib_lfs, "sha256", None)
+                )
+                if type(_lfs_sha) is str and len(_lfs_sha.strip()) == 64 and _lfs_sha.strip() != _exp_tar_sha:
+                    raise RuntimeError(
+                        f"s31004 {sp_e.run_id} remote LFS adapter_bundle.tar.gz SHA-256 ({_lfs_sha}) != vault_sha256.json ({_exp_tar_sha}; `Astra R17-6/R18` fail-closed)!"
+                    )
             _verify_step2_training_provenance_corpus_digests_strict(
                 (_pull_and_verify_audit_metrics(sp_e.run_id).get("training_hardware_and_stack") or {}),
                 run_id=sp_e.run_id,

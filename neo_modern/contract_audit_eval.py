@@ -824,31 +824,120 @@ def _decode_canonical_skip_special(tokenizer: Any, token_ids: Sequence[int]) -> 
         return str(tokenizer.decode(tlist))
 
 
-def _is_incomplete_trailing_utf8_withholding(
-    text: str,
-    canonical_dec: str,
+def _build_gpt2_unicode_to_byte_map() -> Dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    n = 0
+    for b in range(2**8):
+        if b not in bs:
+            bs.append(b)
+            cs.append(2**8 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_UNICODE_TO_BYTE: Dict[str, int] = _build_gpt2_unicode_to_byte_map()
+
+
+def _resolve_canonical_decode_and_utf8_tail(
     content_tids: Sequence[int],
     tokenizer: Any,
-) -> bool:
+) -> Tuple[str, bool]:
     """
-    Distinguish genuine vLLM trailing incomplete-UTF-8 byte withholding (1..3 trailing `\\ufffd` in `tokenizer.decode`,
-    absent in `text`) from stripping a complete literal `U+FFFD` replacement-character token such as Qwen token `5691`
-    (`Opus N3` & `Astra R17-2` fail-closed).
+    Determine from `(content_tids, tokenizer)` ALONE whether `content_tids` ends with genuinely incomplete
+    trailing UTF-8 bytes (`UnicodeDecodeError.reason == 'unexpected end of data'`) versus complete UTF-8
+    vocabulary tokens encoding literal `U+FFFD` (including Qwen single `5691 -> ''`, double `9973 -> ''`,
+    and multi-token `[0xEF, 0xBF, 0xBD]`), guaranteeing that identical `token_ids` ALWAYS map to ONE unique
+    canonical scoring string (`Astra R18-1`, `Astra R17-1/2`, & `Opus N3` fail-closed).
     """
-    if not canonical_dec.startswith(text) or text.endswith("\ufffd"):
-        return False
-    rem = canonical_dec[len(text) :]
-    if not (1 <= len(rem) <= 3 and set(rem) == {"\ufffd"}):
-        return False
-    if hasattr(tokenizer, "encode"):
+    canonical_dec = _decode_canonical_skip_special(tokenizer, content_tids)
+    if not canonical_dec.endswith("\ufffd") or len(content_tids) == 0:
+        return canonical_dec, False
+
+    tail_ids = [int(x) for x in content_tids[-min(8, len(content_tids)) :]]
+
+    # 1. Exact raw-byte UTF-8 completeness check on ByteLevel BPE / `<0xHH>` byte-fallback tokenizers
+    if hasattr(tokenizer, "convert_ids_to_tokens"):
         try:
-            lit_ufffd_ids = [int(x) for x in tokenizer.encode("\ufffd", add_special_tokens=False)]
-        except TypeError:
-            lit_ufffd_ids = [int(x) for x in tokenizer.encode("\ufffd")]
-        if lit_ufffd_ids and len(content_tids) >= len(lit_ufffd_ids):
-            if list(content_tids[-len(lit_ufffd_ids) :]) == lit_ufffd_ids:
-                return False
-    return True
+            tok_strs = tokenizer.convert_ids_to_tokens(tail_ids)
+        except Exception:
+            tok_strs = None
+        if isinstance(tok_strs, list) and len(tok_strs) == len(tail_ids):
+            byte_dec = getattr(tokenizer, "byte_decoder", None) or _GPT2_UNICODE_TO_BYTE
+            raw_buf = bytearray()
+            extracted_all = True
+            for ts in tok_strs:
+                if not isinstance(ts, str) or not ts:
+                    extracted_all = False
+                    break
+                if len(ts) == 6 and ts.startswith("<0x") and ts.endswith(">"):
+                    try:
+                        raw_buf.append(int(ts[3:5], 16))
+                        continue
+                    except ValueError:
+                        pass
+                if all(ch in byte_dec for ch in ts):
+                    for ch in ts:
+                        raw_buf.append(int(byte_dec[ch]))
+                else:
+                    extracted_all = False
+                    break
+            if extracted_all and len(raw_buf) > 0:
+                raw_tail_bytes = bytes(raw_buf)
+                try:
+                    raw_tail_bytes.decode("utf-8", errors="strict")
+                    # Valid complete UTF-8 (e.g. Qwen `5691 -> EF BF BD` or `9973 -> EF BF BD EF BF BD`)!
+                    return canonical_dec, False
+                except UnicodeDecodeError as uerr:
+                    if (
+                        uerr.reason == "unexpected end of data"
+                        and uerr.end == len(raw_tail_bytes)
+                        and 1 <= (len(raw_tail_bytes) - uerr.start) <= 3
+                    ):
+                        tail_rep = raw_tail_bytes.decode("utf-8", errors="replace")
+                        pref_rep = raw_tail_bytes[: uerr.start].decode("utf-8", errors="replace")
+                        dangling_fffd = len(tail_rep) - len(pref_rep)
+                        if 1 <= dangling_fffd <= 3 and canonical_dec.endswith("\ufffd" * dangling_fffd):
+                            return canonical_dec[:-dangling_fffd], True
+                    return canonical_dec, False
+
+    # 2. Fallback for synthetic byte tokenizers (e.g. `_DummyByteUTF8Tokenizer` with `4 <= tid < 260`):
+    #    reject ANY round-tripping literal `\ufffd` * k suffix (`1..3`, covering single & double replacement tokens)
+    #    and require actual trailing raw bytes `4 <= tid < 260` to fail UTF-8 with `unexpected end of data`!
+    if hasattr(tokenizer, "encode"):
+        for k_rep in (1, 2, 3):
+            if canonical_dec.endswith("\ufffd" * k_rep):
+                try:
+                    lit_ids = [int(x) for x in tokenizer.encode("\ufffd" * k_rep, add_special_tokens=False)]
+                except TypeError:
+                    lit_ids = [int(x) for x in tokenizer.encode("\ufffd" * k_rep)]
+                if lit_ids and len(content_tids) >= len(lit_ids) and list(content_tids[-len(lit_ids) :]) == lit_ids:
+                    return canonical_dec, False
+
+    for m_peel in (1, 2, 3):
+        if len(content_tids) < m_peel:
+            break
+        peeled = [int(x) for x in content_tids[-m_peel:]]
+        if not all(4 <= tid < 260 for tid in peeled):
+            continue
+        raw_peeled = bytes(tid - 4 for tid in peeled)
+        try:
+            raw_peeled.decode("utf-8", errors="strict")
+            continue
+        except UnicodeDecodeError as perr:
+            if perr.reason != "unexpected end of data" or perr.end != len(raw_peeled) or perr.start != 0:
+                continue
+        prefix_dec = _decode_canonical_skip_special(tokenizer, content_tids[:-m_peel])
+        if canonical_dec.startswith(prefix_dec):
+            rem = canonical_dec[len(prefix_dec) :]
+            if 1 <= len(rem) <= 3 and set(rem) == {"\ufffd"}:
+                return prefix_dec, True
+
+    return canonical_dec, False
 
 
 def _verify_decoded_text_matches_token_ids(
@@ -863,13 +952,12 @@ def _verify_decoded_text_matches_token_ids(
     finish_reason: Optional[str] = None,
 ) -> str:
     """
-    Reconcile decoded `text` against `token_ids` under a SINGLE canonical `skip_special_tokens=True` representation
-    without `.strip()` whitespace erasure (`Astra R17-1`, `Astra R17-2`, & `Opus N3` fail-closed):
+    Reconcile decoded `text` against `token_ids` under a SINGLE canonical `skip_special_tokens=True` bijection
+    without `.strip()` whitespace erasure (`Astra R18-1`, `Astra R17-1/2`, & `Opus N3` fail-closed):
       - Rejects dual `skip_special_tokens=False` vs `True` interpretations (`[198, 151644, ...]` resolves uniquely!),
-      - Requires genuine delimiter presence `canonical_dec[len(text):].startswith(raw_stop_reason)` on external stops
-        (never allowing `canonical_dec == text` when an external stop string is claimed!),
-      - Tolerates trailing withheld incomplete UTF-8 bytes on both `"length"` and EOS `"stop"` rows while rejecting
-        removal of complete `U+FFFD` replacement-character tokens (e.g. Qwen token `5691`).
+      - Requires genuine delimiter presence `canonical_dec[len(text):].startswith(raw_stop_reason)` on external stops,
+      - Maps every non-externally-stopped `token_ids` sequence to EXACTLY ONE unique scoring text (`unique_scoring_text`),
+        distinguishing genuine dangling incomplete UTF-8 bytes from literal `U+FFFD` tokens (`5691`, `9973`, etc.).
     """
     if tokenizer is None or not hasattr(tokenizer, "decode"):
         return text
@@ -897,15 +985,15 @@ def _verify_decoded_text_matches_token_ids(
                 f"token_ids (decoded={canonical_dec!r}, len={len(tids)}) on {ctx_lbl!r} (`Astra R17-2` fail-closed)!"
             )
         return text
-    if text == canonical_dec:
-        return canonical_dec
-    if finish_reason in ("length", "stop", None) and _is_incomplete_trailing_utf8_withholding(
-        text, canonical_dec, content_tids, tokenizer
-    ):
-        return text
+    unique_scoring_text, has_dangling_utf8 = _resolve_canonical_decode_and_utf8_tail(content_tids, tokenizer)
+    if has_dangling_utf8 and finish_reason not in ("length", "stop", None):
+        unique_scoring_text = canonical_dec
+    if text == unique_scoring_text:
+        return unique_scoring_text
     raise ValueError(
-        f"Decoded text={text!r} contradicts canonical skip_special_tokens=True token_ids decode={canonical_dec!r} "
-        f"(len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Astra R15-2B/R16-2/R17-1` fail-closed)!"
+        f"Decoded text={text!r} contradicts unique canonical token_ids text={unique_scoring_text!r} "
+        f"(raw_decode={canonical_dec!r}, dangling_utf8={has_dangling_utf8}, len={len(tids)}, preview={list(tids[:8])}) "
+        f"on {ctx_lbl!r} (`Astra R15-2B/R16-2/R17-1/R18-1` fail-closed)!"
     )
 
 
@@ -2397,12 +2485,13 @@ def score_unstopped_code_generations_grid(
     default_stops = DEFAULT_HE_STOPS if benchmark == "humaneval_plus" else DEFAULT_MBPP_UNOPENED_STOPS
     cells: Dict[str, Dict[str, Any]] = {}
     unique_jobs: Dict[Tuple[int, str, str], Tuple[str, Dict[str, Any], str, str, float]] = {}
-    cell_plan: Dict[str, Tuple[int, List[Tuple[str, Tuple[int, str, str]]]]] = {}
+    cell_plan: Dict[str, Tuple[int, List[str], List[Tuple[str, Tuple[int, str, str]]]]] = {}
 
     for stop_mode, stops in (("offline_default_stops", default_stops), ("no_early_stops", None)):
         for ext_mode in ("literal_strict", "fence_ast_fair"):
             key = f"{protocol_label}__{stop_mode}__{ext_mode}"
             stop_hit_count = 0
+            stop_hit_item_ids: List[str] = []
             entries: List[Tuple[str, Tuple[int, str, str]]] = []
             for idx_i, (it, gen) in enumerate(zip(items, unstopped_generations)):
                 iid = str(it.get("id", ""))
@@ -2410,11 +2499,12 @@ def score_unstopped_code_generations_grid(
                 clipped, hit_s = apply_offline_stop_truncation(raw_txt, stops)
                 if hit_s is not None:
                     stop_hit_count += 1
+                    stop_hit_item_ids.append(iid)
                 ckey = (idx_i, ext_mode, clipped)
                 if ckey not in unique_jobs:
                     unique_jobs[ckey] = (benchmark, it, clipped, ext_mode, timeout_sec)
                 entries.append((iid, ckey))
-            cell_plan[key] = (stop_hit_count, entries)
+            cell_plan[key] = (stop_hit_count, sorted(stop_hit_item_ids), entries)
 
     unique_keys = list(unique_jobs.keys())
     unique_args = [unique_jobs[k] for k in unique_keys]
@@ -2431,7 +2521,7 @@ def score_unstopped_code_generations_grid(
                 results_cache[ck] = _code_grid_eval_worker(arg)
 
     n = len(items)
-    for key, (stop_hit_count, entries) in cell_plan.items():
+    for key, (stop_hit_count, stop_hit_ids_sorted, entries) in cell_plan.items():
         passes: List[float] = []
         item_ids: List[str] = []
         tax_counts: Dict[str, int] = {}
@@ -2447,6 +2537,7 @@ def score_unstopped_code_generations_grid(
             "accuracy": sum(passes) / n,
             "n_items": n,
             "stop_hit_count": int(stop_hit_count),
+            "stop_hit_item_ids": list(stop_hit_ids_sorted),
             "unique_sandbox_executions": len(unique_args),
             "offline_stop_hit_rate": stop_hit_count / n,
             "exclusive_taxonomy_counts": tax_counts,
@@ -2803,8 +2894,14 @@ def _vllm_generate_multi_batches(
                 else:
                     eff_fin = raw_fin
                     eff_sr = raw_sr
-                _verify_decoded_text_matches_token_ids(
-                    comp.text,
+                comp_text_norm = comp.text
+                if type(raw_sr) is not str and tok is not None and hasattr(tok, "decode"):
+                    _c_tids = list(tids[:-1]) if (len(tids) >= 1 and eos_id_set and int(tids[-1]) in eos_id_set) else list(tids)
+                    _uniq_t, _dang_u = _resolve_canonical_decode_and_utf8_tail(_c_tids, tok)
+                    if (not _dang_u) and _uniq_t.endswith("\ufffd") and _uniq_t.rstrip("\ufffd") == comp_text_norm:
+                        comp_text_norm = _uniq_t
+                verified_comp_text = _verify_decoded_text_matches_token_ids(
+                    comp_text_norm,
                     tids,
                     eos_id_set,
                     tok,
@@ -2815,7 +2912,7 @@ def _vllm_generate_multi_batches(
                 )
                 recs.append(
                     {
-                        "text": comp.text,
+                        "text": verified_comp_text,
                         "token_ids": tids,
                         "num_tokens": len(tids),
                         "has_interior_eos": has_interior_eos,

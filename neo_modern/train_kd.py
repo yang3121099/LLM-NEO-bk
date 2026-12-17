@@ -2099,7 +2099,7 @@ def run_training(
                     offload_mods.append(teacher.lm_head)
             t_inner = getattr(teacher, "model", None)
             t_layers = getattr(t_inner, "layers", None) if t_inner is not None else None
-            n_off = 12 if need_4b_full_80g_offload else 4
+            n_off = int(os.environ.get("NEO_TEACHER_OFFLOAD_LAYERS") or (24 if need_4b_full_80g_offload else 4))
             if t_layers is not None and len(t_layers) >= max(8, n_off):
                 for lyr in list(t_layers)[-n_off:]:
                     offload_mods.append(lyr)

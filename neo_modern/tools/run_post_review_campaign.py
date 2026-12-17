@@ -43,6 +43,7 @@ from neo_modern.contract_audit_eval import (
     FROZEN_EVAL_HARNESS_SHA256,
     _collect_hardware_and_stack_provenance,
     _is_native_eos_termination,
+    _reconcile_vllm_incremental_utf8_holdback,
     _resolve_canonical_decode_and_utf8_tail,
     _verify_decoded_text_matches_token_ids,
     _vllm_generate_with_tokens,
@@ -1322,19 +1323,22 @@ def verify_code_grid_paired_and_audit_metrics_strict(
         if "__no_early_stops__" in ck_name and sh_int != 0:
             raise RuntimeError(f"{cell_lbl} no_early_stops cell cannot report non-zero offline_stop_hit_rate={obs_stop_rate!r} (`Astra R17-4` fail-closed)!")
         stop_hits_by_cell[ck_name] = sh_int
-        if "stop_hit_item_ids" in c_obj and c_obj["stop_hit_item_ids"] is not None:
-            raw_sh_ids = c_obj["stop_hit_item_ids"]
-            if (
-                not isinstance(raw_sh_ids, list)
-                or len(raw_sh_ids) != sh_int
-                or any(type(x) is not str or not x.strip() for x in raw_sh_ids)
-                or len(set(raw_sh_ids)) != len(raw_sh_ids)
-                or raw_sh_ids != sorted(raw_sh_ids)
-                or not set(raw_sh_ids).issubset(set(aligned_ids))
-            ):
-                raise RuntimeError(
-                    f"{cell_lbl} invalid `stop_hit_item_ids`={raw_sh_ids!r} vs stop_hit_count={sh_int} (`Astra R18-2` fail-closed)!"
-                )
+        if "stop_hit_item_ids" not in c_obj or c_obj["stop_hit_item_ids"] is None:
+            raise RuntimeError(
+                f"{cell_lbl} missing mandatory `stop_hit_item_ids` list (zero hits must be explicit `[]`; `Astra R19-2 / Opus P2-3` fail-closed)!"
+            )
+        raw_sh_ids = c_obj["stop_hit_item_ids"]
+        if (
+            not isinstance(raw_sh_ids, list)
+            or len(raw_sh_ids) != sh_int
+            or any(type(x) is not str or not x.strip() for x in raw_sh_ids)
+            or len(set(raw_sh_ids)) != len(raw_sh_ids)
+            or raw_sh_ids != sorted(raw_sh_ids)
+            or not set(raw_sh_ids).issubset(set(aligned_ids))
+        ):
+            raise RuntimeError(
+                f"{cell_lbl} invalid `stop_hit_item_ids`={raw_sh_ids!r} vs stop_hit_count={sh_int} (`Astra R18-2/R19-2` fail-closed)!"
+            )
         tax_obj = c_obj.get("exclusive_taxonomy_counts")
         if not isinstance(tax_obj, dict) or len(tax_obj) == 0:
             raise RuntimeError(
@@ -1367,13 +1371,11 @@ def verify_code_grid_paired_and_audit_metrics_strict(
             f"{ctx}: inconsistent offline stop_hit_count across literal_strict ({stop_hits_by_cell[raw_ck]}) vs fence_ast_fair ({stop_hits_by_cell[off_fair_ck]}) on {expected_run_id} (`Astra R17-4` fail-closed)!"
         )
     off_sh = stop_hits_by_cell[raw_ck]
-    raw_sh_list = cg_he[raw_ck].get("stop_hit_item_ids")
-    fair_sh_list = cg_he[off_fair_ck].get("stop_hit_item_ids")
-    if (raw_sh_list is not None) != (fair_sh_list is not None) or (
-        raw_sh_list is not None and list(raw_sh_list) != list(fair_sh_list)
-    ):
+    raw_sh_list = cg_he[raw_ck]["stop_hit_item_ids"]
+    fair_sh_list = cg_he[off_fair_ck]["stop_hit_item_ids"]
+    if list(raw_sh_list) != list(fair_sh_list):
         raise RuntimeError(
-            f"{ctx}: inconsistent `stop_hit_item_ids` across literal_strict vs fence_ast_fair on {expected_run_id} (`Astra R18-2` fail-closed)!"
+            f"{ctx}: inconsistent `stop_hit_item_ids` across literal_strict vs fence_ast_fair on {expected_run_id} (`Astra R18-2/R19-2` fail-closed)!"
         )
     lit_diff_ids = {
         aligned_ids[i]
@@ -1391,9 +1393,9 @@ def verify_code_grid_paired_and_audit_metrics_strict(
             f"{ctx}: HumanEval+ cross-mode union of differing items ({len(union_diff_ids)}: {sorted(union_diff_ids)[:5]}) > offline_stop_hits={off_sh} "
             f"(literal_diff={len(lit_diff_ids)}, fair_diff={len(fair_diff_ids)}) on {expected_run_id} (`Astra R18-2` fail-closed)!"
         )
-    if raw_sh_list is not None and not union_diff_ids.issubset(set(raw_sh_list)):
+    if not union_diff_ids.issubset(set(raw_sh_list)):
         raise RuntimeError(
-            f"{ctx}: HumanEval+ differing items {sorted(union_diff_ids - set(raw_sh_list))[:5]} lie outside `stop_hit_item_ids` on {expected_run_id} (`Astra R18-2` fail-closed)!"
+            f"{ctx}: HumanEval+ differing items {sorted(union_diff_ids - set(raw_sh_list))[:5]} lie outside `stop_hit_item_ids` on {expected_run_id} (`Astra R18-2/R19-2` fail-closed)!"
         )
     for off_k, ns_k, ext_lbl in (
         (raw_ck, nostop_lit_ck, "literal_strict"),
@@ -2786,12 +2788,11 @@ def _internal_vllm_arm_n_worker(in_jsonl: Path, out_jsonl: Path, model_name: str
             eff_fin = raw_fin
             eff_raw_sr = raw_sr
             norm_sr = None if raw_sr_clean_or_eos else raw_sr
-        comp_text_t = comp.text
-        if type(eff_raw_sr) is not str:
-            _t_content_ids = list(tids[:-1]) if (len(tids) >= 1 and final_tid in t_eos_set) else list(tids)
-            _uniq_t_dec, _dang_t_utf8 = _resolve_canonical_decode_and_utf8_tail(_t_content_ids, tok)
-            if (not _dang_t_utf8) and _uniq_t_dec.endswith("\ufffd") and _uniq_t_dec.rstrip("\ufffd") == comp_text_t:
-                comp_text_t = _uniq_t_dec
+        comp_text_t = (
+            _reconcile_vllm_incremental_utf8_holdback(comp.text, tids, t_eos_set, tok)
+            if type(eff_raw_sr) is not str
+            else comp.text
+        )
         verified_raw_text = _verify_decoded_text_matches_token_ids(
             comp_text_t,
             tids,
@@ -3161,6 +3162,16 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
         stu_tok_v = q_stu_tok if "Qwen" in model_id else o_stu_tok
         stu_eos_id = getattr(stu_tok_v, "eos_token_id", None)
         t_eos = _resolve_strict_teacher_eos_set(model_id)
+        valid_tea_vocab_ids: Set[int] = set(int(x) for x in t_eos)
+        if hasattr(tea_tok_v, "get_vocab"):
+            _gv = tea_tok_v.get_vocab()
+            if isinstance(_gv, dict):
+                valid_tea_vocab_ids |= {int(v) for v in _gv.values() if type(v) is int and v >= 0}
+            _atd = getattr(tea_tok_v, "added_tokens_decoder", None)
+            if isinstance(_atd, dict):
+                valid_tea_vocab_ids |= {int(k) for k in _atd.keys() if isinstance(k, int) and k >= 0}
+        else:
+            valid_tea_vocab_ids |= set(range(max(0, int(getattr(tea_tok_v, "vocab_size", 0) or 0))))
         max_new_toks = int(FROZEN_TEACHER_DECODING_CONFIG["max_new_tokens"])
         if len(rows_chk) == 0 or len(rows_chk) != len(prompts_batch):
             return None
@@ -3221,16 +3232,22 @@ def phase_prepare_step2_assets(work_dir: Path, *, dry_run_no_gpu: bool = False) 
             enc_tea = list(tea_tok_v.encode(resp_txt, add_special_tokens=False))
             enc_stu = list(stu_tok_v.encode(resp_txt, add_special_tokens=False))
             raw_t_ids = c_row.get("teacher_token_ids")
+            raw_t_sha = c_row.get("teacher_raw_text_sha256")
             if (
                 not isinstance(raw_t_ids, list)
                 or len(raw_t_ids) != ntok_r
-                or any(type(x) is not int or x < 0 for x in raw_t_ids)
+                or any(type(x) is not int or x < 0 or int(x) not in valid_tea_vocab_ids for x in raw_t_ids)
                 or int(raw_t_ids[-1]) != ftok_r
                 or any(int(x) in t_eos for x in raw_t_ids[:-1])
+                or type(raw_t_sha) is not str
+                or len(raw_t_sha) != 64
+                or any(ch not in "0123456789abcdef" for ch in raw_t_sha)
             ):
                 return None
             content_t_ids = [int(x) for x in (raw_t_ids[:-1] if fin_r == "stop" else raw_t_ids)]
             unique_raw_dec, _ = _resolve_canonical_decode_and_utf8_tail(content_t_ids, tea_tok_v)
+            if hashlib.sha256(unique_raw_dec.encode("utf-8")).hexdigest() != raw_t_sha:
+                return None
             expected_norm_resp = _strip_empty_think_prefix(unique_raw_dec).strip()
             if expected_norm_resp != resp_txt:
                 return None
@@ -3955,7 +3972,7 @@ def phase_step1_audit(work_dir: Path) -> Dict[str, Any]:
 # ==============================================================================
 
 
-EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.8_locked"
+EXPECTED_ADDENDUM3_VERSION = "addendum_3_v2.9_locked"
 
 ADDENDUM3_BOUND_IMPLEMENTATION_FILES: Tuple[str, ...] = (
     "neo_modern/eval_harness.py",
@@ -5048,6 +5065,56 @@ def _verify_625_step_train_manifest(
     return man
 
 
+def _clone_identical_weight_sidecar_audit(
+    res_audit_dir: Path,
+    src_rid: str,
+    dst_rid: str,
+    expected_w_sha: str,
+    *,
+    include_code_and_mcq: bool,
+) -> Dict[str, Any]:
+    """
+    Clone verified sidecar audit artifacts between two identical-weight evaluations (`lambda* == 1.0` vs `K_chat`,
+    or `lambda* in {0.25, 0.50, 0.75, 1.25}` vs `doselam*`) so repeated-dose parity never jitters under duplicate
+    vLLM scheduling while rewriting `run_id` and stripping training-only provenance (`Opus R18-B3 / R19-P2.1`).
+    """
+    src_am_p = res_audit_dir / f"audit_metrics_{src_rid}.json"
+    src_am = json.loads(src_am_p.read_text(encoding="utf-8"))
+    if str(src_am.get("weights_sha256") or "").strip() != expected_w_sha:
+        raise RuntimeError(
+            f"Refusing identical-weight sidecar clone {src_rid} -> {dst_rid}: weights_sha256 mismatch ({src_am.get('weights_sha256')} != {expected_w_sha})!"
+        )
+    req_paired_prefs = (
+        "audit_gsm8k_paired_",
+        "audit_heldout1600_paired_",
+        *(("audit_code_grid_paired_", "audit_mcq_paired_") if include_code_and_mcq else ()),
+    )
+    for req_p in req_paired_prefs:
+        if not (res_audit_dir / f"{req_p}{src_rid}.json").is_file():
+            raise RuntimeError(
+                f"Refusing identical-weight sidecar clone {src_rid} -> {dst_rid}: missing mandatory paired file {req_p}{src_rid}.json!"
+            )
+    dst_am = json.loads(json.dumps(src_am))
+    dst_am["run_id"] = dst_rid
+    dst_am.pop("training_hardware_and_stack", None)
+    dst_am["cloned_from_identical_weight_run_id"] = src_rid
+    (res_audit_dir / f"audit_metrics_{dst_rid}.json").write_text(json.dumps(dst_am, indent=2), encoding="utf-8")
+    for pref_fn in (
+        "audit_gsm8k_paired_",
+        "audit_math500_paired_",
+        "audit_math500_prefix_paired_",
+        "audit_heldout1600_paired_",
+        *(("audit_code_grid_paired_", "audit_mcq_paired_") if include_code_and_mcq else ()),
+    ):
+        src_pf = res_audit_dir / f"{pref_fn}{src_rid}.json"
+        if src_pf.is_file():
+            pf_obj = json.loads(src_pf.read_text(encoding="utf-8"))
+            if isinstance(pf_obj, dict) and "run_id" in pf_obj:
+                pf_obj["run_id"] = dst_rid
+            (res_audit_dir / f"{pref_fn}{dst_rid}.json").write_text(json.dumps(pf_obj), encoding="utf-8")
+    return dst_am
+
+
 def _run_kl_matched_w_lambda_evaluation(
     *,
     seed: int,
@@ -5193,37 +5260,6 @@ def _run_kl_matched_w_lambda_evaluation(
             "recording kl_match_status='not_adjudicable_kl_mismatch' without blocking co-primary synthesis (`Fable P0-2`)!",
             flush=True,
         )
-    def _clone_identical_weight_sidecar_audit(
-        src_rid: str,
-        dst_rid: str,
-        expected_w_sha: str,
-        *,
-        include_code_and_mcq: bool,
-    ) -> Dict[str, Any]:
-        src_am_p = res_audit_dir / f"audit_metrics_{src_rid}.json"
-        src_am = json.loads(src_am_p.read_text(encoding="utf-8"))
-        if str(src_am.get("weights_sha256") or "").strip() != expected_w_sha:
-            raise RuntimeError(
-                f"Refusing identical-weight sidecar clone {src_rid} -> {dst_rid}: weights_sha256 mismatch ({src_am.get('weights_sha256')} != {expected_w_sha})!"
-            )
-        dst_am = json.loads(json.dumps(src_am))
-        dst_am["run_id"] = dst_rid
-        (res_audit_dir / f"audit_metrics_{dst_rid}.json").write_text(json.dumps(dst_am, indent=2), encoding="utf-8")
-        for pref_fn in (
-            "audit_gsm8k_paired_",
-            "audit_math500_paired_",
-            "audit_math500_prefix_paired_",
-            "audit_heldout1600_paired_",
-            *(("audit_code_grid_paired_", "audit_mcq_paired_") if include_code_and_mcq else ()),
-        ):
-            src_pf = res_audit_dir / f"{pref_fn}{src_rid}.json"
-            if src_pf.is_file():
-                pf_obj = json.loads(src_pf.read_text(encoding="utf-8"))
-                if isinstance(pf_obj, dict) and "run_id" in pf_obj:
-                    pf_obj["run_id"] = dst_rid
-                (res_audit_dir / f"{pref_fn}{dst_rid}.json").write_text(json.dumps(pf_obj), encoding="utf-8")
-        return dst_am
-
     kb_audit_p = res_audit_dir / f"audit_metrics_{kb_bundle_dir.name}.json"
     kc_audit_p = res_audit_dir / f"audit_metrics_{kc_bundle_dir.name}.json"
     w_run_id = f"p2_qwen3_1p7b_armKchat_klmatched_wlam_s{seed}"
@@ -5235,7 +5271,7 @@ def _run_kl_matched_w_lambda_evaluation(
         ):
             # Opus R18-B3 Fix: Reuse verified identical-weight K_chat sidecar audit at lambda*=1.0 (zero duplicate vLLM jitter)!
             audit_res = _clone_identical_weight_sidecar_audit(
-                kc_bundle_dir.name, w_run_id, w_sha, include_code_and_mcq=True
+                res_audit_dir, kc_bundle_dir.name, w_run_id, w_sha, include_code_and_mcq=True
             )
         else:
             audit_res = _run_three_score_audit_in_subprocess(
@@ -5315,7 +5351,7 @@ def _run_kl_matched_w_lambda_evaluation(
                 ):
                     # Opus R18-B3 Fix: Reuse verified identical-weight W_lambda sidecar audit on repeated grid dose!
                     d_res = _clone_identical_weight_sidecar_audit(
-                        w_run_id, d_rid, w_sha, include_code_and_mcq=False
+                        res_audit_dir, w_run_id, d_rid, w_sha, include_code_and_mcq=False
                     )
                 else:
                     d_res = _run_three_score_audit_in_subprocess(
@@ -5473,6 +5509,8 @@ def _run_kl_matched_w_lambda_evaluation(
             )
             inshard_interm_ev[_irid_in] = {
                 "scalar_kl": float(_ifb_in["scalar_kl_full_vocab"]),
+                "calibration_half_kl": float(_ifb_in["calibration_half_kl_full_vocab"]),
+                "verification_half_kl": float(_ifb_in["verification_half_kl_full_vocab"]),
                 "gsm8k_natural_eos_before_delim": sum(_inat_in) / float(len(_inat_in)),
                 "gsm8k_self_terminated_acc": sum(_ist_in) / float(len(_ist_in)),
                 "heldout1600_fair_first_acc": sum(_ih_in) / float(len(_ih_in)),
@@ -8217,13 +8255,16 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
         if missing_ext_arts:
             raise RuntimeError(f"Missing mandatory s31004 extension artifacts: {missing_ext_arts[:6]}")
         ext_remote_sibs: Dict[str, Any] = {}
-        try:
+        _ri_sig = inspect.signature(api.repo_info)
+        _ri_accepts_meta = (
+            "files_metadata" in _ri_sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _ri_sig.parameters.values())
+        )
+        if _ri_accepts_meta:
             _ext_ri_meta = api.repo_info(repo_id=PRIVATE_HF_REPO, repo_type="model", revision=inspected_rev, files_metadata=True)
             for _sib in (getattr(_ext_ri_meta, "siblings", None) or ()):
                 if getattr(_sib, "rfilename", None):
                     ext_remote_sibs[str(_sib.rfilename)] = _sib
-        except Exception:
-            ext_remote_sibs = {}
         for sp_e in ext_specs_expected:
             _extract_verified_gpu_identity(sp_e.run_id, require_training_provenance=True)
             _ext_vsha_doc = _pull_json(f"{PRIVATE_HF_SUBDIR}/step2_runs/{sp_e.run_id}/vault_sha256.json")
@@ -8233,6 +8274,7 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
             _require_hex64_sha256(_ext_vsha_doc.get("adapter_meta_sha256"), f"s31004 {sp_e.run_id} vault adapter_meta_sha256")
             _exp_tar_sha = _require_hex64_sha256(_ext_vsha_doc.get("bundle_tar_gz_sha256"), f"s31004 {sp_e.run_id} vault bundle_tar_gz_sha256")
             _tar_rel_e = f"{PRIVATE_HF_SUBDIR}/step2_runs/{sp_e.run_id}/adapter_bundle.tar.gz"
+            _verified_via_lfs = False
             if _tar_rel_e in ext_remote_sibs:
                 _sib_e = ext_remote_sibs[_tar_rel_e]
                 _sib_sz = getattr(_sib_e, "size", None)
@@ -8244,9 +8286,22 @@ def phase_step2_analyze(work_dir: Path) -> Dict[str, Any]:
                     if isinstance(_sib_lfs, dict)
                     else getattr(_sib_lfs, "sha256", None)
                 )
-                if type(_lfs_sha) is str and len(_lfs_sha.strip()) == 64 and _lfs_sha.strip() != _exp_tar_sha:
+                if type(_lfs_sha) is str and len(_lfs_sha.strip()) == 64 and all(ch in "0123456789abcdef" for ch in _lfs_sha.strip().lower()):
+                    if _lfs_sha.strip().lower() != _exp_tar_sha:
+                        raise RuntimeError(
+                            f"s31004 {sp_e.run_id} remote LFS adapter_bundle.tar.gz SHA-256 ({_lfs_sha}) != vault_sha256.json ({_exp_tar_sha}; `Astra R17-6/R18/R19-4` fail-closed)!"
+                        )
+                    _verified_via_lfs = True
+            if not _verified_via_lfs:
+                # Astra R19-4 & Opus P2-4 Fix: NEVER skip when siblings/LFS metadata is absent — pin-download at `inspected_rev` and hash raw archive bytes!
+                _tar_dl_p = _pinned_hf_download(_tar_rel_e)
+                _tar_raw_b = _tar_dl_p.read_bytes()
+                if len(_tar_raw_b) == 0:
+                    raise RuntimeError(f"s31004 {sp_e.run_id} downloaded remote adapter_bundle.tar.gz is empty (`Astra R19-4` fail-closed)!")
+                _act_tar_sha = hashlib.sha256(_tar_raw_b).hexdigest()
+                if _act_tar_sha != _exp_tar_sha:
                     raise RuntimeError(
-                        f"s31004 {sp_e.run_id} remote LFS adapter_bundle.tar.gz SHA-256 ({_lfs_sha}) != vault_sha256.json ({_exp_tar_sha}; `Astra R17-6/R18` fail-closed)!"
+                        f"s31004 {sp_e.run_id} remote adapter_bundle.tar.gz SHA-256 ({_act_tar_sha}) != vault_sha256.json ({_exp_tar_sha}; `Astra R19-4` fail-closed)!"
                     )
             _verify_step2_training_provenance_corpus_digests_strict(
                 (_pull_and_verify_audit_metrics(sp_e.run_id).get("training_hardware_and_stack") or {}),

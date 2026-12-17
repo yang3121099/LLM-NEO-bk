@@ -851,16 +851,20 @@ def _resolve_canonical_decode_and_utf8_tail(
     Determine from `(content_tids, tokenizer)` ALONE whether `content_tids` ends with genuinely incomplete
     trailing UTF-8 bytes (`UnicodeDecodeError.reason == 'unexpected end of data'`) versus complete UTF-8
     vocabulary tokens encoding literal `U+FFFD` (including Qwen single `5691 -> ''`, double `9973 -> ''`,
-    and multi-token `[0xEF, 0xBF, 0xBD]`), guaranteeing that identical `token_ids` ALWAYS map to ONE unique
-    canonical scoring string (`Astra R18-1`, `Astra R17-1/2`, & `Opus N3` fail-closed).
+    `29333 -> ' '`, `82266 -> '.'`, and multi-token `[0xEF, 0xBF, 0xBD]`), guaranteeing that identical
+    `token_ids` ALWAYS map to ONE unique canonical scoring string (`Astra R19-1 / R18-1` & `Opus N1` fail-closed).
     """
     canonical_dec = _decode_canonical_skip_special(tokenizer, content_tids)
     if not canonical_dec.endswith("\ufffd") or len(content_tids) == 0:
         return canonical_dec, False
 
-    tail_ids = [int(x) for x in content_tids[-min(8, len(content_tids)) :]]
+    tail_ids = [int(x) for x in content_tids[-min(16, len(content_tids)) :]]
 
-    # 1. Exact raw-byte UTF-8 completeness check on ByteLevel BPE / `<0xHH>` byte-fallback tokenizers
+    # 1. Exact RFC-3629 raw-byte tail suffix check on ByteLevel BPE / `<0xHH>` byte-fallback tokenizers:
+    #    Scan BACKWARDS from `tail_ids[-1]` until `>= 4` raw tail bytes are collected (or an added special-token
+    #    boundary is reached), then test ONLY the final `1..3`-byte character candidate `[last_non_cont:]` so an
+    #    orphan continuation byte 8 tokens earlier (`[21704, 249, ..., 21704]`, `Astra R19-1`) NEVER masks a
+    #    genuine incomplete UTF-8 tail!
     if hasattr(tokenizer, "convert_ids_to_tokens"):
         try:
             tok_strs = tokenizer.convert_ids_to_tokens(tail_ids)
@@ -868,41 +872,58 @@ def _resolve_canonical_decode_and_utf8_tail(
             tok_strs = None
         if isinstance(tok_strs, list) and len(tok_strs) == len(tail_ids):
             byte_dec = getattr(tokenizer, "byte_decoder", None) or _GPT2_UNICODE_TO_BYTE
-            raw_buf = bytearray()
-            extracted_all = True
-            for ts in tok_strs:
+            rev_chunks: List[bytes] = []
+            collected_bytes = 0
+            tail_ok = True
+            for ts in reversed(tok_strs):
                 if not isinstance(ts, str) or not ts:
-                    extracted_all = False
+                    if collected_bytes == 0:
+                        tail_ok = False
                     break
                 if len(ts) == 6 and ts.startswith("<0x") and ts.endswith(">"):
                     try:
-                        raw_buf.append(int(ts[3:5], 16))
+                        rev_chunks.append(bytes([int(ts[3:5], 16)]))
+                        collected_bytes += 1
+                        if collected_bytes >= 4:
+                            break
                         continue
                     except ValueError:
                         pass
                 if all(ch in byte_dec for ch in ts):
-                    for ch in ts:
-                        raw_buf.append(int(byte_dec[ch]))
+                    b_piece = bytes(int(byte_dec[ch]) for ch in ts)
+                    rev_chunks.append(b_piece)
+                    collected_bytes += len(b_piece)
+                    if collected_bytes >= 4:
+                        break
                 else:
-                    extracted_all = False
+                    if collected_bytes == 0:
+                        tail_ok = False
                     break
-            if extracted_all and len(raw_buf) > 0:
-                raw_tail_bytes = bytes(raw_buf)
+            if tail_ok and collected_bytes > 0:
+                raw_tail_bytes = b"".join(reversed(rev_chunks))
+                last_non_cont_k: Optional[int] = None
+                for k_back in range(1, min(3, len(raw_tail_bytes)) + 1):
+                    b_val = raw_tail_bytes[-k_back]
+                    if not (0x80 <= b_val <= 0xBF):
+                        last_non_cont_k = k_back
+                        break
+                if last_non_cont_k is None:
+                    # Ends in 3+ orphan continuation bytes (or <3 bytes all continuation) -> malformed, NOT truncated prefix!
+                    return canonical_dec, False
+                tail_char_bytes = raw_tail_bytes[-last_non_cont_k:]
                 try:
-                    raw_tail_bytes.decode("utf-8", errors="strict")
-                    # Valid complete UTF-8 (e.g. Qwen `5691 -> EF BF BD` or `9973 -> EF BF BD EF BF BD`)!
+                    tail_char_bytes.decode("utf-8", errors="strict")
+                    # Valid complete UTF-8 char (including `EF BF BD` in `5691`, `9973`, `29333`, `82266`)!
                     return canonical_dec, False
                 except UnicodeDecodeError as uerr:
                     if (
                         uerr.reason == "unexpected end of data"
-                        and uerr.end == len(raw_tail_bytes)
-                        and 1 <= (len(raw_tail_bytes) - uerr.start) <= 3
+                        and uerr.start == 0
+                        and uerr.end == len(tail_char_bytes)
                     ):
-                        tail_rep = raw_tail_bytes.decode("utf-8", errors="replace")
-                        pref_rep = raw_tail_bytes[: uerr.start].decode("utf-8", errors="replace")
-                        dangling_fffd = len(tail_rep) - len(pref_rep)
-                        if 1 <= dangling_fffd <= 3 and canonical_dec.endswith("\ufffd" * dangling_fffd):
-                            return canonical_dec[:-dangling_fffd], True
+                        # Under Unicode/WHATWG maximal-subpart replacement, a single incomplete 1..3-byte UTF-8 prefix
+                        # produces EXACTLY ONE trailing U+FFFD (`canonical_dec[:-1]`), preserving any preceding literal `9973`!
+                        return canonical_dec[:-1], True
                     return canonical_dec, False
 
     # 2. Fallback for synthetic byte tokenizers (e.g. `_DummyByteUTF8Tokenizer` with `4 <= tid < 260`):
@@ -938,6 +959,41 @@ def _resolve_canonical_decode_and_utf8_tail(
                 return prefix_dec, True
 
     return canonical_dec, False
+
+
+def _reconcile_vllm_incremental_utf8_holdback(
+    comp_text: str,
+    tids: Sequence[int],
+    eos_set_norm: Set[int],
+    tokenizer: Any,
+) -> str:
+    """
+    Reconcile vLLM's incremental detokenizer holdback when trailing token(s) decode with a trailing `U+FFFD`
+    (such as space+partial-UTF8 `11995 -> ' \\xe2\\x88'`, multi-token `' \\xe2' + '\\x88'`, or complete
+    replacement-bearing tokens `29333 -> ' \\ufffd'`, `82266 -> '.\\ufffd'`, `9973 -> '\\ufffd\\ufffd'`).
+    Accepts `comp_text` ONLY if every withheld trailing token step `0..j-1` ended with `U+FFFD` and
+    `decode(content_tids[:-j]) == comp_text`, mapping uniquely to `unique_scoring_text` while strictly
+    rejecting any dropped normal trailing token (`Opus R19-N1` & `Astra R19-1`).
+    """
+    if tokenizer is None or not hasattr(tokenizer, "decode"):
+        return comp_text
+    content_tids = list(tids[:-1]) if (len(tids) >= 1 and eos_set_norm and int(tids[-1]) in eos_set_norm) else list(tids)
+    if not content_tids:
+        return comp_text
+    unique_txt, has_dangling = _resolve_canonical_decode_and_utf8_tail(content_tids, tokenizer)
+    if comp_text == unique_txt:
+        return unique_txt
+    if (not has_dangling) and unique_txt.endswith("\ufffd") and unique_txt.rstrip("\ufffd") == comp_text:
+        return unique_txt
+    max_j = min(16, len(content_tids))
+    for j_hold in range(1, max_j + 1):
+        prev_slice = content_tids if j_hold == 1 else content_tids[: len(content_tids) - (j_hold - 1)]
+        if not _decode_canonical_skip_special(tokenizer, prev_slice).endswith("\ufffd"):
+            break
+        held_prefix_dec = _decode_canonical_skip_special(tokenizer, content_tids[: len(content_tids) - j_hold])
+        if comp_text == held_prefix_dec:
+            return unique_txt
+    return comp_text
 
 
 def _verify_decoded_text_matches_token_ids(
@@ -2894,12 +2950,11 @@ def _vllm_generate_multi_batches(
                 else:
                     eff_fin = raw_fin
                     eff_sr = raw_sr
-                comp_text_norm = comp.text
-                if type(raw_sr) is not str and tok is not None and hasattr(tok, "decode"):
-                    _c_tids = list(tids[:-1]) if (len(tids) >= 1 and eos_id_set and int(tids[-1]) in eos_id_set) else list(tids)
-                    _uniq_t, _dang_u = _resolve_canonical_decode_and_utf8_tail(_c_tids, tok)
-                    if (not _dang_u) and _uniq_t.endswith("\ufffd") and _uniq_t.rstrip("\ufffd") == comp_text_norm:
-                        comp_text_norm = _uniq_t
+                comp_text_norm = (
+                    _reconcile_vllm_incremental_utf8_holdback(comp.text, tids, eos_id_set, tok)
+                    if type(raw_sr) is not str
+                    else comp.text
+                )
                 verified_comp_text = _verify_decoded_text_matches_token_ids(
                     comp_text_norm,
                     tids,

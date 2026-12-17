@@ -1776,8 +1776,19 @@ def verify_sidecar_code_sandbox_preflight() -> Dict[str, Any]:
         if has_numpy
         else "    return int(sum(xs)) + 1\n"
     )
-    pos_code = "import collections\nimport math\ndef _neo_sidecar_canary(xs):\n" + np_snippet
-    pos_test = "def check(candidate):\n    assert candidate([1, 2, 3]) == 7\n"
+    pos_code = (
+        "from typing import Dict, List, Optional, Tuple\n"
+        "import collections, functools, heapq, itertools, math, re\n"
+        "@functools.lru_cache(maxsize=64)\n"
+        "def _fib_h(n: int) -> int:\n"
+        "    return n if n <= 1 else _fib_h(n - 1) + _fib_h(n - 2)\n"
+        "def _neo_sidecar_canary(xs: List[int]) -> int:\n"
+        "    h = list(xs)\n"
+        "    heapq.heapify(h)\n"
+        "    assert re.match(r'^\\d+$', str(_fib_h(5))) is not None\n"
+        + np_snippet
+    )
+    pos_test = "def check(candidate):\n    assert candidate([1, 2, 3]) == 7\n    assert candidate([10, -4]) == 7\n"
     ok_pos, st_pos = _execute_isolated_untrusted_python(pos_code, pos_test, "_neo_sidecar_canary", timeout_sec=6.0)
     if (not ok_pos) or st_pos != "passed":
         raise RuntimeError(
@@ -2629,9 +2640,10 @@ def run_three_score_model_audit(
         held_fair_sum, held_fair_recs = score_termination_intervention_records(
             "math500", held_items, gen_map["held1600_fair"], eos_id_set=model_eos_ids
         )
+        held_a_sha = hashlib.sha256(Path(heldout_math_answers_jsonl).read_bytes()).hexdigest()  # type: ignore[arg-type]
         result["gates"]["math_heldout_1600"] = {
             "questions_sha256": held_q_sha,
-            "answers_sha256": hashlib.sha256(Path(heldout_math_answers_jsonl).read_bytes()).hexdigest(),  # type: ignore[arg-type]
+            "answers_sha256": held_a_sha,
             "plain_4shot_eos_only": held_p0_sum,
             "contract_fair_concise_boxed_eos_only": held_fair_sum,
         }
@@ -2639,8 +2651,11 @@ def run_three_score_model_audit(
             json.dumps(
                 {
                     "run_id": run_id,
+                    "questions_sha256": held_q_sha,
+                    "answers_sha256": held_a_sha,
                     "ids": [r["id"] for r in held_fair_recs],
                     "fair_first_answer_correct": [r["first_answer_correct"] for r in held_fair_recs],
+                    "fair_natural_eos_before_next_question": [r["natural_eos_before_next_question"] for r in held_fair_recs],
                     "fair_self_terminated_correct": [r["self_terminated_correct"] for r in held_fair_recs],
                     "p0_first_answer_correct": [r["first_answer_correct"] for r in held_p0_recs],
                 }
@@ -2685,6 +2700,11 @@ def run_three_score_model_audit(
                 time.sleep(1.5)
                 gc.collect()
                 torch.cuda.empty_cache()
+            final_free_b, _ = torch.cuda.mem_get_info()
+            if final_free_b < 6 * (1024**3):
+                raise RuntimeError(
+                    f"Insufficient free GPU VRAM ({final_free_b / (1024**3):.2f} GiB < 6.0 GiB) after vLLM engine teardown (`Fable P1-10`)!"
+                )
         if bundle_dir_for_runtime is not None and (Path(bundle_dir_for_runtime) / "adapter_meta.json").is_file():
             stu_mod, _, _ = load_runtime_unmerged_bundle_model(bundle_dir_for_runtime, device=dev)
         elif peft_lora_dir is not None:

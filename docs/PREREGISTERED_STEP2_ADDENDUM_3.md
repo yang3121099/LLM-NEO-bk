@@ -12,7 +12,7 @@
 
 All paired arms share:
 - **Exact Common Prompt & Tokenization Set (`N_common = 10,000`, `dropped = 0`)**: Verified via `enforce_exact_joint_valid_pair_count` across `R`, `T (align=False)`, and `T (align=True)` before training so every arm trains on the exact same `10,000` prompt orderings for `max_steps = 625` optimizer steps (`per_device_batch_size = 4, grad_accum_steps = 4, world_size = 1`, `LoRA r = 8, alpha = 16, lr = 2e-5`).
-- **Same-Seed Physical GPU Co-Location & Host-Reclamation Rule (`Fable P1-8`)**: Every seed block (`31001 -> Card 0`, `31002 -> Card 1`, `31003 -> Card 2`) executes **all** paired arms of that seed (both training and evaluation) on the **same physical datacenter GPU** (verified via `assigned_physical_gpu` `(name, uuid)` parity across `hardware_and_stack` and `training_hardware_and_stack` in `phase_step2_analyze`), eliminating cross-card hardware confounding on every primary and secondary contrast. If a cloud instance is preempted or reclaimed mid-seed before a seed shard completes, the **entire incomplete seed block** is re-executed on a single replacement physical GPU rather than mixing cross-card evaluations within a seed.
+- **Same-Seed Physical GPU Co-Location & Host-Reclamation Rule (`Fable P1-8` & `Astra R8 §5.3`)**: Every within-family seed block (`Qwen3-1.7B: 31001 -> Card 0, 31002 -> Card 1, 31003 -> Card 2`; `OLMo-2-1B: 31001 -> Card 0, 31002 -> Card 2` to balance 3-card wall-clock because `Qwen 31003` lacks `P/E/W_lambda`) executes **all** paired arms of that `(family, seed)` block (both training and evaluation) on the **same physical datacenter GPU** (verified via non-empty `assigned_physical_gpu` `(name, uuid)` parity across `hardware_and_stack` and `training_hardware_and_stack` in `phase_step2_analyze`), eliminating cross-card hardware confounding on every primary and secondary within-family contrast. If a cloud instance is preempted or reclaimed mid-seed before a seed shard completes, the **entire incomplete seed block** is re-executed on a single replacement physical GPU rather than mixing cross-card evaluations within a seed.
 - **Staged Canary Launch Discipline (`Fable §7.6`)**: Step-1 fixed-weight audits + zero-GPU/real-data asset preparation verification run first on `1×` datacenter GPU (`96GB RTX PRO 6000` / `80GB A100`), followed by a single-seed end-to-end canary (`train -> eval -> vault -> validate`) before leasing the remaining multi-seed cards.
 
 ### 1.1 `Qwen3-1.7B-Base <- Qwen3-8B` Core Arms (`3` Seeds: `31001, 31002, 31003` = `15` Runs)
@@ -30,8 +30,8 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
 ### 1.3 `OLMo-2-0425-1B <- OLMo-2-1124-7B-Instruct` Shared-EOS (`100257`) Cross-Family Replication (`7` Runs)
 - **Pre-Flight Gate (Evaluated Once in `Step 1` Before Leasing Step-2 GPUs)**:
   1. Full-corpus subword parity (`0` content subword mismatches) + `student_eos_token_id == teacher_eos_token_id == 100257` + verification that `teacher_tokenizer.apply_chat_template` terminates assistant turns with `100257`;
-  2. `Orig` (`OLMo-2-0425-1B`) unstopped `GSM8K` `gsm8k_natural_eos_before_delim >= 0.80` (authenticated in `olmo2_orig_precondition.json`). If `< 0.80`, the 7 `OLMo-2` runs are automatically skipped prior to Step-2 launch without post-hoc selection.
-- **Arms (when enabled)**: `Arm R` (`s31001`) + paired `Arm T`, `Arm K_bare`, `Arm K_chat` (`s31001, s31002`), all evaluated on both unstopped `GSM8K` and `MATH-Heldout-1600`.
+  2. `Orig` (`OLMo-2-0425-1B`) unstopped `GSM8K` `gsm8k_natural_eos_before_delim >= 0.80` (authenticated in `olmo2_orig_precondition.json` and cross-checked against independent `audit_metrics_orig_olmo2_0425_1b.json` + 1,319-row `audit_gsm8k_paired_orig_olmo2_0425_1b.json`). If `< 0.80`, the 7 `OLMo-2` runs are automatically skipped prior to Step-2 launch without post-hoc selection (and any orphan `p2_olmo2_1b_*` artifacts fail closed).
+- **Arms (when enabled)**: `Arm R` (`s31001`) + paired `Arm T`, `Arm K_bare`, `Arm K_chat` (`s31001 -> Card 0, s31002 -> Card 2`, preserving 100% within-seed single-GPU co-location while balancing 3-card wall-clock), all evaluated on both unstopped `GSM8K` and `MATH-Heldout-1600`.
 
 ---
 
@@ -75,7 +75,7 @@ Completes the `2×2` grid `{align=0, align=1} × {eos=standard, eos=ce_only}` on
    - `K_chat - T` on `MATH-Heldout-1600` (token-level teacher probabilities vs teacher text alone);
    - `T - K_bare` on unstopped `GSM8K` `self_terminated_correct` (demonstrating that bare-prefix probability matching actively destroys stopping relative to teacher-text SFT).
 2. **Four-Regime `2×2` Prefix-vs-EOS Decomposition (`compute_two_by_two_prefix_eos_factorial`, Seeds `31001, 31002`)**:
-   - Evaluated on paired seeds `31001, 31002` (`K_bare, P, E, K_chat`) over unstopped `GSM8K` `self_terminated_correct` (and co-reported on `natural_eos_before_next_question_rate`):
+   - Evaluated on paired seeds `31001, 31002` (`K_bare, P, E, K_chat`) over unstopped `GSM8K` `self_terminated_correct` (and co-reported on `natural_eos_before_next_question_rate`). To avoid dividing by near-zero noise (`Astra R8 §5.2`), regime ratios are evaluated iff `|Total| = |mean(K_chat - K_bare)| >= 1.0 pp` (`0.01`, using exact rational arithmetic; if `|Total| < 1.0 pp` or outside the five named regimes below, attribution defaults conservatively to `"mixed_or_interaction"`):
      * `redundant_or_gate_either_fix_suffices`: `(P - K_bare)/Total >= 0.70`, `(E - K_bare)/Total >= 0.70`, and `I / Total <= -0.40` (fixing *either* teacher chat-prefix conditioning *or* terminal EOS KD masking suffices to prevent EOS suppression);
      * `synergistic_and_gate_both_fixes_required`: `(P - K_bare)/Total <= 0.35`, `(E - K_bare)/Total <= 0.35`, and `I / Total >= +0.40`;
      * `predominantly_teacher_prefix_conditioning`: `Delta_prefix / Total >= 0.70` and `|I| <= 0.35 |Total|`;
@@ -103,13 +103,13 @@ Prior to executing any campaign phase (`prepare_step2_assets`, `step1_audit`, `s
 
 ```json
 {
-  "addendum_version": "addendum_3_v1.7_locked",
+  "addendum_version": "addendum_3_v1.8_locked",
   "implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
-    "neo_modern/contract_audit_eval.py": "385ee70c9f3e79d38d3690a90c963bd3401e5ad8588d372d18ee5e02698d4123",
+    "neo_modern/contract_audit_eval.py": "8bc9c43db76c3998b8b05b486dac77093dc254c5db4b1be8d1cf4fa7426f284c",
     "neo_modern/step2_supervision_matrix.py": "f8602d78fd0f226bed7d7795131f1d857a031a7f6e88aa6dca9a1a42bf52a5d2",
-    "neo_modern/tools/run_post_review_campaign.py": "e1e221fb630ffa8acb7aa17d6fdd6b8fd607943d03200e90e94b5162ce9197b6",
+    "neo_modern/tools/run_post_review_campaign.py": "2c39db17f568168c43f8ad97f2f79d58541d69efdd1efb3c165e3dea2b297f41",
     "neo_modern/train_kd.py": "f9b20725a4a8f93dbe0afd65d5f292887a5dfc77a51ee54b784f547739458173",
     "neo_modern/orchestrator.py": "b3f7cc9843ac5a321fc8d2a8fb766cfcd70fd6b89beaa5f8fc9acfc706c026c7",
     "neo_modern/losses.py": "fdb34787ef617de3b0418cdc384dc22cf369ac196afc90d8b08e5acd938052bd",

@@ -783,8 +783,20 @@ def compute_expected_total_steps_and_training_hash(
     if exp_ds_env and dataset_sha256 != exp_ds_env:
         raise ValueError(
             f"Dataset SHA-256 mismatch before tokenization in compute_expected_total_steps_and_training_hash: "
-            f"actual={dataset_sha256} != expected={exp_ds_env} (`Astra R15-5` fail-closed)!"
+            f"actual={dataset_sha256} != expected={exp_ds_env} (`Astra R15-5/R16 §5.3` fail-closed)!"
         )
+    exp_pr_env = os.environ.get("NEO_EXPECTED_PROBE_SHA256", "").strip()
+    if exp_pr_env:
+        if not cfg.probe_jsonl:
+            raise ValueError(
+                f"NEO_EXPECTED_PROBE_SHA256={exp_pr_env} set without cfg.probe_jsonl in compute_expected_total_steps_and_training_hash (`Astra R16 §5.3` fail-closed)!"
+            )
+        pr_chk_sha = hashlib.sha256(Path(cfg.probe_jsonl).read_bytes()).hexdigest()
+        if pr_chk_sha != exp_pr_env:
+            raise ValueError(
+                f"Probe SHA-256 mismatch before tokenization in compute_expected_total_steps_and_training_hash: "
+                f"actual={pr_chk_sha} != expected={exp_pr_env} (`Astra R15-5/R16 §5.3` fail-closed)!"
+            )
     raw_train = [json.loads(ln) for ln in ds_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
     del ds_raw_bytes
     tokenizer = AutoTokenizer.from_pretrained(cfg.student_model)
@@ -1926,6 +1938,21 @@ def run_training(
             f"Dataset SHA-256 mismatch before tokenization in run_train_kd: "
             f"actual={dataset_sha256} != expected={exp_ds_env} (`Astra R15-5` fail-closed)!"
         )
+    pr_raw_bytes: Optional[bytes] = None
+    probe_sha256: Optional[str] = None
+    exp_pr_env = os.environ.get("NEO_EXPECTED_PROBE_SHA256", "").strip()
+    if cfg.probe_jsonl:
+        pr_raw_bytes = Path(cfg.probe_jsonl).read_bytes()
+        probe_sha256 = hashlib.sha256(pr_raw_bytes).hexdigest()
+        if exp_pr_env and probe_sha256 != exp_pr_env:
+            raise ValueError(
+                f"Probe SHA-256 mismatch before tokenization in run_train_kd: "
+                f"actual={probe_sha256} != expected={exp_pr_env} (`Astra R15-5/R16 §5.3` fail-closed)!"
+            )
+    elif exp_pr_env:
+        raise ValueError(
+            f"NEO_EXPECTED_PROBE_SHA256={exp_pr_env} set without cfg.probe_jsonl in run_train_kd (`Astra R16 §5.3` fail-closed)!"
+        )
     raw_train = [json.loads(ln) for ln in ds_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
     del ds_raw_bytes
     train_items, integrity = tokenize_and_validate_sft_examples(
@@ -1942,16 +1969,7 @@ def run_training(
             json.dump(asdict(integrity), f, indent=2)
 
     probe_batches: List[Dict[str, torch.Tensor]] = []
-    probe_sha256: Optional[str] = None
-    if cfg.probe_jsonl:
-        pr_raw_bytes = Path(cfg.probe_jsonl).read_bytes()
-        probe_sha256 = hashlib.sha256(pr_raw_bytes).hexdigest()
-        exp_pr_env = os.environ.get("NEO_EXPECTED_PROBE_SHA256", "").strip()
-        if exp_pr_env and probe_sha256 != exp_pr_env:
-            raise ValueError(
-                f"Probe SHA-256 mismatch before tokenization in run_train_kd: "
-                f"actual={probe_sha256} != expected={exp_pr_env} (`Astra R15-5` fail-closed)!"
-            )
+    if pr_raw_bytes is not None:
         raw_probe = [json.loads(ln) for ln in pr_raw_bytes.decode("utf-8").splitlines() if ln.strip()]
         del pr_raw_bytes
         probe_items, _ = tokenize_and_validate_sft_examples(

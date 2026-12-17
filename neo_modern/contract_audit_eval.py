@@ -530,19 +530,25 @@ def _collect_strict_eos_ints(raw_v: Any, source_desc: str) -> Set[int]:
     raise ValueError(f"Malformed eos_token_id={raw_v!r} in {source_desc} (`Astra R15-9` fail-closed)!")
 
 
-def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer: Any = None) -> Set[int]:
+def resolve_model_eos_id_set(
+    model_path: Optional[str | Path] = None,
+    tokenizer: Any = None,
+    *,
+    family_hint_override: Optional[str] = None,
+) -> Set[int]:
     """
     Collect and authenticate native EOS token IDs from `tokenizer` and `generation_config.json`,
     separating Qwen3 Base students (`{151643}`) from Qwen3-8B chat teachers (`{151643, 151645}`)
-    and OLMo-2 (`{100257}`) (`Astra R15-2A` & `Astra R15-9` fail-closed).
+    and OLMo-2 (`{100257}`) (`Astra R15-2A`, `Astra R15-9`, & `Astra R16 §5.2` fail-closed).
     """
     eos_ids: Set[int] = set()
     if tokenizer is not None and hasattr(tokenizer, "eos_token_id"):
         eos_ids |= _collect_strict_eos_ints(getattr(tokenizer, "eos_token_id", None), "tokenizer.eos_token_id")
-    family_hint = ""
+    family_hint = str(family_hint_override or "").lower()
+    cfg_model_type = ""
     if model_path is not None:
         mp_str = str(model_path)
-        family_hint = mp_str.lower()
+        family_hint = f"{family_hint} {mp_str.lower()}".strip()
         mp = Path(mp_str)
         if mp.is_dir():
             cfg_p = mp / "config.json"
@@ -550,14 +556,21 @@ def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer:
                 cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
                 if isinstance(cfg_obj, dict):
                     nop = str(cfg_obj.get("_name_or_path") or "").lower()
+                    cfg_model_type = str(cfg_obj.get("model_type") or "").lower()
                     if nop:
-                        family_hint = f"{family_hint} {nop}"
+                        family_hint = f"{family_hint} {nop}".strip()
+                    if cfg_model_type:
+                        family_hint = f"{family_hint} model_type:{cfg_model_type}".strip()
             gc_p = mp / "generation_config.json"
             if gc_p.is_file():
                 gcfg = json.loads(gc_p.read_text(encoding="utf-8"))
                 if not isinstance(gcfg, dict):
                     raise ValueError(f"Malformed non-object generation_config.json at {gc_p} (`Astra R14-3`)!")
                 if "eos_token_id" in gcfg:
+                    if gcfg.get("eos_token_id") is None:
+                        raise ValueError(
+                            f"Explicit null eos_token_id in generation_config.json at {gc_p} (`Astra R16 §5.2` fail-closed)!"
+                        )
                     eos_ids |= _collect_strict_eos_ints(gcfg.get("eos_token_id"), f"generation_config.json ({gc_p})")
         elif "/" in mp_str and not mp.exists():
             try:
@@ -578,22 +591,33 @@ def resolve_model_eos_id_set(model_path: Optional[str | Path] = None, tokenizer:
             raise ValueError(
                 f"OLMo-2 model {model_path!r} resolved invalid EOS set {sorted(eos_ids)} != [100257] (`Astra R15-2A/R15-9` fail-closed)!"
             )
-    elif "qwen" in family_hint:
-        is_qwen_base_student = ("-base" in family_hint or "_base" in family_hint) and ("8b" not in family_hint)
-        is_qwen_chat_teacher = ("qwen3-8b" in family_hint or "qwen/qwen3-8b" in family_hint or "-instruct" in family_hint) and ("-base" not in family_hint)
+    elif "qwen" in family_hint or any(tag in family_hint for tag in ("w3_g", "w3_h", "s2a_", "s2d1_", "p2_qwen")):
+        is_qwen_chat_teacher = (
+            ("qwen3-8b" in family_hint or "qwen/qwen3-8b" in family_hint or "-instruct" in family_hint)
+            and ("-base" not in family_hint)
+            and not any(tag in family_hint for tag in ("w3_g", "w3_h", "s2a_", "s2d1_", "p2_qwen", "step1_merged"))
+        )
+        is_qwen_base_student = (not is_qwen_chat_teacher) and (
+            "-base" in family_hint
+            or "_base" in family_hint
+            or "qwen3_1p7b" in family_hint
+            or "qwen3_4b" in family_hint
+            or "step1_merged" in family_hint
+            or "model_type:qwen3" in family_hint
+            or any(tag in family_hint for tag in ("w3_g", "w3_h", "s2a_", "s2d1_", "p2_qwen"))
+        )
         if is_qwen_base_student:
             if not eos_ids:
                 eos_ids = {151643}
             if eos_ids != {151643}:
                 raise ValueError(
-                    f"Qwen3 Base student {model_path!r} resolved drifted EOS set {sorted(eos_ids)} != [151643] (`Astra R15-2A` fail-closed)!"
+                    f"Qwen3 Base student {model_path!r} resolved drifted EOS set {sorted(eos_ids)} != [151643] (`Astra R15-2A/R16 §5.2` fail-closed)!"
                 )
         elif is_qwen_chat_teacher:
             if eos_ids and not eos_ids.issubset({151643, 151645}):
                 raise ValueError(
                     f"Qwen3 teacher {model_path!r} resolved unexpected EOS set {sorted(eos_ids)} outside [151643, 151645] (`Astra R15-9` fail-closed)!"
                 )
-            # Enforce full `{151643, 151645}` contract on Qwen3-8B teacher unless dummy/test tokenizer explicitly supplied wrong ID
             if tokenizer is None or not eos_ids or eos_ids == {151643, 151645}:
                 if eos_ids in (set(), {151643, 151645}):
                     eos_ids = {151643, 151645}
@@ -791,24 +815,55 @@ def _verify_decoded_text_matches_token_ids(
     eos_set_norm: Set[int],
     tokenizer: Any,
     ctx_lbl: str,
+    *,
+    allowed_stop_sequences: Optional[Sequence[str]] = None,
+    raw_stop_reason: Any = None,
+    finish_reason: Optional[str] = None,
 ) -> None:
-    """Reconcile decoded `text` against `token_ids` under `tokenizer` before summarizing (`Astra R15-2B` fail-closed)."""
+    """
+    Reconcile decoded `text` against `token_ids` under `tokenizer` without `.strip()` whitespace erasure
+    (`Opus R16-1`, `Astra R16-1`, & `Astra R16-2` fail-closed):
+      - Preserves leading/trailing newlines (`"\\nQuestion:\\n#### 18"` vs `"Question:\\n#### 18"` rejected!),
+      - Authenticates legitimate vLLM external stop-string truncation (`text` + `raw_stop_reason` prefix of decoded tokens)
+        ONLY when `allowed_stop_sequences` enabled that exact stop string,
+      - Tolerates trailing withheld partial UTF-8 bytes (`\\ufffd`) on `"length"` capped generations.
+    """
     if tokenizer is None or not hasattr(tokenizer, "decode"):
         return
     content_tids = list(tids[:-1]) if (len(tids) >= 1 and int(tids[-1]) in eos_set_norm) else list(tids)
-    candidates: Set[str] = set()
-    for cand_ids in (list(tids), content_tids):
+    exact_candidates: List[str] = []
+    for cand_ids in (content_tids, list(tids)):
         for skip_sp in (False, True):
             try:
                 dec = str(tokenizer.decode(cand_ids, skip_special_tokens=skip_sp))
-                candidates.add(dec)
-                candidates.add(dec.strip())
+                if dec not in exact_candidates:
+                    exact_candidates.append(dec)
             except Exception:
                 pass
-    if text not in candidates and text.strip() not in candidates:
-        raise ValueError(
-            f"Decoded text={text!r} contradicts generated token_ids (len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Astra R15-2B` fail-closed)!"
+    if type(raw_stop_reason) is str and (bool(allowed_stop_sequences) or finish_reason != "length"):
+        allowed_stops = tuple(str(s) for s in (allowed_stop_sequences or ()) if s)
+        if not allowed_stops or raw_stop_reason not in allowed_stops:
+            raise ValueError(
+                f"External stop_reason={raw_stop_reason!r} not in allowed_stop_sequences={allowed_stops!r} on {ctx_lbl!r} (`Opus R16-1 / Astra R16-1` fail-closed)!"
+            )
+        matched_stop_trunc = any(
+            dec_c == text or (dec_c.startswith(text) and dec_c[len(text) :].startswith(raw_stop_reason))
+            for dec_c in exact_candidates
         )
+        if not matched_stop_trunc:
+            raise ValueError(
+                f"Stopped decoded text={text!r} + stop_reason={raw_stop_reason!r} contradicts generated token_ids "
+                f"(len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Opus R16-1 / Astra R16-1` fail-closed)!"
+            )
+        return
+    if text in exact_candidates:
+        return
+    if finish_reason == "length":
+        if any(dec_c.endswith("\ufffd") and text == dec_c.rstrip("\ufffd") for dec_c in exact_candidates):
+            return
+    raise ValueError(
+        f"Decoded text={text!r} contradicts generated token_ids (len={len(tids)}, preview={list(tids[:8])}) on {ctx_lbl!r} (`Astra R15-2B/R16-2` fail-closed)!"
+    )
 
 
 def score_termination_intervention_records(
@@ -920,7 +975,16 @@ def score_termination_intervention_records(
                     f"Conflicting non-EOS raw_stop_reason={raw_sr_v!r} on {iid_lbl!r} (`Astra R15-9` fail-closed)!"
                 )
         if raw_tids is not None and tokenizer is not None:
-            _verify_decoded_text_matches_token_ids(text, tids, eos_set_norm, tokenizer, str(iid_lbl))
+            _verify_decoded_text_matches_token_ids(
+                text,
+                tids,
+                eos_set_norm,
+                tokenizer,
+                str(iid_lbl),
+                allowed_stop_sequences=None,
+                raw_stop_reason=gen.get("raw_stop_reason"),
+                finish_reason=fin_reason,
+            )
 
         if fin_reason == "stop":
             if final_tok is None:
@@ -1558,6 +1622,7 @@ def aggregate_cyclic_mcq_predictions(
         r0_ok = 0.0
         r0_pred_slot = 0
         per_rot_pred_orig: Dict[int, int] = {}
+        per_rot_sem_lps: Dict[int, List[float]] = {}
 
         for rot_it, pred_slot, lps in entries:
             r = int(rot_it["rotation"])
@@ -1573,9 +1638,12 @@ def aggregate_cyclic_mcq_predictions(
                 r0_pred_slot = int(pred_slot)
             slot_to_sem = rot_it["slot_to_semantic"]
             per_rot_pred_orig[r] = int(slot_to_sem[int(pred_slot)])
+            row_sem_lps = [0.0] * k
             for slot_j, lp_val in enumerate(lps):
                 sem_idx = int(slot_to_sem[slot_j])
+                row_sem_lps[sem_idx] = float(lp_val)
                 sem_logprob_sum[sem_idx] += float(lp_val) / float(k)
+            per_rot_sem_lps[r] = row_sem_lps
 
         if len(per_rot_pred_orig) != k:
             raise ValueError(f"Incomplete rotations on {bid!r}: got {sorted(per_rot_pred_orig.keys())} != 0..{k - 1}")
@@ -1596,6 +1664,7 @@ def aggregate_cyclic_mcq_predictions(
                 "raw_r0_correct": r0_ok,
                 "cyclic_mean_correct": cyc_mean,
                 "per_rotation_pred_orig_idx": [per_rot_pred_orig[r_i] for r_i in range(k)],
+                "per_rotation_semantic_logprobs": [per_rot_sem_lps[r_i] for r_i in range(k)],
                 "semantic_agg_pred": sem_pred,
                 "semantic_agg_correct": sem_ok,
                 "semantic_mean_logprobs": sem_logprob_sum,
@@ -2552,6 +2621,7 @@ def _vllm_generate_multi_batches(
     peft_lora_dir: Optional[str | Path] = None,
     max_lora_rank: int = 64,
     gpu_memory_utilization: float = 0.85,
+    family_hint_override: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
     Initialize `vLLM` ONCE for `(model_path, peft_lora_dir)` and evaluate multiple prompt batches
@@ -2563,7 +2633,7 @@ def _vllm_generate_multi_batches(
     if not batch_requests:
         return {}
     tok = tokenizer or AutoTokenizer.from_pretrained(model_path)
-    eos_id_set = resolve_model_eos_id_set(model_path, tok)
+    eos_id_set = resolve_model_eos_id_set(model_path, tok, family_hint_override=family_hint_override)
     max_tok_overall = max(int(req.get("max_tokens", 2048)) for req in batch_requests)
     max_single_req_toks = 0
     for req in batch_requests:
@@ -2575,11 +2645,19 @@ def _vllm_generate_multi_batches(
                 max_single_req_toks = p_len + req_max_t
     cfg_max_pos: Optional[int] = None
     mp_local = Path(model_path)
-    if mp_local.is_dir() and (mp_local / "config.json").is_file():
-        loc_cfg = json.loads((mp_local / "config.json").read_text(encoding="utf-8"))
-        if isinstance(loc_cfg, dict) and type(loc_cfg.get("max_position_embeddings")) is int and int(loc_cfg["max_position_embeddings"]) > 0:
-            cfg_max_pos = int(loc_cfg["max_position_embeddings"])
-    if cfg_max_pos is None:
+    if mp_local.is_dir():
+        cfg_file_local = mp_local / "config.json"
+        if not cfg_file_local.is_file():
+            raise ValueError(
+                f"Local model directory {model_path!r} missing config.json; refusing unauthenticated max_position_embeddings (`Astra R16 §5.2` fail-closed)!"
+            )
+        loc_cfg = json.loads(cfg_file_local.read_text(encoding="utf-8"))
+        if not isinstance(loc_cfg, dict) or type(loc_cfg.get("max_position_embeddings")) is not int or int(loc_cfg["max_position_embeddings"]) <= 0:
+            raise ValueError(
+                f"Local model {model_path!r} config.json lacks positive integer max_position_embeddings (`Astra R16 §5.2` fail-closed)!"
+            )
+        cfg_max_pos = int(loc_cfg["max_position_embeddings"])
+    else:
         try:
             m_cfg = AutoConfig.from_pretrained(model_path)
             raw_mpos = getattr(m_cfg, "max_position_embeddings", None)
@@ -2662,7 +2740,16 @@ def _vllm_generate_multi_batches(
                 else:
                     eff_fin = raw_fin
                     eff_sr = raw_sr
-                _verify_decoded_text_matches_token_ids(comp.text, tids, eos_id_set, tok, f"vllm:{tag}")
+                _verify_decoded_text_matches_token_ids(
+                    comp.text,
+                    tids,
+                    eos_id_set,
+                    tok,
+                    f"vllm:{tag}",
+                    allowed_stop_sequences=(list(stops) if stops else None),
+                    raw_stop_reason=raw_sr,
+                    finish_reason=eff_fin,
+                )
                 recs.append(
                     {
                         "text": comp.text,
@@ -2939,10 +3026,11 @@ def run_three_score_model_audit(
         tokenizer=tok,
         peft_lora_dir=peft_lora_dir,
         max_lora_rank=max_lora_rank,
+        family_hint_override=orig_model_path,
     )
 
     # Score Gate 1B & 1F (authenticating exact student EOS set & token_ids-vs-decoded-text parity)
-    model_eos_ids = resolve_model_eos_id_set(model_path, tok)
+    model_eos_ids = resolve_model_eos_id_set(model_path, tok, family_hint_override=orig_model_path)
     gsm_term_sum, gsm_term_recs = score_termination_intervention_records(
         "gsm8k", suites["gsm8k"], gen_map["gsm8k_nostop"], eos_id_set=model_eos_ids, tokenizer=tok
     )

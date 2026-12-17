@@ -3014,6 +3014,8 @@ def run_training(
                     "host_provenance_history": host_provenance_history,
                     "software_stack": train_software_stack,
                     "cuda_visible_devices": _gpu_pkg["cuda_visible_devices"],
+                    "dataset_sha256": dataset_sha256,
+                    "probe_sha256": probe_sha256,
                 },
                 indent=2,
             ),

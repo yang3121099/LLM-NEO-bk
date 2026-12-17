@@ -739,15 +739,20 @@ def score_termination_intervention_records(
     raw_generations: Sequence[Dict[str, Any]],
     *,
     eos_id_set: Optional[Set[int]] = None,
+    max_new_tokens: int = 2048,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
-    Score un-stopped (`stop=None`) GSM8K or MATH generations, separating:
-      - `first_answer_accuracy`: answer extracted strictly before any hallucinated `\nQuestion:` / `\nProblem:`
+    Score un-stopped (`stop=None`, `"eos_only_no_external_stops"`) GSM8K or MATH generations, separating:
+      - `first_answer_accuracy`: answer extracted strictly before any hallucinated `\\nQuestion:` / `\\nProblem:`
       - `full_output_accuracy`: answer extracted from the entire un-stopped output
       - `self_terminated_accuracy`: `first_answer_correct == 1.0` AND native EOS emitted before next-problem delimiter.
+    Enforces strict raw integer token counts (`1 <= num_tokens <= max_new_tokens`) and two-branch EOS-only termination
+    (`"stop"` on native EOS vs `"length"` at `num_tokens == max_new_tokens` on non-EOS; `Astra R13-1` fail-closed).
     """
     if len(items) == 0 or len(items) != len(raw_generations):
         raise ValueError(f"Items ({len(items)}) != raw_generations ({len(raw_generations)})")
+    if type(max_new_tokens) is not int or max_new_tokens < 1:
+        raise ValueError(f"Invalid max_new_tokens={max_new_tokens!r} in score_termination_intervention_records")
 
     delims = _GSM8K_NEXT_Q_DELIMS if benchmark == "gsm8k" else _MATH_NEXT_Q_DELIMS
     extractor = extract_gsm8k_answer if benchmark == "gsm8k" else (lambda t: extract_boxed_answer(t) or extract_gsm8k_answer(t))
@@ -762,15 +767,75 @@ def score_termination_intervention_records(
     final_nat_eos_list: List[float] = []
     cap_exhaust_list: List[float] = []
 
-    for it, gen in zip(items, raw_generations):
+    for row_idx, (it, gen) in enumerate(zip(items, raw_generations)):
+        if not isinstance(gen, dict):
+            raise ValueError(f"Non-object raw_generation at row {row_idx}: {type(gen).__name__}")
+        iid_lbl = it.get("id", f"row_{row_idx}")
         text = str(gen.get("text", ""))
-        tids = list(gen.get("token_ids") or ())
+        raw_tids = gen.get("token_ids")
+        if raw_tids is None:
+            tids: List[int] = []
+        else:
+            if not isinstance(raw_tids, (list, tuple)) or any(type(t) is not int or t < 0 for t in raw_tids):
+                raise ValueError(f"Invalid token_ids on {iid_lbl!r}: expected list of non-negative integers (`Astra R13-1`)!")
+            tids = list(raw_tids)
+        raw_nt = gen.get("num_tokens")
+        if raw_nt is not None:
+            if type(raw_nt) is not int:
+                raise ValueError(f"Non-integer num_tokens={raw_nt!r} on {iid_lbl!r} (`Astra R13-1`)!")
+            if raw_tids is not None and raw_nt != len(tids):
+                raise ValueError(f"num_tokens={raw_nt} != len(token_ids)={len(tids)} on {iid_lbl!r} (`Astra R13-1`)!")
+            num_tok = raw_nt
+        else:
+            num_tok = len(tids)
+        if not (1 <= num_tok <= max_new_tokens):
+            raise ValueError(
+                f"num_tokens={num_tok} outside [1, {max_new_tokens}] on {iid_lbl!r} under eos_only_no_external_stops (`Astra R13-1`)!"
+            )
+
+        fin_raw = gen.get("finish_reason")
+        if type(fin_raw) is not str or fin_raw not in ("stop", "length"):
+            raise ValueError(f"Invalid finish_reason={fin_raw!r} on {iid_lbl!r} (`Astra R13-1`)!")
+        fin_reason = fin_raw
+        stop_reason = gen.get("stop_reason")
+        if stop_reason is not None and (type(stop_reason) is not int or stop_reason < 0):
+            raise ValueError(
+                f"External or invalid stop_reason={stop_reason!r} forbidden under eos_only_no_external_stops on {iid_lbl!r} (`Astra R13-1`)!"
+            )
+        final_tok = tids[-1] if tids else gen.get("final_token_id")
+        if final_tok is not None and (type(final_tok) is not int or final_tok < 0):
+            raise ValueError(f"Invalid final_token_id={final_tok!r} on {iid_lbl!r} (`Astra R13-1`)!")
+
+        if fin_reason == "stop":
+            if final_tok is None:
+                raise ValueError(f"finish_reason='stop' missing terminal token ID on {iid_lbl!r} (`Astra R13-1`)!")
+            if eos_id_set and final_tok not in eos_id_set:
+                raise ValueError(
+                    f"finish_reason='stop' carries non-EOS final_token_id={final_tok} not in {sorted(eos_id_set)} on {iid_lbl!r} (`Astra R13-1`)!"
+                )
+            if stop_reason is not None:
+                if eos_id_set and stop_reason not in eos_id_set:
+                    raise ValueError(
+                        f"finish_reason='stop' carries non-EOS stop_reason={stop_reason} not in {sorted(eos_id_set)} on {iid_lbl!r} (`Astra R13-1`)!"
+                    )
+                if final_tok != stop_reason:
+                    raise ValueError(
+                        f"finish_reason='stop' stop_reason={stop_reason} != final_token_id={final_tok} on {iid_lbl!r} (`Astra R13-1`)!"
+                    )
+        else:
+            if stop_reason is not None:
+                raise ValueError(f"finish_reason='length' carries non-null stop_reason={stop_reason!r} on {iid_lbl!r} (`Astra R13-1`)!")
+            if num_tok != max_new_tokens:
+                raise ValueError(
+                    f"finish_reason='length' carries num_tokens={num_tok} != max_new_tokens={max_new_tokens} on {iid_lbl!r} (`Astra R13-1`)!"
+                )
+            if eos_id_set and final_tok is not None and final_tok in eos_id_set:
+                raise ValueError(
+                    f"finish_reason='length' carries native EOS final_token_id={final_tok} in {sorted(eos_id_set)} on {iid_lbl!r} (`Astra R13-1`)!"
+                )
+
         first_seg, hit_delim = _split_at_first_delimiter(text, delims)
         continued_new_problem = hit_delim is not None
-        fin_reason = str(gen.get("finish_reason") or "")
-        stop_reason = gen.get("stop_reason")
-        num_tok = int(gen.get("num_tokens", len(tids)))
-        final_tok = int(tids[-1]) if tids else None
         final_nat_eos = _is_native_eos_termination(
             fin_reason,
             stop_reason,
@@ -1151,6 +1216,7 @@ def compute_five_bucket_position_kl(
     med_top_stu = _med(eos_vs_top_cont_stu)
     return {
         "total_tokens": tot_tok,
+        "non_mcq_total_tokens": non_mcq_tokens,
         "scalar_kl_full_vocab": sum(bucket_sums_full.values()) / tot_tok,
         "scalar_kl_top64_tail": sum(bucket_sums_top64.values()) / tot_tok,
         "historical_non_mcq_probe_kl_top64_tail": (non_mcq_sum_top64 / non_mcq_tokens) if non_mcq_tokens > 0 else None,

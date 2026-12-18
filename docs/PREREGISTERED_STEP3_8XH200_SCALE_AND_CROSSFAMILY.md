@@ -1,6 +1,6 @@
 # Pre-Registered Step 3 (`8×H200` `Fleet-v4.2`): Multi-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) Confirmatory Extension
 
-- **Pre-Registration Version**: `step3_8xh200_fleet_v42_v1.1_locked`
+- **Pre-Registration Version**: `step3_8xh200_fleet_v42_v1.2_locked`
 - **Parent Base Commit**: `9921db1980d7502562453718342106db0db0095d` (`addendum_3_v2.11_locked` — all 12 core & frozen files preserved byte-for-byte)
 - **Target Manuscript**: *What Does a Chat Teacher Transfer to a Base Student? Separating Trajectory Transfer from Interface Contracts in Language Model Distillation* (`#1 TACL -> #2 IEEE TASLP`)
 
@@ -37,15 +37,16 @@ All paired evaluations within each Pillar (`Orig` Row 1 + all trained Pillar stu
 
 ---
 
-## 3. `Fleet-v4.2` Operational & Security Invariants (`Astra-L` Remediations)
+## 3. `Fleet-v4.2` Operational & Security Invariants (`Astra-L` & Round-2 `size=M` Remediations)
 
-1. **Outer `CUDA_VISIBLE_DEVICES` & Logical `LOCAL_RANK` Only**: Zero hardcoded physical GPU indices; rejects `/dev/shm`; preserves `CUDA_VISIBLE_DEVICES` byte-for-byte when 1 GPU is visible per worker (`per_rank` or 1-GPU slice), or maps logical slots strictly within the outer `CUDA_VISIBLE_DEVICES` token list.
-2. **Zero-Trust `HF_TOKEN` Isolation**: `PrivateHfCredentialBroker` scrubs `SECRET_ENV_KEYS` from `os.environ` and verifies every child worker `(env, argv)` contains zero secret keys or raw credential substrings (`HF_HUB_OFFLINE=1` during training & evaluation).
-3. **13-File Machine-Readable SHA-256 Implementation Lock**:
+1. **Outer `CUDA_VISIBLE_DEVICES`, Logical `LOCAL_RANK` & Zero `/dev/shm`**: Zero hardcoded physical GPU indices; rejects `/dev/shm` and `/run/shm` across `work_dir`, `HF_HOME`, `TMPDIR`, and `NEO_MERGED_ROOT` (preventing `orchestrator.detect_hardware_profile()` from selecting `/dev/shm/neo_merged`); preserves `CUDA_VISIBLE_DEVICES` byte-for-byte when 1 GPU is visible per worker (`per_rank` or 1-GPU slice), or maps logical slots strictly within the outer `CUDA_VISIBLE_DEVICES` token list.
+2. **Zero-Trust `HF_TOKEN` & Multi-Secret Isolation**: `PrivateHfCredentialBroker` scrubs all `SECRET_ENV_KEYS` / secret suffixes (tracking all non-empty raw values regardless of length) from `os.environ` and verifies every child worker `(env, argv)` — including decompression helpers — contains zero secret keys or raw credential substrings (`HF_HUB_OFFLINE=1` during training & evaluation).
+3. **Dedicated Evaluation-GPU Provenance & Race-Free `per_rank` Attempt Isolation**: Each P0 Core-6 evaluation writes `p0_eval_gpu_provenance_<rid>.json` inside the evaluation worker so `verify_pillar_single_gpu_parity` enforces single-card evaluation UUID parity across `Orig` + `Teacher` + all trained Pillar students without conflating training-slot GPU provenance. `validate_step3_attempt_id` rejects dot-segments/traversal (`^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$`), `per_rank` atomically claims `RANK_INIT_<slot>.json` via `O_CREAT | O_EXCL` to reject reused attempt barriers across all ranks, and `verify_step3_corpora_against_manifest` supports pinned `--expected_corpora_manifest_sha256`.
+4. **13-File Machine-Readable SHA-256 Implementation Lock**:
 
 ```json
 {
-  "step3_version": "step3_8xh200_fleet_v42_v1.1_locked",
+  "step3_version": "step3_8xh200_fleet_v42_v1.2_locked",
   "step3_implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
@@ -59,7 +60,7 @@ All paired evaluations within each Pillar (`Orig` Row 1 + all trained Pillar stu
     "neo_modern/probes.py": "221dd522c0b609c1c141fac9eae8d109ddb5b506bbe061667cfb885ec08ee3ea",
     "neo_modern/stage2_specs.py": "6033987c89bf14e0ddef25455ea9886e40f0bcf2ce8d5eb46ce4a76ddc4d5676",
     "neo_modern/tools/wave3_decisive_verification.py": "3953820020caf523f37c2afe8a22e062030bae2adb175d8e98c5a00ef46818cb",
-    "neo_modern/step3_scale_crossfamily_fleet.py": "951c532dc213a8c10870b616da4657d07ea97fd8142beb7c42a186544709ca8b"
+    "neo_modern/step3_scale_crossfamily_fleet.py": "8378479e4b1247c0c32b33c53d2659e3ac4f119e925a74807a72f6c36b90b881"
   }
 }
 ```

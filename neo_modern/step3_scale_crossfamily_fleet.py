@@ -1,6 +1,6 @@
 """Step-3 Large-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) `Fleet-v4.2` Runner.
 
-Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.1`) while preserving
+Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.2`) while preserving
 100% byte-for-byte immutability of all 12 `Addendum 3 v2.11` locked files (`eval_harness.py`,
 `data_pipeline.py`, `contract_audit_eval.py`, `step2_supervision_matrix.py`, `train_kd.py`, etc.):
 
@@ -46,13 +46,21 @@ import time
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple
 
 from .contract_audit_eval import (
+    _collect_hardware_and_stack_provenance,
     load_benchmark_suites_from_hf,
     resolve_model_eos_id_set,
     verify_frozen_stage2_files_untouched,
 )
-from .data_pipeline import DEFAULT_SEED_SOURCES
+from .data_pipeline import DEFAULT_SEED_SOURCES, _extract_prompt_from_hf_row
 from .eval_harness import compute_model_dir_weights_sha256, paired_bootstrap_diff
-from .orchestrator import ExperimentSpec, _canonical_dedup_key, _lr_tag, compute_spec_hash
+from .orchestrator import (
+    ExperimentSpec,
+    _canonical_dedup_key,
+    _lr_tag,
+    _strict_verify_metrics_and_paired,
+    compute_spec_hash,
+    detect_hardware_profile,
+)
 from .scaling import compute_amplitude_matched_lr
 from .step2_supervision_matrix import (
     FROZEN_TEACHER_DECODING_CONFIG,
@@ -62,14 +70,21 @@ from .step2_supervision_matrix import (
     STEP2_TARGET_STEPS,
     _prompt_norm_sha256,
     enforce_exact_joint_valid_pair_count,
+    extract_ground_truth_response_from_hf_row,
     filter_benchmark_contaminated_pairs,
+    filter_benchmark_contaminated_rows,
     holm_bonferroni_adjust,
+    stratify_reserve_prompts_by_domain,
+)
+from .tools.run_post_review_campaign import (
+    compute_heldout1600_normalized_gold_map_sha256,
+    verify_p0_paired_no_sandbox_infra_errors,
 )
 from .train_kd import merge_saved_bundle_to_export_dir, tokenize_and_validate_sft_examples
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.1_locked"
+EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.2_locked"
 PRIVATE_HF_REPO = "yang31210999/gemini-icml2027-ops"
 PRIVATE_HF_SUBDIR = "llm_neo_stage2_2027"
 STEP2_CORPORA_HF_DIR = f"{PRIVATE_HF_SUBDIR}/step2_corpora"
@@ -132,6 +147,7 @@ RESERVED_WORKER_ENV_KEYS: Tuple[str, ...] = (
     "WORLD_SIZE",
     "PYTHONPATH",
     "NEO_REPO_ROOT",
+    "NEO_MERGED_ROOT",
     "HF_HOME",
     "TMPDIR",
     "HF_HUB_OFFLINE",
@@ -406,19 +422,41 @@ def _is_secret_env_key(key: str) -> bool:
 
 def scrub_process_secret_env(target_env: Optional[Dict[str, str]] = None) -> List[str]:
     """
-    Remove all secret/token environment keys in-place, recording any non-trivial raw secret values
-    (`len >= 8`) into `_OBSERVED_PROCESS_SECRETS` so child spawn checks catch every distinct credential (`Astra R1-7`).
+    Remove all secret/token environment keys in-place, recording ALL non-empty raw secret values
+    into `_OBSERVED_PROCESS_SECRETS` so child spawn checks catch every distinct credential (`Astra R2-P1-2`).
     """
     env_obj = os.environ if target_env is None else target_env
     removed: List[str] = []
     for k in list(env_obj.keys()):
         if _is_secret_env_key(k):
             val = str(env_obj.get(k) or "").strip()
-            if len(val) >= 8:
+            if val:
                 _OBSERVED_PROCESS_SECRETS.add(val)
             env_obj.pop(k, None)
             removed.append(k)
     return sorted(removed)
+
+
+def assert_mapping_and_cmd_free_of_observed_secrets(
+    env: Mapping[str, str],
+    cmd: Sequence[str],
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Fail closed if any secret key or ANY observed raw secret value leaks into child `env` or `cmd`."""
+    tracked: Set[str] = set(_OBSERVED_PROCESS_SECRETS) | {s for s in extra_secrets if s}
+    for k, v in env.items():
+        if _is_secret_env_key(k):
+            raise RuntimeError(f"Security violation: forbidden secret env key {k!r} present in worker env!")
+        sv = str(v)
+        for sec in tracked:
+            if sec and sec in sv:
+                raise RuntimeError(f"Security violation: raw credential value leaked into worker env[{k!r}]!")
+    for idx, arg in enumerate(cmd):
+        sa = str(arg)
+        for sec in tracked:
+            if sec and sec in sa:
+                raise RuntimeError(f"Security violation: raw credential value leaked into worker argv[{idx}]!")
 
 
 class PrivateHfCredentialBroker:
@@ -471,19 +509,11 @@ class PrivateHfCredentialBroker:
 
     def assert_env_and_cmd_free_of_secret(self, env: Mapping[str, str], cmd: Sequence[str]) -> None:
         """Fail closed if any secret key or ANY observed raw secret value leaks into child `env` or `cmd`."""
-        tracked = self._all_tracked_secrets()
-        for k, v in env.items():
-            if _is_secret_env_key(k):
-                raise RuntimeError(f"Security violation: forbidden secret env key {k!r} present in worker env!")
-            sv = str(v)
-            for sec in tracked:
-                if sec and sec in sv:
-                    raise RuntimeError(f"Security violation: raw credential value leaked into worker env[{k!r}]!")
-        for idx, arg in enumerate(cmd):
-            sa = str(arg)
-            for sec in tracked:
-                if sec and sec in sa:
-                    raise RuntimeError(f"Security violation: raw credential value leaked into worker argv[{idx}]!")
+        assert_mapping_and_cmd_free_of_observed_secrets(
+            env,
+            cmd,
+            extra_secrets=tuple(self._all_tracked_secrets()),
+        )
 
     def verify_private_repo_and_get_revision(self) -> str:
         from huggingface_hub import HfApi
@@ -584,6 +614,7 @@ def build_sanitized_worker_env(
     w_dir = assert_not_dev_shm_path(work_dir, "work_dir")
     hf_home = assert_not_dev_shm_path(w_dir / "hf_cache", "HF_HOME")
     tmp_dir = assert_not_dev_shm_path(w_dir / "tmp", "TMPDIR")
+    merged_root = assert_not_dev_shm_path(w_dir / f"merged_tmp_slot{slot.slot_index}", "NEO_MERGED_ROOT")
 
     outer_tokens = set(parse_outer_cuda_visible_devices(slot.outer_cvd_raw))
     if slot.assigned_cvd_token not in outer_tokens:
@@ -616,6 +647,7 @@ def build_sanitized_worker_env(
             "WORLD_SIZE": "1",
             "PYTHONPATH": str(repo_root),
             "NEO_REPO_ROOT": str(repo_root),
+            "NEO_MERGED_ROOT": str(merged_root),
             "HF_HOME": str(hf_home),
             "TMPDIR": str(tmp_dir),
             "TORCH_COMPILE_DISABLE": "1",
@@ -624,6 +656,7 @@ def build_sanitized_worker_env(
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
             "VLLM_ENABLE_V1_MULTIPROCESSING": str(vllm_v1_multiprocessing),
             "NEO_ORCH_VLLM_UTIL": str(orch_vllm_util),
+            "NEO_EVAL_MAX_UTIL": str(orch_vllm_util),
             "NEO_CONSERVE_HF_COMMITS": "1",
         }
     )
@@ -742,15 +775,27 @@ def verify_staged_local_model_eos_contracts(
     return verified
 
 
-def verify_step3_corpora_against_manifest(corp_dir: Path) -> Dict[str, str]:
+def verify_step3_corpora_against_manifest(
+    corp_dir: Path,
+    *,
+    expected_manifest_sha256: str = "",
+) -> Dict[str, str]:
     """
     Authenticate every mandatory Step-3 corpus, probe, and Heldout-1600 file on disk against
-    frozen `step3_corpora_manifest.json["corpora_sha256"]` before launch or resume (`Astra R1-6`).
+    frozen `step3_corpora_manifest.json["corpora_sha256"]` (and optional pinned manifest SHA-256)
+    before launch or resume (`Astra R1-6` & `Opus P2-c`).
     """
     man_p = corp_dir / "step3_corpora_manifest.json"
     if not man_p.is_file():
         raise FileNotFoundError(f"Missing frozen Step-3 corpora manifest: {man_p}")
-    man = json.loads(man_p.read_text(encoding="utf-8"))
+    man_bytes = man_p.read_bytes()
+    if expected_manifest_sha256.strip():
+        act_m_sha = hashlib.sha256(man_bytes).hexdigest()
+        if act_m_sha != expected_manifest_sha256.strip().lower():
+            raise RuntimeError(
+                f"step3_corpora_manifest.json SHA-256 mismatch: disk={act_m_sha} != expected={expected_manifest_sha256}!"
+            )
+    man = json.loads(man_bytes.decode("utf-8"))
     if man.get("step3_version") != EXPECTED_STEP3_VERSION:
         raise RuntimeError(
             f"Corpora manifest version mismatch: {man.get('step3_version')!r} != {EXPECTED_STEP3_VERSION!r}"
@@ -1039,11 +1084,14 @@ def _extract_single_assigned_gpu_uuid_from_hw(hw: Any, ctx: str) -> str:
 def verify_pillar_single_gpu_parity(
     pillar_id: str,
     audit_docs_by_run_id: Mapping[str, Mapping[str, Any]],
-    p0_docs_by_run_id: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    p0_eval_provenance_by_run_id: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    required_p0_run_ids: Optional[Sequence[str]] = None,
 ) -> str:
     """
-    Fail closed unless EVERY evaluated model in `pillar_id` (`Orig` + `Teacher` + all trained arms)
-    executed on the EXACT SAME physical GPU UUID (`Opus P0-1` & `Astra P0-2` fix).
+    Fail closed unless EVERY evaluated model in `pillar_id` (`Orig` + `Teacher` + all trained arms
+    across Three-Score audit AND dedicated `p0_eval_gpu_provenance_<rid>.json` evaluation sidecars)
+    executed on the EXACT SAME physical GPU UUID (`Astra R2-P0-4` & `Opus P2-a` fix: never confuses
+    `metrics_<rid>.json["provenance"]` training GPU UUID with evaluation GPU UUID!).
     """
     if not audit_docs_by_run_id:
         raise RuntimeError(f"{pillar_id}: empty audit_docs_by_run_id!")
@@ -1051,14 +1099,23 @@ def verify_pillar_single_gpu_parity(
     for rid, doc in sorted(audit_docs_by_run_id.items()):
         hw = doc.get("hardware_and_stack") if isinstance(doc, Mapping) else None
         observed_uuids[f"audit:{rid}"] = _extract_single_assigned_gpu_uuid_from_hw(hw, f"{pillar_id} audit ({rid})")
-    if p0_docs_by_run_id:
-        for rid, pdoc in sorted(p0_docs_by_run_id.items()):
-            prov = pdoc.get("provenance") if isinstance(pdoc, Mapping) else None
-            if isinstance(prov, Mapping):
-                ag = prov.get("assigned_physical_gpu")
-                pu = str(ag.get("uuid") or "").strip() if isinstance(ag, Mapping) else str(prov.get("gpu_uuid") or "").strip()
-                if pu and pu.lower() != "unknown":
-                    observed_uuids[f"p0:{rid}"] = pu
+    if required_p0_run_ids is not None:
+        if p0_eval_provenance_by_run_id is None:
+            raise RuntimeError(f"{pillar_id}: missing mandatory p0_eval_provenance_by_run_id mapping!")
+        for rid in required_p0_run_ids:
+            if rid not in p0_eval_provenance_by_run_id:
+                raise RuntimeError(f"{pillar_id}: missing mandatory P0 evaluation GPU provenance for {rid!r}!")
+            pdoc = p0_eval_provenance_by_run_id[rid]
+            ehw = pdoc.get("eval_hardware_and_stack") if isinstance(pdoc, Mapping) else None
+            observed_uuids[f"p0_eval:{rid}"] = _extract_single_assigned_gpu_uuid_from_hw(
+                ehw, f"{pillar_id} P0 eval ({rid})"
+            )
+    elif p0_eval_provenance_by_run_id:
+        for rid, pdoc in sorted(p0_eval_provenance_by_run_id.items()):
+            ehw = pdoc.get("eval_hardware_and_stack") if isinstance(pdoc, Mapping) else None
+            observed_uuids[f"p0_eval:{rid}"] = _extract_single_assigned_gpu_uuid_from_hw(
+                ehw, f"{pillar_id} P0 eval ({rid})"
+            )
     uniq = sorted(set(observed_uuids.values()))
     if len(uniq) != 1:
         raise RuntimeError(
@@ -1113,7 +1170,20 @@ def load_p0_paired_archive_records(paired_path: Path) -> Dict[str, Dict[str, flo
 
             raw_txt = zstd.ZstdDecompressor().decompress(paired_path.read_bytes()).decode("utf-8")
         except ImportError:
-            raw_txt = subprocess.run(["zstd", "-d", "-c", str(paired_path)], check=True, capture_output=True, text=True).stdout
+            scrub_process_secret_env()
+            env_z = {
+                "PATH": str(os.environ.get("PATH") or "/usr/bin:/bin"),
+                "LC_ALL": "C",
+            }
+            cmd_z = ["zstd", "-d", "-c", str(paired_path)]
+            assert_mapping_and_cmd_free_of_observed_secrets(env_z, cmd_z)
+            raw_txt = subprocess.run(
+                cmd_z,
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env_z,
+            ).stdout
     elif paired_path.name.endswith(".gz"):
         with gzip.open(paired_path, "rt", encoding="utf-8") as gzf:
             raw_txt = gzf.read()
@@ -1269,6 +1339,7 @@ def analyze_step3_paired_contrasts(
     gsm8k_paired_by_run: Mapping[str, Any],
     p0_metrics_by_run: Mapping[str, Mapping[str, Any]],
     p0_paired_by_run: Mapping[str, Mapping[str, Mapping[str, float]]],
+    p0_eval_provenance_by_run: Mapping[str, Mapping[str, Any]],
     expected_heldout_q_sha: Optional[str] = None,
     expected_heldout_a_sha: Optional[str] = None,
     expected_heldout_gold_sha: Optional[str] = None,
@@ -1278,7 +1349,7 @@ def analyze_step3_paired_contrasts(
     """
     Compute pre-registered paired bootstrap (`B=10,000`) differences, 95% CIs, and Holm-Bonferroni
     adjusted p-values across both Primary (`C1, C2`) and Secondary (`C3, C4` on Heldout-1600 & P0 Core-6 Macro)
-    contrast families (`Orig` always Row 1; Teacher included in single-GPU parity verification).
+    contrast families (`Orig` always Row 1; Teacher + dedicated P0 eval GPU UUIDs verified per Pillar).
     """
     pillar_reports: Dict[str, Any] = {}
     primary_pvals: Dict[str, float] = {}
@@ -1296,8 +1367,12 @@ def analyze_step3_paired_contrasts(
         parity_cohort_ids = [pil.orig_run_id, pil.teacher_audit_run_id] + list(arms.values())
 
         cohort_audits = {rid: audit_metrics_by_run[rid] for rid in parity_cohort_ids}
-        cohort_p0 = {rid: p0_metrics_by_run[rid] for rid in student_cohort_ids}
-        gpu_uuid = verify_pillar_single_gpu_parity(pid, cohort_audits, p0_docs_by_run_id=cohort_p0)
+        gpu_uuid = verify_pillar_single_gpu_parity(
+            pid,
+            cohort_audits,
+            p0_eval_provenance_by_run_id=p0_eval_provenance_by_run,
+            required_p0_run_ids=student_cohort_ids,
+        )
 
         for rid_chk in parity_cohort_ids:
             h_doc = heldout_paired_by_run[rid_chk]
@@ -1724,13 +1799,13 @@ def phase_prepare_step3_assets(
     used_prompts = {str(r.get("prompt", "")).strip() for r in common_r_rows}
     raw_res_candidates: List[Dict[str, Any]] = []
     for src in DEFAULT_SEED_SOURCES:
-        ds_iter = load_dataset(src.hf_path, src.subset, split=src.split, streaming=True)
+        ds_iter = load_dataset(src.hf_id, src.subset, split=src.split, streaming=True)
         taken_src = 0
         for s_idx, row in enumerate(ds_iter):
             cid = f"{src.name}_{s_idx}"
             if cid in used_ids:
                 continue
-            p_txt = _extract_prompt_from_hf_row(row)
+            p_txt = _extract_prompt_from_hf_row(row, src)
             g_txt = extract_ground_truth_response_from_hf_row(row, source_name=src.name)
             if not p_txt or not g_txt or p_txt.strip() in used_prompts:
                 continue
@@ -1966,6 +2041,7 @@ def _build_train_kd_cli_for_spec(
 def _wait_for_barrier_file(
     target_file: Path,
     *,
+    expected_attempt_id: str,
     fail_glob_dir: Path,
     fail_glob_pattern: str,
     timeout_sec: float = 14400.0,
@@ -1977,10 +2053,88 @@ def _wait_for_barrier_file(
         if fails:
             raise RuntimeError(f"Aborting {label} due to peer rank failure ({fails[0].name}): {fails[0].read_text(encoding='utf-8')}")
         if target_file.is_file():
+            doc = json.loads(target_file.read_text(encoding="utf-8"))
+            if not isinstance(doc, Mapping) or doc.get("attempt_id") != expected_attempt_id:
+                raise RuntimeError(
+                    f"Stale or mismatched barrier file {target_file}: attempt_id={doc.get('attempt_id') if isinstance(doc, Mapping) else None!r} != {expected_attempt_id!r}!"
+                )
             return
         if time.time() - t0 > timeout_sec:
             raise TimeoutError(f"Timed out waiting for barrier {target_file} ({label})!")
         time.sleep(2.0)
+
+
+def validate_step3_attempt_id(attempt_id: str, *, require_explicit: bool = False) -> str:
+    """
+    Validate `--attempt_id` against path traversal / dot-segment attacks (`.` and `..` forbidden;
+    `Astra R2-P0-5`) and ensure deterministic alphanumeric/underscore/dash identifier.
+    """
+    clean = str(attempt_id or "").strip()
+    if require_explicit and not clean:
+        raise ValueError("`per_rank` mode requires an explicit non-empty `--attempt_id` (`Astra R1-3` & `Opus P1-3`)!")
+    if not clean:
+        clean = f"np_{int(time.time())}_{os.getpid()}"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", clean) is None:
+        raise ValueError(
+            f"Invalid --attempt_id={clean!r}; must start with alphanumeric and contain only [A-Za-z0-9_-] (no dots or slashes)!"
+        )
+    return clean
+
+
+def _is_valid_cached_p0_eval(res_p0_dir: Path, spec_obj: ExperimentSpec) -> bool:
+    """Validate cached P0 evaluation metrics, compressed paired archive, and dedicated eval-GPU provenance (`Astra R2-P1-3`)."""
+    rid = spec_obj.run_id
+    mp = res_p0_dir / f"metrics_{rid}.json"
+    prov_p = res_p0_dir / f"p0_eval_gpu_provenance_{rid}.json"
+    if not mp.is_file() or not prov_p.is_file():
+        return False
+    try:
+        _strict_verify_metrics_and_paired(mp, expected_benchmarks=CORE6_BENCHMARKS, expected_run_id=rid)
+        verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, rid)
+        m_doc = json.loads(mp.read_text(encoding="utf-8"))
+        if spec_obj.spec_hash and str(m_doc.get("spec_hash") or "") not in ("", spec_obj.spec_hash):
+            return False
+        p_doc = json.loads(prov_p.read_text(encoding="utf-8"))
+        if str(p_doc.get("run_id") or "") != rid:
+            return False
+        _extract_single_assigned_gpu_uuid_from_hw(p_doc.get("eval_hardware_and_stack"), f"cached P0 ({rid})")
+        return True
+    except Exception:
+        return False
+
+
+def _is_valid_cached_audit_eval(
+    res_dir: Path,
+    run_id: str,
+    *,
+    expected_q_sha: str,
+    expected_a_sha: str,
+    expected_gold_sha: str,
+) -> bool:
+    """Validate cached Three-Score audit metrics, 1600-item Heldout paired, and 1319-item GSM8K paired (`Astra R2-P1-3`)."""
+    am_p = res_dir / f"audit_metrics_{run_id}.json"
+    hp_p = res_dir / f"audit_heldout1600_paired_{run_id}.json"
+    gp_p = res_dir / f"audit_gsm8k_paired_{run_id}.json"
+    if not (am_p.is_file() and hp_p.is_file() and gp_p.is_file()):
+        return False
+    try:
+        am_doc = json.loads(am_p.read_text(encoding="utf-8"))
+        if str(am_doc.get("run_id") or "") != run_id:
+            return False
+        _extract_single_assigned_gpu_uuid_from_hw(am_doc.get("hardware_and_stack"), f"cached audit ({run_id})")
+        hp_doc = json.loads(hp_p.read_text(encoding="utf-8"))
+        if (
+            len(hp_doc.get("ids") or ()) != 1600
+            or len(hp_doc.get("fair_first_answer_correct") or ()) != 1600
+            or hp_doc.get("questions_sha256") != expected_q_sha
+            or hp_doc.get("answers_sha256") != expected_a_sha
+            or hp_doc.get("gold_map_sha256") != expected_gold_sha
+        ):
+            return False
+        gp_norm = normalize_gsm8k_paired_records(json.loads(gp_p.read_text(encoding="utf-8")), ctx=f"cached GSM8K ({run_id})")
+        return len(gp_norm["ids"]) == 1319
+    except Exception:
+        return False
 
 
 def phase_run_step3_fleet(
@@ -1989,6 +2143,7 @@ def phase_run_step3_fleet(
     broker: PrivateHfCredentialBroker,
     slots: Sequence[LogicalGpuSlot],
     attempt_id: str = "",
+    expected_corpora_manifest_sha256: str = "",
 ) -> Dict[str, Any]:
     """
     Execute the 21 Step-3 training runs across `slots`, archive all verified bundles via a single
@@ -2001,18 +2156,64 @@ def phase_run_step3_fleet(
     is_per_rank = (len(slots) == 1) and (total_slots > 1)
     is_coordinator = (not is_per_rank) or (slots[0].slot_index == 0)
 
-    clean_attempt = str(attempt_id or "").strip()
-    if is_per_rank and not clean_attempt:
-        raise ValueError("`per_rank` mode requires an explicit non-empty `--attempt_id` (`Astra R1-3` & `Opus P1-3`)!")
-    if not clean_attempt:
-        clean_attempt = f"np_{int(time.time())}_{os.getpid()}"
-    if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", clean_attempt) is None:
-        raise ValueError(f"Invalid --attempt_id={clean_attempt!r}; use alphanumeric/underscore/dash!")
-
-    barrier_dir = w_dir / "barriers_step3" / clean_attempt
+    clean_attempt = validate_step3_attempt_id(attempt_id, require_explicit=is_per_rank)
+    barriers_root = (w_dir / "barriers_step3").resolve()
+    barriers_root.mkdir(parents=True, exist_ok=True)
+    barrier_dir = (barriers_root / clean_attempt).resolve()
+    if barrier_dir.parent != barriers_root:
+        raise RuntimeError(f"Path traversal blocked on barrier_dir={barrier_dir} (parent != {barriers_root})!")
     if not is_per_rank:
-        shutil.rmtree(barrier_dir, ignore_errors=True)
-    barrier_dir.mkdir(parents=True, exist_ok=True)
+        if barrier_dir.exists():
+            shutil.rmtree(barrier_dir)
+        barrier_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        barrier_dir.mkdir(parents=True, exist_ok=True)
+        my_slot_idx = slots[0].slot_index
+        impossible_pre_init = [
+            p.name
+            for p in sorted(barrier_dir.glob("*.json"))
+            if (
+                (is_coordinator and not p.name.startswith("RANK_INIT_"))
+                or p.name
+                in {
+                    f"RANK_INIT_{my_slot_idx}.json",
+                    f"RANK_TRAIN_DONE_{my_slot_idx}.json",
+                    f"RANK_TRAIN_FAILED_{my_slot_idx}.json",
+                    f"RANK_EVAL_DONE_{my_slot_idx}.json",
+                    f"RANK_EVAL_FAILED_{my_slot_idx}.json",
+                    "HF_TRAIN_COMMITTED.json",
+                    "HF_TRAIN_COMMIT_FAILED.json",
+                    "HF_EVAL_COMMITTED.json",
+                    "HF_EVAL_COMMIT_FAILED.json",
+                }
+            )
+        ]
+        if impossible_pre_init:
+            if is_coordinator:
+                (barrier_dir / "STAGE_FAILED_REUSED_ATTEMPT.json").write_text(
+                    json.dumps({"attempt_id": clean_attempt, "stale_markers": impossible_pre_init[:5]}),
+                    encoding="utf-8",
+                )
+            raise RuntimeError(
+                f"Refusing to reuse non-empty per_rank --attempt_id={clean_attempt!r} on slot {my_slot_idx} "
+                f"containing stale barrier markers {impossible_pre_init[:5]} (`Astra R2-P1-1` & `Opus P2-b`)! "
+                "Supply a fresh --attempt_id."
+            )
+        rank_claim_p = barrier_dir / f"RANK_INIT_{my_slot_idx}.json"
+        try:
+            fd_claim = os.open(str(rank_claim_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as exc_claim:
+            if is_coordinator:
+                (barrier_dir / "STAGE_FAILED_REUSED_ATTEMPT.json").write_text(
+                    json.dumps({"attempt_id": clean_attempt, "stale_markers": [rank_claim_p.name]}),
+                    encoding="utf-8",
+                )
+            raise RuntimeError(
+                f"Refusing to reuse non-empty per_rank --attempt_id={clean_attempt!r} on slot {my_slot_idx} "
+                f"({rank_claim_p.name} already exists; `Astra R2-P1-1` & `Opus P2-b`)! Supply a fresh --attempt_id."
+            ) from exc_claim
+        with os.fdopen(fd_claim, "w", encoding="utf-8") as cf:
+            cf.write(json.dumps({"attempt_id": clean_attempt, "slot_index": my_slot_idx, "ts": time.time()}))
 
     corp_dir = w_dir / "step3_corpora"
     local_models = w_dir / "local_models"
@@ -2028,21 +2229,28 @@ def phase_run_step3_fleet(
                 for rel in sorted(f for f in rfiles if f.startswith(f"{STEP3_CORPORA_HF_DIR}/")):
                     src = broker.download_private_file(filename=rel, revision=rev, cache_dir=w_dir / "tmp" / "_hf_dl")
                     shutil.copy2(src, corp_dir / Path(rel).name)
-            verify_step3_corpora_against_manifest(corp_dir)
-            (barrier_dir / "STAGE_READY.json").write_text(json.dumps({"ts": time.time()}), encoding="utf-8")
+            verify_step3_corpora_against_manifest(corp_dir, expected_manifest_sha256=expected_corpora_manifest_sha256)
+            (barrier_dir / "STAGE_READY.json").write_text(
+                json.dumps({"attempt_id": clean_attempt, "ts": time.time()}), encoding="utf-8"
+            )
         except Exception as exc_st:
-            (barrier_dir / "STAGE_FAILED.json").write_text(json.dumps({"error": repr(exc_st)}), encoding="utf-8")
+            (barrier_dir / "STAGE_FAILED.json").write_text(
+                json.dumps({"attempt_id": clean_attempt, "error": repr(exc_st)}), encoding="utf-8"
+            )
             raise
     else:
         _wait_for_barrier_file(
             barrier_dir / "STAGE_READY.json",
+            expected_attempt_id=clean_attempt,
             fail_glob_dir=barrier_dir,
             fail_glob_pattern="STAGE_FAILED*.json",
             label="rank-0 model/corpora staging",
         )
         verify_staged_local_model_eos_contracts(local_models, load_tokenizers=True)
 
-    verified_corp_shas = verify_step3_corpora_against_manifest(corp_dir)
+    verified_corp_shas = verify_step3_corpora_against_manifest(
+        corp_dir, expected_manifest_sha256=expected_corpora_manifest_sha256
+    )
 
     specs = build_step3_specs(local_models_root=local_models)
     specs_by_id = {sp.run_id: sp for sp in specs}
@@ -2121,12 +2329,14 @@ def phase_run_step3_fleet(
                 (rdir / "resume_state.pt").unlink(missing_ok=True)
                 done_ids.append(rid)
             (barrier_dir / f"RANK_TRAIN_DONE_{s_idx}.json").write_text(
-                json.dumps({"slot_index": s_idx, "done_ids": done_ids, "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "done_ids": done_ids, "ts": time.time()}),
+                encoding="utf-8",
             )
             return done_ids
         except Exception as exc_tr:
             (barrier_dir / f"RANK_TRAIN_FAILED_{s_idx}.json").write_text(
-                json.dumps({"slot_index": s_idx, "error": repr(exc_tr), "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "error": repr(exc_tr), "ts": time.time()}),
+                encoding="utf-8",
             )
             raise
 
@@ -2138,6 +2348,7 @@ def phase_run_step3_fleet(
         for idx in range(total_slots):
             _wait_for_barrier_file(
                 barrier_dir / f"RANK_TRAIN_DONE_{idx}.json",
+                expected_attempt_id=clean_attempt,
                 fail_glob_dir=barrier_dir,
                 fail_glob_pattern="RANK_TRAIN_FAILED_*.json",
                 label="per_rank training completion",
@@ -2164,13 +2375,18 @@ def phase_run_step3_fleet(
                 operations=train_upload_ops,
                 commit_message=f"[neo-step3] Archive all {len(specs)} trained bundles ({len(train_upload_ops)} files)",
             )
-            (barrier_dir / "HF_TRAIN_COMMITTED.json").write_text(json.dumps({"ts": time.time()}), encoding="utf-8")
+            (barrier_dir / "HF_TRAIN_COMMITTED.json").write_text(
+                json.dumps({"attempt_id": clean_attempt, "ts": time.time()}), encoding="utf-8"
+            )
         except Exception as exc_tc:
-            (barrier_dir / "HF_TRAIN_COMMIT_FAILED.json").write_text(json.dumps({"error": repr(exc_tc)}), encoding="utf-8")
+            (barrier_dir / "HF_TRAIN_COMMIT_FAILED.json").write_text(
+                json.dumps({"attempt_id": clean_attempt, "error": repr(exc_tc)}), encoding="utf-8"
+            )
             raise
     else:
         _wait_for_barrier_file(
             barrier_dir / "HF_TRAIN_COMMITTED.json",
+            expected_attempt_id=clean_attempt,
             fail_glob_dir=barrier_dir,
             fail_glob_pattern="HF_TRAIN_COMMIT_FAILED*.json",
             label="rank-0 training HF commit",
@@ -2181,6 +2397,12 @@ def phase_run_step3_fleet(
     for pil in STEP3_PILLARS:
         pillars_for_slot[plan["pillar_eval_slots"][pil.pillar_id]].append(pil)
 
+    exp_hq_sha = verified_corp_shas[hq_p.name]
+    exp_ha_sha = verified_corp_shas[ha_p.name]
+    exp_hgold_sha = compute_heldout1600_normalized_gold_map_sha256(
+        [json.loads(ln) for ln in ha_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    )
+
     def _eval_one_p0_subprocess(
         *,
         slot: LogicalGpuSlot,
@@ -2189,8 +2411,11 @@ def phase_run_step3_fleet(
         probe_jsonl: Optional[Path],
         is_orig_eval_only: bool,
     ) -> None:
-        if (res_p0_dir / f"metrics_{spec_obj.run_id}.json").is_file():
+        if _is_valid_cached_p0_eval(res_p0_dir, spec_obj):
             return
+        for stale_p in res_p0_dir.glob(f"*_{spec_obj.run_id}*"):
+            if stale_p.is_file():
+                stale_p.unlink()
         env_p0 = build_sanitized_worker_env(
             work_dir=w_dir,
             slot=slot,
@@ -2205,20 +2430,27 @@ def phase_run_step3_fleet(
                 "spec": asdict(spec_obj),
                 "runs_dir": str(runs_dir),
                 "res_p0_dir": str(res_p0_dir),
-                "dataset_jsonl": str(dataset_jsonl) if dataset_jsonl else None,
+                "dataset_jsonl": str(dataset_jsonl) if dataset_jsonl else "",
                 "probe_jsonl": str(probe_jsonl) if probe_jsonl else None,
                 "is_orig": bool(is_orig_eval_only),
             }
         )
         code = (
-            "import json, sys; "
-            "from neo_modern.orchestrator import ExperimentSpec, run_single_experiment; "
+            "import json, sys; from pathlib import Path; "
+            "from neo_modern.contract_audit_eval import _collect_hardware_and_stack_provenance; "
+            "from neo_modern.orchestrator import ExperimentSpec, detect_hardware_profile, run_single_experiment; "
+            "from neo_modern.step3_scale_crossfamily_fleet import assert_not_dev_shm_path; "
             "kw = json.loads(sys.argv[1]); "
             "sp = ExperimentSpec(**kw['spec']); "
+            "prof = detect_hardware_profile(); "
+            "assert_not_dev_shm_path(prof.merged_temp_root, 'profile.merged_temp_root'); "
+            "hw_ev = _collect_hardware_and_stack_provenance(); "
             "run_single_experiment("
             "sp, dataset_jsonl=kw['dataset_jsonl'], probe_jsonl=kw['probe_jsonl'], "
-            "output_root=kw['runs_dir'], results_dir=kw['res_p0_dir'], "
-            "eval_pending_only=(not kw['is_orig']), skip_blind_freeze_barrier=True, hf_sync=False)"
+            "output_root=kw['runs_dir'], results_dir=kw['res_p0_dir'], profile=prof, "
+            "eval_pending_only=(not kw['is_orig']), skip_blind_freeze_barrier=True, hf_sync=False); "
+            "(Path(kw['res_p0_dir']) / f'p0_eval_gpu_provenance_{sp.run_id}.json').write_text("
+            "json.dumps({'run_id': sp.run_id, 'eval_hardware_and_stack': hw_ev}, indent=2))"
         )
         _run_sanitized_subprocess(
             [sys.executable, "-u", "-c", code, payload],
@@ -2226,6 +2458,8 @@ def phase_run_step3_fleet(
             broker=broker,
             log_path=w_dir / "logs" / f"eval_p0_{spec_obj.run_id}_slot{slot.slot_index}.log",
         )
+        if not _is_valid_cached_p0_eval(res_p0_dir, spec_obj):
+            raise RuntimeError(f"Post-eval P0 artifact/provenance validation failed for {spec_obj.run_id}!")
 
     def _eval_one_audit_subprocess(
         *,
@@ -2237,7 +2471,13 @@ def phase_run_step3_fleet(
         peft_dir: Optional[Path] = None,
         max_lora_rank: int = 64,
     ) -> None:
-        if (res_dir / f"audit_metrics_{run_id}.json").is_file():
+        if _is_valid_cached_audit_eval(
+            res_dir,
+            run_id,
+            expected_q_sha=exp_hq_sha,
+            expected_a_sha=exp_ha_sha,
+            expected_gold_sha=exp_hgold_sha,
+        ):
             return
         env_ev = build_sanitized_worker_env(
             work_dir=w_dir,
@@ -2278,6 +2518,14 @@ def phase_run_step3_fleet(
             broker=broker,
             log_path=w_dir / "logs" / f"eval_{run_id}_slot{slot.slot_index}.log",
         )
+        if not _is_valid_cached_audit_eval(
+            res_dir,
+            run_id,
+            expected_q_sha=exp_hq_sha,
+            expected_a_sha=exp_ha_sha,
+            expected_gold_sha=exp_hgold_sha,
+        ):
+            raise RuntimeError(f"Post-eval Three-Score/Heldout-1600 validation failed for {run_id}!")
 
     def _eval_slot_worker(slot: LogicalGpuSlot) -> List[str]:
         s_idx = slot.slot_index
@@ -2297,6 +2545,7 @@ def phase_run_step3_fleet(
                     probe_tag=pil.probe_tag,
                     teacher_model=str(tea_p),
                     student_model=str(stu_base_p),
+                    eval_only_model_source=str(stu_base_p),
                     parameterization="full",
                     scaling_rule="none",
                     lora_rank=0,
@@ -2358,12 +2607,14 @@ def phase_run_step3_fleet(
                     finally:
                         shutil.rmtree(merged_tmp, ignore_errors=True)
             (barrier_dir / f"RANK_EVAL_DONE_{s_idx}.json").write_text(
-                json.dumps({"slot_index": s_idx, "evaluated": evaluated, "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "evaluated": evaluated, "ts": time.time()}),
+                encoding="utf-8",
             )
             return evaluated
         except Exception as exc_ev:
             (barrier_dir / f"RANK_EVAL_FAILED_{s_idx}.json").write_text(
-                json.dumps({"slot_index": s_idx, "error": repr(exc_ev), "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "error": repr(exc_ev), "ts": time.time()}),
+                encoding="utf-8",
             )
             raise
 
@@ -2375,6 +2626,7 @@ def phase_run_step3_fleet(
         for idx in range(total_slots):
             _wait_for_barrier_file(
                 barrier_dir / f"RANK_EVAL_DONE_{idx}.json",
+                expected_attempt_id=clean_attempt,
                 fail_glob_dir=barrier_dir,
                 fail_glob_pattern="RANK_EVAL_FAILED_*.json",
                 label="per_rank evaluation completion",
@@ -2387,7 +2639,12 @@ def phase_run_step3_fleet(
             eval_ops.extend(
                 (f"{STEP3_RESULTS_HF_DIR}/p0/{p.name}", p)
                 for p in sorted(res_p0_dir.iterdir())
-                if p.is_file() and (p.name.startswith("metrics_") or p.name.startswith("paired_"))
+                if p.is_file()
+                and (
+                    p.name.startswith("metrics_")
+                    or p.name.startswith("paired_")
+                    or p.name.startswith("p0_eval_gpu_provenance_")
+                )
             )
             if eval_ops:
                 commit_ev = broker.commit_files_atomic(
@@ -2395,14 +2652,17 @@ def phase_run_step3_fleet(
                     commit_message=f"[neo-step3] Upload single-card per-pillar P0 + Three-Score + Heldout-1600 ({len(eval_ops)} files)",
                 )
             (barrier_dir / "HF_EVAL_COMMITTED.json").write_text(
-                json.dumps({"commit": commit_ev, "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "commit": commit_ev, "ts": time.time()}), encoding="utf-8"
             )
         except Exception as exc_ec:
-            (barrier_dir / "HF_EVAL_COMMIT_FAILED.json").write_text(json.dumps({"error": repr(exc_ec)}), encoding="utf-8")
+            (barrier_dir / "HF_EVAL_COMMIT_FAILED.json").write_text(
+                json.dumps({"attempt_id": clean_attempt, "error": repr(exc_ec)}), encoding="utf-8"
+            )
             raise
     else:
         _wait_for_barrier_file(
             barrier_dir / "HF_EVAL_COMMITTED.json",
+            expected_attempt_id=clean_attempt,
             fail_glob_dir=barrier_dir,
             fail_glob_pattern="HF_EVAL_COMMIT_FAILED*.json",
             label="rank-0 evaluation HF commit",
@@ -2423,8 +2683,6 @@ def phase_analyze_step3(
     broker: PrivateHfCredentialBroker,
 ) -> Dict[str, Any]:
     """Download all Step-3 paired results from one pinned Private HF revision and synthesize contrasts."""
-    from .tools.run_post_review_campaign import compute_authenticated_heldout_gold_map_sha256
-
     verify_step3_preregistration_binding()
     w_dir = assert_not_dev_shm_path(work_dir, "work_dir")
     rev = broker.verify_private_repo_and_get_revision()
@@ -2440,7 +2698,8 @@ def phase_analyze_step3(
     )
     exp_q_sha = hashlib.sha256(hq_lp.read_bytes()).hexdigest()
     exp_a_sha = hashlib.sha256(ha_lp.read_bytes()).hexdigest()
-    exp_gold_sha = compute_authenticated_heldout_gold_map_sha256(ha_lp)
+    ha_rows = [json.loads(ln) for ln in ha_lp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    exp_gold_sha = compute_heldout1600_normalized_gold_map_sha256(ha_rows)
 
     specs = build_step3_specs()
     audit_by_run: Dict[str, Dict[str, Any]] = {}
@@ -2448,6 +2707,7 @@ def phase_analyze_step3(
     gsm_by_run: Dict[str, Any] = {}
     p0_by_run: Dict[str, Dict[str, Any]] = {}
     p0_paired_by_run: Dict[str, Dict[str, Dict[str, float]]] = {}
+    p0_eval_prov_by_run: Dict[str, Dict[str, Any]] = {}
 
     student_ids = {pil.orig_run_id for pil in STEP3_PILLARS} | {sp.run_id for sp in specs}
     teacher_ids = {pil.teacher_audit_run_id for pil in STEP3_PILLARS}
@@ -2466,10 +2726,14 @@ def phase_analyze_step3(
 
     for rid in sorted(student_ids):
         rel_m = f"{STEP3_RESULTS_HF_DIR}/p0/metrics_{rid}.json"
-        if rel_m not in rfiles:
-            raise RuntimeError(f"Missing mandatory Step-3 P0 metrics on Private HF: {rel_m} @ {rev[:12]}")
+        rel_prov = f"{STEP3_RESULTS_HF_DIR}/p0/p0_eval_gpu_provenance_{rid}.json"
+        for req_rel in (rel_m, rel_prov):
+            if req_rel not in rfiles:
+                raise RuntimeError(f"Missing mandatory Step-3 P0 artifact on Private HF: {req_rel} @ {rev[:12]}")
         lp_m = broker.download_private_file(filename=rel_m, revision=rev, cache_dir=dl_dir)
         p0_by_run[rid] = json.loads(lp_m.read_text(encoding="utf-8"))
+        lp_prov = broker.download_private_file(filename=rel_prov, revision=rev, cache_dir=dl_dir)
+        p0_eval_prov_by_run[rid] = json.loads(lp_prov.read_text(encoding="utf-8"))
 
         paired_candidates = [
             f"{STEP3_RESULTS_HF_DIR}/p0/paired_{rid}{ext}" for ext in (".jsonl.zst", ".jsonl.gz", ".jsonl")
@@ -2487,6 +2751,7 @@ def phase_analyze_step3(
         gsm8k_paired_by_run=gsm_by_run,
         p0_metrics_by_run=p0_by_run,
         p0_paired_by_run=p0_paired_by_run,
+        p0_eval_provenance_by_run=p0_eval_prov_by_run,
         expected_heldout_q_sha=exp_q_sha,
         expected_heldout_a_sha=exp_a_sha,
         expected_heldout_gold_sha=exp_gold_sha,
@@ -2512,6 +2777,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hf_token_file", default="")
     p.add_argument("--execution_mode", choices=["node_pool", "per_rank"], default="node_pool")
     p.add_argument("--attempt_id", default="")
+    p.add_argument("--expected_corpora_manifest_sha256", default="")
     p.add_argument("--probe_unmasked_device_count", type=int, default=None)
     p.add_argument("--_internal_vllm_teacher_worker", action="store_true")
     p.add_argument("--worker_in", default="")
@@ -2574,6 +2840,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             broker=broker,
             slots=slots,
             attempt_id=args.attempt_id,
+            expected_corpora_manifest_sha256=args.expected_corpora_manifest_sha256,
         )
         print(json.dumps(res, indent=2))
         return 0

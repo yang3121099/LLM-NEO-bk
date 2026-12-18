@@ -1,6 +1,6 @@
 # Pre-Registered Step 3 (`8×H200` `Fleet-v4.2`): Multi-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) Confirmatory Extension
 
-- **Pre-Registration Version**: `step3_8xh200_fleet_v42_v1.0_locked`
+- **Pre-Registration Version**: `step3_8xh200_fleet_v42_v1.1_locked`
 - **Parent Base Commit**: `9921db1980d7502562453718342106db0db0095d` (`addendum_3_v2.11_locked` — all 12 core & frozen files preserved byte-for-byte)
 - **Target Manuscript**: *What Does a Chat Teacher Transfer to a Base Student? Separating Trajectory Transfer from Interface Contracts in Language Model Distillation* (`#1 TACL -> #2 IEEE TASLP`)
 
@@ -45,7 +45,7 @@ All paired evaluations within each Pillar (`Orig` Row 1 + all trained Pillar stu
 
 ```json
 {
-  "step3_version": "step3_8xh200_fleet_v42_v1.0_locked",
+  "step3_version": "step3_8xh200_fleet_v42_v1.1_locked",
   "step3_implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
@@ -59,7 +59,7 @@ All paired evaluations within each Pillar (`Orig` Row 1 + all trained Pillar stu
     "neo_modern/probes.py": "221dd522c0b609c1c141fac9eae8d109ddb5b506bbe061667cfb885ec08ee3ea",
     "neo_modern/stage2_specs.py": "6033987c89bf14e0ddef25455ea9886e40f0bcf2ce8d5eb46ce4a76ddc4d5676",
     "neo_modern/tools/wave3_decisive_verification.py": "3953820020caf523f37c2afe8a22e062030bae2adb175d8e98c5a00ef46818cb",
-    "neo_modern/step3_scale_crossfamily_fleet.py": "e14a1b186f7f4029e78741047ca1d66ae156256192b02c5eafbe077e3c97a742"
+    "neo_modern/step3_scale_crossfamily_fleet.py": "951c532dc213a8c10870b616da4657d07ea97fd8142beb7c42a186544709ca8b"
   }
 }
 ```

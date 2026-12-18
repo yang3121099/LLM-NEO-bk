@@ -1,6 +1,6 @@
 """Step-3 Large-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) `Fleet-v4.2` Runner.
 
-Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.4`) while preserving
+Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.5`) while preserving
 100% byte-for-byte immutability of all 12 `Addendum 3 v2.11` locked files (`eval_harness.py`,
 `data_pipeline.py`, `contract_audit_eval.py`, `step2_supervision_matrix.py`, `train_kd.py`, etc.):
 
@@ -85,7 +85,7 @@ from .train_kd import merge_saved_bundle_to_export_dir, tokenize_and_validate_sf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.4_locked"
+EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.5_locked"
 PRIVATE_HF_REPO = "yang31210999/gemini-icml2027-ops"
 PRIVATE_HF_SUBDIR = "llm_neo_stage2_2027"
 STEP2_CORPORA_HF_DIR = f"{PRIVATE_HF_SUBDIR}/step2_corpora"
@@ -1397,6 +1397,15 @@ def _assert_spec_hash16(val: Any, label: str) -> str:
     if re.fullmatch(r"[0-9a-f]{16,64}", s) is None:
         raise RuntimeError(f"Missing or malformed spec_hash for {label}: {val!r} (`Astra R4-P1-2`)!")
     return s
+
+
+def _extract_train_done_spec_hash(td_doc: Mapping[str, Any]) -> str:
+    """
+    Extract `spec_hash` from locked `train_kd.py:3107-3121` `TRAIN_DONE.json`, where `spec_hash` is recorded
+    under `provenance.spec_hash` (`Astra R5-P0` fix!).
+    """
+    prov = td_doc.get("provenance") if isinstance(td_doc.get("provenance"), Mapping) else {}
+    return str(prov.get("spec_hash") or td_doc.get("spec_hash") or "").strip()
 
 
 def analyze_step3_paired_contrasts(
@@ -2765,7 +2774,7 @@ def phase_run_step3_fleet(
                     act_file_w = compute_model_dir_weights_sha256(w_p)
                     if (
                         int(td_doc.get("completed_steps", 0)) == int(sp.max_steps or 625)
-                        and str(td_doc.get("spec_hash") or "") == sp.spec_hash
+                        and _extract_train_done_spec_hash(td_doc) == sp.spec_hash
                         and td_doc.get("dataset_sha256") == exp_ds_sha
                         and td_doc.get("probe_sha256") == exp_pr_sha
                         and act_file_w == str(td_doc.get("weights_sha256") or "")
@@ -2807,9 +2816,15 @@ def phase_run_step3_fleet(
                 )
                 w_sha = compute_model_dir_weights_sha256(w_p)
                 td_doc = json.loads(td_p.read_text(encoding="utf-8"))
-                exp_w = str(td_doc.get("weights_sha256") or "")
-                if exp_w and exp_w != w_sha:
+                exp_w = _assert_64hex(td_doc.get("weights_sha256"), f"TRAIN_DONE[{rid}].weights_sha256")
+                if exp_w != w_sha:
                     raise RuntimeError(f"Post-train weights_sha256 mismatch on {rid}: {w_sha} != {exp_w}")
+                if _extract_train_done_spec_hash(td_doc) != sp.spec_hash:
+                    raise RuntimeError(
+                        f"Post-train provenance.spec_hash mismatch on {rid}: {_extract_train_done_spec_hash(td_doc)!r} != {sp.spec_hash!r}"
+                    )
+                if td_doc.get("dataset_sha256") != exp_ds_sha or td_doc.get("probe_sha256") != exp_pr_sha:
+                    raise RuntimeError(f"Post-train dataset/probe SHA mismatch in TRAIN_DONE.json on {rid}!")
                 (rdir / "resume_state.pt").unlink(missing_ok=True)
                 b_dig_p.write_text(
                     json.dumps(
@@ -3377,9 +3392,15 @@ def phase_analyze_step3(
             raise RuntimeError(f"Remote TRAIN_DONE completed_steps != {sp.max_steps} for {sp.run_id}!")
         exp_ds_fn = f"{sp.dataset_tag}.jsonl"
         exp_pr_fn = f"{sp.probe_tag}.jsonl"
-        if td_doc.get("dataset_sha256") != corpora_shas.get(exp_ds_fn) or td_doc.get("probe_sha256") != corpora_shas.get(exp_pr_fn):
-            raise RuntimeError(f"Remote TRAIN_DONE dataset/probe SHA mismatch against corpora manifest on {sp.run_id}!")
-        td_sh = _assert_spec_hash16(td_doc.get("spec_hash"), f"TRAIN_DONE[{sp.run_id}].spec_hash")
+        man_ds_sha = _assert_64hex(corpora_shas.get(exp_ds_fn), f"step3_corpora_manifest[{exp_ds_fn!r}]")
+        man_pr_sha = _assert_64hex(corpora_shas.get(exp_pr_fn), f"step3_corpora_manifest[{exp_pr_fn!r}]")
+        td_ds_sha = _assert_64hex(td_doc.get("dataset_sha256"), f"TRAIN_DONE[{sp.run_id}].dataset_sha256")
+        td_pr_sha = _assert_64hex(td_doc.get("probe_sha256"), f"TRAIN_DONE[{sp.run_id}].probe_sha256")
+        bd_ds_sha = _assert_64hex(bd_doc.get("dataset_sha256"), f"step3_bundle_digests[{sp.run_id}].dataset_sha256")
+        bd_pr_sha = _assert_64hex(bd_doc.get("probe_sha256"), f"step3_bundle_digests[{sp.run_id}].probe_sha256")
+        if td_ds_sha != man_ds_sha or bd_ds_sha != man_ds_sha or td_pr_sha != man_pr_sha or bd_pr_sha != man_pr_sha:
+            raise RuntimeError(f"Remote TRAIN_DONE / bundle_digests dataset or probe SHA mismatch on {sp.run_id} (`Astra R5-P1`)!")
+        td_sh = _assert_spec_hash16(_extract_train_done_spec_hash(td_doc), f"TRAIN_DONE[{sp.run_id}].provenance.spec_hash")
         bd_sh = _assert_spec_hash16(bd_doc.get("spec_hash"), f"step3_bundle_digests[{sp.run_id}].spec_hash")
         td_fw = _assert_64hex(td_doc.get("weights_sha256"), f"TRAIN_DONE[{sp.run_id}].weights_sha256")
         bd_fw = _assert_64hex(bd_doc.get("adapter_file_weights_sha256"), f"step3_bundle_digests[{sp.run_id}].adapter_file_weights_sha256")

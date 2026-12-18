@@ -1,4 +1,4 @@
-"""Unit tests for Step-3 `8xH200` `Fleet-v4.2` Multi-Scale & Cross-Family Distillation Module (`v1.4`)."""
+"""Unit tests for Step-3 `8xH200` `Fleet-v4.2` Multi-Scale & Cross-Family Distillation Module (`v1.5`)."""
 
 from __future__ import annotations
 
@@ -24,9 +24,12 @@ from neo_modern.step3_scale_crossfamily_fleet import (
     MANDATORY_STEP3_CORPORA_FILES,
     REPO_ROOT,
     SECRET_ENV_KEYS,
+    STEP3_CORPORA_HF_DIR,
     STEP3_GAMMA05_LR,
     STEP3_PILLARS,
     STEP3_PINNED_STEP2_ASSET_MAP,
+    STEP3_RESULTS_HF_DIR,
+    STEP3_RUNS_HF_DIR,
     LogicalGpuSlot,
     PrivateHfCredentialBroker,
     _establish_step3_barrier_cohort,
@@ -42,6 +45,7 @@ from neo_modern.step3_scale_crossfamily_fleet import (
     compute_heldout1600_normalized_gold_map_sha256,
     load_p0_paired_archive_records,
     parse_outer_cuda_visible_devices,
+    phase_analyze_step3,
     phase_prepare_step3_assets,
     phase_run_step3_fleet,
     plan_step3_slot_assignments,
@@ -58,7 +62,7 @@ from neo_modern.step3_scale_crossfamily_fleet import (
 def test_step3_13file_preregistration_sha256_lock_and_heldout_manifest_auth(tmp_path: Path) -> None:
     verified = verify_step3_preregistration_binding()
     assert len(verified) == 13
-    assert EXPECTED_STEP3_VERSION == "step3_8xh200_fleet_v42_v1.4_locked"
+    assert EXPECTED_STEP3_VERSION == "step3_8xh200_fleet_v42_v1.5_locked"
     assert "neo_modern/step3_scale_crossfamily_fleet.py" in verified
     assert "neo_modern/eval_harness.py" in verified
 
@@ -701,3 +705,218 @@ def test_real_8gpu_cross_slot_provenance_pinned_hashes_and_core6_synthesis(tmp_p
             pinned_provenance_by_run=pinned_prov_by_run,
             n_boot=20,
         )
+
+
+def test_phase_analyze_step3_e2e_real_trainer_schema_and_missing_digest_rejection(tmp_path: Path) -> None:
+    """
+    End-to-end integration test for `phase_analyze_step3` using a mocked `PrivateHfCredentialBroker` and the
+    EXACT `train_kd.py:3107-3121` `TRAIN_DONE.json` schema (`provenance.spec_hash` ONLY, no top-level `spec_hash`!)
+    plus `None == None` missing `dataset_sha256` rejection (`Astra R5-P0` & `Astra R5-P1`).
+    """
+    local_models_mock = Path("/var/tmp/neo_step3_h200/local_models")
+    specs_trained = build_step3_specs(local_models_root=local_models_mock)
+    remote_store = tmp_path / "remote_hf_repo"
+    remote_store.mkdir(parents=True)
+
+    def _put_remote(rel_path: str, content: str) -> bytes:
+        fp = remote_store / rel_path
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        raw = content.encode("utf-8")
+        fp.write_bytes(raw)
+        return raw
+
+    hq_lines = "\n".join(json.dumps({"id": f"mh_{i}", "question": f"Q{i}?"}) for i in range(1600)) + "\n"
+    ha_lines = "\n".join(json.dumps({"id": f"mh_{i}", "answer": str(i)}) for i in range(1600)) + "\n"
+    hq_b = _put_remote(f"{STEP3_CORPORA_HF_DIR}/math_heldout_1600_questions.jsonl", hq_lines)
+    ha_b = _put_remote(f"{STEP3_CORPORA_HF_DIR}/math_heldout_1600_answers.jsonl", ha_lines)
+    hq_sha = hashlib.sha256(hq_b).hexdigest()
+    ha_sha = hashlib.sha256(ha_b).hexdigest()
+    gold_sha = compute_heldout1600_normalized_gold_map_sha256([json.loads(l) for l in ha_lines.splitlines() if l.strip()])
+
+    corpora_shas = {}
+    for fn in MANDATORY_STEP3_CORPORA_FILES:
+        if fn == "math_heldout_1600_questions.jsonl":
+            corpora_shas[fn] = hq_sha
+        elif fn == "math_heldout_1600_answers.jsonl":
+            corpora_shas[fn] = ha_sha
+        else:
+            corpora_shas[fn] = hashlib.sha256(f"corpus:{fn}".encode()).hexdigest()
+
+    _put_remote(
+        f"{STEP3_CORPORA_HF_DIR}/step3_corpora_manifest.json",
+        json.dumps({"step3_version": EXPECTED_STEP3_VERSION, "corpora_sha256": corpora_shas}),
+    )
+
+    alias_w = {
+        alias: hashlib.sha256(f"alias_weights:{alias}".encode()).hexdigest()
+        for alias in EXPECTED_ALIAS_EOS_SETS
+    }
+    orig_sh = {
+        pil.orig_run_id: build_step3_orig_p0_spec(pil, local_models_root=local_models_mock).spec_hash
+        for pil in STEP3_PILLARS
+    }
+    _put_remote(
+        f"{STEP3_RESULTS_HF_DIR}/step3_pinned_model_digests.json",
+        json.dumps({"step3_version": EXPECTED_STEP3_VERSION, "alias_weights_sha256": alias_w, "orig_p0_spec_hash": orig_sh}),
+    )
+
+    for sp in specs_trained:
+        fw = hashlib.sha256(f"adapter_file:{sp.run_id}".encode()).hexdigest()
+        dw = hashlib.sha256(f"bundle_dir:{sp.run_id}".encode()).hexdigest()
+        ds_sha = corpora_shas[f"{sp.dataset_tag}.jsonl"]
+        pr_sha = corpora_shas[f"{sp.probe_tag}.jsonl"]
+        # Exact `train_kd.py:3107-3121` schema: `spec_hash` ONLY inside `provenance`, NOT top-level (`Astra R5-P0`)!
+        td_payload = {
+            "run_id": sp.run_id,
+            "status": "train_completed",
+            "target_steps": 625,
+            "completed_steps": 625,
+            "steps": 625,
+            "effective_supervised_tokens": 5200000,
+            "weights_sha256": fw,
+            "training_hash": hashlib.sha256(f"th:{sp.run_id}".encode()).hexdigest()[:16],
+            "dataset_sha256": ds_sha,
+            "probe_sha256": pr_sha,
+            "probe_trace_sha256": hashlib.sha256(f"pt:{sp.run_id}".encode()).hexdigest(),
+            "integrity": {},
+            "provenance": {"spec_hash": sp.spec_hash},
+        }
+        assert "spec_hash" not in td_payload
+        _put_remote(f"{STEP3_RUNS_HF_DIR}/{sp.run_id}/TRAIN_DONE.json", json.dumps(td_payload))
+        _put_remote(
+            f"{STEP3_RUNS_HF_DIR}/{sp.run_id}/step3_bundle_digests.json",
+            json.dumps(
+                {
+                    "run_id": sp.run_id,
+                    "spec_hash": sp.spec_hash,
+                    "dataset_sha256": ds_sha,
+                    "probe_sha256": pr_sha,
+                    "adapter_file_weights_sha256": fw,
+                    "bundle_dir_weights_sha256": dw,
+                }
+            ),
+        )
+
+    specs_by_id = {sp.run_id: sp for sp in specs_trained}
+    h_ids = [f"mh_{i}" for i in range(1600)]
+    for pil in STEP3_PILLARS:
+        u = f"GPU-H200-EVAL-{pil.pillar_index}"
+        hw = {
+            "gpus": [{"index": str(pil.pillar_index), "name": "H200", "uuid": u}],
+            "assigned_physical_gpu": {"index": str(pil.pillar_index), "name": "H200", "uuid": u},
+            "cuda_runtime_device": {"index": 0, "name": "H200", "uuid": u},
+        }
+        stu_rids = [pil.orig_run_id] + [s.run_id for s in specs_trained if s.batch_group == pil.pillar_id]
+        for idx, rid in enumerate(stu_rids + [pil.teacher_audit_run_id]):
+            h_vec = [1.0 if i < (800 + idx * 10) else 0.0 for i in range(1600)]
+            g_recs = [{"id": f"g_{i}", "first_answer_correct": 0.5, "self_terminated_correct": (1.0 if i < (650 + idx * 10) else 0.0)} for i in range(1319)]
+            if rid == pil.orig_run_id:
+                aud_w = alias_w[pil.student_local_alias]
+                p0_sw = aud_w
+                sh = orig_sh[rid]
+            elif rid == pil.teacher_audit_run_id:
+                aud_w = alias_w[pil.teacher_local_alias]
+                p0_sw = ""
+                sh = ""
+            else:
+                aud_w = hashlib.sha256(f"bundle_dir:{rid}".encode()).hexdigest()
+                p0_sw = hashlib.sha256(f"adapter_file:{rid}".encode()).hexdigest()
+                sh = specs_by_id[rid].spec_hash
+            _put_remote(
+                f"{STEP3_RESULTS_HF_DIR}/audit_metrics_{rid}.json",
+                json.dumps(
+                    {
+                        "run_id": rid,
+                        "weights_sha256": aud_w,
+                        "hardware_and_stack": hw,
+                        "gates": {
+                            "gsm8k_termination_1b": {
+                                "first_answer_accuracy": 0.5,
+                                "self_terminated_accuracy": sum(r["self_terminated_correct"] for r in g_recs) / 1319.0,
+                                "natural_eos_before_next_question_rate": 0.92,
+                            },
+                            "math_heldout_1600": {
+                                "contract_fair_concise_boxed_eos_only": {"first_answer_accuracy": sum(h_vec) / 1600.0}
+                            },
+                        },
+                    }
+                ),
+            )
+            _put_remote(
+                f"{STEP3_RESULTS_HF_DIR}/audit_heldout1600_paired_{rid}.json",
+                json.dumps(
+                    {
+                        "run_id": rid,
+                        "ids": h_ids,
+                        "fair_first_answer_correct": h_vec,
+                        "questions_sha256": hq_sha,
+                        "answers_sha256": ha_sha,
+                        "gold_map_sha256": gold_sha,
+                    }
+                ),
+            )
+            _put_remote(f"{STEP3_RESULTS_HF_DIR}/audit_gsm8k_paired_{rid}.json", json.dumps(g_recs))
+            if rid in stu_rids:
+                pr_lines = []
+                for bname in CORE6_BENCHMARKS:
+                    for q_i in range(10):
+                        pr_lines.append(json.dumps({"benchmark": bname, "id": f"{bname}_{q_i}", "correct": (1.0 if q_i < 5 else 0.0)}))
+                pr_b = _put_remote(f"{STEP3_RESULTS_HF_DIR}/p0/paired_{rid}.jsonl", "\n".join(pr_lines) + "\n")
+                m_b = _put_remote(
+                    f"{STEP3_RESULTS_HF_DIR}/p0/metrics_{rid}.json",
+                    json.dumps({"run_id": rid, "macro_avg": 0.5, "provenance": {"spec_hash": sh, "source_weights_sha256": p0_sw}}),
+                )
+                _put_remote(
+                    f"{STEP3_RESULTS_HF_DIR}/p0/p0_eval_gpu_provenance_{rid}.json",
+                    json.dumps(
+                        {
+                            "run_id": rid,
+                            "spec_hash": sh,
+                            "source_weights_sha256": p0_sw,
+                            "metrics_sha256": hashlib.sha256(m_b).hexdigest(),
+                            "paired_sha256": hashlib.sha256(pr_b).hexdigest(),
+                            "eval_hardware_and_stack": hw,
+                        }
+                    ),
+                )
+
+    class _MockBroker:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+            self.commits = []
+
+        def verify_private_repo_and_get_revision(self) -> str:
+            return "a" * 40
+
+        def list_repo_files(self, *, revision: str):
+            return {p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_file()}
+
+        def download_private_file(self, *, filename: str, revision: str, cache_dir: Path) -> Path:
+            src = self.root / filename
+            dst = cache_dir / filename.replace("/", "__")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            return dst
+
+        def commit_files_atomic(self, *, operations, commit_message: str) -> str:
+            self.commits.append((list(operations), commit_message))
+            return "https://huggingface.co/mock/commit/1"
+
+    broker_ok = _MockBroker(remote_store)
+    rep_e2e = phase_analyze_step3(work_dir=tmp_path / "ana_ok", broker=broker_ok)  # type: ignore[arg-type]
+    assert rep_e2e["step3_version"] == EXPECTED_STEP3_VERSION
+    assert len(broker_ok.commits) == 1
+
+    # Removing `dataset_sha256` from BOTH `step3_corpora_manifest.json` and `TRAIN_DONE.json` MUST NOT pass via `None == None` (`Astra R5-P1`)!
+    bad_corps = dict(corpora_shas)
+    bad_corps.pop(f"{specs_trained[0].dataset_tag}.jsonl")
+    _put_remote(
+        f"{STEP3_CORPORA_HF_DIR}/step3_corpora_manifest.json",
+        json.dumps({"step3_version": EXPECTED_STEP3_VERSION, "corpora_sha256": bad_corps}),
+    )
+    td0_p = remote_store / f"{STEP3_RUNS_HF_DIR}/{specs_trained[0].run_id}/TRAIN_DONE.json"
+    td0_doc = json.loads(td0_p.read_text(encoding="utf-8"))
+    td0_doc.pop("dataset_sha256", None)
+    td0_p.write_text(json.dumps(td0_doc), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="step3_corpora_manifest|dataset_sha256"):
+        phase_analyze_step3(work_dir=tmp_path / "ana_bad", broker=_MockBroker(remote_store))  # type: ignore[arg-type]

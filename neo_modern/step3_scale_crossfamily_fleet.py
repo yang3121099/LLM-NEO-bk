@@ -1,6 +1,6 @@
 """Step-3 Large-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) `Fleet-v4.2` Runner.
 
-Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.2`) while preserving
+Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.3`) while preserving
 100% byte-for-byte immutability of all 12 `Addendum 3 v2.11` locked files (`eval_harness.py`,
 `data_pipeline.py`, `contract_audit_eval.py`, `step2_supervision_matrix.py`, `train_kd.py`, etc.):
 
@@ -44,6 +44,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple
+import uuid
 
 from .contract_audit_eval import (
     _collect_hardware_and_stack_provenance,
@@ -84,14 +85,28 @@ from .train_kd import merge_saved_bundle_to_export_dir, tokenize_and_validate_sf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.2_locked"
+EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.3_locked"
 PRIVATE_HF_REPO = "yang31210999/gemini-icml2027-ops"
 PRIVATE_HF_SUBDIR = "llm_neo_stage2_2027"
 STEP2_CORPORA_HF_DIR = f"{PRIVATE_HF_SUBDIR}/step2_corpora"
+STEP2_DATA_CACHE_HF_DIR = f"{PRIVATE_HF_SUBDIR}/data_cache"
+STEP2_HELDOUT_HF_DIR = f"{PRIVATE_HF_SUBDIR}/heldout_math_1600"
 STEP3_HF_ROOT = f"{PRIVATE_HF_SUBDIR}/step3_h200_scale_crossfamily_v1"
 STEP3_CORPORA_HF_DIR = f"{STEP3_HF_ROOT}/corpora"
 STEP3_RUNS_HF_DIR = f"{STEP3_HF_ROOT}/runs"
 STEP3_RESULTS_HF_DIR = f"{STEP3_HF_ROOT}/results"
+
+# Canonical remote Step-2 asset paths matching locked `run_post_review_campaign.py:5627-5639` (`Astra R3-P0` fix!)
+STEP3_PINNED_STEP2_ASSET_MAP: Dict[str, str] = {
+    f"{STEP2_CORPORA_HF_DIR}/qwen3_step2_source_r.jsonl": "base_common_r.jsonl",
+    f"{STEP2_CORPORA_HF_DIR}/olmo2_step2_source_r.jsonl": "olmo2_step2_source_r.jsonl",
+    f"{STEP2_CORPORA_HF_DIR}/olmo2_step2_teacher_t.jsonl": "olmo2_step2_teacher_t.jsonl",
+    f"{STEP2_DATA_CACHE_HF_DIR}/qwen3_probe.jsonl": "qwen3_probe.jsonl",
+    f"{STEP2_DATA_CACHE_HF_DIR}/olmo2_probe.jsonl": "olmo2_probe.jsonl",
+    f"{STEP2_HELDOUT_HF_DIR}/math_heldout_1600_questions.jsonl": "math_heldout_1600_questions.jsonl",
+    f"{STEP2_HELDOUT_HF_DIR}/math_heldout_1600_answers.jsonl": "math_heldout_1600_answers.jsonl",
+    f"{STEP2_HELDOUT_HF_DIR}/math_heldout_1600_manifest.json": "math_heldout_1600_manifest.json",
+}
 
 CORE6_BENCHMARKS: Tuple[str, ...] = (
     "mmlu",
@@ -1375,13 +1390,50 @@ def analyze_step3_paired_contrasts(
         )
 
         for rid_chk in parity_cohort_ids:
+            am_chk = audit_metrics_by_run[rid_chk]
+            if str(am_chk.get("run_id") or "") != rid_chk:
+                raise RuntimeError(f"{pid} ({rid_chk}): audit_metrics run_id={am_chk.get('run_id')!r} mismatch!")
             h_doc = heldout_paired_by_run[rid_chk]
+            if str(h_doc.get("run_id") or "") != rid_chk:
+                raise RuntimeError(
+                    f"{pid} ({rid_chk}): Heldout paired run_id={h_doc.get('run_id')!r} mismatch (`Astra R3-P1-2` swapped-file guard)!"
+                )
+            h_ids_chk = list(h_doc.get("ids") or ())
+            h_sc_chk = [float(x) for x in (h_doc.get("fair_first_answer_correct") or ())]
+            if len(h_ids_chk) != 1600 or len(set(h_ids_chk)) != 1600 or len(h_sc_chk) != 1600 or any(v not in (0.0, 1.0) for v in h_sc_chk):
+                raise RuntimeError(f"{pid} ({rid_chk}): invalid Heldout-1600 paired IDs/scores!")
+            exp_h_acc = ((am_chk.get("gates") or {}).get("math_heldout_1600") or {}).get(
+                "contract_fair_concise_boxed_eos_only", {}
+            ).get("first_answer_accuracy")
+            if not isinstance(exp_h_acc, (int, float)) or not math.isclose(sum(h_sc_chk) / 1600.0, float(exp_h_acc), abs_tol=1e-9):
+                raise RuntimeError(f"{pid} ({rid_chk}): Heldout-1600 paired vector mean != audit_metrics summary accuracy!")
             if expected_heldout_q_sha and str(h_doc.get("questions_sha256") or "") != expected_heldout_q_sha:
                 raise RuntimeError(f"{pid} ({rid_chk}): Heldout questions_sha256 mismatch!")
             if expected_heldout_a_sha and str(h_doc.get("answers_sha256") or "") != expected_heldout_a_sha:
                 raise RuntimeError(f"{pid} ({rid_chk}): Heldout answers_sha256 mismatch!")
             if expected_heldout_gold_sha and str(h_doc.get("gold_map_sha256") or "") != expected_heldout_gold_sha:
                 raise RuntimeError(f"{pid} ({rid_chk}): Heldout gold_map_sha256 mismatch!")
+
+            g_doc_chk = norm_gsm8k[rid_chk]
+            g_ids_chk = list(g_doc_chk.get("ids") or ())
+            g_sc_chk = [float(x) for x in (g_doc_chk.get("self_terminated_correct") or ())]
+            if len(g_ids_chk) != 1319 or len(set(g_ids_chk)) != 1319 or len(g_sc_chk) != 1319 or any(v not in (0.0, 1.0) for v in g_sc_chk):
+                raise RuntimeError(f"{pid} ({rid_chk}): invalid GSM8K paired IDs/scores!")
+            exp_g_st = ((am_chk.get("gates") or {}).get("gsm8k_termination_1b") or {}).get("self_terminated_accuracy")
+            if not isinstance(exp_g_st, (int, float)) or not math.isclose(sum(g_sc_chk) / 1319.0, float(exp_g_st), abs_tol=1e-9):
+                raise RuntimeError(f"{pid} ({rid_chk}): GSM8K paired self_terminated mean != audit_metrics summary accuracy!")
+
+        for rid_stu in student_cohort_ids:
+            p0_m = p0_metrics_by_run[rid_stu]
+            if str(p0_m.get("run_id") or "") != rid_stu:
+                raise RuntimeError(f"{pid} ({rid_stu}): P0 metrics run_id mismatch!")
+            p0_pr = p0_paired_by_run[rid_stu]
+            calc_macro = sum(sum(m.values()) / len(m) for m in p0_pr.values()) / len(CORE6_BENCHMARKS)
+            if not math.isclose(calc_macro, float(p0_m.get("macro_avg", -1.0)), abs_tol=1e-9):
+                raise RuntimeError(f"{pid} ({rid_stu}): P0 paired Core-6 macro != metrics macro_avg!")
+            p_side = p0_eval_provenance_by_run[rid_stu]
+            if str(p_side.get("run_id") or "") != rid_stu:
+                raise RuntimeError(f"{pid} ({rid_stu}): P0 eval provenance run_id mismatch!")
 
         def _held_boot(arm_hi: str, arm_lo: str, salt: int) -> Dict[str, Any]:
             va, vb = _align_binary_vectors(
@@ -1763,21 +1815,18 @@ def phase_prepare_step3_assets(
     dl_cache = w_dir / "tmp" / "_hf_dl"
     corp_dir.mkdir(parents=True, exist_ok=True)
 
-    pinned_pulls = {
-        f"{STEP2_CORPORA_HF_DIR}/qwen_r.jsonl": corp_dir / "base_common_r.jsonl",
-        f"{STEP2_CORPORA_HF_DIR}/olmo_r.jsonl": corp_dir / "olmo2_step2_source_r.jsonl",
-        f"{STEP2_CORPORA_HF_DIR}/olmo_t.jsonl": corp_dir / "olmo2_step2_teacher_t.jsonl",
-        f"{PRIVATE_HF_SUBDIR}/data_cache/qwen3_probe.jsonl": corp_dir / "qwen3_probe.jsonl",
-        f"{STEP2_CORPORA_HF_DIR}/olmo_probe.jsonl": corp_dir / "olmo2_probe.jsonl",
-        f"{STEP2_CORPORA_HF_DIR}/math_heldout_1600_questions.jsonl": corp_dir / "math_heldout_1600_questions.jsonl",
-        f"{STEP2_CORPORA_HF_DIR}/math_heldout_1600_answers.jsonl": corp_dir / "math_heldout_1600_answers.jsonl",
-        f"{STEP2_CORPORA_HF_DIR}/math_heldout_1600_manifest.json": corp_dir / "math_heldout_1600_manifest.json",
-    }
+    pinned_pulls = {rel_hf: (corp_dir / local_fn) for rel_hf, local_fn in STEP3_PINNED_STEP2_ASSET_MAP.items()}
     for rel_hf, dst_p in pinned_pulls.items():
         if rel_hf not in rfiles:
             raise RuntimeError(f"Missing mandatory pinned Step-2 asset on Private HF: {rel_hf} @ {rev[:12]}")
         src_p = broker.download_private_file(filename=rel_hf, revision=rev, cache_dir=dl_cache)
         shutil.copy2(src_p, dst_p)
+
+    hman_doc = json.loads((corp_dir / "math_heldout_1600_manifest.json").read_text(encoding="utf-8"))
+    act_hq_sha = hashlib.sha256((corp_dir / "math_heldout_1600_questions.jsonl").read_bytes()).hexdigest()
+    act_ha_sha = hashlib.sha256((corp_dir / "math_heldout_1600_answers.jsonl").read_bytes()).hexdigest()
+    if hman_doc.get("questions_sha256") != act_hq_sha or hman_doc.get("answers_sha256") != act_ha_sha:
+        raise RuntimeError("MATH-Heldout-1600 manifest SHA-256 mismatch against pinned Private HF assets!")
 
     common_r_rows = [json.loads(ln) for ln in (corp_dir / "base_common_r.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     bench_suites = load_benchmark_suites_from_hf(
@@ -2038,30 +2087,163 @@ def _build_train_kd_cli_for_spec(
     return cmd
 
 
+def _collect_barrier_failures(fail_glob_dir: Path, extra_pattern: str = "") -> List[Path]:
+    pats = ["*FAILED*.json", "ABORT_*.json"]
+    if extra_pattern and extra_pattern not in pats:
+        pats.append(extra_pattern)
+    found: Dict[str, Path] = {}
+    for pat in pats:
+        for fp in fail_glob_dir.glob(pat):
+            found[fp.name] = fp
+    return [found[k] for k in sorted(found.keys())]
+
+
 def _wait_for_barrier_file(
     target_file: Path,
     *,
     expected_attempt_id: str,
+    expected_cohort_nonce: str = "",
     fail_glob_dir: Path,
-    fail_glob_pattern: str,
+    fail_glob_pattern: str = "",
     timeout_sec: float = 14400.0,
+    poll_interval_sec: float = 1.0,
     label: str,
-) -> None:
+) -> Dict[str, Any]:
     t0 = time.time()
     while True:
-        fails = sorted(fail_glob_dir.glob(fail_glob_pattern))
+        fails = _collect_barrier_failures(fail_glob_dir, fail_glob_pattern)
         if fails:
-            raise RuntimeError(f"Aborting {label} due to peer rank failure ({fails[0].name}): {fails[0].read_text(encoding='utf-8')}")
+            raise RuntimeError(
+                f"Aborting {label} due to peer rank failure/abort ({fails[0].name}): {fails[0].read_text(encoding='utf-8')}"
+            )
         if target_file.is_file():
             doc = json.loads(target_file.read_text(encoding="utf-8"))
             if not isinstance(doc, Mapping) or doc.get("attempt_id") != expected_attempt_id:
                 raise RuntimeError(
                     f"Stale or mismatched barrier file {target_file}: attempt_id={doc.get('attempt_id') if isinstance(doc, Mapping) else None!r} != {expected_attempt_id!r}!"
                 )
-            return
+            if expected_cohort_nonce and doc.get("cohort_nonce") != expected_cohort_nonce:
+                raise RuntimeError(
+                    f"Stale or mismatched barrier cohort_nonce in {target_file}: {doc.get('cohort_nonce')!r} != {expected_cohort_nonce!r}!"
+                )
+            return dict(doc)
         if time.time() - t0 > timeout_sec:
             raise TimeoutError(f"Timed out waiting for barrier {target_file} ({label})!")
-        time.sleep(2.0)
+        time.sleep(poll_interval_sec)
+
+
+def _establish_step3_barrier_cohort(
+    barrier_dir: Path,
+    *,
+    clean_attempt: str,
+    slot_index: int,
+    total_slots: int,
+    is_per_rank: bool,
+    timeout_sec: float = 900.0,
+    poll_interval_sec: float = 0.25,
+) -> str:
+    """
+    Two-phase all-rank barrier rendezvous (`Astra R3-P1-1` & `Opus P2-beta`):
+      1. Rank 0 NEVER writes `COHORT_RENDEZVOUS.json` or `STAGE_READY.json` until ALL `RANK_INIT_{0..W-1}.json`
+         exist. Thus, at entry BEFORE rank `slot_index` creates `RANK_INIT_{slot_index}.json`, ANY pre-existing
+         non-`RANK_INIT_*` file (`STAGE_READY.json`, `COHORT_RENDEZVOUS.json`, `RANK_TRAIN_*`, `HF_*`, etc.) is
+         100% proof of a reused `--attempt_id` (even after a partial crash where `slot_index` never previously ran!).
+      2. Each rank atomically claims `RANK_INIT_{slot_index}.json` (`O_CREAT | O_EXCL`) with a fresh `rank_nonce`.
+      3. Rank 0 collects all `W` `rank_nonce`s, mints `cohort_nonce`, and writes `COHORT_RENDEZVOUS.json`.
+      4. Every rank verifies its own `rank_nonce` inside `COHORT_RENDEZVOUS.json` and requires `cohort_nonce`
+         on every subsequent barrier file, while polling `*FAILED*.json` & `ABORT_*.json` on every wait.
+    """
+    if not is_per_rank:
+        if barrier_dir.exists():
+            shutil.rmtree(barrier_dir)
+        barrier_dir.mkdir(parents=True, exist_ok=True)
+        c_nonce = uuid.uuid4().hex
+        (barrier_dir / "COHORT_RENDEZVOUS.json").write_text(
+            json.dumps({"attempt_id": clean_attempt, "cohort_nonce": c_nonce, "ts": time.time()}),
+            encoding="utf-8",
+        )
+        return c_nonce
+
+    barrier_dir.mkdir(parents=True, exist_ok=True)
+    stale_workflow_files = sorted(
+        p.name for p in barrier_dir.glob("*.json") if not p.name.startswith("RANK_INIT_")
+    )
+    if stale_workflow_files:
+        (barrier_dir / f"ABORT_REUSED_ATTEMPT_{slot_index}.json").write_text(
+            json.dumps({"attempt_id": clean_attempt, "slot_index": slot_index, "stale_markers": stale_workflow_files[:5]}),
+            encoding="utf-8",
+        )
+        raise RuntimeError(
+            f"Refusing to reuse non-empty per_rank --attempt_id={clean_attempt!r} on slot {slot_index} "
+            f"containing pre-existing barrier markers {stale_workflow_files[:5]} (`Astra R3-P1-1` & `Opus P2-beta`)! "
+            "Supply a fresh --attempt_id."
+        )
+
+    my_nonce = uuid.uuid4().hex
+    rank_claim_p = barrier_dir / f"RANK_INIT_{slot_index}.json"
+    try:
+        fd_claim = os.open(str(rank_claim_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as exc_claim:
+        (barrier_dir / f"ABORT_REUSED_ATTEMPT_{slot_index}.json").write_text(
+            json.dumps({"attempt_id": clean_attempt, "slot_index": slot_index, "stale_markers": [rank_claim_p.name]}),
+            encoding="utf-8",
+        )
+        raise RuntimeError(
+            f"Refusing to reuse non-empty per_rank --attempt_id={clean_attempt!r} on slot {slot_index} "
+            f"({rank_claim_p.name} already exists; `Astra R3-P1-1` & `Opus P2-beta`)! Supply a fresh --attempt_id."
+        ) from exc_claim
+    with os.fdopen(fd_claim, "w", encoding="utf-8") as cf:
+        cf.write(
+            json.dumps(
+                {"attempt_id": clean_attempt, "slot_index": slot_index, "rank_nonce": my_nonce, "ts": time.time()}
+            )
+        )
+
+    rendezvous_p = barrier_dir / "COHORT_RENDEZVOUS.json"
+    if slot_index == 0:
+        rank_nonces: Dict[str, str] = {}
+        for idx in range(total_slots):
+            idoc = _wait_for_barrier_file(
+                barrier_dir / f"RANK_INIT_{idx}.json",
+                expected_attempt_id=clean_attempt,
+                fail_glob_dir=barrier_dir,
+                timeout_sec=timeout_sec,
+                poll_interval_sec=poll_interval_sec,
+                label=f"per_rank init rendezvous (slot {idx})",
+            )
+            r_n = str(idoc.get("rank_nonce") or "").strip()
+            if len(r_n) < 16:
+                raise RuntimeError(f"Malformed rank_nonce in RANK_INIT_{idx}.json!")
+            rank_nonces[str(idx)] = r_n
+        c_nonce = hashlib.sha256("|".join(rank_nonces[str(i)] for i in range(total_slots)).encode("utf-8")).hexdigest()
+        tmp_rv = barrier_dir / f".COHORT_RENDEZVOUS.json.tmp_{os.getpid()}"
+        tmp_rv.write_text(
+            json.dumps(
+                {"attempt_id": clean_attempt, "cohort_nonce": c_nonce, "rank_nonces": rank_nonces, "ts": time.time()}
+            ),
+            encoding="utf-8",
+        )
+        os.replace(str(tmp_rv), str(rendezvous_p))
+        return c_nonce
+
+    rv_doc = _wait_for_barrier_file(
+        rendezvous_p,
+        expected_attempt_id=clean_attempt,
+        fail_glob_dir=barrier_dir,
+        timeout_sec=timeout_sec,
+        poll_interval_sec=poll_interval_sec,
+        label="per_rank cohort rendezvous",
+    )
+    rec_nonces = rv_doc.get("rank_nonces")
+    if not isinstance(rec_nonces, Mapping) or rec_nonces.get(str(slot_index)) != my_nonce:
+        raise RuntimeError(
+            f"Cohort rendezvous nonce mismatch on slot {slot_index}: expected {my_nonce!r}, got "
+            f"{rec_nonces.get(str(slot_index)) if isinstance(rec_nonces, Mapping) else None!r}!"
+        )
+    c_nonce = str(rv_doc.get("cohort_nonce") or "").strip()
+    if len(c_nonce) < 16:
+        raise RuntimeError("Missing cohort_nonce in COHORT_RENDEZVOUS.json!")
+    return c_nonce
 
 
 def validate_step3_attempt_id(attempt_id: str, *, require_explicit: bool = False) -> str:
@@ -2081,23 +2263,127 @@ def validate_step3_attempt_id(attempt_id: str, *, require_explicit: bool = False
     return clean
 
 
-def _is_valid_cached_p0_eval(res_p0_dir: Path, spec_obj: ExperimentSpec) -> bool:
-    """Validate cached P0 evaluation metrics, compressed paired archive, and dedicated eval-GPU provenance (`Astra R2-P1-3`)."""
+def _locate_unique_p0_paired_file(res_p0_dir: Path, run_id: str) -> Optional[Path]:
+    cands = [
+        res_p0_dir / f"paired_{run_id}{ext}"
+        for ext in (".jsonl.zst", ".jsonl.gz", ".jsonl")
+        if (res_p0_dir / f"paired_{run_id}{ext}").is_file()
+    ]
+    return cands[0] if len(cands) == 1 else None
+
+
+def _purge_stale_p0_eval_state(runs_dir: Path, res_p0_dir: Path, run_id: str) -> None:
+    """
+    Purge ALL evaluation-cache and partial-metrics artifacts for `run_id` (`<rid>_partial_metrics.json*`,
+    `partial_metrics_<rid>*.json*`, `metrics_<rid>*.json`, `paired_<rid>*`, `p0_eval_gpu_provenance_<rid>.json`,
+    plus `runs_dir/<rid>/{EVAL_DONE.json, VERIFIED.json, *partial_metrics*}`) without touching training weights
+    (`Astra R3-P1-3` fix: prevents cross-GPU partial-metrics reuse!).
+    """
+    if res_p0_dir.is_dir():
+        exact_names = {
+            f"metrics_{run_id}.json",
+            f"p0_eval_gpu_provenance_{run_id}.json",
+            f"paired_{run_id}.jsonl",
+            f"paired_{run_id}.jsonl.gz",
+            f"paired_{run_id}.jsonl.zst",
+            f"{run_id}_partial_metrics.json",
+            f"{run_id}_partial_metrics.json.auth.json",
+            f"partial_metrics_{run_id}.json",
+            f"partial_metrics_{run_id}.json.auth.json",
+            f"{run_id}_partial_metrics_{run_id}.json",
+            f"{run_id}_partial_metrics_{run_id}.json.auth.json",
+        }
+        for fn in exact_names:
+            (res_p0_dir / fn).unlink(missing_ok=True)
+        for pat in (
+            f"metrics_{run_id}_lam*.json",
+            f"paired_{run_id}_lam*.jsonl*",
+            f"{run_id}_partial_metrics*.json*",
+            f"partial_metrics_{run_id}*.json*",
+            f"_summary_*{run_id}*",
+        ):
+            for fp in res_p0_dir.glob(pat):
+                if fp.is_file():
+                    fp.unlink(missing_ok=True)
+    rdir = runs_dir / run_id
+    if rdir.is_dir():
+        for mk in (
+            "EVAL_DONE.json",
+            "VERIFIED.json",
+            ".eval_cache_invalidation_pending.marker",
+            "partial_metrics.json",
+            "partial_metrics.json.auth.json",
+        ):
+            (rdir / mk).unlink(missing_ok=True)
+        for fp in rdir.glob("*partial_metrics*.json*"):
+            if fp.is_file():
+                fp.unlink(missing_ok=True)
+
+
+def _is_valid_cached_p0_eval(
+    res_p0_dir: Path,
+    spec_obj: ExperimentSpec,
+    *,
+    expected_source_weights_sha256: str = "",
+    expected_eval_gpu_uuid: str = "",
+) -> bool:
+    """
+    Cryptographically authenticate cached P0 evaluation metrics, unique paired archive, non-empty `spec_hash`,
+    current `source_weights_sha256`, paired-to-summary macro consistency, and `p0_eval_gpu_provenance_<rid>.json`
+    (`Astra R3-P1-2/P1-3` & `Opus P2-alpha`).
+    """
     rid = spec_obj.run_id
     mp = res_p0_dir / f"metrics_{rid}.json"
     prov_p = res_p0_dir / f"p0_eval_gpu_provenance_{rid}.json"
-    if not mp.is_file() or not prov_p.is_file():
+    paired_p = _locate_unique_p0_paired_file(res_p0_dir, rid)
+    if not mp.is_file() or not prov_p.is_file() or paired_p is None:
+        return False
+    if not spec_obj.spec_hash:
         return False
     try:
-        _strict_verify_metrics_and_paired(mp, expected_benchmarks=CORE6_BENCHMARKS, expected_run_id=rid)
+        exp_b_counts = (
+            {b: int(spec_obj.eval_limit) for b in CORE6_BENCHMARKS}
+            if spec_obj.eval_limit is not None
+            else None
+        )
+        _strict_verify_metrics_and_paired(
+            mp,
+            expected_benchmarks=CORE6_BENCHMARKS,
+            expected_run_id=rid,
+            expected_benchmark_counts=exp_b_counts,
+        )
         verify_p0_paired_no_sandbox_infra_errors(res_p0_dir, rid)
-        m_doc = json.loads(mp.read_text(encoding="utf-8"))
-        if spec_obj.spec_hash and str(m_doc.get("spec_hash") or "") not in ("", spec_obj.spec_hash):
+        mp_bytes = mp.read_bytes()
+        pr_bytes = paired_p.read_bytes()
+        m_doc = json.loads(mp_bytes.decode("utf-8"))
+        if str(m_doc.get("run_id") or "") != rid:
             return False
+        m_prov = m_doc.get("provenance") if isinstance(m_doc.get("provenance"), Mapping) else {}
+        got_sh = str(m_prov.get("spec_hash") or m_doc.get("spec_hash") or "").strip()
+        if got_sh != spec_obj.spec_hash:
+            return False
+        if expected_source_weights_sha256:
+            got_sw = str(m_prov.get("source_weights_sha256") or "").strip()
+            if got_sw != expected_source_weights_sha256:
+                return False
+        paired_by_bench = load_p0_paired_archive_records(paired_p)
+        calc_macro = sum(sum(bm.values()) / len(bm) for bm in paired_by_bench.values()) / len(CORE6_BENCHMARKS)
+        if not math.isclose(calc_macro, float(m_doc.get("macro_avg", -1.0)), abs_tol=1e-9):
+            return False
+
         p_doc = json.loads(prov_p.read_text(encoding="utf-8"))
-        if str(p_doc.get("run_id") or "") != rid:
+        if (
+            str(p_doc.get("run_id") or "") != rid
+            or str(p_doc.get("spec_hash") or "") != spec_obj.spec_hash
+            or str(p_doc.get("metrics_sha256") or "") != hashlib.sha256(mp_bytes).hexdigest()
+            or str(p_doc.get("paired_sha256") or "") != hashlib.sha256(pr_bytes).hexdigest()
+        ):
             return False
-        _extract_single_assigned_gpu_uuid_from_hw(p_doc.get("eval_hardware_and_stack"), f"cached P0 ({rid})")
+        if expected_source_weights_sha256 and str(p_doc.get("source_weights_sha256") or "") != expected_source_weights_sha256:
+            return False
+        ev_uuid = _extract_single_assigned_gpu_uuid_from_hw(p_doc.get("eval_hardware_and_stack"), f"cached P0 ({rid})")
+        if expected_eval_gpu_uuid and ev_uuid != expected_eval_gpu_uuid:
+            return False
         return True
     except Exception:
         return False
@@ -2110,8 +2396,13 @@ def _is_valid_cached_audit_eval(
     expected_q_sha: str,
     expected_a_sha: str,
     expected_gold_sha: str,
+    expected_weights_sha256: str = "",
+    expected_eval_gpu_uuid: str = "",
 ) -> bool:
-    """Validate cached Three-Score audit metrics, 1600-item Heldout paired, and 1319-item GSM8K paired (`Astra R2-P1-3`)."""
+    """
+    Authenticate cached Three-Score audit metrics, embedded `run_id`, unique 1600-item Heldout & 1319-item GSM8K
+    paired vectors, paired-to-summary accuracy agreement, `weights_sha256`, and eval GPU UUID (`Astra R3-P1-2` & `Opus P2-alpha`).
+    """
     am_p = res_dir / f"audit_metrics_{run_id}.json"
     hp_p = res_dir / f"audit_heldout1600_paired_{run_id}.json"
     gp_p = res_dir / f"audit_gsm8k_paired_{run_id}.json"
@@ -2121,18 +2412,41 @@ def _is_valid_cached_audit_eval(
         am_doc = json.loads(am_p.read_text(encoding="utf-8"))
         if str(am_doc.get("run_id") or "") != run_id:
             return False
-        _extract_single_assigned_gpu_uuid_from_hw(am_doc.get("hardware_and_stack"), f"cached audit ({run_id})")
+        if expected_weights_sha256 and str(am_doc.get("weights_sha256") or "") != expected_weights_sha256:
+            return False
+        ev_uuid = _extract_single_assigned_gpu_uuid_from_hw(am_doc.get("hardware_and_stack"), f"cached audit ({run_id})")
+        if expected_eval_gpu_uuid and ev_uuid != expected_eval_gpu_uuid:
+            return False
+
         hp_doc = json.loads(hp_p.read_text(encoding="utf-8"))
+        hp_ids = list(hp_doc.get("ids") or ())
+        hp_scores = [float(x) for x in (hp_doc.get("fair_first_answer_correct") or ())]
         if (
-            len(hp_doc.get("ids") or ()) != 1600
-            or len(hp_doc.get("fair_first_answer_correct") or ()) != 1600
+            str(hp_doc.get("run_id") or "") != run_id
+            or len(hp_ids) != 1600
+            or len(set(hp_ids)) != 1600
+            or len(hp_scores) != 1600
+            or any(v not in (0.0, 1.0) for v in hp_scores)
             or hp_doc.get("questions_sha256") != expected_q_sha
             or hp_doc.get("answers_sha256") != expected_a_sha
             or hp_doc.get("gold_map_sha256") != expected_gold_sha
         ):
             return False
+        exp_h_acc = ((am_doc.get("gates") or {}).get("math_heldout_1600") or {}).get(
+            "contract_fair_concise_boxed_eos_only", {}
+        ).get("first_answer_accuracy")
+        if not isinstance(exp_h_acc, (int, float)) or not math.isclose(sum(hp_scores) / 1600.0, float(exp_h_acc), abs_tol=1e-9):
+            return False
+
         gp_norm = normalize_gsm8k_paired_records(json.loads(gp_p.read_text(encoding="utf-8")), ctx=f"cached GSM8K ({run_id})")
-        return len(gp_norm["ids"]) == 1319
+        gp_ids = list(gp_norm.get("ids") or ())
+        gp_st = [float(x) for x in (gp_norm.get("self_terminated_correct") or ())]
+        if len(gp_ids) != 1319 or len(set(gp_ids)) != 1319 or len(gp_st) != 1319 or any(v not in (0.0, 1.0) for v in gp_st):
+            return False
+        exp_g_st = ((am_doc.get("gates") or {}).get("gsm8k_termination_1b") or {}).get("self_terminated_accuracy")
+        if not isinstance(exp_g_st, (int, float)) or not math.isclose(sum(gp_st) / 1319.0, float(exp_g_st), abs_tol=1e-9):
+            return False
+        return True
     except Exception:
         return False
 
@@ -2162,58 +2476,13 @@ def phase_run_step3_fleet(
     barrier_dir = (barriers_root / clean_attempt).resolve()
     if barrier_dir.parent != barriers_root:
         raise RuntimeError(f"Path traversal blocked on barrier_dir={barrier_dir} (parent != {barriers_root})!")
-    if not is_per_rank:
-        if barrier_dir.exists():
-            shutil.rmtree(barrier_dir)
-        barrier_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        barrier_dir.mkdir(parents=True, exist_ok=True)
-        my_slot_idx = slots[0].slot_index
-        impossible_pre_init = [
-            p.name
-            for p in sorted(barrier_dir.glob("*.json"))
-            if (
-                (is_coordinator and not p.name.startswith("RANK_INIT_"))
-                or p.name
-                in {
-                    f"RANK_INIT_{my_slot_idx}.json",
-                    f"RANK_TRAIN_DONE_{my_slot_idx}.json",
-                    f"RANK_TRAIN_FAILED_{my_slot_idx}.json",
-                    f"RANK_EVAL_DONE_{my_slot_idx}.json",
-                    f"RANK_EVAL_FAILED_{my_slot_idx}.json",
-                    "HF_TRAIN_COMMITTED.json",
-                    "HF_TRAIN_COMMIT_FAILED.json",
-                    "HF_EVAL_COMMITTED.json",
-                    "HF_EVAL_COMMIT_FAILED.json",
-                }
-            )
-        ]
-        if impossible_pre_init:
-            if is_coordinator:
-                (barrier_dir / "STAGE_FAILED_REUSED_ATTEMPT.json").write_text(
-                    json.dumps({"attempt_id": clean_attempt, "stale_markers": impossible_pre_init[:5]}),
-                    encoding="utf-8",
-                )
-            raise RuntimeError(
-                f"Refusing to reuse non-empty per_rank --attempt_id={clean_attempt!r} on slot {my_slot_idx} "
-                f"containing stale barrier markers {impossible_pre_init[:5]} (`Astra R2-P1-1` & `Opus P2-b`)! "
-                "Supply a fresh --attempt_id."
-            )
-        rank_claim_p = barrier_dir / f"RANK_INIT_{my_slot_idx}.json"
-        try:
-            fd_claim = os.open(str(rank_claim_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError as exc_claim:
-            if is_coordinator:
-                (barrier_dir / "STAGE_FAILED_REUSED_ATTEMPT.json").write_text(
-                    json.dumps({"attempt_id": clean_attempt, "stale_markers": [rank_claim_p.name]}),
-                    encoding="utf-8",
-                )
-            raise RuntimeError(
-                f"Refusing to reuse non-empty per_rank --attempt_id={clean_attempt!r} on slot {my_slot_idx} "
-                f"({rank_claim_p.name} already exists; `Astra R2-P1-1` & `Opus P2-b`)! Supply a fresh --attempt_id."
-            ) from exc_claim
-        with os.fdopen(fd_claim, "w", encoding="utf-8") as cf:
-            cf.write(json.dumps({"attempt_id": clean_attempt, "slot_index": my_slot_idx, "ts": time.time()}))
+    cohort_nonce = _establish_step3_barrier_cohort(
+        barrier_dir,
+        clean_attempt=clean_attempt,
+        slot_index=slots[0].slot_index,
+        total_slots=total_slots,
+        is_per_rank=is_per_rank,
+    )
 
     corp_dir = w_dir / "step3_corpora"
     local_models = w_dir / "local_models"
@@ -2231,17 +2500,20 @@ def phase_run_step3_fleet(
                     shutil.copy2(src, corp_dir / Path(rel).name)
             verify_step3_corpora_against_manifest(corp_dir, expected_manifest_sha256=expected_corpora_manifest_sha256)
             (barrier_dir / "STAGE_READY.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "cohort_nonce": cohort_nonce, "ts": time.time()}),
+                encoding="utf-8",
             )
         except Exception as exc_st:
             (barrier_dir / "STAGE_FAILED.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "error": repr(exc_st)}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "cohort_nonce": cohort_nonce, "error": repr(exc_st)}),
+                encoding="utf-8",
             )
             raise
     else:
         _wait_for_barrier_file(
             barrier_dir / "STAGE_READY.json",
             expected_attempt_id=clean_attempt,
+            expected_cohort_nonce=cohort_nonce,
             fail_glob_dir=barrier_dir,
             fail_glob_pattern="STAGE_FAILED*.json",
             label="rank-0 model/corpora staging",
@@ -2329,13 +2601,29 @@ def phase_run_step3_fleet(
                 (rdir / "resume_state.pt").unlink(missing_ok=True)
                 done_ids.append(rid)
             (barrier_dir / f"RANK_TRAIN_DONE_{s_idx}.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "done_ids": done_ids, "ts": time.time()}),
+                json.dumps(
+                    {
+                        "attempt_id": clean_attempt,
+                        "cohort_nonce": cohort_nonce,
+                        "slot_index": s_idx,
+                        "done_ids": done_ids,
+                        "ts": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
             return done_ids
         except Exception as exc_tr:
             (barrier_dir / f"RANK_TRAIN_FAILED_{s_idx}.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "error": repr(exc_tr), "ts": time.time()}),
+                json.dumps(
+                    {
+                        "attempt_id": clean_attempt,
+                        "cohort_nonce": cohort_nonce,
+                        "slot_index": s_idx,
+                        "error": repr(exc_tr),
+                        "ts": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
             raise
@@ -2349,6 +2637,7 @@ def phase_run_step3_fleet(
             _wait_for_barrier_file(
                 barrier_dir / f"RANK_TRAIN_DONE_{idx}.json",
                 expected_attempt_id=clean_attempt,
+                expected_cohort_nonce=cohort_nonce,
                 fail_glob_dir=barrier_dir,
                 fail_glob_pattern="RANK_TRAIN_FAILED_*.json",
                 label="per_rank training completion",
@@ -2376,17 +2665,20 @@ def phase_run_step3_fleet(
                 commit_message=f"[neo-step3] Archive all {len(specs)} trained bundles ({len(train_upload_ops)} files)",
             )
             (barrier_dir / "HF_TRAIN_COMMITTED.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "cohort_nonce": cohort_nonce, "ts": time.time()}),
+                encoding="utf-8",
             )
         except Exception as exc_tc:
             (barrier_dir / "HF_TRAIN_COMMIT_FAILED.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "error": repr(exc_tc)}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "cohort_nonce": cohort_nonce, "error": repr(exc_tc)}),
+                encoding="utf-8",
             )
             raise
     else:
         _wait_for_barrier_file(
             barrier_dir / "HF_TRAIN_COMMITTED.json",
             expected_attempt_id=clean_attempt,
+            expected_cohort_nonce=cohort_nonce,
             fail_glob_dir=barrier_dir,
             fail_glob_pattern="HF_TRAIN_COMMIT_FAILED*.json",
             label="rank-0 training HF commit",
@@ -2403,19 +2695,44 @@ def phase_run_step3_fleet(
         [json.loads(ln) for ln in ha_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     )
 
+    def _probe_slot_gpu_uuid(slot: LogicalGpuSlot) -> str:
+        out_u = w_dir / "tmp" / f"_slot_gpu_uuid_{slot.slot_index}_{os.getpid()}.json"
+        out_u.parent.mkdir(parents=True, exist_ok=True)
+        env_u = build_sanitized_worker_env(
+            work_dir=w_dir,
+            slot=slot,
+            offline=True,
+            vllm_v1_multiprocessing="1",
+            broker=broker,
+        )
+        code_u = (
+            "import json, sys; from pathlib import Path; "
+            "from neo_modern.contract_audit_eval import _collect_hardware_and_stack_provenance; "
+            "Path(sys.argv[1]).write_text(json.dumps(_collect_hardware_and_stack_provenance()))"
+        )
+        _run_sanitized_subprocess([sys.executable, "-u", "-c", code_u, str(out_u)], env=env_u, broker=broker)
+        hw_doc = json.loads(out_u.read_text(encoding="utf-8"))
+        out_u.unlink(missing_ok=True)
+        return _extract_single_assigned_gpu_uuid_from_hw(hw_doc, f"eval slot {slot.slot_index} probe")
+
     def _eval_one_p0_subprocess(
         *,
         slot: LogicalGpuSlot,
+        slot_gpu_uuid: str,
         spec_obj: ExperimentSpec,
+        expected_source_weights_sha256: str,
         dataset_jsonl: Optional[Path],
         probe_jsonl: Optional[Path],
         is_orig_eval_only: bool,
     ) -> None:
-        if _is_valid_cached_p0_eval(res_p0_dir, spec_obj):
+        if _is_valid_cached_p0_eval(
+            res_p0_dir,
+            spec_obj,
+            expected_source_weights_sha256=expected_source_weights_sha256,
+            expected_eval_gpu_uuid=slot_gpu_uuid,
+        ):
             return
-        for stale_p in res_p0_dir.glob(f"*_{spec_obj.run_id}*"):
-            if stale_p.is_file():
-                stale_p.unlink()
+        _purge_stale_p0_eval_state(runs_dir, res_p0_dir, spec_obj.run_id)
         env_p0 = build_sanitized_worker_env(
             work_dir=w_dir,
             slot=slot,
@@ -2433,24 +2750,36 @@ def phase_run_step3_fleet(
                 "dataset_jsonl": str(dataset_jsonl) if dataset_jsonl else "",
                 "probe_jsonl": str(probe_jsonl) if probe_jsonl else None,
                 "is_orig": bool(is_orig_eval_only),
+                "expected_source_weights_sha256": expected_source_weights_sha256,
             }
         )
         code = (
-            "import json, sys; from pathlib import Path; "
+            "import hashlib, json, sys; from pathlib import Path; "
             "from neo_modern.contract_audit_eval import _collect_hardware_and_stack_provenance; "
             "from neo_modern.orchestrator import ExperimentSpec, detect_hardware_profile, run_single_experiment; "
-            "from neo_modern.step3_scale_crossfamily_fleet import assert_not_dev_shm_path; "
+            "from neo_modern.step3_scale_crossfamily_fleet import _locate_unique_p0_paired_file, assert_not_dev_shm_path; "
             "kw = json.loads(sys.argv[1]); "
             "sp = ExperimentSpec(**kw['spec']); "
             "prof = detect_hardware_profile(); "
             "assert_not_dev_shm_path(prof.merged_temp_root, 'profile.merged_temp_root'); "
-            "hw_ev = _collect_hardware_and_stack_provenance(); "
             "run_single_experiment("
             "sp, dataset_jsonl=kw['dataset_jsonl'], probe_jsonl=kw['probe_jsonl'], "
             "output_root=kw['runs_dir'], results_dir=kw['res_p0_dir'], profile=prof, "
             "eval_pending_only=(not kw['is_orig']), skip_blind_freeze_barrier=True, hf_sync=False); "
-            "(Path(kw['res_p0_dir']) / f'p0_eval_gpu_provenance_{sp.run_id}.json').write_text("
-            "json.dumps({'run_id': sp.run_id, 'eval_hardware_and_stack': hw_ev}, indent=2))"
+            "hw_ev = _collect_hardware_and_stack_provenance(); "
+            "res_d = Path(kw['res_p0_dir']); "
+            "mp = res_d / f'metrics_{sp.run_id}.json'; "
+            "pp = _locate_unique_p0_paired_file(res_d, sp.run_id); "
+            "assert mp.is_file() and pp is not None, f'Missing metrics/paired output for {sp.run_id}'; "
+            "(res_d / f'p0_eval_gpu_provenance_{sp.run_id}.json').write_text("
+            "json.dumps({"
+            "'run_id': sp.run_id, "
+            "'spec_hash': sp.spec_hash, "
+            "'source_weights_sha256': kw['expected_source_weights_sha256'], "
+            "'metrics_sha256': hashlib.sha256(mp.read_bytes()).hexdigest(), "
+            "'paired_sha256': hashlib.sha256(pp.read_bytes()).hexdigest(), "
+            "'eval_hardware_and_stack': hw_ev"
+            "}, indent=2))"
         )
         _run_sanitized_subprocess(
             [sys.executable, "-u", "-c", code, payload],
@@ -2458,17 +2787,25 @@ def phase_run_step3_fleet(
             broker=broker,
             log_path=w_dir / "logs" / f"eval_p0_{spec_obj.run_id}_slot{slot.slot_index}.log",
         )
-        if not _is_valid_cached_p0_eval(res_p0_dir, spec_obj):
+        if not _is_valid_cached_p0_eval(
+            res_p0_dir,
+            spec_obj,
+            expected_source_weights_sha256=expected_source_weights_sha256,
+            expected_eval_gpu_uuid=slot_gpu_uuid,
+        ):
             raise RuntimeError(f"Post-eval P0 artifact/provenance validation failed for {spec_obj.run_id}!")
 
     def _eval_one_audit_subprocess(
         *,
         slot: LogicalGpuSlot,
+        slot_gpu_uuid: str,
         model_path: Path,
         run_id: str,
+        expected_weights_sha256: str,
         orig_path: Optional[Path],
         probe_path: Optional[Path],
         peft_dir: Optional[Path] = None,
+        bundle_dir_for_runtime: Optional[Path] = None,
         max_lora_rank: int = 64,
     ) -> None:
         if _is_valid_cached_audit_eval(
@@ -2477,8 +2814,13 @@ def phase_run_step3_fleet(
             expected_q_sha=exp_hq_sha,
             expected_a_sha=exp_ha_sha,
             expected_gold_sha=exp_hgold_sha,
+            expected_weights_sha256=expected_weights_sha256,
+            expected_eval_gpu_uuid=slot_gpu_uuid,
         ):
             return
+        for stale_a in res_dir.glob(f"audit_*_{run_id}.json"):
+            if stale_a.is_file():
+                stale_a.unlink(missing_ok=True)
         env_ev = build_sanitized_worker_env(
             work_dir=w_dir,
             slot=slot,
@@ -2496,6 +2838,7 @@ def phase_run_step3_fleet(
                 "hq": str(hq_p),
                 "ha": str(ha_p),
                 "peft_dir": str(peft_dir) if peft_dir else None,
+                "bundle_dir": str(bundle_dir_for_runtime) if bundle_dir_for_runtime else None,
                 "max_lora_rank": int(max_lora_rank),
             }
         )
@@ -2509,6 +2852,7 @@ def phase_run_step3_fleet(
             "probe_jsonl=Path(kw['probe_jsonl']) if kw['probe_jsonl'] else None, "
             "heldout_math_questions_jsonl=Path(kw['hq']), heldout_math_answers_jsonl=Path(kw['ha']), "
             "peft_lora_dir=Path(kw['peft_dir']) if kw['peft_dir'] else None, "
+            "bundle_dir_for_runtime=Path(kw['bundle_dir']) if kw['bundle_dir'] else None, "
             "max_lora_rank=int(kw['max_lora_rank']), include_code_grid=True, include_mcq_cyclic=True); "
             "(Path(kw['out_dir']) / f\"audit_metrics_{kw['run_id']}.json\").write_text(json.dumps(doc, indent=2))"
         )
@@ -2524,6 +2868,8 @@ def phase_run_step3_fleet(
             expected_q_sha=exp_hq_sha,
             expected_a_sha=exp_ha_sha,
             expected_gold_sha=exp_hgold_sha,
+            expected_weights_sha256=expected_weights_sha256,
+            expected_eval_gpu_uuid=slot_gpu_uuid,
         ):
             raise RuntimeError(f"Post-eval Three-Score/Heldout-1600 validation failed for {run_id}!")
 
@@ -2531,10 +2877,27 @@ def phase_run_step3_fleet(
         s_idx = slot.slot_index
         evaluated: List[str] = []
         try:
+            if not pillars_for_slot[s_idx]:
+                (barrier_dir / f"RANK_EVAL_DONE_{s_idx}.json").write_text(
+                    json.dumps(
+                        {
+                            "attempt_id": clean_attempt,
+                            "cohort_nonce": cohort_nonce,
+                            "slot_index": s_idx,
+                            "evaluated": [],
+                            "ts": time.time(),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return []
+            slot_gpu_uuid = _probe_slot_gpu_uuid(slot)
             for pil in pillars_for_slot[s_idx]:
                 stu_base_p = local_models / pil.student_local_alias
                 tea_p = local_models / pil.teacher_local_alias
                 pr_p = probe_file_map[pil.probe_tag]
+                orig_w_sha = compute_model_dir_weights_sha256(stu_base_p)
+                tea_w_sha = compute_model_dir_weights_sha256(tea_p)
 
                 orig_p0_spec = ExperimentSpec(
                     run_id=pil.orig_run_id,
@@ -2558,7 +2921,9 @@ def phase_run_step3_fleet(
                 orig_p0_spec.spec_hash = compute_spec_hash(orig_p0_spec)
                 _eval_one_p0_subprocess(
                     slot=slot,
+                    slot_gpu_uuid=slot_gpu_uuid,
                     spec_obj=orig_p0_spec,
+                    expected_source_weights_sha256=orig_w_sha,
                     dataset_jsonl=None,
                     probe_jsonl=None,
                     is_orig_eval_only=True,
@@ -2566,8 +2931,10 @@ def phase_run_step3_fleet(
 
                 _eval_one_audit_subprocess(
                     slot=slot,
+                    slot_gpu_uuid=slot_gpu_uuid,
                     model_path=stu_base_p,
                     run_id=pil.orig_run_id,
+                    expected_weights_sha256=orig_w_sha,
                     orig_path=stu_base_p,
                     probe_path=pr_p,
                 )
@@ -2575,45 +2942,81 @@ def phase_run_step3_fleet(
 
                 _eval_one_audit_subprocess(
                     slot=slot,
+                    slot_gpu_uuid=slot_gpu_uuid,
                     model_path=tea_p,
                     run_id=pil.teacher_audit_run_id,
+                    expected_weights_sha256=tea_w_sha,
                     orig_path=None,
                     probe_path=None,
                 )
                 evaluated.append(pil.teacher_audit_run_id)
 
                 for sp in [x for x in specs if x.batch_group == pil.pillar_id]:
+                    bundle_dir = runs_dir / sp.run_id
+                    stu_bundle_w_sha = compute_model_dir_weights_sha256(bundle_dir)
                     _eval_one_p0_subprocess(
                         slot=slot,
+                        slot_gpu_uuid=slot_gpu_uuid,
                         spec_obj=sp,
+                        expected_source_weights_sha256=stu_bundle_w_sha,
                         dataset_jsonl=dataset_file_map[sp.dataset_tag],
                         probe_jsonl=pr_p,
                         is_orig_eval_only=False,
                     )
+                    if _is_valid_cached_audit_eval(
+                        res_dir,
+                        sp.run_id,
+                        expected_q_sha=exp_hq_sha,
+                        expected_a_sha=exp_ha_sha,
+                        expected_gold_sha=exp_hgold_sha,
+                        expected_weights_sha256=stu_bundle_w_sha,
+                        expected_eval_gpu_uuid=slot_gpu_uuid,
+                    ):
+                        evaluated.append(sp.run_id)
+                        continue
                     merged_tmp = w_dir / "tmp" / f"_merged_{sp.run_id}"
                     shutil.rmtree(merged_tmp, ignore_errors=True)
-                    exp_list = merge_saved_bundle_to_export_dir(runs_dir / sp.run_id, merged_tmp, wise_ft_lambdas="1.0", bf16=True)
+                    exp_list = merge_saved_bundle_to_export_dir(bundle_dir, merged_tmp, wise_ft_lambdas="1.0", bf16=True)
                     m_dir = Path(exp_list[0][1])
                     try:
                         _eval_one_audit_subprocess(
                             slot=slot,
+                            slot_gpu_uuid=slot_gpu_uuid,
                             model_path=m_dir,
                             run_id=sp.run_id,
+                            expected_weights_sha256=stu_bundle_w_sha,
                             orig_path=stu_base_p,
                             probe_path=pr_p,
+                            bundle_dir_for_runtime=bundle_dir,
                             max_lora_rank=sp.lora_rank,
                         )
                         evaluated.append(sp.run_id)
                     finally:
                         shutil.rmtree(merged_tmp, ignore_errors=True)
             (barrier_dir / f"RANK_EVAL_DONE_{s_idx}.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "evaluated": evaluated, "ts": time.time()}),
+                json.dumps(
+                    {
+                        "attempt_id": clean_attempt,
+                        "cohort_nonce": cohort_nonce,
+                        "slot_index": s_idx,
+                        "evaluated": evaluated,
+                        "ts": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
             return evaluated
         except Exception as exc_ev:
             (barrier_dir / f"RANK_EVAL_FAILED_{s_idx}.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "slot_index": s_idx, "error": repr(exc_ev), "ts": time.time()}),
+                json.dumps(
+                    {
+                        "attempt_id": clean_attempt,
+                        "cohort_nonce": cohort_nonce,
+                        "slot_index": s_idx,
+                        "error": repr(exc_ev),
+                        "ts": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
             raise
@@ -2627,6 +3030,7 @@ def phase_run_step3_fleet(
             _wait_for_barrier_file(
                 barrier_dir / f"RANK_EVAL_DONE_{idx}.json",
                 expected_attempt_id=clean_attempt,
+                expected_cohort_nonce=cohort_nonce,
                 fail_glob_dir=barrier_dir,
                 fail_glob_pattern="RANK_EVAL_FAILED_*.json",
                 label="per_rank evaluation completion",
@@ -2652,17 +3056,20 @@ def phase_run_step3_fleet(
                     commit_message=f"[neo-step3] Upload single-card per-pillar P0 + Three-Score + Heldout-1600 ({len(eval_ops)} files)",
                 )
             (barrier_dir / "HF_EVAL_COMMITTED.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "commit": commit_ev, "ts": time.time()}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "cohort_nonce": cohort_nonce, "commit": commit_ev, "ts": time.time()}),
+                encoding="utf-8",
             )
         except Exception as exc_ec:
             (barrier_dir / "HF_EVAL_COMMIT_FAILED.json").write_text(
-                json.dumps({"attempt_id": clean_attempt, "error": repr(exc_ec)}), encoding="utf-8"
+                json.dumps({"attempt_id": clean_attempt, "cohort_nonce": cohort_nonce, "error": repr(exc_ec)}),
+                encoding="utf-8",
             )
             raise
     else:
         _wait_for_barrier_file(
             barrier_dir / "HF_EVAL_COMMITTED.json",
             expected_attempt_id=clean_attempt,
+            expected_cohort_nonce=cohort_nonce,
             fail_glob_dir=barrier_dir,
             fail_glob_pattern="HF_EVAL_COMMIT_FAILED*.json",
             label="rank-0 evaluation HF commit",
@@ -2731,9 +3138,11 @@ def phase_analyze_step3(
             if req_rel not in rfiles:
                 raise RuntimeError(f"Missing mandatory Step-3 P0 artifact on Private HF: {req_rel} @ {rev[:12]}")
         lp_m = broker.download_private_file(filename=rel_m, revision=rev, cache_dir=dl_dir)
-        p0_by_run[rid] = json.loads(lp_m.read_text(encoding="utf-8"))
+        m_bytes = lp_m.read_bytes()
+        p0_by_run[rid] = json.loads(m_bytes.decode("utf-8"))
         lp_prov = broker.download_private_file(filename=rel_prov, revision=rev, cache_dir=dl_dir)
-        p0_eval_prov_by_run[rid] = json.loads(lp_prov.read_text(encoding="utf-8"))
+        prov_doc = json.loads(lp_prov.read_text(encoding="utf-8"))
+        p0_eval_prov_by_run[rid] = prov_doc
 
         paired_candidates = [
             f"{STEP3_RESULTS_HF_DIR}/p0/paired_{rid}{ext}" for ext in (".jsonl.zst", ".jsonl.gz", ".jsonl")
@@ -2742,6 +3151,11 @@ def phase_analyze_step3(
         if len(paired_candidates) != 1:
             raise RuntimeError(f"Expected exactly 1 remote P0 paired archive for {rid}, found {paired_candidates}!")
         lp_pr = broker.download_private_file(filename=paired_candidates[0], revision=rev, cache_dir=dl_dir)
+        pr_bytes = lp_pr.read_bytes()
+        if str(prov_doc.get("metrics_sha256") or "") != hashlib.sha256(m_bytes).hexdigest():
+            raise RuntimeError(f"Remote P0 provenance metrics_sha256 mismatch on {rid}!")
+        if str(prov_doc.get("paired_sha256") or "") != hashlib.sha256(pr_bytes).hexdigest():
+            raise RuntimeError(f"Remote P0 provenance paired_sha256 mismatch on {rid}!")
         p0_paired_by_run[rid] = load_p0_paired_archive_records(lp_pr)
 
     report = analyze_step3_paired_contrasts(

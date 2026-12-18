@@ -1,6 +1,6 @@
 # Pre-Registered Step 3 (`8×H200` `Fleet-v4.2`): Multi-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) Confirmatory Extension
 
-- **Pre-Registration Version**: `step3_8xh200_fleet_v42_v1.3_locked`
+- **Pre-Registration Version**: `step3_8xh200_fleet_v42_v1.4_locked`
 - **Parent Base Commit**: `9921db1980d7502562453718342106db0db0095d` (`addendum_3_v2.11_locked` — all 12 core & frozen files preserved byte-for-byte)
 - **Target Manuscript**: *What Does a Chat Teacher Transfer to a Base Student? Separating Trajectory Transfer from Interface Contracts in Language Model Distillation* (`#1 TACL -> #2 IEEE TASLP`)
 
@@ -37,19 +37,19 @@ All paired evaluations within each Pillar (`Orig` Row 1 + all trained Pillar stu
 
 ---
 
-## 3. `Fleet-v4.2` Operational & Security Invariants (`Astra-L` & Round-3 `size=M` Remediations)
+## 3. `Fleet-v4.2` Operational & Security Invariants (`Astra-L` & Round-4 `size=M` Remediations)
 
 1. **Outer `CUDA_VISIBLE_DEVICES`, Logical `LOCAL_RANK` & Zero `/dev/shm`**: Zero hardcoded physical GPU indices; rejects `/dev/shm` and `/run/shm` across `work_dir`, `HF_HOME`, `TMPDIR`, and `NEO_MERGED_ROOT` (preventing `orchestrator.detect_hardware_profile()` from selecting `/dev/shm/neo_merged`); preserves `CUDA_VISIBLE_DEVICES` byte-for-byte when 1 GPU is visible per worker (`per_rank` or 1-GPU slice), or maps logical slots strictly within the outer `CUDA_VISIBLE_DEVICES` token list.
 2. **Zero-Trust `HF_TOKEN` & Multi-Secret Isolation**: `PrivateHfCredentialBroker` scrubs all `SECRET_ENV_KEYS` / secret suffixes (tracking all non-empty raw values regardless of length) from `os.environ` and verifies every child worker `(env, argv)` — including decompression helpers — contains zero secret keys or raw credential substrings (`HF_HUB_OFFLINE=1` during training & evaluation).
-3. **Canonical Remote Step-2 Asset Paths, Two-Phase Cohort Nonce Barriers & Cryptographic Cache Authentication**:
-   - `STEP3_PINNED_STEP2_ASSET_MAP` binds the exact remote Private HF paths published by locked `run_post_review_campaign.py` (`step2_corpora/{qwen3,olmo2}_step2_*.jsonl`, `data_cache/{qwen3,olmo2}_probe.jsonl`, and `heldout_math_1600/math_heldout_1600_*.json*`).
-   - `per_rank` executes a two-phase all-rank `RANK_INIT_{0..W-1}.json` (`O_CREAT | O_EXCL`) -> `COHORT_RENDEZVOUS.json` (`cohort_nonce` + per-rank `rank_nonce`) rendezvous BEFORE `STAGE_READY.json`, polling `*FAILED*.json` & `ABORT_*.json` on every barrier wait so partial-crash restarts can never slip past stale readiness markers.
-   - Cached evaluations require embedded `run_id` agreement (`audit_heldout1600_paired_<rid>.json`, `audit_metrics_<rid>.json`, `metrics_<rid>.json`, `p0_eval_gpu_provenance_<rid>.json`), unique paired item IDs (`1,600` / `1,319` / Core-6), paired-vector-to-summary accuracy agreement, non-empty `spec_hash`, current `weights_sha256` / `source_weights_sha256`, `metrics_sha256` & `paired_sha256` binding, and current slot `GPU UUID` parity; invalid P0 caches purge `<rid>_partial_metrics.json*`, `partial_metrics_<rid>*.json*`, and `runs_dir/<rid>/*partial_metrics*` before re-running.
+3. **Canonical Remote Step-2 Asset Authentication, Three-Phase Live Cohort Handshake & File-vs-Bundle Weight Provenance**:
+   - `STEP3_PINNED_STEP2_ASSET_MAP` binds the exact remote Private HF paths published by locked `run_post_review_campaign.py`, and `verify_step2_pinned_assets_against_heldout_manifest` authenticates `manifest_body_sha256`, `questions_sha256`, `answers_sha256`, and all five reused Step-2 corpus/probe digests against `audited_corpus_and_probe_sha256`.
+   - `per_rank` executes a three-phase all-rank `RANK_INIT_{0..W-1}.json` -> `COHORT_RENDEZVOUS.json` (`cohort_nonce` + `rank_nonces`) -> `RANK_ACK_{0..W-1}.json` live acknowledgment handshake BEFORE `STAGE_READY.json`, blocking both forward and reverse-order partial-crash restarts.
+   - Trained LoRA P0 evaluations validate `source_weights_sha256` against the `adapter_weights.safetensors` file digest (matching `train_kd.py` & `orchestrator.py`), while Three-Score audits validate `weights_sha256` against the `bundle_dir` digest (matching `contract_audit_eval.py`); `analyze_step3_paired_contrasts` and `phase_analyze_step3` enforce non-empty `weights_sha256`, `source_weights_sha256`, and `spec_hash` against pinned `TRAIN_DONE.json`, `step3_bundle_digests.json`, and `step3_pinned_model_digests.json`.
 4. **13-File Machine-Readable SHA-256 Implementation Lock**:
 
 ```json
 {
-  "step3_version": "step3_8xh200_fleet_v42_v1.3_locked",
+  "step3_version": "step3_8xh200_fleet_v42_v1.4_locked",
   "step3_implementation_sha256": {
     "neo_modern/eval_harness.py": "ef9aefaf268204ef668fae38af7130482634c26fcec6d114278c25985ceff8ce",
     "neo_modern/data_pipeline.py": "95ac9fbd53661127d544b8bbe4bf61d32fe23240ba06398477c49d1f7ccc6b91",
@@ -63,7 +63,7 @@ All paired evaluations within each Pillar (`Orig` Row 1 + all trained Pillar stu
     "neo_modern/probes.py": "221dd522c0b609c1c141fac9eae8d109ddb5b506bbe061667cfb885ec08ee3ea",
     "neo_modern/stage2_specs.py": "6033987c89bf14e0ddef25455ea9886e40f0bcf2ce8d5eb46ce4a76ddc4d5676",
     "neo_modern/tools/wave3_decisive_verification.py": "3953820020caf523f37c2afe8a22e062030bae2adb175d8e98c5a00ef46818cb",
-    "neo_modern/step3_scale_crossfamily_fleet.py": "b12c82561369706de0e40431b8e4aa10da7b539b33f9138a424cbbb358c67e91"
+    "neo_modern/step3_scale_crossfamily_fleet.py": "a53c9065a62e3731b8485071e65d90a07e5c32cf2f79e9cd74ff07bc2d4f3953"
   }
 }
 ```

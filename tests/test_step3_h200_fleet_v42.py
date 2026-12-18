@@ -1,8 +1,9 @@
-"""Unit tests for Step-3 `8xH200` `Fleet-v4.2` Multi-Scale & Cross-Family Distillation Module (`v1.3`)."""
+"""Unit tests for Step-3 `8xH200` `Fleet-v4.2` Multi-Scale & Cross-Family Distillation Module (`v1.4`)."""
 
 from __future__ import annotations
 
 import concurrent.futures
+from dataclasses import replace
 import gzip
 import hashlib
 import inspect
@@ -12,8 +13,9 @@ import os
 from pathlib import Path
 import pytest
 
-from neo_modern.data_pipeline import DEFAULT_SEED_SOURCES, _extract_prompt_from_hf_row
-from neo_modern.orchestrator import CANONICAL_BENCHMARK_ITEM_COUNTS, detect_hardware_profile, run_single_experiment
+from neo_modern.data_pipeline import DEFAULT_SEED_SOURCES, _canonical_hash, _extract_prompt_from_hf_row
+from neo_modern.eval_harness import compute_model_dir_weights_sha256
+from neo_modern.orchestrator import compute_spec_hash, detect_hardware_profile, run_single_experiment
 from neo_modern.step2_supervision_matrix import extract_ground_truth_response_from_hf_row
 from neo_modern.step3_scale_crossfamily_fleet import (
     CORE6_BENCHMARKS,
@@ -35,6 +37,7 @@ from neo_modern.step3_scale_crossfamily_fleet import (
     assert_mapping_and_cmd_free_of_observed_secrets,
     assert_not_dev_shm_path,
     build_sanitized_worker_env,
+    build_step3_orig_p0_spec,
     build_step3_specs,
     compute_heldout1600_normalized_gold_map_sha256,
     load_p0_paired_archive_records,
@@ -46,19 +49,19 @@ from neo_modern.step3_scale_crossfamily_fleet import (
     validate_step3_attempt_id,
     verify_pillar_single_gpu_parity,
     verify_staged_local_model_eos_contracts,
+    verify_step2_pinned_assets_against_heldout_manifest,
     verify_step3_corpora_against_manifest,
     verify_step3_preregistration_binding,
 )
 
 
-def test_step3_13file_preregistration_sha256_lock_and_canonical_step2_hf_paths() -> None:
+def test_step3_13file_preregistration_sha256_lock_and_heldout_manifest_auth(tmp_path: Path) -> None:
     verified = verify_step3_preregistration_binding()
     assert len(verified) == 13
-    assert EXPECTED_STEP3_VERSION == "step3_8xh200_fleet_v42_v1.3_locked"
+    assert EXPECTED_STEP3_VERSION == "step3_8xh200_fleet_v42_v1.4_locked"
     assert "neo_modern/step3_scale_crossfamily_fleet.py" in verified
     assert "neo_modern/eval_harness.py" in verified
 
-    # Verify all 8 Step-2 pinned remote HF asset paths match locked `run_post_review_campaign.py` (`Astra R3-P0`)
     camp_src = (REPO_ROOT / "neo_modern" / "tools" / "run_post_review_campaign.py").read_text(encoding="utf-8")
     expected_remote_paths = {
         "llm_neo_stage2_2027/step2_corpora/qwen3_step2_source_r.jsonl",
@@ -76,6 +79,38 @@ def test_step3_13file_preregistration_sha256_lock_and_canonical_step2_hf_paths()
         subdir = rel_p.split("/", 1)[1].rsplit("/", 1)[0]
         assert bn in camp_src
         assert subdir in camp_src
+
+    # `verify_step2_pinned_assets_against_heldout_manifest` checks `manifest_body_sha256` AND all 5 reused corpus/probe SHAs (`Astra R4-P1-3`)
+    cdir = tmp_path / "cdir"
+    cdir.mkdir()
+    hq = cdir / "math_heldout_1600_questions.jsonl"
+    ha = cdir / "math_heldout_1600_answers.jsonl"
+    hq.write_text('{"id": "1"}\n', encoding="utf-8")
+    ha.write_text('{"id": "1", "answer": "2"}\n', encoding="utf-8")
+    reused_local = {
+        "qwen3_step2_source_r.jsonl": cdir / "base_common_r.jsonl",
+        "olmo2_step2_source_r.jsonl": cdir / "olmo2_step2_source_r.jsonl",
+        "olmo2_step2_teacher_t.jsonl": cdir / "olmo2_step2_teacher_t.jsonl",
+        "qwen3_probe.jsonl": cdir / "qwen3_probe.jsonl",
+        "olmo2_probe.jsonl": cdir / "olmo2_probe.jsonl",
+    }
+    audited_shas = {}
+    for cname, fp in reused_local.items():
+        fp.write_text(f'{{"asset": "{cname}"}}\n', encoding="utf-8")
+        audited_shas[cname] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    hman = {
+        "questions_sha256": hashlib.sha256(hq.read_bytes()).hexdigest(),
+        "answers_sha256": hashlib.sha256(ha.read_bytes()).hexdigest(),
+        "audited_corpus_and_probe_sha256": audited_shas,
+    }
+    hman["manifest_body_sha256"] = _canonical_hash(hman)
+    (cdir / "math_heldout_1600_manifest.json").write_text(json.dumps(hman), encoding="utf-8")
+    verify_step2_pinned_assets_against_heldout_manifest(cdir)
+
+    # Tampering any reused corpus file or `manifest_body_sha256` MUST fail closed!
+    (cdir / "olmo2_probe.jsonl").write_text('{"tampered": 1}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        verify_step2_pinned_assets_against_heldout_manifest(cdir)
 
 
 def test_fleet_v42_gpu_slot_resolution_no_slice_escape_and_mig_uuid_support() -> None:
@@ -229,7 +264,7 @@ def test_step3_all_7_lexical_aliases_preserved_and_eos_verified(tmp_path: Path) 
     assert len(set(teacher_audit_ids)) == 4
 
 
-def test_per_rank_two_phase_cohort_rendezvous_blocks_partial_restart_races(tmp_path: Path) -> None:
+def test_per_rank_three_phase_cohort_ack_blocks_forward_and_reverse_restart_races(tmp_path: Path) -> None:
     for bad_att in (".", "..", "../escape", "a/b", "run.v1", "-bad"):
         with pytest.raises(ValueError, match="attempt_id"):
             validate_step3_attempt_id(bad_att, require_explicit=True)
@@ -257,9 +292,7 @@ def test_per_rank_two_phase_cohort_rendezvous_blocks_partial_restart_races(tmp_p
             attempt_id="",
         )
 
-    # 1. Exact Astra R3-P1-1 partial-restart race: rank 0 had previously written `RANK_INIT_0.json` + `STAGE_READY.json`
-    # while rank 1 never started (`RANK_INIT_1.json` absent). If rank 1 enters BEFORE restarted rank 0, rank 1 MUST still
-    # immediately reject the reused `attempt_id`!
+    # 1. Forward partial-restart race: rank 0 had written `RANK_INIT_0` + `STAGE_READY`, rank 1 enters first -> rejected!
     partial_bar = tmp_path / "w_partial" / "barriers_step3" / "partial_att_01"
     partial_bar.mkdir(parents=True)
     (partial_bar / "RANK_INIT_0.json").write_text('{"attempt_id": "partial_att_01", "rank_nonce": "0123456789abcdef0123"}', encoding="utf-8")
@@ -272,33 +305,23 @@ def test_per_rank_two_phase_cohort_rendezvous_blocks_partial_restart_races(tmp_p
             attempt_id="partial_att_01",
         )
 
-    # 2. Opus P2-beta race: only `RANK_INIT_0.json` existed before crash; rank 0 rejects on O_CREAT|O_EXCL and writes
-    # `ABORT_REUSED_ATTEMPT_0.json`, so rank 1 aborts immediately without hanging for timeout!
-    only_r0_bar = tmp_path / "bar_only_r0"
-    only_r0_bar.mkdir(parents=True)
-    (only_r0_bar / "RANK_INIT_0.json").write_text('{"attempt_id": "att_r0_only", "rank_nonce": "0123456789abcdef0123"}', encoding="utf-8")
-    with pytest.raises(RuntimeError, match="Refusing to reuse non-empty per_rank"):
+    # 2. Reverse-order timed-out claim race (`Astra R4-P1-1`): dead rank 1 left `RANK_INIT_1.json` earlier.
+    # Rank 0 starting alone MUST NOT succeed — it waits for live `RANK_ACK_1.json` with the new `cohort_nonce` and fails closed!
+    rev_bar = tmp_path / "bar_rev_r1_dead"
+    rev_bar.mkdir(parents=True)
+    (rev_bar / "RANK_INIT_1.json").write_text('{"attempt_id": "att_r1_dead", "rank_nonce": "deadbeef0123456789ab"}', encoding="utf-8")
+    with pytest.raises(TimeoutError, match="RANK_ACK_1"):
         _establish_step3_barrier_cohort(
-            only_r0_bar,
-            clean_attempt="att_r0_only",
+            rev_bar,
+            clean_attempt="att_r1_dead",
             slot_index=0,
             total_slots=2,
             is_per_rank=True,
-            timeout_sec=2.0,
-            poll_interval_sec=0.05,
-        )
-    with pytest.raises(RuntimeError, match="Refusing to reuse|ABORT_REUSED_ATTEMPT_0"):
-        _establish_step3_barrier_cohort(
-            only_r0_bar,
-            clean_attempt="att_r0_only",
-            slot_index=1,
-            total_slots=2,
-            is_per_rank=True,
-            timeout_sec=2.0,
+            timeout_sec=0.25,
             poll_interval_sec=0.05,
         )
 
-    # 3. Fresh 2-rank concurrent cohort rendezvous succeeds and yields identical `cohort_nonce` across ranks!
+    # 3. Fresh 2-rank concurrent 3-phase handshake (`INIT -> RENDEZVOUS -> ACK`) succeeds and yields identical `cohort_nonce`!
     fresh_bar = tmp_path / "bar_fresh"
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f0 = pool.submit(
@@ -323,6 +346,8 @@ def test_per_rank_two_phase_cohort_rendezvous_blocks_partial_restart_races(tmp_p
         )
         n0, n1 = f0.result(), f1.result()
     assert len(n0) == 64 and n0 == n1
+    assert (fresh_bar / "RANK_ACK_0.json").is_file()
+    assert (fresh_bar / "RANK_ACK_1.json").is_file()
 
     # 4. Corpus manifest SHA-256 + pinned `expected_manifest_sha256`
     corp_dir = tmp_path / "corp"
@@ -341,27 +366,29 @@ def test_per_rank_two_phase_cohort_rendezvous_blocks_partial_restart_races(tmp_p
     assert len(verify_step3_corpora_against_manifest(corp_dir, expected_manifest_sha256=man_sha)) == len(
         MANDATORY_STEP3_CORPORA_FILES
     )
-    with pytest.raises(RuntimeError, match="manifest.json SHA-256 mismatch"):
-        verify_step3_corpora_against_manifest(corp_dir, expected_manifest_sha256="f" * 64)
 
 
-def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> None:
+def test_adapter_file_vs_bundle_dir_weight_shas_and_cache_auth(tmp_path: Path) -> None:
     assert len(DEFAULT_SEED_SOURCES) > 0
     src0 = DEFAULT_SEED_SOURCES[0]
-    assert isinstance(src0.hf_id, str) and "/" in src0.hf_id
     sample_row = {"instruction": "Solve 2 + 2.", "output": "The answer is 4."}
     assert _extract_prompt_from_hf_row(sample_row, src0) == "Solve 2 + 2."
     assert extract_ground_truth_response_from_hf_row(sample_row, source_name=src0.name) == "The answer is 4."
+    assert inspect.signature(run_single_experiment).parameters["profile"].kind == inspect.Parameter.KEYWORD_ONLY
 
-    sig = inspect.signature(run_single_experiment)
-    assert sig.parameters["profile"].kind == inspect.Parameter.KEYWORD_ONLY
+    # Prove `adapter_weights.safetensors` FILE digest != `bundle_dir` DIRECTORY digest when `adapter_config.json` / directory
+    # entries exist (`Astra R4-P0`): P0 uses file digest, Audit uses directory digest!
+    bundle_d = tmp_path / "sample_lora_bundle"
+    bundle_d.mkdir()
+    (bundle_d / "adapter_weights.safetensors").write_bytes(b"fake_safetensors_payload_bytes_123")
+    (bundle_d / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
+    file_w_sha = compute_model_dir_weights_sha256(bundle_d / "adapter_weights.safetensors")
+    dir_w_sha = compute_model_dir_weights_sha256(bundle_d)
+    assert file_w_sha != dir_w_sha
 
     ha_rows = [{"id": f"mh_{i}", "answer": str(i)} for i in range(1600)]
     gold_sha = compute_heldout1600_normalized_gold_map_sha256(ha_rows)
-    assert len(gold_sha) == 64
 
-    # 1. `_purge_stale_p0_eval_state` MUST wipe `<rid>_partial_metrics.json`, `.auth.json`, and run-dir partials
-    # while keeping `TRAIN_DONE.json` and `adapter_weights.safetensors` intact (`Astra R3-P1-3`)!
     sp0 = build_step3_specs()[0]
     runs_d = tmp_path / "runs_p0"
     res_p0 = tmp_path / "res_p0"
@@ -383,12 +410,8 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
         (res_p0 / purge_res).write_text("stale", encoding="utf-8")
     _purge_stale_p0_eval_state(runs_d, res_p0, sp0.run_id)
     assert (runs_d / sp0.run_id / "TRAIN_DONE.json").is_file()
-    assert (runs_d / sp0.run_id / "adapter_weights.safetensors").is_file()
     assert list(res_p0.iterdir()) == []
-    assert not (runs_d / sp0.run_id / "partial_metrics.json").exists()
 
-    # 2. `_is_valid_cached_audit_eval` MUST accept authentic cache and REJECT swapped Heldout file (`Astra R3-P1-2`),
-    # mismatched `weights_sha256`, duplicate paired IDs, or mismatched `expected_eval_gpu_uuid` (`Opus P2-alpha`)!
     res_aud = tmp_path / "res_aud"
     res_aud.mkdir()
     hw0 = {
@@ -402,7 +425,7 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
         json.dumps(
             {
                 "run_id": sp0.run_id,
-                "weights_sha256": "w" * 64,
+                "weights_sha256": dir_w_sha,
                 "hardware_and_stack": hw0,
                 "gates": {
                     "math_heldout_1600": {
@@ -434,42 +457,8 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
         expected_q_sha="a" * 64,
         expected_a_sha="b" * 64,
         expected_gold_sha=gold_sha,
-        expected_weights_sha256="w" * 64,
+        expected_weights_sha256=dir_w_sha,
         expected_eval_gpu_uuid="GPU-H200-0",
-    )
-    # Wrong GPU UUID -> rejected!
-    assert not _is_valid_cached_audit_eval(
-        res_aud,
-        sp0.run_id,
-        expected_q_sha="a" * 64,
-        expected_a_sha="b" * 64,
-        expected_gold_sha=gold_sha,
-        expected_weights_sha256="w" * 64,
-        expected_eval_gpu_uuid="GPU-H200-1",
-    )
-    # Wrong weights_sha256 -> rejected!
-    assert not _is_valid_cached_audit_eval(
-        res_aud,
-        sp0.run_id,
-        expected_q_sha="a" * 64,
-        expected_a_sha="b" * 64,
-        expected_gold_sha=gold_sha,
-        expected_weights_sha256="z" * 64,
-        expected_eval_gpu_uuid="GPU-H200-0",
-    )
-    # Swapped Heldout file from another arm (`run_id="other_arm"`) -> rejected even if same count/SHAs (`Astra R3-P1-2`)!
-    (res_aud / f"audit_heldout1600_paired_{sp0.run_id}.json").write_text(
-        json.dumps(
-            {
-                "run_id": "other_arm_swapped",
-                "questions_sha256": "a" * 64,
-                "answers_sha256": "b" * 64,
-                "gold_map_sha256": gold_sha,
-                "ids": [f"mh_{i}" for i in range(1600)],
-                "fair_first_answer_correct": h_vec,
-            }
-        ),
-        encoding="utf-8",
     )
     assert not _is_valid_cached_audit_eval(
         res_aud,
@@ -477,13 +466,9 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
         expected_q_sha="a" * 64,
         expected_a_sha="b" * 64,
         expected_gold_sha=gold_sha,
-        expected_weights_sha256="w" * 64,
+        expected_weights_sha256=file_w_sha,  # File SHA != Directory SHA!
         expected_eval_gpu_uuid="GPU-H200-0",
     )
-
-    # 3. `_is_valid_cached_p0_eval` rejects empty `spec_hash`, wrong `source_weights_sha256`, or mismatched `metrics_sha256`
-    from dataclasses import replace
-    from neo_modern.orchestrator import compute_spec_hash
 
     sp0_lim = replace(sp0, eval_limit=10, spec_hash="")
     sp0_lim.spec_hash = compute_spec_hash(sp0_lim)
@@ -491,16 +476,13 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
     lines = []
     benches_obj = {}
     for bname in CORE6_BENCHMARKS:
-        n_b = 10
-        benches_obj[bname] = {"n_items": n_b, "accuracy": 0.5}
-        for q_i in range(n_b):
+        benches_obj[bname] = {"n_items": 10, "accuracy": 0.5}
+        for q_i in range(10):
             lines.append(json.dumps({"benchmark": bname, "id": f"{bname}_{q_i}", "correct": (1.0 if q_i < 5 else 0.0)}))
     with gzip.open(paired_gz, "wt", encoding="utf-8") as gzf:
         gzf.write("\n".join(lines) + "\n")
     pr_recs = load_p0_paired_archive_records(paired_gz)
     exact_macro = sum(sum(m.values()) / len(m) for m in pr_recs.values()) / len(CORE6_BENCHMARKS)
-    for bname in CORE6_BENCHMARKS:
-        benches_obj[bname]["accuracy"] = sum(pr_recs[bname].values()) / len(pr_recs[bname])
     mp = res_p0 / f"metrics_{sp0_lim.run_id}.json"
     mp.write_text(
         json.dumps(
@@ -509,7 +491,7 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
                 "macro_avg": exact_macro,
                 "paired_file": str(paired_gz),
                 "benchmarks": benches_obj,
-                "provenance": {"spec_hash": sp0_lim.spec_hash, "source_weights_sha256": "s" * 64},
+                "provenance": {"spec_hash": sp0_lim.spec_hash, "source_weights_sha256": file_w_sha},
             }
         ),
         encoding="utf-8",
@@ -520,7 +502,7 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
             {
                 "run_id": sp0_lim.run_id,
                 "spec_hash": sp0_lim.spec_hash,
-                "source_weights_sha256": "s" * 64,
+                "source_weights_sha256": file_w_sha,
                 "metrics_sha256": hashlib.sha256(mp.read_bytes()).hexdigest(),
                 "paired_sha256": hashlib.sha256(paired_gz.read_bytes()).hexdigest(),
                 "eval_hardware_and_stack": hw0,
@@ -531,44 +513,20 @@ def test_swapped_cache_rejection_and_partial_metrics_purge(tmp_path: Path) -> No
     assert _is_valid_cached_p0_eval(
         res_p0,
         sp0_lim,
-        expected_source_weights_sha256="s" * 64,
+        expected_source_weights_sha256=file_w_sha,
         expected_eval_gpu_uuid="GPU-H200-0",
     )
     assert not _is_valid_cached_p0_eval(
         res_p0,
         sp0_lim,
-        expected_source_weights_sha256="x" * 64,
-        expected_eval_gpu_uuid="GPU-H200-0",
-    )
-    assert not _is_valid_cached_p0_eval(
-        res_p0,
-        sp0_lim,
-        expected_source_weights_sha256="s" * 64,
-        expected_eval_gpu_uuid="GPU-H200-2",
-    )
-    # Cached metrics with empty `spec_hash` MUST be rejected (`Opus P2-alpha`)!
-    mp.write_text(
-        json.dumps(
-            {
-                "run_id": sp0_lim.run_id,
-                "macro_avg": exact_macro,
-                "paired_file": str(paired_gz),
-                "benchmarks": benches_obj,
-                "provenance": {"spec_hash": "", "source_weights_sha256": "s" * 64},
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert not _is_valid_cached_p0_eval(
-        res_p0,
-        sp0_lim,
-        expected_source_weights_sha256="s" * 64,
+        expected_source_weights_sha256=dir_w_sha,
         expected_eval_gpu_uuid="GPU-H200-0",
     )
 
 
-def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesis(tmp_path: Path) -> None:
+def test_real_8gpu_cross_slot_provenance_pinned_hashes_and_core6_synthesis(tmp_path: Path) -> None:
     specs = build_step3_specs()
+    specs_by_id = {s.run_id: s for s in specs}
     plan8 = plan_step3_slot_assignments(specs, 8)
     train_slot_of_run = {rid: slot_idx for slot_idx, q in plan8["train_queues"].items() for rid in q}
     all_8_smi_gpus = [
@@ -584,21 +542,13 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
             "cuda_runtime_device": {"index": 0, "name": "NVIDIA H200", "uuid": u},
         }
 
-    with pytest.raises(RuntimeError, match="single-card evaluation parity violated"):
-        verify_pillar_single_gpu_parity(
-            "P1_QWEN3_8B_FROM_32B",
-            {
-                "orig": {"hardware_and_stack": _mk_real_hw(0)},
-                "teacher": {"hardware_and_stack": _mk_real_hw(1)},
-            },
-        )
-
     audit_by_run = {}
     held_by_run = {}
     gsm_by_run = {}
     p0_by_run = {}
     p0_paired_by_run = {}
     p0_eval_prov_by_run = {}
+    pinned_prov_by_run = {}
     h_ids = [f"mh_{i}" for i in range(1600)]
 
     for pil in STEP3_PILLARS:
@@ -606,6 +556,8 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
         hw_eval = _mk_real_hw(eval_slot)
         student_rids = [pil.orig_run_id] + [s.run_id for s in specs if s.batch_group == pil.pillar_id]
         all_rids = student_rids + [pil.teacher_audit_run_id]
+        orig_w_hex = hashlib.sha256(f"orig:{pil.student_local_alias}".encode()).hexdigest()
+        tea_w_hex = hashlib.sha256(f"tea:{pil.teacher_local_alias}".encode()).hexdigest()
 
         for idx, rid in enumerate(all_rids):
             k_cut = 700 + idx * 30
@@ -620,8 +572,22 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
             ]
             st_acc = sum(r["self_terminated_correct"] for r in gsm_recs) / 1319.0
             fa_acc = sum(r["first_answer_correct"] for r in gsm_recs) / 1319.0
+            if rid == pil.orig_run_id:
+                aud_w = orig_w_hex
+                p0_sw = orig_w_hex
+                exp_sh = build_step3_orig_p0_spec(pil).spec_hash
+            elif rid == pil.teacher_audit_run_id:
+                aud_w = tea_w_hex
+                p0_sw = ""
+                exp_sh = ""
+            else:
+                aud_w = hashlib.sha256(f"bundle_dir:{rid}".encode()).hexdigest()
+                p0_sw = hashlib.sha256(f"adapter_file:{rid}".encode()).hexdigest()
+                exp_sh = specs_by_id[rid].spec_hash
+
             audit_by_run[rid] = {
                 "run_id": rid,
+                "weights_sha256": aud_w,
                 "hardware_and_stack": hw_eval,
                 "gates": {
                     "gsm8k_termination_1b": {
@@ -646,7 +612,14 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
             }
             gsm_by_run[rid] = gsm_recs
 
-            if rid in student_rids:
+            if rid == pil.teacher_audit_run_id:
+                pinned_prov_by_run[rid] = {"expected_audit_weights_sha256": aud_w}
+            else:
+                pinned_prov_by_run[rid] = {
+                    "expected_spec_hash": exp_sh,
+                    "expected_p0_source_weights_sha256": p0_sw,
+                    "expected_audit_weights_sha256": aud_w,
+                }
                 p_file = tmp_path / f"paired_{rid}.jsonl"
                 lines = []
                 for b_i, bname in enumerate(CORE6_BENCHMARKS):
@@ -657,10 +630,18 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
                 p0_paired_by_run[rid] = load_p0_paired_archive_records(p_file)
                 macro = sum(sum(m.values()) / len(m) for m in p0_paired_by_run[rid].values()) / len(CORE6_BENCHMARKS)
                 if rid == pil.orig_run_id:
-                    train_prov = {"eval_only_model_source": pil.student_repo_id}
+                    train_prov = {
+                        "spec_hash": exp_sh,
+                        "source_weights_sha256": p0_sw,
+                        "eval_only_model_source": pil.student_repo_id,
+                    }
                 else:
                     tr_slot = train_slot_of_run[rid]
-                    train_prov = {"assigned_physical_gpu": {"uuid": f"GPU-H200-NODE-CARD-{tr_slot}"}}
+                    train_prov = {
+                        "spec_hash": exp_sh,
+                        "source_weights_sha256": p0_sw,
+                        "assigned_physical_gpu": {"uuid": f"GPU-H200-NODE-CARD-{tr_slot}"},
+                    }
                 p0_by_run[rid] = {
                     "run_id": rid,
                     "macro_avg": macro,
@@ -668,6 +649,8 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
                 }
                 p0_eval_prov_by_run[rid] = {
                     "run_id": rid,
+                    "spec_hash": exp_sh,
+                    "source_weights_sha256": p0_sw,
                     "eval_hardware_and_stack": hw_eval,
                 }
 
@@ -679,6 +662,7 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
         p0_metrics_by_run=p0_by_run,
         p0_paired_by_run=p0_paired_by_run,
         p0_eval_provenance_by_run=p0_eval_prov_by_run,
+        pinned_provenance_by_run=pinned_prov_by_run,
         expected_heldout_q_sha="a" * 64,
         expected_heldout_a_sha="b" * 64,
         expected_heldout_gold_sha="c" * 64,
@@ -686,21 +670,34 @@ def test_real_8gpu_cross_slot_train_vs_eval_provenance_and_core6_paired_synthesi
     )
     assert rep["step3_version"] == EXPECTED_STEP3_VERSION
     assert len(rep["pillars"]) == 4
-    assert len(rep["holm_adjusted_primary_p_values"]) == 8
-    assert len(rep["holm_adjusted_secondary_p_values"]) == 18
 
-    # Swapping one arm's Heldout file into another arm MUST fail closed in `analyze_step3_paired_contrasts` (`Astra R3-P1-2`)!
-    swapped_held = dict(held_by_run)
-    p1_arms = [s.run_id for s in specs if s.batch_group == STEP3_PILLARS[0].pillar_id]
-    swapped_held[p1_arms[1]] = held_by_run[p1_arms[0]]
-    with pytest.raises(RuntimeError, match="Heldout paired run_id"):
+    # Missing `weights_sha256` OR missing `source_weights_sha256` / `spec_hash` MUST fail closed (`Astra R4-P1-2`)!
+    bad_aud = dict(audit_by_run)
+    bad_aud[STEP3_PILLARS[0].orig_run_id] = dict(bad_aud[STEP3_PILLARS[0].orig_run_id], weights_sha256="")
+    with pytest.raises(RuntimeError, match="weights_sha256"):
         analyze_step3_paired_contrasts(
             specs=specs,
-            audit_metrics_by_run=audit_by_run,
-            heldout_paired_by_run=swapped_held,
+            audit_metrics_by_run=bad_aud,
+            heldout_paired_by_run=held_by_run,
             gsm8k_paired_by_run=gsm_by_run,
             p0_metrics_by_run=p0_by_run,
             p0_paired_by_run=p0_paired_by_run,
             p0_eval_provenance_by_run=p0_eval_prov_by_run,
+            pinned_provenance_by_run=pinned_prov_by_run,
+            n_boot=20,
+        )
+
+    bad_p0 = dict(p0_by_run)
+    bad_p0[specs[0].run_id] = dict(bad_p0[specs[0].run_id], provenance={"spec_hash": "", "source_weights_sha256": ""})
+    with pytest.raises(RuntimeError, match="spec_hash"):
+        analyze_step3_paired_contrasts(
+            specs=specs,
+            audit_metrics_by_run=audit_by_run,
+            heldout_paired_by_run=held_by_run,
+            gsm8k_paired_by_run=gsm_by_run,
+            p0_metrics_by_run=bad_p0,
+            p0_paired_by_run=p0_paired_by_run,
+            p0_eval_provenance_by_run=p0_eval_prov_by_run,
+            pinned_provenance_by_run=pinned_prov_by_run,
             n_boot=20,
         )

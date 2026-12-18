@@ -1,6 +1,6 @@
 """Step-3 Large-Scale (`8B/14B <- 32B`) & Cross-Family (`Llama-3.1-8B`, `OLMo-2-7B`) `Fleet-v4.2` Runner.
 
-Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.3`) while preserving
+Implements the pre-registered post-Step-2 `8xH200` (`141 GiB`) confirmatory extension (`v1.4`) while preserving
 100% byte-for-byte immutability of all 12 `Addendum 3 v2.11` locked files (`eval_harness.py`,
 `data_pipeline.py`, `contract_audit_eval.py`, `step2_supervision_matrix.py`, `train_kd.py`, etc.):
 
@@ -52,7 +52,7 @@ from .contract_audit_eval import (
     resolve_model_eos_id_set,
     verify_frozen_stage2_files_untouched,
 )
-from .data_pipeline import DEFAULT_SEED_SOURCES, _extract_prompt_from_hf_row
+from .data_pipeline import DEFAULT_SEED_SOURCES, _canonical_hash, _extract_prompt_from_hf_row
 from .eval_harness import compute_model_dir_weights_sha256, paired_bootstrap_diff
 from .orchestrator import (
     ExperimentSpec,
@@ -85,7 +85,7 @@ from .train_kd import merge_saved_bundle_to_export_dir, tokenize_and_validate_sf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.3_locked"
+EXPECTED_STEP3_VERSION = "step3_8xh200_fleet_v42_v1.4_locked"
 PRIVATE_HF_REPO = "yang31210999/gemini-icml2027-ops"
 PRIVATE_HF_SUBDIR = "llm_neo_stage2_2027"
 STEP2_CORPORA_HF_DIR = f"{PRIVATE_HF_SUBDIR}/step2_corpora"
@@ -838,6 +838,45 @@ def verify_step3_corpora_against_manifest(
 # ==============================================================================
 
 
+def build_step3_orig_p0_spec(
+    pil: Step3PillarConfig,
+    *,
+    local_models_root: Optional[Path] = None,
+) -> ExperimentSpec:
+    """Construct the canonical `Orig` Base P0 Core-6 anchor `ExperimentSpec` with deterministic `spec_hash`."""
+    stu_ref = (
+        os.path.abspath(str(local_models_root / pil.student_local_alias))
+        if local_models_root is not None
+        else pil.student_repo_id
+    )
+    tea_ref = (
+        os.path.abspath(str(local_models_root / pil.teacher_local_alias))
+        if local_models_root is not None
+        else pil.teacher_repo_id
+    )
+    sp = ExperimentSpec(
+        run_id=pil.orig_run_id,
+        tier="tier1",
+        stage="stage2_eval_only",
+        batch_group=pil.pillar_id,
+        dataset_tag=pil.source_r_dataset_tag,
+        probe_tag=pil.probe_tag,
+        teacher_model=tea_ref,
+        student_model=stu_ref,
+        eval_only_model_source=stu_ref,
+        parameterization="full",
+        scaling_rule="none",
+        lora_rank=0,
+        learning_rate=0.0,
+        objective="ce",
+        kd_ratio=0.0,
+        include_zebralogic=False,
+        notes=f"{pil.pillar_id} Orig Base P0 Core-6 anchor",
+    )
+    sp.spec_hash = compute_spec_hash(sp)
+    return sp
+
+
 def build_step3_specs(
     *,
     local_models_root: Optional[Path] = None,
@@ -1346,6 +1385,20 @@ def _align_binary_vectors(
     return sc_a, aligned_b
 
 
+def _assert_64hex(val: Any, label: str) -> str:
+    s = str(val or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", s) is None:
+        raise RuntimeError(f"Missing or malformed 64-hex digest for {label}: {val!r} (`Astra R4-P1-2`)!")
+    return s
+
+
+def _assert_spec_hash16(val: Any, label: str) -> str:
+    s = str(val or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{16,64}", s) is None:
+        raise RuntimeError(f"Missing or malformed spec_hash for {label}: {val!r} (`Astra R4-P1-2`)!")
+    return s
+
+
 def analyze_step3_paired_contrasts(
     *,
     specs: Sequence[ExperimentSpec],
@@ -1355,6 +1408,7 @@ def analyze_step3_paired_contrasts(
     p0_metrics_by_run: Mapping[str, Mapping[str, Any]],
     p0_paired_by_run: Mapping[str, Mapping[str, Mapping[str, float]]],
     p0_eval_provenance_by_run: Mapping[str, Mapping[str, Any]],
+    pinned_provenance_by_run: Optional[Mapping[str, Mapping[str, str]]] = None,
     expected_heldout_q_sha: Optional[str] = None,
     expected_heldout_a_sha: Optional[str] = None,
     expected_heldout_gold_sha: Optional[str] = None,
@@ -1393,6 +1447,18 @@ def analyze_step3_paired_contrasts(
             am_chk = audit_metrics_by_run[rid_chk]
             if str(am_chk.get("run_id") or "") != rid_chk:
                 raise RuntimeError(f"{pid} ({rid_chk}): audit_metrics run_id={am_chk.get('run_id')!r} mismatch!")
+            aud_w_sha = _assert_64hex(am_chk.get("weights_sha256"), f"{pid} ({rid_chk}) audit_metrics.weights_sha256")
+            if pinned_provenance_by_run is not None:
+                if rid_chk not in pinned_provenance_by_run:
+                    raise RuntimeError(f"{pid} ({rid_chk}): missing entry in pinned_provenance_by_run!")
+                exp_aud_w = _assert_64hex(
+                    pinned_provenance_by_run[rid_chk].get("expected_audit_weights_sha256"),
+                    f"{pid} ({rid_chk}) pinned expected_audit_weights_sha256",
+                )
+                if aud_w_sha != exp_aud_w:
+                    raise RuntimeError(
+                        f"{pid} ({rid_chk}): audit_metrics weights_sha256 ({aud_w_sha}) != pinned ({exp_aud_w})!"
+                    )
             h_doc = heldout_paired_by_run[rid_chk]
             if str(h_doc.get("run_id") or "") != rid_chk:
                 raise RuntimeError(
@@ -1423,6 +1489,7 @@ def analyze_step3_paired_contrasts(
             if not isinstance(exp_g_st, (int, float)) or not math.isclose(sum(g_sc_chk) / 1319.0, float(exp_g_st), abs_tol=1e-9):
                 raise RuntimeError(f"{pid} ({rid_chk}): GSM8K paired self_terminated mean != audit_metrics summary accuracy!")
 
+        specs_map_local = {sp.run_id: sp for sp in specs}
         for rid_stu in student_cohort_ids:
             p0_m = p0_metrics_by_run[rid_stu]
             if str(p0_m.get("run_id") or "") != rid_stu:
@@ -1434,6 +1501,54 @@ def analyze_step3_paired_contrasts(
             p_side = p0_eval_provenance_by_run[rid_stu]
             if str(p_side.get("run_id") or "") != rid_stu:
                 raise RuntimeError(f"{pid} ({rid_stu}): P0 eval provenance run_id mismatch!")
+
+            m_prov = p0_m.get("provenance") if isinstance(p0_m.get("provenance"), Mapping) else {}
+            m_sh = _assert_spec_hash16(
+                m_prov.get("spec_hash") or p0_m.get("spec_hash"),
+                f"{pid} ({rid_stu}) P0 metrics provenance.spec_hash",
+            )
+            side_sh = _assert_spec_hash16(
+                p_side.get("spec_hash"),
+                f"{pid} ({rid_stu}) p0_eval_provenance.spec_hash",
+            )
+            if m_sh != side_sh:
+                raise RuntimeError(f"{pid} ({rid_stu}): P0 metrics spec_hash ({m_sh}) != provenance sidecar ({side_sh})!")
+
+            m_sw = _assert_64hex(
+                m_prov.get("source_weights_sha256"),
+                f"{pid} ({rid_stu}) P0 metrics provenance.source_weights_sha256",
+            )
+            side_sw = _assert_64hex(
+                p_side.get("source_weights_sha256"),
+                f"{pid} ({rid_stu}) p0_eval_provenance.source_weights_sha256",
+            )
+            if m_sw != side_sw:
+                raise RuntimeError(
+                    f"{pid} ({rid_stu}): P0 metrics source_weights_sha256 ({m_sw}) != provenance sidecar ({side_sw})!"
+                )
+            if rid_stu == pil.orig_run_id:
+                orig_aud_w = _assert_64hex(audit_metrics_by_run[rid_stu].get("weights_sha256"), f"{pid} Orig audit weights")
+                if m_sw != orig_aud_w:
+                    raise RuntimeError(f"{pid} ({rid_stu}): Orig P0 source_weights_sha256 ({m_sw}) != Orig audit weights_sha256 ({orig_aud_w})!")
+            if pinned_provenance_by_run is not None:
+                p_exp = pinned_provenance_by_run[rid_stu]
+                exp_sh = _assert_spec_hash16(p_exp.get("expected_spec_hash"), f"{pid} ({rid_stu}) pinned spec_hash")
+                exp_sw = _assert_64hex(
+                    p_exp.get("expected_p0_source_weights_sha256"),
+                    f"{pid} ({rid_stu}) pinned source_weights_sha256",
+                )
+                if m_sh != exp_sh:
+                    raise RuntimeError(f"{pid} ({rid_stu}): P0 spec_hash ({m_sh}) != pinned ({exp_sh})!")
+                if m_sw != exp_sw:
+                    raise RuntimeError(f"{pid} ({rid_stu}): P0 source_weights_sha256 ({m_sw}) != pinned ({exp_sw})!")
+            elif rid_stu in specs_map_local:
+                exp_local_sh = _assert_spec_hash16(specs_map_local[rid_stu].spec_hash, f"{pid} ({rid_stu}) spec.spec_hash")
+                if m_sh != exp_local_sh:
+                    raise RuntimeError(f"{pid} ({rid_stu}): P0 spec_hash ({m_sh}) != spec.spec_hash ({exp_local_sh})!")
+            elif rid_stu == pil.orig_run_id:
+                exp_orig_sh = build_step3_orig_p0_spec(pil).spec_hash
+                if m_sh != exp_orig_sh:
+                    raise RuntimeError(f"{pid} ({rid_stu}): Orig P0 spec_hash ({m_sh}) != expected ({exp_orig_sh})!")
 
         def _held_boot(arm_hi: str, arm_lo: str, salt: int) -> Dict[str, Any]:
             va, vb = _align_binary_vectors(
@@ -1782,6 +1897,46 @@ def verify_qwen3_8b_14b_joint_token_parity(
                     raise RuntimeError(f"Qwen3-8B-Base vs Qwen3-14B-Base token/label drift at {arm_name}[{idx}] (align={align_flag})!")
 
 
+def verify_step2_pinned_assets_against_heldout_manifest(corp_dir: Path) -> Dict[str, Any]:
+    """
+    Authenticate `math_heldout_1600_manifest.json` (`manifest_body_sha256`, `questions_sha256`,
+    `answers_sha256`) AND all five reused Step-2 corpus/probe files against
+    `audited_corpus_and_probe_sha256` (`Astra R4-P1-3` fix!).
+    """
+    hman_p = corp_dir / "math_heldout_1600_manifest.json"
+    if not hman_p.is_file():
+        raise FileNotFoundError(f"Missing math_heldout_1600_manifest.json in {corp_dir}!")
+    hman = json.loads(hman_p.read_text(encoding="utf-8"))
+    hman_body = {k: v for k, v in hman.items() if k != "manifest_body_sha256"}
+    if _canonical_hash(hman_body) != hman.get("manifest_body_sha256"):
+        raise RuntimeError("MATH-Heldout-1600 manifest_body_sha256 tamper/mismatch (`Astra R4-P1-3`)!")
+    act_hq_sha = hashlib.sha256((corp_dir / "math_heldout_1600_questions.jsonl").read_bytes()).hexdigest()
+    act_ha_sha = hashlib.sha256((corp_dir / "math_heldout_1600_answers.jsonl").read_bytes()).hexdigest()
+    if hman.get("questions_sha256") != act_hq_sha or hman.get("answers_sha256") != act_ha_sha:
+        raise RuntimeError("MATH-Heldout-1600 questions/answers SHA-256 mismatch against manifest!")
+
+    audited_map = hman.get("audited_corpus_and_probe_sha256")
+    if not isinstance(audited_map, Mapping):
+        raise RuntimeError("MATH-Heldout-1600 manifest lacks `audited_corpus_and_probe_sha256` dictionary!")
+    reused_5_map = {
+        "qwen3_step2_source_r.jsonl": corp_dir / "base_common_r.jsonl",
+        "olmo2_step2_source_r.jsonl": corp_dir / "olmo2_step2_source_r.jsonl",
+        "olmo2_step2_teacher_t.jsonl": corp_dir / "olmo2_step2_teacher_t.jsonl",
+        "qwen3_probe.jsonl": corp_dir / "qwen3_probe.jsonl",
+        "olmo2_probe.jsonl": corp_dir / "olmo2_probe.jsonl",
+    }
+    for canonical_name, local_fp in reused_5_map.items():
+        exp_sha = _assert_64hex(audited_map.get(canonical_name), f"audited_corpus_and_probe_sha256[{canonical_name!r}]")
+        if not local_fp.is_file():
+            raise FileNotFoundError(f"Missing downloaded Step-2 asset {local_fp}!")
+        act_sha = hashlib.sha256(local_fp.read_bytes()).hexdigest()
+        if act_sha != exp_sha:
+            raise RuntimeError(
+                f"Reused Step-2 asset {canonical_name} ({local_fp.name}) SHA-256 ({act_sha}) != locked manifest ({exp_sha})!"
+            )
+    return hman
+
+
 def phase_prepare_step3_assets(
     *,
     work_dir: Path,
@@ -1822,11 +1977,7 @@ def phase_prepare_step3_assets(
         src_p = broker.download_private_file(filename=rel_hf, revision=rev, cache_dir=dl_cache)
         shutil.copy2(src_p, dst_p)
 
-    hman_doc = json.loads((corp_dir / "math_heldout_1600_manifest.json").read_text(encoding="utf-8"))
-    act_hq_sha = hashlib.sha256((corp_dir / "math_heldout_1600_questions.jsonl").read_bytes()).hexdigest()
-    act_ha_sha = hashlib.sha256((corp_dir / "math_heldout_1600_answers.jsonl").read_bytes()).hexdigest()
-    if hman_doc.get("questions_sha256") != act_hq_sha or hman_doc.get("answers_sha256") != act_ha_sha:
-        raise RuntimeError("MATH-Heldout-1600 manifest SHA-256 mismatch against pinned Private HF assets!")
+    verify_step2_pinned_assets_against_heldout_manifest(corp_dir)
 
     common_r_rows = [json.loads(ln) for ln in (corp_dir / "base_common_r.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     bench_suites = load_benchmark_suites_from_hf(
@@ -2215,7 +2366,10 @@ def _establish_step3_barrier_cohort(
             if len(r_n) < 16:
                 raise RuntimeError(f"Malformed rank_nonce in RANK_INIT_{idx}.json!")
             rank_nonces[str(idx)] = r_n
-        c_nonce = hashlib.sha256("|".join(rank_nonces[str(i)] for i in range(total_slots)).encode("utf-8")).hexdigest()
+        coord_salt = uuid.uuid4().hex
+        c_nonce = hashlib.sha256(
+            (coord_salt + "|" + "|".join(rank_nonces[str(i)] for i in range(total_slots))).encode("utf-8")
+        ).hexdigest()
         tmp_rv = barrier_dir / f".COHORT_RENDEZVOUS.json.tmp_{os.getpid()}"
         tmp_rv.write_text(
             json.dumps(
@@ -2224,25 +2378,65 @@ def _establish_step3_barrier_cohort(
             encoding="utf-8",
         )
         os.replace(str(tmp_rv), str(rendezvous_p))
-        return c_nonce
-
-    rv_doc = _wait_for_barrier_file(
-        rendezvous_p,
-        expected_attempt_id=clean_attempt,
-        fail_glob_dir=barrier_dir,
-        timeout_sec=timeout_sec,
-        poll_interval_sec=poll_interval_sec,
-        label="per_rank cohort rendezvous",
-    )
-    rec_nonces = rv_doc.get("rank_nonces")
-    if not isinstance(rec_nonces, Mapping) or rec_nonces.get(str(slot_index)) != my_nonce:
-        raise RuntimeError(
-            f"Cohort rendezvous nonce mismatch on slot {slot_index}: expected {my_nonce!r}, got "
-            f"{rec_nonces.get(str(slot_index)) if isinstance(rec_nonces, Mapping) else None!r}!"
+    else:
+        rv_doc = _wait_for_barrier_file(
+            rendezvous_p,
+            expected_attempt_id=clean_attempt,
+            fail_glob_dir=barrier_dir,
+            timeout_sec=timeout_sec,
+            poll_interval_sec=poll_interval_sec,
+            label="per_rank cohort rendezvous",
         )
-    c_nonce = str(rv_doc.get("cohort_nonce") or "").strip()
-    if len(c_nonce) < 16:
-        raise RuntimeError("Missing cohort_nonce in COHORT_RENDEZVOUS.json!")
+        rec_nonces = rv_doc.get("rank_nonces")
+        if not isinstance(rec_nonces, Mapping) or rec_nonces.get(str(slot_index)) != my_nonce:
+            raise RuntimeError(
+                f"Cohort rendezvous nonce mismatch on slot {slot_index}: expected {my_nonce!r}, got "
+                f"{rec_nonces.get(str(slot_index)) if isinstance(rec_nonces, Mapping) else None!r}!"
+            )
+        c_nonce = str(rv_doc.get("cohort_nonce") or "").strip()
+        if len(c_nonce) < 16:
+            raise RuntimeError("Missing cohort_nonce in COHORT_RENDEZVOUS.json!")
+
+    # Phase 3 (`Astra R4-P1-1`): Every rank MUST acknowledge the freshly minted `cohort_nonce` via `O_CREAT | O_EXCL`
+    # `RANK_ACK_<slot>.json`, and Rank 0 waits for ALL `W` acknowledgments before entering staging — proving every peer
+    # rank is LIVE right now rather than a timed-out leftover `RANK_INIT_<slot>.json` claim!
+    ack_p = barrier_dir / f"RANK_ACK_{slot_index}.json"
+    try:
+        fd_ack = os.open(str(ack_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as exc_ack:
+        (barrier_dir / f"ABORT_REUSED_ATTEMPT_{slot_index}.json").write_text(
+            json.dumps({"attempt_id": clean_attempt, "slot_index": slot_index, "stale_markers": [ack_p.name]}),
+            encoding="utf-8",
+        )
+        raise RuntimeError(f"Duplicate RANK_ACK_{slot_index}.json on reused --attempt_id={clean_attempt!r}!") from exc_ack
+    with os.fdopen(fd_ack, "w", encoding="utf-8") as af:
+        af.write(
+            json.dumps(
+                {
+                    "attempt_id": clean_attempt,
+                    "cohort_nonce": c_nonce,
+                    "slot_index": slot_index,
+                    "rank_nonce": my_nonce,
+                    "ts": time.time(),
+                }
+            )
+        )
+
+    if slot_index == 0:
+        rv_check = json.loads(rendezvous_p.read_text(encoding="utf-8"))
+        exp_nonces = rv_check.get("rank_nonces") or {}
+        for idx in range(total_slots):
+            adoc = _wait_for_barrier_file(
+                barrier_dir / f"RANK_ACK_{idx}.json",
+                expected_attempt_id=clean_attempt,
+                expected_cohort_nonce=c_nonce,
+                fail_glob_dir=barrier_dir,
+                timeout_sec=timeout_sec,
+                poll_interval_sec=poll_interval_sec,
+                label=f"per_rank live cohort ack (slot {idx})",
+            )
+            if adoc.get("rank_nonce") != exp_nonces.get(str(idx)):
+                raise RuntimeError(f"RANK_ACK_{idx}.json rank_nonce mismatch against COHORT_RENDEZVOUS.json!")
     return c_nonce
 
 
@@ -2565,14 +2759,32 @@ def phase_run_step3_fleet(
 
                 td_p = rdir / "TRAIN_DONE.json"
                 w_p = rdir / "adapter_weights.safetensors"
+                b_dig_p = rdir / "step3_bundle_digests.json"
                 if td_p.is_file() and w_p.is_file():
                     td_doc = json.loads(td_p.read_text(encoding="utf-8"))
+                    act_file_w = compute_model_dir_weights_sha256(w_p)
                     if (
                         int(td_doc.get("completed_steps", 0)) == int(sp.max_steps or 625)
+                        and str(td_doc.get("spec_hash") or "") == sp.spec_hash
                         and td_doc.get("dataset_sha256") == exp_ds_sha
                         and td_doc.get("probe_sha256") == exp_pr_sha
-                        and compute_model_dir_weights_sha256(w_p) == str(td_doc.get("weights_sha256") or "")
+                        and act_file_w == str(td_doc.get("weights_sha256") or "")
                     ):
+                        (rdir / "resume_state.pt").unlink(missing_ok=True)
+                        b_dig_p.write_text(
+                            json.dumps(
+                                {
+                                    "run_id": rid,
+                                    "spec_hash": sp.spec_hash,
+                                    "dataset_sha256": exp_ds_sha,
+                                    "probe_sha256": exp_pr_sha,
+                                    "adapter_file_weights_sha256": act_file_w,
+                                    "bundle_dir_weights_sha256": compute_model_dir_weights_sha256(rdir),
+                                },
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
                         done_ids.append(rid)
                         continue
                 env_tr = build_sanitized_worker_env(
@@ -2599,6 +2811,20 @@ def phase_run_step3_fleet(
                 if exp_w and exp_w != w_sha:
                     raise RuntimeError(f"Post-train weights_sha256 mismatch on {rid}: {w_sha} != {exp_w}")
                 (rdir / "resume_state.pt").unlink(missing_ok=True)
+                b_dig_p.write_text(
+                    json.dumps(
+                        {
+                            "run_id": rid,
+                            "spec_hash": sp.spec_hash,
+                            "dataset_sha256": exp_ds_sha,
+                            "probe_sha256": exp_pr_sha,
+                            "adapter_file_weights_sha256": w_sha,
+                            "bundle_dir_weights_sha256": compute_model_dir_weights_sha256(rdir),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
                 done_ids.append(rid)
             (barrier_dir / f"RANK_TRAIN_DONE_{s_idx}.json").write_text(
                 json.dumps(
@@ -2653,6 +2879,7 @@ def phase_run_step3_fleet(
                     "adapter_meta.json",
                     "train_manifest.json",
                     "TRAIN_DONE.json",
+                    "step3_bundle_digests.json",
                     "probe_trace.jsonl",
                     "dataset_integrity.json",
                     "training_gpu_provenance.json",
@@ -2660,6 +2887,20 @@ def phase_run_step3_fleet(
                     fp = rdir / fn
                     if fp.is_file():
                         train_upload_ops.append((f"{STEP3_RUNS_HF_DIR}/{sp.run_id}/{fn}", fp))
+            pinned_models_doc = {
+                "step3_version": EXPECTED_STEP3_VERSION,
+                "alias_weights_sha256": {
+                    alias: compute_model_dir_weights_sha256(local_models / alias)
+                    for alias in sorted(EXPECTED_ALIAS_EOS_SETS.keys())
+                },
+                "orig_p0_spec_hash": {
+                    pil.orig_run_id: build_step3_orig_p0_spec(pil, local_models_root=local_models).spec_hash
+                    for pil in STEP3_PILLARS
+                },
+            }
+            pinned_models_p = w_dir / "step3_pinned_model_digests.json"
+            pinned_models_p.write_text(json.dumps(pinned_models_doc, indent=2) + "\n", encoding="utf-8")
+            train_upload_ops.append((f"{STEP3_RESULTS_HF_DIR}/step3_pinned_model_digests.json", pinned_models_p))
             broker.commit_files_atomic(
                 operations=train_upload_ops,
                 commit_message=f"[neo-step3] Archive all {len(specs)} trained bundles ({len(train_upload_ops)} files)",
@@ -2899,26 +3140,7 @@ def phase_run_step3_fleet(
                 orig_w_sha = compute_model_dir_weights_sha256(stu_base_p)
                 tea_w_sha = compute_model_dir_weights_sha256(tea_p)
 
-                orig_p0_spec = ExperimentSpec(
-                    run_id=pil.orig_run_id,
-                    tier="tier1",
-                    stage="stage2_eval_only",
-                    batch_group=pil.pillar_id,
-                    dataset_tag=pil.source_r_dataset_tag,
-                    probe_tag=pil.probe_tag,
-                    teacher_model=str(tea_p),
-                    student_model=str(stu_base_p),
-                    eval_only_model_source=str(stu_base_p),
-                    parameterization="full",
-                    scaling_rule="none",
-                    lora_rank=0,
-                    learning_rate=0.0,
-                    objective="ce",
-                    kd_ratio=0.0,
-                    include_zebralogic=False,
-                    notes=f"{pil.pillar_id} Orig Base P0 Core-6 anchor",
-                )
-                orig_p0_spec.spec_hash = compute_spec_hash(orig_p0_spec)
+                orig_p0_spec = build_step3_orig_p0_spec(pil, local_models_root=local_models)
                 _eval_one_p0_subprocess(
                     slot=slot,
                     slot_gpu_uuid=slot_gpu_uuid,
@@ -2953,12 +3175,15 @@ def phase_run_step3_fleet(
 
                 for sp in [x for x in specs if x.batch_group == pil.pillar_id]:
                     bundle_dir = runs_dir / sp.run_id
-                    stu_bundle_w_sha = compute_model_dir_weights_sha256(bundle_dir)
+                    # `Astra R4-P0` fix: locked `train_kd.py` & `orchestrator.py` hash the `adapter_weights.safetensors` FILE
+                    # for P0 `source_weights_sha256`, while `contract_audit_eval.py` hashes `bundle_dir` for Audit `weights_sha256`!
+                    stu_adapter_file_w_sha = compute_model_dir_weights_sha256(bundle_dir / "adapter_weights.safetensors")
+                    stu_bundle_dir_w_sha = compute_model_dir_weights_sha256(bundle_dir)
                     _eval_one_p0_subprocess(
                         slot=slot,
                         slot_gpu_uuid=slot_gpu_uuid,
                         spec_obj=sp,
-                        expected_source_weights_sha256=stu_bundle_w_sha,
+                        expected_source_weights_sha256=stu_adapter_file_w_sha,
                         dataset_jsonl=dataset_file_map[sp.dataset_tag],
                         probe_jsonl=pr_p,
                         is_orig_eval_only=False,
@@ -2969,7 +3194,7 @@ def phase_run_step3_fleet(
                         expected_q_sha=exp_hq_sha,
                         expected_a_sha=exp_ha_sha,
                         expected_gold_sha=exp_hgold_sha,
-                        expected_weights_sha256=stu_bundle_w_sha,
+                        expected_weights_sha256=stu_bundle_dir_w_sha,
                         expected_eval_gpu_uuid=slot_gpu_uuid,
                     ):
                         evaluated.append(sp.run_id)
@@ -2984,7 +3209,7 @@ def phase_run_step3_fleet(
                             slot_gpu_uuid=slot_gpu_uuid,
                             model_path=m_dir,
                             run_id=sp.run_id,
-                            expected_weights_sha256=stu_bundle_w_sha,
+                            expected_weights_sha256=stu_bundle_dir_w_sha,
                             orig_path=stu_base_p,
                             probe_path=pr_p,
                             bundle_dir_for_runtime=bundle_dir,
@@ -3097,6 +3322,21 @@ def phase_analyze_step3(
     dl_dir = w_dir / "step3_analysis_pinned"
     dl_dir.mkdir(parents=True, exist_ok=True)
 
+    corp_man_rel = f"{STEP3_CORPORA_HF_DIR}/step3_corpora_manifest.json"
+    pinned_mod_rel = f"{STEP3_RESULTS_HF_DIR}/step3_pinned_model_digests.json"
+    for req_meta in (corp_man_rel, pinned_mod_rel):
+        if req_meta not in rfiles:
+            raise RuntimeError(f"Missing mandatory Step-3 pinned provenance manifest on Private HF: {req_meta} @ {rev[:12]}")
+    corp_man_doc = json.loads(
+        broker.download_private_file(filename=corp_man_rel, revision=rev, cache_dir=dl_dir).read_text(encoding="utf-8")
+    )
+    corpora_shas = corp_man_doc.get("corpora_sha256") or {}
+    pinned_mod_doc = json.loads(
+        broker.download_private_file(filename=pinned_mod_rel, revision=rev, cache_dir=dl_dir).read_text(encoding="utf-8")
+    )
+    alias_w_map = pinned_mod_doc.get("alias_weights_sha256") or {}
+    orig_sh_map = pinned_mod_doc.get("orig_p0_spec_hash") or {}
+
     hq_lp = broker.download_private_file(
         filename=f"{STEP3_CORPORA_HF_DIR}/math_heldout_1600_questions.jsonl", revision=rev, cache_dir=dl_dir
     )
@@ -3105,10 +3345,52 @@ def phase_analyze_step3(
     )
     exp_q_sha = hashlib.sha256(hq_lp.read_bytes()).hexdigest()
     exp_a_sha = hashlib.sha256(ha_lp.read_bytes()).hexdigest()
+    if corpora_shas.get("math_heldout_1600_questions.jsonl") != exp_q_sha or corpora_shas.get("math_heldout_1600_answers.jsonl") != exp_a_sha:
+        raise RuntimeError("Remote Heldout-1600 SHA-256 mismatch against step3_corpora_manifest.json!")
     ha_rows = [json.loads(ln) for ln in ha_lp.read_text(encoding="utf-8").splitlines() if ln.strip()]
     exp_gold_sha = compute_heldout1600_normalized_gold_map_sha256(ha_rows)
 
     specs = build_step3_specs()
+    pinned_prov_by_run: Dict[str, Dict[str, str]] = {}
+    for pil in STEP3_PILLARS:
+        stu_w = _assert_64hex(alias_w_map.get(pil.student_local_alias), f"alias_weights_sha256[{pil.student_local_alias}]")
+        tea_w = _assert_64hex(alias_w_map.get(pil.teacher_local_alias), f"alias_weights_sha256[{pil.teacher_local_alias}]")
+        orig_sh = _assert_spec_hash16(orig_sh_map.get(pil.orig_run_id), f"orig_p0_spec_hash[{pil.orig_run_id}]")
+        pinned_prov_by_run[pil.orig_run_id] = {
+            "expected_spec_hash": orig_sh,
+            "expected_p0_source_weights_sha256": stu_w,
+            "expected_audit_weights_sha256": stu_w,
+        }
+        pinned_prov_by_run[pil.teacher_audit_run_id] = {
+            "expected_audit_weights_sha256": tea_w,
+        }
+
+    for sp in specs:
+        rel_td = f"{STEP3_RUNS_HF_DIR}/{sp.run_id}/TRAIN_DONE.json"
+        rel_bd = f"{STEP3_RUNS_HF_DIR}/{sp.run_id}/step3_bundle_digests.json"
+        for req_r in (rel_td, rel_bd):
+            if req_r not in rfiles:
+                raise RuntimeError(f"Missing mandatory Step-3 training provenance file on Private HF: {req_r} @ {rev[:12]}")
+        td_doc = json.loads(broker.download_private_file(filename=rel_td, revision=rev, cache_dir=dl_dir).read_text(encoding="utf-8"))
+        bd_doc = json.loads(broker.download_private_file(filename=rel_bd, revision=rev, cache_dir=dl_dir).read_text(encoding="utf-8"))
+        if int(td_doc.get("completed_steps", 0)) != int(sp.max_steps or 625):
+            raise RuntimeError(f"Remote TRAIN_DONE completed_steps != {sp.max_steps} for {sp.run_id}!")
+        exp_ds_fn = f"{sp.dataset_tag}.jsonl"
+        exp_pr_fn = f"{sp.probe_tag}.jsonl"
+        if td_doc.get("dataset_sha256") != corpora_shas.get(exp_ds_fn) or td_doc.get("probe_sha256") != corpora_shas.get(exp_pr_fn):
+            raise RuntimeError(f"Remote TRAIN_DONE dataset/probe SHA mismatch against corpora manifest on {sp.run_id}!")
+        td_sh = _assert_spec_hash16(td_doc.get("spec_hash"), f"TRAIN_DONE[{sp.run_id}].spec_hash")
+        bd_sh = _assert_spec_hash16(bd_doc.get("spec_hash"), f"step3_bundle_digests[{sp.run_id}].spec_hash")
+        td_fw = _assert_64hex(td_doc.get("weights_sha256"), f"TRAIN_DONE[{sp.run_id}].weights_sha256")
+        bd_fw = _assert_64hex(bd_doc.get("adapter_file_weights_sha256"), f"step3_bundle_digests[{sp.run_id}].adapter_file_weights_sha256")
+        bd_dw = _assert_64hex(bd_doc.get("bundle_dir_weights_sha256"), f"step3_bundle_digests[{sp.run_id}].bundle_dir_weights_sha256")
+        if td_sh != bd_sh or td_fw != bd_fw:
+            raise RuntimeError(f"TRAIN_DONE vs step3_bundle_digests contradiction on {sp.run_id}!")
+        pinned_prov_by_run[sp.run_id] = {
+            "expected_spec_hash": td_sh,
+            "expected_p0_source_weights_sha256": td_fw,
+            "expected_audit_weights_sha256": bd_dw,
+        }
     audit_by_run: Dict[str, Dict[str, Any]] = {}
     held_by_run: Dict[str, Dict[str, Any]] = {}
     gsm_by_run: Dict[str, Any] = {}
@@ -3166,6 +3448,7 @@ def phase_analyze_step3(
         p0_metrics_by_run=p0_by_run,
         p0_paired_by_run=p0_paired_by_run,
         p0_eval_provenance_by_run=p0_eval_prov_by_run,
+        pinned_provenance_by_run=pinned_prov_by_run,
         expected_heldout_q_sha=exp_q_sha,
         expected_heldout_a_sha=exp_a_sha,
         expected_heldout_gold_sha=exp_gold_sha,

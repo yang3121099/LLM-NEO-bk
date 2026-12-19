@@ -298,7 +298,14 @@ def filter_qwen3_r_pairs_surviving_align_true(
         teacher_tokenizer=qwen32b_tokenizer,
         teacher_chat_prefix_align=True,
     )
-    if len(it8_all) == len(r_rows) and len(it14_all) == len(r_rows):
+    if (
+        len(it8_all) == len(r_rows)
+        and len(it14_all) == len(r_rows)
+        and all(
+            a8["input_ids"] == a14["input_ids"] and a8["labels"] == a14["labels"]
+            for a8, a14 in zip(it8_all, it14_all)
+        )
+    ):
         return [dict(x) for x in r_rows], [dict(x) for x in t_rows], []
 
     for rr, tr in zip(r_rows, t_rows):
@@ -395,12 +402,25 @@ def build_stage0_chunk_payload(
     input_prompts: Sequence[Mapping[str, Any]],
     records: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Any]:
-    """Build Stage-0 chunk payload binding every record and the full envelope to `teacher_alias` & `teacher_weights_sha256`."""
+    """
+    Build Stage-0 chunk payload binding every record and the full envelope to `teacher_alias` & `teacher_weights_sha256`.
+    Refuses to repackage records already tagged with a different teacher identity (`Astra R11 P1-03` fix!).
+    """
     clean_recs: List[Dict[str, Any]] = []
+    exp_alias = str(teacher_alias)
+    exp_w_sha = str(teacher_weights_sha256)
     for r in records:
+        if "teacher_alias" in r and r["teacher_alias"] is not None and str(r["teacher_alias"]) != exp_alias:
+            raise ValueError(
+                f"Refusing to repackage record id={r.get('id')!r} tagged with foreign teacher_alias={r.get('teacher_alias')!r} != {exp_alias!r}!"
+            )
+        if "teacher_weights_sha256" in r and r["teacher_weights_sha256"] is not None and str(r["teacher_weights_sha256"]) != exp_w_sha:
+            raise ValueError(
+                f"Refusing to repackage record id={r.get('id')!r} tagged with foreign teacher_weights_sha256={r.get('teacher_weights_sha256')!r} != {exp_w_sha!r}!"
+            )
         rec = dict(r)
-        rec["teacher_alias"] = str(teacher_alias)
-        rec["teacher_weights_sha256"] = str(teacher_weights_sha256)
+        rec["teacher_alias"] = exp_alias
+        rec["teacher_weights_sha256"] = exp_w_sha
         clean_recs.append(rec)
     inp_sha = _prompt_chunk_digest(input_prompts)
     env_sha = _compute_chunk_envelope_sha256(
@@ -500,7 +520,7 @@ def _validate_completed_teacher_pair_bundle(
     t_rows: Sequence[Mapping[str, Any]],
     rep_doc: Any,
     expected_teacher_alias: str,
-    expected_source_revision: str,
+    expected_input_pool_sha256: str,
     expected_r_sha256: str,
     expected_t_sha256: str,
     allowed_prompt_by_id: Mapping[str, str],
@@ -509,7 +529,11 @@ def _validate_completed_teacher_pair_bundle(
     local_models: Path,
     required_count: int = STEP2_REQUIRED_EXAMPLES,
 ) -> bool:
-    """Validate an HF- or disk-restored completed per-teacher `(source_r, teacher_t)` bundle without 65GB weights (`Astra R10 P1-03`)."""
+    """
+    Validate an HF- or disk-restored completed per-teacher `(source_r, teacher_t)` bundle without 65GB weights.
+    Binds `input_pool_sha256` (content digest of `all_input_rows`) rather than mutable HF repo HEAD `rev`
+    so HF commits never invalidate valid completed bundles (`Opus R11 P1-1` & `Astra R11 P1-01` fix!).
+    """
     from transformers import AutoTokenizer
 
     if not isinstance(rep_doc, Mapping):
@@ -517,7 +541,7 @@ def _validate_completed_teacher_pair_bundle(
     if (
         rep_doc.get("schema") != "stage0_teacher_done_v137"
         or rep_doc.get("teacher_alias") != expected_teacher_alias
-        or rep_doc.get("source_step2_revision") != expected_source_revision
+        or rep_doc.get("input_pool_sha256") != expected_input_pool_sha256
         or rep_doc.get("source_r_sha256") != expected_r_sha256
         or rep_doc.get("teacher_t_sha256") != expected_t_sha256
         or not isinstance(rep_doc.get("report"), Mapping)
@@ -824,12 +848,19 @@ def run_spot_resumable_prepare_step3_assets(
     )
 
     all_input_rows = list(common_r_rows) + list(reserve_r_rows)
+    input_pool_sha256 = _prompt_chunk_digest(all_input_rows)
     allowed_prompt_by_id = {str(r["id"]): str(r["prompt"]) for r in all_input_rows}
     chunks_all: List[List[Dict[str, Any]]] = [
         all_input_rows[start : start + int(chunk_size)]
         for start in range(0, len(all_input_rows), int(chunk_size))
     ]
     dec_cfg = dict(FROZEN_TEACHER_DECODING_CONFIG)
+
+    def _remove_cache_dir_strict(cache_d: Path) -> None:
+        if cache_d.exists():
+            shutil.rmtree(cache_d)
+        if cache_d.exists():
+            raise RuntimeError(f"Failed to reclaim teacher weight cache directory {cache_d} (`Astra R11 §二`)!")
 
     def _purge_other_teacher_weight_caches(active_cache_name: str) -> None:
         for other_d in sorted(w_dir.glob("teacher_cache_*")):
@@ -843,7 +874,7 @@ def run_spot_resumable_prepare_step3_assets(
                         hf_cache_dir=hf_cache,
                         alias_dir=local_models / other_alias,
                     )
-                shutil.rmtree(other_d, ignore_errors=True)
+                _remove_cache_dir_strict(other_d)
 
     def _generate_teacher_corpus_spot_resumable(teacher_alias: str, tag_prefix: str) -> Tuple[Path, Path, Dict[str, Any]]:
         r_out = corp_dir / f"{tag_prefix}_source_r.jsonl"
@@ -856,13 +887,12 @@ def run_spot_resumable_prepare_step3_assets(
 
         teacher_repo_id = alias_to_repo[teacher_alias]
         active_cache_name = f"teacher_cache_{tag_prefix}"
-        _purge_other_teacher_weight_caches(active_cache_name)
 
         cur_rev = broker.verify_private_repo_and_get_revision()
         cur_rfiles = broker.list_repo_files(revision=cur_rev)
 
-        # Fast-path (`Astra R10 P1-03`): if this teacher's completed 10,000-pair bundle already exists locally or on HF,
-        # validate it with lightweight tokenizers and skip downloading 65GB/16GB teacher weights altogether!
+        # Fast-path (`Astra R10 P1-03` & `Opus R11 P1-1 / P2-2`): check BEFORE `_purge_other_teacher_weight_caches`
+        # so same-disk resume during Llama preserves any already-staged Llama cache while skipping 65GB `Qwen3-32B`!
         if not (r_out.is_file() and t_out.is_file() and done_rep_local.is_file()):
             if {hf_r_done, hf_t_done, hf_rep_done}.issubset(cur_rfiles):
                 shutil.copy2(broker.download_private_file(filename=hf_r_done, revision=cur_rev, cache_dir=dl_cache), r_out)
@@ -870,18 +900,19 @@ def run_spot_resumable_prepare_step3_assets(
                 shutil.copy2(broker.download_private_file(filename=hf_rep_done, revision=cur_rev, cache_dir=dl_cache), done_rep_local)
 
         if r_out.is_file() and t_out.is_file() and done_rep_local.is_file():
+            fast_ok = False
             try:
                 r_bytes = r_out.read_bytes()
                 t_bytes = t_out.read_bytes()
                 r_cached = [json.loads(ln) for ln in r_bytes.decode("utf-8").splitlines() if ln.strip()]
                 t_cached = [json.loads(ln) for ln in t_bytes.decode("utf-8").splitlines() if ln.strip()]
                 rep_cached = json.loads(done_rep_local.read_text(encoding="utf-8"))
-                if _validate_completed_teacher_pair_bundle(
+                fast_ok = _validate_completed_teacher_pair_bundle(
                     r_rows=r_cached,
                     t_rows=t_cached,
                     rep_doc=rep_cached,
                     expected_teacher_alias=teacher_alias,
-                    expected_source_revision=rev,
+                    expected_input_pool_sha256=input_pool_sha256,
                     expected_r_sha256=hashlib.sha256(r_bytes).hexdigest(),
                     expected_t_sha256=hashlib.sha256(t_bytes).hexdigest(),
                     allowed_prompt_by_id=allowed_prompt_by_id,
@@ -889,19 +920,64 @@ def run_spot_resumable_prepare_step3_assets(
                     is_q32=is_q32,
                     local_models=local_models,
                     required_count=STEP2_REQUIRED_EXAMPLES,
-                ):
-                    if not {hf_r_done, hf_t_done, hf_rep_done}.issubset(cur_rfiles):
-                        commit_files_atomic_with_retry(
+                )
+                if not fast_ok:
+                    print(
+                        f"[STAGE0_RESUME_WARN] Cached completed bundle for {tag_prefix} rejected by validator; regenerating.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception as exc_fast:
+                print(
+                    f"[STAGE0_RESUME_WARN] Error validating cached completed bundle for {tag_prefix}: {exc_fast}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                fast_ok = False
+
+            if fast_ok:
+                backfill_done_ops: List[Tuple[str, Path]] = []
+                if not {hf_r_done, hf_t_done, hf_rep_done}.issubset(cur_rfiles):
+                    backfill_done_ops.extend([(hf_r_done, r_out), (hf_t_done, t_out), (hf_rep_done, done_rep_local)])
+                for c_i in range(len(chunks_all)):
+                    hf_c = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_i:03d}.json"
+                    loc_c = ckpt_dir / f"{tag_prefix}_chunk_{c_i:03d}.json"
+                    if hf_c not in cur_rfiles and loc_c.is_file():
+                        backfill_done_ops.append((hf_c, loc_c))
+                if backfill_done_ops:
+                    commit_files_atomic_with_retry(
+                        broker,
+                        operations=backfill_done_ops,
+                        commit_message=f"[neo-stage0-ckpt] Back-fill completed {tag_prefix} bundle & local chunks",
+                    )
+                    cur_rev = broker.verify_private_repo_and_get_revision()
+                    cur_rfiles = broker.list_repo_files(revision=cur_rev)
+                missing_fast_chunks = [
+                    c_i
+                    for c_i in range(len(chunks_all))
+                    if f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_i:03d}.json" not in cur_rfiles
+                ]
+                if not missing_fast_chunks:
+                    if reclaim_teacher_weights_after_use and (w_dir / active_cache_name).exists():
+                        snapshot_lightweight_tokenizer_and_config_alias(
                             broker,
-                            operations=[(hf_r_done, r_out), (hf_t_done, t_out), (hf_rep_done, done_rep_local)],
-                            commit_message=f"[neo-stage0-ckpt] Back-fill completed {tag_prefix} bundle",
+                            model_repo_id=teacher_repo_id,
+                            hf_cache_dir=hf_cache,
+                            alias_dir=local_models / teacher_alias,
                         )
+                        _remove_cache_dir_strict(w_dir / active_cache_name)
                     return r_out, t_out, dict(rep_cached["report"])
-            except Exception:
-                pass
+                print(
+                    f"[STAGE0_RESUME_WARN] Completed bundle for {tag_prefix} missing remote chunks {missing_fast_chunks}; verifying chunks.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
             r_out.unlink(missing_ok=True)
             t_out.unlink(missing_ok=True)
             done_rep_local.unlink(missing_ok=True)
+
+        _purge_other_teacher_weight_caches(active_cache_name)
 
         teacher_cache = assert_not_dev_shm_path(w_dir / active_cache_name, "teacher_cache")
         t_path = broker.snapshot_model_to_local_alias(
@@ -1182,6 +1258,7 @@ def run_spot_resumable_prepare_step3_assets(
             "schema": "stage0_teacher_done_v137",
             "teacher_alias": teacher_alias,
             "teacher_weights_sha256": t_w_sha,
+            "input_pool_sha256": input_pool_sha256,
             "source_step2_revision": rev,
             "source_r_sha256": hashlib.sha256(r_out.read_bytes()).hexdigest(),
             "teacher_t_sha256": hashlib.sha256(t_out.read_bytes()).hexdigest(),
@@ -1201,7 +1278,7 @@ def run_spot_resumable_prepare_step3_assets(
                 hf_cache_dir=hf_cache,
                 alias_dir=local_models / teacher_alias,
             )
-            shutil.rmtree(teacher_cache, ignore_errors=True)
+            _remove_cache_dir_strict(teacher_cache)
 
         return r_out, t_out, rep_body
 
@@ -1251,7 +1328,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--work_dir", default="/workspace/work_step3_assets")
     p.add_argument("--hf_token_file", required=False, default="")
     p.add_argument("--execution_mode", choices=["node_pool", "per_rank"], default="node_pool")
-    p.add_argument("--chunk_size", type=int, default=1500)
+    p.add_argument("--chunk_size", type=int, default=600)
     p.add_argument("--keep_teacher_weights", action="store_true")
     p.add_argument("--probe_unmasked_device_count", type=int, default=None)
     p.add_argument("--_internal_chunked_vllm_worker", default="", help=argparse.SUPPRESS)

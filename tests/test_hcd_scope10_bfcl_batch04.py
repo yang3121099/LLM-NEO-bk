@@ -2881,12 +2881,14 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
 
     def _fake_tokenize(rows: List[Dict[str, Any]], _s_tok: Any, *, teacher_chat_prefix_align: bool = False, **_kw: Any) -> Tuple[List[Dict[str, Any]], Any]:
         kept = []
+        is_q14 = getattr(_s_tok, "name", "") == "q14"
         for r in rows:
             if teacher_chat_prefix_align and r.get("_overflow_align_true"):
                 continue
             if (not teacher_chat_prefix_align) and r.get("_overflow_align_false"):
                 continue
-            kept.append({"id": r["id"], "sample_id": r["id"], "input_ids": [1, 2], "labels": [-100, 2]})
+            ids = [1, 99] if (is_q14 and r.get("_q14_token_drift")) else [1, 2]
+            kept.append({"id": r["id"], "sample_id": r["id"], "input_ids": ids, "labels": [-100, ids[-1]]})
         return kept, None
 
     monkeypatch.setattr(p_spot, "tokenize_and_validate_sft_examples", _fake_tokenize)
@@ -2959,7 +2961,7 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
     )
     assert val_out is not None and len(val_out) == 2
 
-    # Cross-teacher record transplantation (`Astra R10 P1-01` exact counterexample) MUST fail!
+    # Cross-teacher record transplantation (`Astra R10 P1-01` & `Astra R11 P1-03` repackaging counterexample) MUST fail!
     transplanted = dict(
         payload,
         teacher_alias="meta-llama__Llama-3.1-8B-Instruct",
@@ -2973,6 +2975,30 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
         expected_input_prompts=prompts,
         expected_chunk_index=1,
     ) is None
+    with pytest.raises(ValueError, match="Refusing to repackage record"):
+        p_spot.build_stage0_chunk_payload(
+            teacher_alias="meta-llama__Llama-3.1-8B-Instruct",
+            teacher_weights_sha256="d" * 64,
+            decoding_config=dec,
+            chunk_index=1,
+            input_prompts=prompts,
+            records=payload["records"],
+        )
+
+    # Equal-count 8B vs 14B token drift (`Astra R11 P1-02` & `Opus R11 P2-4`) MUST be caught by `filter_qwen3_r_pairs_surviving_align_true`!
+    drift_r = [
+        {"id": "d0", "prompt": "P0", "response": "A0"},
+        {"id": "d1_drift", "prompt": "P1", "response": "A1", "_q14_token_drift": True},
+    ]
+    drift_t = [{"id": "d0", "prompt": "P0", "response": "T0"}, {"id": "d1_drift", "prompt": "P1", "response": "T1"}]
+    kr_d, kt_d, dropped_d = p_spot.filter_qwen3_r_pairs_surviving_align_true(
+        drift_r,
+        drift_t,
+        qwen8b_tokenizer=SimpleNamespace(name="q8"),
+        qwen14b_tokenizer=SimpleNamespace(name="q14"),
+        qwen32b_tokenizer=SimpleNamespace(name="q32"),
+    )
+    assert [x["id"] for x in kr_d] == ["d0"] and [x["id"] for x in kt_d] == ["d0"] and dropped_d == ["d1_drift"]
 
     # Duplicate record ID MUST fail (`Opus R10 P2-6`)
     dup_payload = p_spot.build_stage0_chunk_payload(
@@ -3111,14 +3137,19 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
     class _FakeBroker:
         _secret_token = "hf_fake_secret_token_value"
 
+        def __init__(self) -> None:
+            self._commit_seq = 0
+            self._rev = hashlib.sha1(b"rev_0").hexdigest()
+
         def verify_private_repo_and_get_revision(self) -> str:
-            return "f" * 40
+            return self._rev
 
         def list_repo_files(self, *, revision: str) -> set[str]:
-            assert revision == "f" * 40
+            assert revision == self._rev
             return set(remote_store.keys())
 
         def download_private_file(self, *, filename: str, revision: str, cache_dir: Path) -> Path:
+            assert revision == self._rev
             cache_dir.mkdir(parents=True, exist_ok=True)
             out = cache_dir / Path(filename).name
             out.write_bytes(remote_store[filename])
@@ -3145,7 +3176,10 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
                 raise RuntimeError("Simulated HF network outage")
             for rel_p, loc_p in operations:
                 remote_store[str(rel_p)] = Path(loc_p).read_bytes()
-            return "https://hf.co/commit/mock"
+            # Advance HEAD revision on EVERY commit (`Opus R11 P1-1` & `Astra R11 P1-01` realistic HF Git behavior)!
+            self._commit_seq += 1
+            self._rev = hashlib.sha1(f"rev_{self._commit_seq}".encode("utf-8")).hexdigest()
+            return f"https://hf.co/commit/{self._rev}"
 
     def _mock_worker(req_json: Path) -> None:
         req = json.loads(req_json.read_text(encoding="utf-8"))
@@ -3175,10 +3209,39 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
     slots = resolve_fleet_v42_gpu_slots(execution_mode="node_pool", env={"CUDA_VISIBLE_DEVICES": "0"})
     broker = _FakeBroker()
 
+    # Test REAL `commit_files_atomic_with_retry` exponential backoff (`Opus R11 P2-3`) before faster e2e override
+    flaky_calls = {"n": 0}
+
+    class _FlakyBroker:
+        def commit_files_atomic(self, *, operations: Any, commit_message: str) -> str:
+            flaky_calls["n"] += 1
+            if flaky_calls["n"] < 3:
+                raise RuntimeError("transient 503")
+            return "https://hf.co/commit/recovered"
+
+    assert (
+        p_spot.commit_files_atomic_with_retry(
+            _FlakyBroker(),  # type: ignore[arg-type]
+            operations=[],
+            commit_message="test retry",
+            max_attempts=3,
+            initial_backoff_sec=0.001,
+        )
+        == "https://hf.co/commit/recovered"
+    )
+    assert flaky_calls["n"] == 3
+
     # (b) Upload failure MUST fail closed rather than silently continuing (`Astra R10 P1-02`)
-    monkeypatch.setattr(p_spot, "commit_files_atomic_with_retry", lambda b, *, operations, commit_message, **_kw: p_spot.commit_files_atomic_with_retry.__wrapped__(b, operations=operations, commit_message=commit_message, max_attempts=1, initial_backoff_sec=0.0) if hasattr(p_spot.commit_files_atomic_with_retry, "__wrapped__") else b.commit_files_atomic(operations=operations, commit_message=commit_message))
+    orig_retry_fn = p_spot.commit_files_atomic_with_retry
+    monkeypatch.setattr(
+        p_spot,
+        "commit_files_atomic_with_retry",
+        lambda b, *, operations, commit_message, **_kw: orig_retry_fn(
+            b, operations=operations, commit_message=commit_message, max_attempts=2, initial_backoff_sec=0.001
+        ),
+    )
     fail_commits["enabled"] = True
-    with pytest.raises(RuntimeError, match="Simulated HF network outage"):
+    with pytest.raises(RuntimeError, match="Failed to commit Stage-0 artifacts"):
         p_spot.run_spot_resumable_prepare_step3_assets(
             work_dir=tmp_path / "w_fail_upload",
             broker=broker,  # type: ignore[arg-type]
@@ -3202,8 +3265,10 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
         )
     assert teacher_downloads == ["Qwen/Qwen3-32B", "meta-llama/Llama-3.1-8B-Instruct"]
     assert not (w_res / "teacher_cache_qwen3_32b_step3").exists(), "Qwen3-32B weights must be reclaimed before Llama!"
+    rev_after_preempt = broker.verify_private_repo_and_get_revision()
 
-    # Resume on fresh disk (`w_spot_resume_card2`): MUST NOT re-download `Qwen/Qwen3-32B` (`Astra R10 P1-03`)!
+    # Resume on fresh disk (`w_spot_resume_card2`) WITH ADVANCING HF HEAD REVISIONS:
+    # MUST NOT re-download `Qwen/Qwen3-32B` (`Opus R11 P1-1` & `Astra R11 P1-01`)!
     teacher_downloads.clear()
     fail_on_llama["enabled"] = False
     summary = p_spot.run_spot_resumable_prepare_step3_assets(
@@ -3213,6 +3278,7 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
         chunk_size=2,
         worker_runner_override=_mock_worker,
     )
+    assert broker.verify_private_repo_and_get_revision() != rev_after_preempt
     assert teacher_downloads == ["meta-llama/Llama-3.1-8B-Instruct"]
     assert "kodcode_4916" in summary["qwen3_32b_report"]["r_align_true_filtered_ids"]
 

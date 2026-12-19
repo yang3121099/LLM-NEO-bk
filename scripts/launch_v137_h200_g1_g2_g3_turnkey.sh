@@ -1,44 +1,52 @@
 #!/usr/bin/env bash
 # Git-Tracked Turnkey, Spot-Preemption-Proof Launcher for `Addendum 4C v1.3.7` (`scripts/launch_v137_h200_g1_g2_g3_turnkey.sh`)
-# Executes on any online >=80GB VRAM GPU node (~75GB peak Stage-0 teacher disk, >=140GB free disk recommended):
-#   0. [Auto-detected] Verifies ALL 28 Step-3 files (14 in `llm_neo_stage2_2027/step3_corpora/` AND 14 in
-#      `llm_neo_stage2_2027/step3_h200_scale_crossfamily_v1/corpora/`, `Astra R10 P1-04`). If any file is missing,
-#      runs `neo_modern.prepare_step3_assets_spot` FIRST (`Opus` & `Astra` approved low-disk Spot-resumable builder).
-#      (Set `ONLY_PREPARE_STEP3_ASSETS=1` to exit + reap right after verifying all 28 files, or `RUN_PREPARE_STEP3_ASSETS=0` to skip.)
-#   1. Pulls existing `addendum4c_v137` resume checkpoints from Private HF + starts 60s incremental HF vault daemon.
-#   2. Runs 4-step `Gate G2` smoke in isolated `/workspace/work_g2_smoke`.
-#   3. Runs full `Gate G2` (`hcd_625_gatekeeper`, `625` steps, `seeds 31001,31002,31003`, parallel train + dual `vLLM` eval).
-#   4. Trains & vaults 6th canonical `G1` adapter `p2_qwen3_4b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001` if missing,
-#      then runs formal `Gate G1` (`CPD-6x2`) + `Gate G3` (`Demo-4`).
-#   5. Verifies all final reports on Private HF `yang31210999/gemini-icml2027-ops`, then writes `/var/tmp/gemini_wave1/VAST_NODE_ALL_DONE`.
+# Closes all Round-11 `Opus 5.5` & `Astra` launcher findings:
+#   - Fixed cross-card `STAGE0_CHUNK="${STAGE0_CHUNK_SIZE:-600}"` across all VRAM tiers so preempting on H200 and resuming
+#     on 80GB H100 preserves 100% chunk-boundary compatibility (`Opus R11 P1-2`).
+#   - Explicit empty `CUDA_VISIBLE_DEVICES=""` fails closed immediately (`Astra R11 P1-04`).
+#   - Scrubs `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` / `HF_HUB_TOKEN` from `os.environ` immediately after staging a `chmod 600`
+#     token file (`/workspace/.neo_hf_vault_token`, cleaned unconditionally on `EXIT`), so `Stage 0 / G2 / G1 / G3` training &
+#     evaluation child processes NEVER inherit `HF_TOKEN` (`Astra R11 P1-05`), while pre-warming Core-6 + MMLU-val + `gsm8k_1319.jsonl`.
+#   - Signal traps (`INT -> exit 130`, `TERM -> exit 143`) exit cleanly instead of continuing into the next stage (`Opus R11 P2-1`).
 
 set -euo pipefail
 
 APPROVED_BRANCH="reboot/step3-h200-fleet-v42-2027"
 HF_OPS_REPO="yang31210999/gemini-icml2027-ops"
+VAULT_TOK_FILE="/workspace/.neo_hf_vault_token"
 STAGE0_TOK_FILE="/workspace/work_step3_assets/.hf_token_stage2"
 SYNC_PID=""
 
 cleanup_secrets_and_daemons() {
-  rm -f "${STAGE0_TOK_FILE}"
+  rm -f "${STAGE0_TOK_FILE}" "${VAULT_TOK_FILE}"
   touch /workspace/.stop_hf_sync 2>/dev/null || true
   if [[ -n "${SYNC_PID}" ]]; then
     wait "${SYNC_PID}" 2>/dev/null || true
   fi
 }
-trap cleanup_secrets_and_daemons EXIT INT TERM
+trap cleanup_secrets_and_daemons EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ -f /root/.hf_env ]]; then
   # shellcheck disable=SC1091
   source /root/.hf_env
 fi
-: "${HF_TOKEN:?HF_TOKEN must be exported or present in /root/.hf_env}"
-export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
-export VLLM_ENABLE_V1_MULTIPROCESSING="0"
-export TOKENIZERS_PARALLELISM="false"
+RAW_HF_TOK="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-${HF_HUB_TOKEN:-}}}"
+if [[ -z "${RAW_HF_TOK}" ]]; then
+  echo "[FATAL] HF_TOKEN must be exported or present in /root/.hf_env" >&2
+  exit 1
+fi
 
 mkdir -p /workspace /workspace/neo_v13_assets /workspace/work_v137_g2 /workspace/work_v137_g1 /workspace/work_v137_g3 /var/tmp/gemini_wave1
 rm -f /workspace/.stop_hf_sync
+printf "%s\n" "${RAW_HF_TOK}" > "${VAULT_TOK_FILE}"
+chmod 600 "${VAULT_TOK_FILE}"
+unset RAW_HF_TOK HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN HF_TOKEN_PATH HF_TOKEN_FILE HUGGING_FACE_TOKEN_PATH
+
+export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
+export VLLM_ENABLE_V1_MULTIPROCESSING="0"
+export TOKENIZERS_PARALLELISM="false"
 
 # 1. Clone & checkout target commit on `reboot/step3-h200-fleet-v42-2027`
 if [[ ! -d /workspace/LLM-Neo/.git ]]; then
@@ -58,36 +66,49 @@ if [[ -n "${EXPECTED_GIT_SHA:-}" && "${ACTUAL_SHA}" != "${EXPECTED_GIT_SHA}" ]];
 fi
 export PYTHONPATH="/workspace/LLM-Neo:${PYTHONPATH:-}"
 
-VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d ' ')"
-GPU_CNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
-if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
-  CVD_LIST="$(seq -s, 0 $((GPU_CNT - 1)))"
-else
+# Fail closed if outer `CUDA_VISIBLE_DEVICES` was explicitly set to empty/whitespace (`Astra R11 P1-04`)!
+if [[ "${CUDA_VISIBLE_DEVICES+x}" == "x" ]]; then
+  if [[ -z "${CUDA_VISIBLE_DEVICES// /}" ]]; then
+    echo "[FATAL] Explicit empty CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES@Q} prohibited!" >&2
+    exit 1
+  fi
   CVD_LIST="${CUDA_VISIBLE_DEVICES}"
+else
+  GPU_CNT_RAW="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
+  if [[ "${GPU_CNT_RAW}" -le 0 ]]; then
+    echo "[FATAL] No visible NVIDIA GPUs detected!" >&2
+    exit 1
+  fi
+  CVD_LIST="$(seq -s, 0 $((GPU_CNT_RAW - 1)))"
 fi
 
+VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d ' ')"
+GPU_CNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
+
+# Fixed `STAGE0_CHUNK` across all VRAM tiers so cross-card H200 <-> H100 Spot resume never invalidates chunks (`Opus R11 P1-2`)
+STAGE0_CHUNK="${STAGE0_CHUNK_SIZE:-600}"
 if [[ "${VRAM_MIB}" -ge 130000 ]]; then
   G2_STREAMS=3
   G1_BATCH=32
-  STAGE0_CHUNK=1500
 elif [[ "${VRAM_MIB}" -ge 90000 ]]; then
   G2_STREAMS=2
   G1_BATCH=24
-  STAGE0_CHUNK=1000
 else
   G2_STREAMS=2
   G1_BATCH=16
-  STAGE0_CHUNK=600
 fi
 echo "[INIT] GPUs=${GPU_CNT} (CVD=${CVD_LIST}), VRAM=${VRAM_MIB} MiB -> STAGE0_CHUNK=${STAGE0_CHUNK}, G2_STREAMS=${G2_STREAMS}, G1_BATCH=${G1_BATCH}, SHA=${ACTUAL_SHA}"
 
 verify_all_28_step3_hf_files() {
-  python3 - <<'PY'
+  VAULT_TOK_FILE="${VAULT_TOK_FILE}" python3 - <<'PY'
+import os
+from pathlib import Path
 from huggingface_hub import HfApi
 from neo_modern.step3_scale_crossfamily_fleet import MANDATORY_STEP3_CORPORA_FILES, STEP3_CORPORA_HF_DIR
 from neo_modern.prepare_step3_assets_spot import H20D_STEP3_CORPORA_HF_DIR
 
-rfiles = set(HfApi().list_repo_files("yang31210999/gemini-icml2027-ops", repo_type="model"))
+tok = Path(os.environ["VAULT_TOK_FILE"]).read_text(encoding="utf-8").strip()
+rfiles = set(HfApi(token=tok).list_repo_files("yang31210999/gemini-icml2027-ops", repo_type="model"))
 all_14 = (*MANDATORY_STEP3_CORPORA_FILES, "step3_corpora_manifest.json", "bfcl_simple.jsonl")
 req_28 = [f"{d}/{fn}" for d in (STEP3_CORPORA_HF_DIR, H20D_STEP3_CORPORA_HF_DIR) for fn in all_14]
 missing = [x for x in req_28 if x not in rfiles]
@@ -95,7 +116,7 @@ print("0" if not missing else f"MISSING:{len(missing)}:{missing[0]}")
 PY
 }
 
-# 0. Stage 0: Generate & upload 28 Step-3 files across BOTH HF paths if any of the 28 files is missing (`Astra R10 P1-04`)
+# 0. Stage 0: Generate & upload 28 Step-3 files across BOTH HF paths if any of the 28 files is missing
 if [[ "${RUN_PREPARE_STEP3_ASSETS:-1}" == "1" ]]; then
   STEP3_CHECK="$(verify_all_28_step3_hf_files)"
   if [[ "${STEP3_CHECK}" != "0" ]]; then
@@ -105,9 +126,9 @@ if [[ "${RUN_PREPARE_STEP3_ASSETS:-1}" == "1" ]]; then
     fi
     echo "[STAGE 0] Running Spot-resumable low-disk Step-3 corpora builder (${STEP3_CHECK})..."
     mkdir -p /workspace/work_step3_assets
-    printf "%s\n" "${HF_TOKEN}" > "${STAGE0_TOK_FILE}"
+    cp "${VAULT_TOK_FILE}" "${STAGE0_TOK_FILE}"
     chmod 600 "${STAGE0_TOK_FILE}"
-    CUDA_VISIBLE_DEVICES="${CVD_LIST}" env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN -u HF_HUB_TOKEN \
+    CUDA_VISIBLE_DEVICES="${CVD_LIST}" \
       python3 -m neo_modern.prepare_step3_assets_spot \
         --work_dir /workspace/work_step3_assets \
         --hf_token_file "${STAGE0_TOK_FILE}" \
@@ -152,13 +173,16 @@ PY
   exit 0
 fi
 
-# 2. Pre-stage models, corpora, existing G1 adapters, AND pull any spot-resumable checkpoints from Private HF
-python3 - <<'PY'
-import tarfile
+# 2. Pre-stage models, corpora, Core-6 + GSM8K benchmark cache, existing G1 adapters, AND Spot-resumable checkpoints
+VAULT_TOK_FILE="${VAULT_TOK_FILE}" python3 - <<'PY'
+import json, os, tarfile
 from pathlib import Path
+from datasets import load_dataset
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+from neo_modern.contract_audit_eval import load_benchmark_suites_from_hf, load_stratified_mmlu_and_arc_suites
 
-api = HfApi()
+tok = Path(os.environ["VAULT_TOK_FILE"]).read_text(encoding="utf-8").strip()
+api = HfApi(token=tok)
 repo = "yang31210999/gemini-icml2027-ops"
 base = Path("/workspace/neo_v13_assets")
 for sub in ("models", "corpora", "g1_adapters"):
@@ -177,7 +201,7 @@ for rp in remote_files:
     dst = Path("/workspace") / rel
     if not dst.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        p = hf_hub_download(repo_id=repo, filename=rp, repo_type="model")
+        p = hf_hub_download(repo_id=repo, filename=rp, repo_type="model", token=tok)
         dst.write_bytes(Path(p).read_bytes())
         print("[RESUME] Restored from HF:", rel, flush=True)
 
@@ -188,7 +212,7 @@ for m_repo, dst in [
 ]:
     if not (dst / "config.json").is_file():
         print("[PRESTAGE] Downloading model:", m_repo, flush=True)
-        snapshot_download(repo_id=m_repo, local_dir=str(dst), max_workers=8)
+        snapshot_download(repo_id=m_repo, local_dir=str(dst), token=tok, max_workers=8)
 
 for rel in [
     "llm_neo_stage2_2027/step2_corpora/qwen3_step2_teacher_t.jsonl",
@@ -201,9 +225,19 @@ for rel in [
     fn = Path(rel).name
     out_f = base / "corpora" / fn
     if not out_f.is_file():
-        p = hf_hub_download(repo_id=repo, filename=rel, repo_type="model")
+        p = hf_hub_download(repo_id=repo, filename=rel, repo_type="model", token=tok)
         out_f.write_bytes(Path(p).read_bytes())
         print("[PRESTAGE] Staged corpus:", fn, flush=True)
+
+# Pre-warm public Core-6 + MMLU-validation + materialize `gsm8k_test_1319.jsonl` so G2/G1/G3 run with zero `HF_TOKEN`!
+suites = load_benchmark_suites_from_hf(names=["mmlu", "arc_challenge", "gsm8k", "math500", "humaneval_plus", "mbpp_plus"])
+_ = load_stratified_mmlu_and_arc_suites(mmlu_sample_size=2000, seed=42)
+_ = load_dataset("cais/mmlu", "all", split="validation")
+gsm_out = base / "corpora" / "gsm8k_test_1319.jsonl"
+if not gsm_out.is_file():
+    gsm_rows = list(suites["gsm8k"])
+    assert len(gsm_rows) == 1319, f"Expected 1319 GSM8K rows, got {len(gsm_rows)}"
+    gsm_out.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in gsm_rows) + "\n", encoding="utf-8")
 
 remote_step2 = {
     x.path for x in api.list_repo_tree(repo, path_in_repo="llm_neo_stage2_2027/step2_runs", repo_type="model", recursive=True)
@@ -220,19 +254,20 @@ for aid in [
     ad_dir = base / "g1_adapters" / aid
     if tgz_rel in remote_step2 and not (ad_dir / "adapter_meta.json").is_file():
         ad_dir.mkdir(parents=True, exist_ok=True)
-        tgz = hf_hub_download(repo_id=repo, filename=tgz_rel, repo_type="model")
+        tgz = hf_hub_download(repo_id=repo, filename=tgz_rel, repo_type="model", token=tok)
         with tarfile.open(tgz, "r:gz") as tf:
             tf.extractall(path=str(ad_dir))
         print("[PRESTAGE] Extracted G1 adapter:", aid, flush=True)
 PY
 
-# 3. Start background incremental HF vault daemon (syncs newly completed G1 cells / G2 bundles & evals every 60s)
-python3 - <<'PY' &
-import time
+# 3. Start background incremental HF vault daemon (reads token from file; zero `HF_TOKEN` in `os.environ`)
+VAULT_TOK_FILE="${VAULT_TOK_FILE}" python3 - <<'PY' &
+import os, time
 from pathlib import Path
 from huggingface_hub import HfApi
 
-api = HfApi()
+tok = Path(os.environ["VAULT_TOK_FILE"]).read_text(encoding="utf-8").strip()
+api = HfApi(token=tok)
 repo = "yang31210999/gemini-icml2027-ops"
 seen = {}
 roots = [Path("/workspace/work_v137_g2"), Path("/workspace/work_v137_g1"), Path("/workspace/work_v137_g3")]
@@ -278,11 +313,11 @@ sync_once()
 PY
 SYNC_PID=$!
 
-# 4. Gate G2 4-Step Isolated Smoke
+# 4. Gate G2 4-Step Isolated Smoke (zero `HF_TOKEN` in environment!)
 if [[ ! -f /workspace/work_g2_smoke/SMOKE_OK ]]; then
   echo "[STAGE 1/4] Running isolated 4-step Gate G2 smoke..."
   rm -rf /workspace/work_g2_smoke
-  python3 -m neo_modern.colab_demos_and_dual_vllm \
+  CUDA_VISIBLE_DEVICES="${CVD_LIST}" python3 -m neo_modern.colab_demos_and_dual_vllm \
     --action hcd_625_gatekeeper \
     --work_dir /workspace/work_g2_smoke \
     --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
@@ -299,9 +334,9 @@ if [[ ! -f /workspace/work_g2_smoke/SMOKE_OK ]]; then
   echo "[STAGE 1/4] 4-step Gate G2 smoke PASSED!"
 fi
 
-# 5. Full Gate G2 (`625`-step 3-seed `1.7B HCD` Gatekeeper)
+# 5. Full Gate G2 (`625`-step 3-seed `1.7B HCD` Gatekeeper; zero `HF_TOKEN` in environment!)
 echo "[STAGE 2/4] Running full 625-step 3-seed Gate G2 (`hcd_625_gatekeeper`)..."
-python3 -m neo_modern.colab_demos_and_dual_vllm \
+CUDA_VISIBLE_DEVICES="${CVD_LIST}" python3 -m neo_modern.colab_demos_and_dual_vllm \
   --action hcd_625_gatekeeper \
   --work_dir /workspace/work_v137_g2 \
   --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
@@ -314,14 +349,15 @@ python3 -m neo_modern.colab_demos_and_dual_vllm \
   --seeds 31001,31002,31003 \
   --max_parallel_streams "${G2_STREAMS}"
 
-# 6. Train & Vault 6th Canonical G1 Adapter (`4B Arm K_chat s31001`) if not yet vaulted, then run Formal Gate G1 (`CPD-6x2`)
-python3 - <<'PY'
-import json, subprocess, tarfile
+# 6. Train (with zero `HF_TOKEN` in child env!) & Vault 6th Canonical G1 Adapter if missing, then run Formal Gate G1 (`CPD-6x2`)
+VAULT_TOK_FILE="${VAULT_TOK_FILE}" CVD_LIST="${CVD_LIST}" python3 - <<'PY'
+import json, os, subprocess, tarfile
 from pathlib import Path
 from huggingface_hub import HfApi
 from neo_modern.orchestrator import ExperimentSpec, compute_spec_hash
 from neo_modern.step3_scale_crossfamily_fleet import PILLARS_BY_ID, _build_train_kd_cli_for_spec
 
+tok = Path(os.environ["VAULT_TOK_FILE"]).read_text(encoding="utf-8").strip()
 aid4 = "p2_qwen3_4b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001"
 base = Path("/workspace/neo_v13_assets")
 ad4_dir = base / "g1_adapters" / aid4
@@ -367,13 +403,21 @@ if not (ad4_dir / "TRAIN_DONE.json").is_file() or not (ad4_dir / "adapter_weight
         probe_jsonl=base / "corpora" / "qwen3_probe.jsonl",
         run_out_dir=ad4_dir,
     )
-    subprocess.run(cmd, check=True)
+    child_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("VAULT_TOK_FILE", "CVD_LIST") and "TOKEN" not in k and "SECRET" not in k and "API_KEY" not in k
+    }
+    child_env["CUDA_VISIBLE_DEVICES"] = os.environ["CVD_LIST"]
+    child_env["HF_HUB_OFFLINE"] = "1"
+    child_env["TRANSFORMERS_OFFLINE"] = "1"
+    subprocess.run(cmd, env=child_env, check=True)
     tgz_p = base / f"{aid4}_adapter_bundle.tar.gz"
     with tarfile.open(tgz_p, "w:gz") as tf:
         for fp in sorted(ad4_dir.iterdir()):
             if fp.is_file() and not fp.name.endswith(".pt"):
                 tf.add(str(fp), arcname=fp.name)
-    HfApi().upload_file(
+    HfApi(token=tok).upload_file(
         path_or_fileobj=str(tgz_p),
         path_in_repo=f"llm_neo_stage2_2027/step2_runs/{aid4}/adapter_bundle.tar.gz",
         repo_id="yang31210999/gemini-icml2027-ops",
@@ -400,38 +444,42 @@ for aid in [
 (Path("/workspace/work_v137_g1") / "cpd_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
-echo "[STAGE 3b/4] Running formal Gate G1 (`cpd_6x2_existing_adapters`)..."
-python3 -m neo_modern.colab_demos_and_dual_vllm \
-  --action cpd_6x2_existing_adapters \
-  --work_dir /workspace/work_v137_g1 \
-  --cpd_manifest_json /workspace/work_v137_g1/cpd_manifest.json \
-  --base_model_dir /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
-  --heldout_q_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_questions.jsonl \
-  --heldout_a_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_answers.jsonl \
-  --max_new_tokens 2048 \
-  --batch_size "${G1_BATCH}"
+echo "[STAGE 3b/4] Running formal Gate G1 (`cpd_6x2_existing_adapters`, offline & zero `HF_TOKEN`)..."
+CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  python3 -m neo_modern.colab_demos_and_dual_vllm \
+    --action cpd_6x2_existing_adapters \
+    --work_dir /workspace/work_v137_g1 \
+    --cpd_manifest_json /workspace/work_v137_g1/cpd_manifest.json \
+    --base_model_dir /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
+    --gsm8k_jsonl /workspace/neo_v13_assets/corpora/gsm8k_test_1319.jsonl \
+    --heldout_q_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_questions.jsonl \
+    --heldout_a_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_answers.jsonl \
+    --max_new_tokens 2048 \
+    --batch_size "${G1_BATCH}"
 
-# 7. Gate G3 (`Demo-4` 3-Class EOS Topology & CPD Diagnostic)
+# 7. Gate G3 (`Demo-4` 3-Class EOS Topology & CPD Diagnostic; offline & zero `HF_TOKEN`)
 echo "[STAGE 4/4] Running Gate G3 (`demo4_topology_crisp`)..."
-python3 -m neo_modern.colab_demos_and_dual_vllm \
-  --action demo4_topology_crisp \
-  --work_dir /workspace/work_v137_g3 \
-  --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
-  --teacher_model /workspace/neo_v13_assets/models/Qwen3-8B \
-  --probe_jsonl /workspace/neo_v13_assets/corpora/qwen3_probe.jsonl \
-  --max_new_tokens 512
+CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  python3 -m neo_modern.colab_demos_and_dual_vllm \
+    --action demo4_topology_crisp \
+    --work_dir /workspace/work_v137_g3 \
+    --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
+    --teacher_model /workspace/neo_v13_assets/models/Qwen3-8B \
+    --probe_jsonl /workspace/neo_v13_assets/corpora/qwen3_probe.jsonl \
+    --max_new_tokens 512
 
 # 8. Stop background sync, force final HF upload + cryptographic presence verification, then write VAST_NODE_ALL_DONE
 touch /workspace/.stop_hf_sync
 wait "${SYNC_PID}" || true
 SYNC_PID=""
 
-ACTUAL_SHA="${ACTUAL_SHA}" python3 - <<'PY'
+VAULT_TOK_FILE="${VAULT_TOK_FILE}" ACTUAL_SHA="${ACTUAL_SHA}" python3 - <<'PY'
 import json, os, time
 from pathlib import Path
 from huggingface_hub import HfApi
 
-api = HfApi()
+tok = Path(os.environ["VAULT_TOK_FILE"]).read_text(encoding="utf-8").strip()
+api = HfApi(token=tok)
 repo = "yang31210999/gemini-icml2027-ops"
 must_files = [
     (Path("/workspace/work_v137_g2/hcd_625_gate_g2_report.json"), "llm_neo_stage2_2027/addendum4c_v137/work_v137_g2/hcd_625_gate_g2_report.json"),

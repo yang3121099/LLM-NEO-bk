@@ -972,7 +972,7 @@ def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
-HCD_DRIVER_VERSION: str = "addendum4c_v1.3.5"
+HCD_DRIVER_VERSION: str = "addendum4c_v1.3.6"
 
 
 def compute_tokenizer_files_sha256(model_dir_or_id: "Any") -> str:
@@ -1051,6 +1051,8 @@ def verify_hcd_arm_config_file(
     expected_teacher_weights_sha256: Optional[str] = None,
     expected_student_tokenizer_sha256: Optional[str] = None,
     expected_teacher_tokenizer_sha256: Optional[str] = None,
+    expected_dataset_sha256: Optional[str] = None,
+    expected_probe_sha256: Optional[str] = None,
 ) -> bool:
     """
     Cryptographically authenticate `hcd_arm_config.json` AND enforce strict cross-file consistency across
@@ -1148,23 +1150,50 @@ def verify_hcd_arm_config_file(
         if compute_model_dir_weights_sha256(w_disk) != str(expected_weights_sha256):
             return False
 
-        # Locked `train_kd.py:3067,3120` writes `final_provenance` identically to `train_manifest.json` and `TRAIN_DONE.provenance`!
-        if pcfg != mcfg:
+        # Locked `train_kd.py:3067,3120` writes the EXACT same `final_provenance` dict to `train_manifest.json`
+        # and `TRAIN_DONE.provenance` (`Astra R6 P1-03`: enforce full `prov == tm_doc` + strict top-level int/hash checks!)
+        if prov != tm_doc or pcfg != mcfg:
             return False
-        for dup_k in (
-            "run_id",
-            "weights_sha256",
-            "dataset_sha256",
-            "training_hash",
-            "world_size",
-            "target_steps",
-            "completed_steps",
-            "samples_consumed",
-            "effective_supervised_tokens",
+        if (
+            not _is_64hex(td_doc.get("dataset_sha256"))
+            or td_doc.get("dataset_sha256") != prov.get("dataset_sha256")
+            or not isinstance(td_doc.get("training_hash"), str)
+            or not td_doc["training_hash"]
+            or td_doc.get("training_hash") != prov.get("training_hash")
         ):
-            if dup_k not in prov or dup_k not in tm_doc or prov[dup_k] != tm_doc[dup_k]:
+            return False
+        if expected_dataset_sha256 and td_doc.get("dataset_sha256") != str(expected_dataset_sha256):
+            return False
+        if "student_eos_token_id" not in prov or "teacher_eos_token_id" not in prov or type(prov.get("remap_teacher_eos")) is not bool:
+            return False
+        has_probe_cfg = bool(pcfg.get("probe_jsonl")) or bool(pcfg.get("require_probe")) or bool(expected_probe_sha256)
+        if has_probe_cfg:
+            if not (
+                _is_64hex(prov.get("probe_sha256"))
+                and _is_64hex(prov.get("probe_trace_sha256"))
+                and td_doc.get("probe_sha256") == prov.get("probe_sha256")
+                and am_doc.get("probe_sha256") == prov.get("probe_sha256")
+                and td_doc.get("probe_trace_sha256") == prov.get("probe_trace_sha256")
+                and am_doc.get("probe_trace_sha256") == prov.get("probe_trace_sha256")
+            ):
                 return False
-        if td_doc.get("dataset_sha256") != prov.get("dataset_sha256") or td_doc.get("training_hash") != prov.get("training_hash"):
+            if expected_probe_sha256 and prov.get("probe_sha256") != str(expected_probe_sha256):
+                return False
+
+        # Cross-check `adapter_meta.json` merge/scaling configuration against `pcfg` (`Astra R6 P1-02` & `Opus R6 §二.1`)
+        if (
+            am_doc.get("is_lora") is not True
+            or str(am_doc.get("parameterization") or "") != str(pcfg.get("parameterization") or "")
+            or str(am_doc.get("scaling_rule") or "") != str(pcfg.get("scaling_rule") or "")
+            or type(am_doc.get("ref_rank")) is not int
+            or type(pcfg.get("ref_rank")) is not int
+            or int(am_doc["ref_rank"]) != int(pcfg["ref_rank"])
+            or not isinstance(am_doc.get("ref_scaling"), (int, float))
+            or isinstance(am_doc.get("ref_scaling"), bool)
+            or not isinstance(pcfg.get("ref_scaling"), (int, float))
+            or isinstance(pcfg.get("ref_scaling"), bool)
+            or not math.isclose(float(am_doc["ref_scaling"]), float(pcfg["ref_scaling"]), rel_tol=0.0, abs_tol=1e-12)
+        ):
             return False
 
         if str(am_doc.get("student_model") or "") != str(pcfg.get("student_model") or ""):
@@ -1200,6 +1229,10 @@ def verify_hcd_arm_config_file(
 
         if (
             type(td_doc.get("completed_steps")) is not int
+            or type(td_doc.get("target_steps")) is not int
+            or type(td_doc.get("steps")) is not int
+            or type(td_doc.get("effective_supervised_tokens")) is not int
+            or type(prov.get("effective_supervised_tokens")) is not int
             or type(prov.get("completed_steps")) is not int
             or type(tm_doc.get("completed_steps")) is not int
             or type(prov.get("target_steps")) is not int
@@ -1211,7 +1244,10 @@ def verify_hcd_arm_config_file(
         comp_steps = int(td_doc["completed_steps"])
         if (
             comp_steps <= 0
-            or int(td_doc.get("target_steps", -2)) != comp_steps
+            or int(td_doc["target_steps"]) != comp_steps
+            or int(td_doc["steps"]) != comp_steps
+            or int(td_doc["effective_supervised_tokens"]) < 0
+            or int(td_doc["effective_supervised_tokens"]) != int(prov["effective_supervised_tokens"])
             or int(prov["target_steps"]) != comp_steps
             or int(tm_doc["target_steps"]) != comp_steps
             or int(prov["completed_steps"]) != comp_steps
@@ -1284,6 +1320,123 @@ def verify_hcd_arm_config_file(
             return False
         if expected_teacher_tokenizer_sha256 and str(doc.get("teacher_tokenizer_sha256") or "") != str(expected_teacher_tokenizer_sha256):
             return False
+        return True
+    except Exception:
+        return False
+
+
+def verify_bundle_adapter_meta_for_merge(
+    bundle_dir: "Any",
+    *,
+    expected_run_id: str,
+    expected_student_model: str,
+    expected_lora_rank: int,
+    expected_base_student_weights_sha256: Optional[str] = None,
+    expected_spec_hash: Optional[str] = None,
+    expected_parameterization: str = "lora",
+    expected_scaling_rule: str = "alpha_2r",
+    expected_ref_rank: int = 64,
+    expected_ref_scaling: float = 2.0,
+) -> bool:
+    """
+    Authenticate `adapter_meta.json` merge configuration (`student_model`, actual base weights SHA-256,
+    `parameterization`, `scaling_rule`, `lora_rank`, `ref_rank`, `ref_scaling`, `lora_alpha`, `scaling_s`,
+    `weights_file`, and `TRAIN_DONE.provenance.config` parity) BEFORE calling `merge_saved_bundle_to_export_dir`
+    or trusting cached `*_bundle_digests.json` (`Astra R6 P1-02` & `Opus R6 §二.1` fix!).
+    """
+    import json
+    from pathlib import Path
+
+    from .eval_harness import compute_model_dir_weights_sha256
+    from .train_kd import resolve_scaling_spec
+
+    bdir = Path(bundle_dir)
+    am_p = bdir / "adapter_meta.json"
+    w_p = bdir / "adapter_weights.safetensors"
+    if not (am_p.is_file() and w_p.is_file()):
+        return False
+    try:
+        am_doc = json.loads(am_p.read_text(encoding="utf-8"))
+        if not isinstance(am_doc, dict):
+            return False
+        act_fw = compute_model_dir_weights_sha256(w_p)
+        if (
+            am_doc.get("run_id") != expected_run_id
+            or am_doc.get("weights_file") != "adapter_weights.safetensors"
+            or str(am_doc.get("weights_sha256") or "") != act_fw
+            or am_doc.get("is_lora") is not True
+            or str(am_doc.get("parameterization") or "") != str(expected_parameterization)
+            or str(am_doc.get("student_model") or "") != str(expected_student_model)
+            or type(am_doc.get("lora_rank")) is not int
+            or int(am_doc["lora_rank"]) != int(expected_lora_rank)
+            or type(am_doc.get("ref_rank")) is not int
+            or int(am_doc["ref_rank"]) != int(expected_ref_rank)
+            or not isinstance(am_doc.get("ref_scaling"), (int, float))
+            or isinstance(am_doc.get("ref_scaling"), bool)
+            or not math.isclose(float(am_doc["ref_scaling"]), float(expected_ref_scaling), rel_tol=0.0, abs_tol=1e-12)
+        ):
+            return False
+        if expected_spec_hash is not None and str(am_doc.get("spec_hash") or "") != str(expected_spec_hash):
+            return False
+
+        am_sc = resolve_scaling_spec(
+            am_doc["parameterization"],
+            am_doc.get("scaling_rule"),
+            lora_rank=int(am_doc["lora_rank"]),
+            ref_rank=int(am_doc["ref_rank"]),
+            ref_scaling=float(am_doc["ref_scaling"]),
+            init_lora_weights=am_doc.get("init_lora_weights"),
+            target_modules=am_doc.get("target_modules"),
+        )
+        sc_spec = resolve_scaling_spec(
+            expected_parameterization,
+            expected_scaling_rule,
+            lora_rank=int(expected_lora_rank),
+            ref_rank=int(expected_ref_rank),
+            ref_scaling=float(expected_ref_scaling),
+            init_lora_weights=am_doc.get("init_lora_weights"),
+            target_modules=am_doc.get("target_modules"),
+        )
+        if am_sc is None or sc_spec is None or am_sc.rule != sc_spec.rule:
+            return False
+        if (
+            not isinstance(am_doc.get("lora_alpha"), (int, float))
+            or isinstance(am_doc.get("lora_alpha"), bool)
+            or not isinstance(am_doc.get("scaling_s"), (int, float))
+            or isinstance(am_doc.get("scaling_s"), bool)
+            or not math.isclose(float(am_doc["lora_alpha"]), float(sc_spec.lora_alpha), rel_tol=0.0, abs_tol=1e-9)
+            or not math.isclose(float(am_doc["scaling_s"]), float(sc_spec.expected_scaling), rel_tol=0.0, abs_tol=1e-9)
+        ):
+            return False
+
+        if expected_base_student_weights_sha256 is not None:
+            stu_p = Path(str(am_doc["student_model"]))
+            if not stu_p.exists() or compute_model_dir_weights_sha256(stu_p) != str(expected_base_student_weights_sha256):
+                return False
+
+        td_p = bdir / "TRAIN_DONE.json"
+        if td_p.is_file():
+            td_doc = json.loads(td_p.read_text(encoding="utf-8"))
+            prov = td_doc.get("provenance") if isinstance(td_doc, dict) else None
+            pcfg = prov.get("config") if isinstance(prov, dict) else None
+            if not (isinstance(td_doc, dict) and isinstance(prov, dict) and isinstance(pcfg, dict)):
+                return False
+            if (
+                td_doc.get("run_id") != expected_run_id
+                or str(td_doc.get("weights_sha256") or "") != act_fw
+                or str(pcfg.get("student_model") or "") != str(expected_student_model)
+                or str(pcfg.get("parameterization") or "") != str(expected_parameterization)
+                or am_doc.get("scaling_rule") != pcfg.get("scaling_rule")
+                or type(pcfg.get("lora_rank")) is not int
+                or int(pcfg["lora_rank"]) != int(expected_lora_rank)
+                or type(pcfg.get("ref_rank")) is not int
+                or int(pcfg["ref_rank"]) != int(expected_ref_rank)
+                or not isinstance(pcfg.get("ref_scaling"), (int, float))
+                or isinstance(pcfg.get("ref_scaling"), bool)
+                or not math.isclose(float(pcfg["ref_scaling"]), float(expected_ref_scaling), rel_tol=0.0, abs_tol=1e-12)
+                or str(am_doc.get("wise_ft_lambdas") or "1.0") != str(pcfg.get("wise_ft_lambdas") or "1.0")
+            ):
+                return False
         return True
     except Exception:
         return False

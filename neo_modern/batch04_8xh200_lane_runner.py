@@ -47,6 +47,7 @@ from .hcd import (
     compute_tokenizer_files_sha256,
     ensure_transformers_pretrained_config_dtype_property,
     resolve_union_stop_ids,
+    verify_bundle_adapter_meta_for_merge,
     verify_hcd_arm_config_file,
 )
 from .orchestrator import ExperimentSpec, compute_spec_hash
@@ -80,8 +81,8 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.5"
-BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.5_mp0"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.6"
+BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.6_mp0"
 BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
     "P1_QWEN3_8B_FROM_32B",
     "P3_LLAMA31_8B",
@@ -1360,7 +1361,7 @@ def run_batch04_pillar_lane(
     stu_tok_sha_pillar = compute_tokenizer_files_sha256(models_root / pillar.student_local_alias)
     tea_tok_sha_pillar = compute_tokenizer_files_sha256(models_root / pillar.teacher_local_alias)
 
-    def _verify_batch04_hcd_bundle(rdir: Path, sp: ExperimentSpec, act_fw: str) -> bool:
+    def _verify_batch04_hcd_bundle(rdir: Path, sp: ExperimentSpec, act_fw: str, exp_ds_sha: str, exp_pr_sha: str) -> bool:
         req_steps = int(sp.max_steps or target_steps)
         min_samples = (req_steps * exp_eff_bsz) if (not is_smoke) else 1
         return verify_hcd_arm_config_file(
@@ -1388,6 +1389,22 @@ def run_batch04_pillar_lane(
             expected_teacher_weights_sha256=model_shas[pillar.teacher_local_alias],
             expected_student_tokenizer_sha256=stu_tok_sha_pillar,
             expected_teacher_tokenizer_sha256=tea_tok_sha_pillar,
+            expected_dataset_sha256=exp_ds_sha,
+            expected_probe_sha256=exp_pr_sha,
+        )
+
+    def _verify_batch04_bundle_merge_meta(rdir: Path, sp: ExperimentSpec) -> bool:
+        return verify_bundle_adapter_meta_for_merge(
+            rdir,
+            expected_run_id=sp.run_id,
+            expected_student_model=str(models_root / pillar.student_local_alias),
+            expected_lora_rank=int(sp.lora_rank or 8),
+            expected_base_student_weights_sha256=orig_w_sha,
+            expected_spec_hash=sp.spec_hash,
+            expected_parameterization=str(sp.parameterization or "lora"),
+            expected_scaling_rule=str(sp.scaling_rule or "alpha_2r"),
+            expected_ref_rank=64,
+            expected_ref_scaling=2.0,
         )
 
     def _train_worker(slot: LogicalGpuSlot) -> List[str]:
@@ -1407,9 +1424,10 @@ def run_batch04_pillar_lane(
             if td_p.is_file() and w_p.is_file():
                 td_doc = json.loads(td_p.read_text(encoding="utf-8"))
                 act_fw = compute_model_dir_weights_sha256(w_p)
-                hcd_cfg_ok = (not is_hcd_batch04_spec(sp)) or _verify_batch04_hcd_bundle(rdir, sp, act_fw)
+                hcd_cfg_ok = (not is_hcd_batch04_spec(sp)) or _verify_batch04_hcd_bundle(rdir, sp, act_fw, exp_ds_sha, exp_pr_sha)
                 if (
                     hcd_cfg_ok
+                    and _verify_batch04_bundle_merge_meta(rdir, sp)
                     and int(td_doc.get("completed_steps", 0)) == int(sp.max_steps or target_steps)
                     and _extract_train_done_spec_hash(td_doc) == sp.spec_hash
                     and td_doc.get("dataset_sha256") == exp_ds_sha
@@ -1440,8 +1458,10 @@ def run_batch04_pillar_lane(
             td_doc = json.loads(td_p.read_text(encoding="utf-8"))
             if _assert_64hex(td_doc.get("weights_sha256"), f"TRAIN_DONE[{rid}].weights_sha256") != w_sha:
                 raise RuntimeError(f"Post-train weights_sha256 mismatch on {rid}!")
-            if is_hcd_batch04_spec(sp) and not _verify_batch04_hcd_bundle(rdir, sp, w_sha):
+            if is_hcd_batch04_spec(sp) and not _verify_batch04_hcd_bundle(rdir, sp, w_sha, exp_ds_sha, exp_pr_sha):
                 raise RuntimeError(f"Post-train HCD arm config/geometry verification failed on {rid} (`Astra R2 P0-02`)!")
+            if not _verify_batch04_bundle_merge_meta(rdir, sp):
+                raise RuntimeError(f"Post-train bundle `adapter_meta.json` merge configuration verification failed on {rid} (`Astra R6 P1-02`)!")
             (rdir / "resume_state.pt").unlink(missing_ok=True)
             write_strict_acceptance_json(
                 b_dig_p,
@@ -1613,7 +1633,12 @@ def run_batch04_pillar_lane(
             # bound to `adapter_file_weights_sha256`, `bundle_dir_weights_sha256`, `base_student_weights_sha256`, AND
             # `adapter_meta_sha256` + validated `adapter_meta.json` merge config (`Astra R4 P1-02` & `R5 P1-02` fix!)
             pre_merged_sha: Optional[str] = None
-            exp_stu_dir_str = str(models_root / pillar.student_local_alias)
+            if b_dir_for_runtime is not None:
+                sp_rt = specs_by_id.get(rid)
+                if sp_rt is None or not _verify_batch04_bundle_merge_meta(b_dir_for_runtime, sp_rt):
+                    raise RuntimeError(
+                        f"Bundle {b_dir_for_runtime} failed pre-merge/cache `adapter_meta.json` configuration authentication for {rid} (`Astra R6 P1-02`)!"
+                    )
             if m_path is not None:
                 pre_merged_sha = compute_model_dir_weights_sha256(m_path)
             elif b_dir_for_runtime is not None:
@@ -1621,18 +1646,11 @@ def run_batch04_pillar_lane(
                 am_p_rt = b_dir_for_runtime / "adapter_meta.json"
                 if bdig_p.is_file() and am_p_rt.is_file():
                     try:
-                        am_bytes = am_p_rt.read_bytes()
-                        am_sha_now = hashlib.sha256(am_bytes).hexdigest()
-                        am_doc_rt = json.loads(am_bytes.decode("utf-8"))
+                        am_sha_now = hashlib.sha256(am_p_rt.read_bytes()).hexdigest()
                         bdig = json.loads(bdig_p.read_text(encoding="utf-8"))
                         act_fw_now = compute_model_dir_weights_sha256(b_dir_for_runtime / "adapter_weights.safetensors")
                         if (
                             isinstance(bdig, Mapping)
-                            and isinstance(am_doc_rt, Mapping)
-                            and am_doc_rt.get("run_id") == rid
-                            and am_doc_rt.get("weights_file") == "adapter_weights.safetensors"
-                            and str(am_doc_rt.get("student_model") or "") == exp_stu_dir_str
-                            and str(am_doc_rt.get("scaling_rule") or "") == "alpha_2r"
                             and bdig.get("run_id") == rid
                             and bdig.get("adapter_meta_sha256") == am_sha_now
                             and bdig.get("adapter_file_weights_sha256") == act_fw_now
@@ -1760,6 +1778,8 @@ def run_batch04_pillar_lane(
             b_dir = runs_dir / sp.run_id
             fw_sha = compute_model_dir_weights_sha256(b_dir / "adapter_weights.safetensors")
             dw_sha = compute_model_dir_weights_sha256(b_dir)
+            if not _verify_batch04_bundle_merge_meta(b_dir, sp):
+                raise RuntimeError(f"Bundle {b_dir} failed pre-eval `adapter_meta.json` merge configuration check on {sp.run_id} (`Astra R6 P1-02`)!")
             _p0_one(sp, fw_sha, corp_dir / f"{sp.dataset_tag}.jsonl", pr_p, False)
             if is_smoke:
                 merged_tmp = assert_not_dev_shm_path(w_dir / "tmp" / f"_merged_{sp.run_id}", "merged_tmp")

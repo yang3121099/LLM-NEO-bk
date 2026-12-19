@@ -1205,17 +1205,17 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
             "orig": {"word_for_word_exact_match": True, "token_sequence_mismatches": 0, "num_checked_prompts": 8},
             "distilled": {"word_for_word_exact_match": True, "token_sequence_mismatches": 0, "num_checked_prompts": 8},
         },
-        "orig_00": {"natural_stop_count": 1038, "first_answer_count": 720, "self_terminated_count": 678},
-        "cpd_distilled_content_orig_hazard_10": {"natural_stop_count": 1030, "first_answer_count": 990, "self_terminated_count": 780},
-        "reverse_orig_content_distilled_hazard_01": {"natural_stop_count": 900, "first_answer_count": 710, "self_terminated_count": 600},
-        "distilled_11": {"natural_stop_count": 1022, "first_answer_count": 1005, "self_terminated_count": 446},
+        "orig_00": {"natural_stop_count": 1038, "first_answer_count": 720, "self_terminated_count": 678, "total_generated_tokens": 3200},
+        "cpd_distilled_content_orig_hazard_10": {"natural_stop_count": 1030, "first_answer_count": 990, "self_terminated_count": 780, "total_generated_tokens": 3200},
+        "reverse_orig_content_distilled_hazard_01": {"natural_stop_count": 900, "first_answer_count": 710, "self_terminated_count": 600, "total_generated_tokens": 3200},
+        "distilled_11": {"natural_stop_count": 1022, "first_answer_count": 1005, "self_terminated_count": 446, "total_generated_tokens": 3200},
         "invariants": {
             k: (
                 {
                     "cpd_max_kl_content": 0.0,
                     "cpd_max_prob_norm_error": 1e-7,
                     "cpd_max_hazard_adoption_error": 1e-7,
-                    "decode_steps": 16,
+                    "decode_steps": 200,
                     "total_generated_tokens": 3200,
                     "inline_self_swap_checked_prompts": 1600,
                     "inline_self_swap_checked_tokens": 3200,
@@ -1226,7 +1226,7 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
                     "cpd_max_kl_content": 0.0,
                     "cpd_max_prob_norm_error": 1e-7,
                     "cpd_max_hazard_adoption_error": 1e-7,
-                    "decode_steps": 16,
+                    "decode_steps": 200,
                     "total_generated_tokens": 3200,
                 }
             )
@@ -2285,4 +2285,136 @@ def test_r5_all_opus_and_astra_counterexamples_and_independent_scalar_log_math(t
     )
     assert d4_res["by_difficulty_tier"]["tier3_hard"]["orig_00"]["n_scored_gold"] == 1
     assert d4_res["by_difficulty_tier"]["tier1_easy"]["orig_00"]["n_scored_gold"] == 0
+
+    # 6. Round-6 exhaustive regression (`Astra R6 P0-01, P1-01, P1-02, P1-03` & `Opus R6 §二`):
+    from neo_modern.colab_demos_and_dual_vllm import (
+        _verify_base_model_dir_matches_aid_scale,
+        verify_lora_adapter_bijection_against_base,
+    )
+    from neo_modern.hcd import verify_bundle_adapter_meta_for_merge
+
+    # (a) Real tiny-Llama bundle passes `verify_lora_adapter_bijection_against_base(out_h, m_dir)` AND `verify_bundle_adapter_meta_for_merge`!
+    verify_lora_adapter_bijection_against_base(out_h, m_dir)
+    assert verify_bundle_adapter_meta_for_merge(
+        out_h,
+        expected_run_id="r5_hcd",
+        expected_student_model=str(m_dir),
+        expected_lora_rank=4,
+        expected_base_student_weights_sha256=stu_w_sha,
+        expected_spec_hash="fedcba9876543210",
+        expected_parameterization="lora",
+        expected_scaling_rule="alpha_2r",
+        expected_ref_rank=64,
+        expected_ref_scaling=2.0,
+    )
+
+    # Extra `unexpected_keys` (`model.layers.99...` ignored by PEFT) MUST fail bijection (`Astra R6 P0-01`)!
+    from safetensors.torch import load_file
+
+    b_extra99 = tmp_path / "lora_extra99"
+    b_extra99.mkdir()
+    sd_real = load_file(str(out_h / "adapter_weights.safetensors"))
+    any_a = next(v for k, v in sd_real.items() if "lora_A" in k)
+    any_b = next(v for k, v in sd_real.items() if "lora_B" in k)
+    save_file(
+        {
+            **{k: v.clone() for k, v in sd_real.items()},
+            "model.layers.99.self_attn.q_proj.lora_A.weight": any_a.clone(),
+            "model.layers.99.self_attn.q_proj.lora_B.weight": any_b.clone(),
+        },
+        str(b_extra99 / "adapter_weights.safetensors"),
+    )
+    (b_extra99 / "adapter_meta.json").write_text((out_h / "adapter_meta.json").read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ValueError, match="LoRA module bijection failure"):
+        verify_lora_adapter_bijection_against_base(b_extra99, m_dir)
+
+    # Missing `weights_file` key (`Opus R6 §二.2`) and `hidden_size=512` synthetic 4B base (`Astra R6 P0-01`) MUST fail!
+    b_missing_wf = tmp_path / "lora_missing_wf"
+    b_missing_wf.mkdir()
+    save_file({"model.layers.0.self_attn.q_proj.lora_A.weight": w_t}, str(b_missing_wf / "adapter_weights.safetensors"))
+    (b_missing_wf / "adapter_meta.json").write_text(json.dumps({"run_id": aid_4b, "student_model": "Qwen/Qwen3-4B-Base"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="adapter_meta.weights_file"):
+        compute_pure_weight_tensors_sha256(b_missing_wf)
+
+    fake_512_base = tmp_path / "anon_base"
+    fake_512_base.mkdir()
+    (fake_512_base / "config.json").write_text(json.dumps({"hidden_size": 512, "num_hidden_layers": 2}), encoding="utf-8")
+    assert not _verify_base_model_dir_matches_aid_scale(fake_512_base, aid_4b)
+    assert not _verify_base_model_dir_matches_aid_scale(tmp_path / "empty_no_cfg_base", aid_4b, require_formal_qwen3_config=True)
+
+    # (b) Exact batch-loop bounds `J <= D <= J*L` and `N + D - J <= T <= min(B*D, N*L)` (`Astra R6 P1-01`)!
+    prov_b16 = {**prov_cpd, "batch_size": 16}
+    cell_b16 = {**json.loads(json.dumps(base_cell)), "cell_provenance": prov_b16}
+    assert _validate_and_recompute_cpd_cell(
+        cell_b16, expected_prov=prov_b16, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+    ) is not None
+    for mut_r6 in (
+        # 1600 items, batch=16 (J=100), D=200 => min T is 1600 + 200 - 100 = 1700 > 1600!
+        lambda c: (
+            c["invariants"]["orig_00"].__setitem__("decode_steps", 200),
+            c["invariants"]["orig_00"].__setitem__("total_generated_tokens", 1600),
+            c["invariants"]["orig_00"].__setitem__("inline_self_swap_checked_tokens", 1600),
+            c["orig_00"].__setitem__("total_generated_tokens", 1600),
+        ),
+        # 1600 items, batch=16, D=200 => max T is 16 * 200 = 3200 < 12800!
+        lambda c: (
+            c["invariants"]["orig_00"].__setitem__("decode_steps", 200),
+            c["invariants"]["orig_00"].__setitem__("total_generated_tokens", 12800),
+            c["invariants"]["orig_00"].__setitem__("inline_self_swap_checked_tokens", 12800),
+            c["orig_00"].__setitem__("total_generated_tokens", 12800),
+        ),
+        # Missing arm-side `total_generated_tokens` MUST fail!
+        lambda c: c["orig_00"].pop("total_generated_tokens", None),
+        # Standalone parity float `token_sequence_mismatches=0.49` MUST fail!
+        lambda c: c["self_swap_exact_parity"]["orig"].__setitem__("token_sequence_mismatches", 0.49),
+    ):
+        c_r6 = json.loads(json.dumps(cell_b16))
+        mut_r6(c_r6)
+        assert _validate_and_recompute_cpd_cell(
+            c_r6, expected_prov=prov_b16, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        ) is None
+
+    # (c) Pre-merge `adapter_meta.json` tampering (`ref_scaling=3.0`, swapped `student_model`, tampered base weights) (`Astra R6 P1-02`)!
+    am_orig = (out_h / "adapter_meta.json").read_text(encoding="utf-8")
+    for mut_am in (
+        lambda d: d.__setitem__("ref_scaling", 3.0),
+        lambda d: d.__setitem__("scaling_rule", "fixed_alpha"),
+        lambda d: d.__setitem__("student_model", str(tmp_path / "other_stu")),
+    ):
+        try:
+            d_am = json.loads(am_orig)
+            mut_am(d_am)
+            (out_h / "adapter_meta.json").write_text(json.dumps(d_am), encoding="utf-8")
+            assert not verify_bundle_adapter_meta_for_merge(
+                out_h, expected_run_id="r5_hcd", expected_student_model=str(m_dir), expected_lora_rank=4,
+                expected_base_student_weights_sha256=stu_w_sha, expected_spec_hash="fedcba9876543210",
+            )
+            assert not verify_hcd_arm_config_file(out_h / "hcd_arm_config.json", **chk_kw)  # type: ignore[arg-type]
+        finally:
+            (out_h / "adapter_meta.json").write_text(am_orig, encoding="utf-8")
+    # Different base weights SHA MUST also fail pre-merge check!
+    assert not verify_bundle_adapter_meta_for_merge(
+        out_h, expected_run_id="r5_hcd", expected_student_model=str(m_dir), expected_lora_rank=4,
+        expected_base_student_weights_sha256="f" * 64, expected_spec_hash="fedcba9876543210",
+    )
+
+    # (d) Full `prov == tm_doc` & top-level `TRAIN_DONE.json` parity (`Astra R6 P1-03`)!
+    for mut_both_or_td in (
+        lambda td, tm: (td["provenance"].pop("probe_sha256", None), tm.pop("probe_sha256", None)),
+        lambda td, tm: (td["provenance"].pop("probe_trace_sha256", None), tm.pop("probe_trace_sha256", None)),
+        lambda td, tm: (td["provenance"].pop("teacher_eos_token_id", None), tm.pop("teacher_eos_token_id", None)),
+        lambda td, tm: (td["provenance"].pop("remap_teacher_eos", None), tm.pop("remap_teacher_eos", None)),
+        lambda td, tm: td.__setitem__("effective_supervised_tokens", int(td["effective_supervised_tokens"]) + 5),
+        lambda td, tm: td.__setitem__("target_steps", 1.7),
+    ):
+        try:
+            td_d = json.loads(td_orig)
+            tm_d = json.loads(tm_orig)
+            mut_both_or_td(td_d, tm_d)
+            (out_h / "TRAIN_DONE.json").write_text(json.dumps(td_d), encoding="utf-8")
+            (out_h / "train_manifest.json").write_text(json.dumps(tm_d), encoding="utf-8")
+            assert not verify_hcd_arm_config_file(out_h / "hcd_arm_config.json", **chk_kw)  # type: ignore[arg-type]
+        finally:
+            (out_h / "TRAIN_DONE.json").write_text(td_orig, encoding="utf-8")
+            (out_h / "train_manifest.json").write_text(tm_orig, encoding="utf-8")
 

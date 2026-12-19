@@ -2452,21 +2452,25 @@ def _matches_exact_qwen3_scale_token(text: str, expected_aid: str) -> bool:
     return True
 
 
-def _verify_base_model_dir_matches_aid_scale(base_path: Path, expected_aid: str) -> bool:
+def _verify_base_model_dir_matches_aid_scale(base_path: Path, expected_aid: str, *, require_formal_qwen3_config: bool = False) -> bool:
     """
-    Verify actual `base_model_path` matches the declared `1.7B` vs `4B` scale when `config.json`
-    has production Qwen3 dimensions (`hidden_size=2048` for 1.7B vs `2560` for 4B) or an explicit
-    scale token in the path name (`Astra R5 P0-01` fix!).
+    Verify actual `base_model_path` matches the declared `1.7B` vs `4B` scale via `config.json`
+    (`hidden_size=2048, num_hidden_layers=28` for Qwen3-1.7B vs `hidden_size=2560, num_hidden_layers=36` for Qwen3-4B;
+    NO `hidden_size < 1024` bypass!) and path scale token (`Astra R5 P0-01` & `Astra R6 P0-01` fix!).
     """
     cfg_p = base_path / "config.json"
+    if require_formal_qwen3_config and not cfg_p.is_file():
+        return False
     if cfg_p.is_file():
         try:
             cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
             hs = int(cfg_d.get("hidden_size", 0) or 0)
-            if hs >= 1024:
-                if "qwen3_1p7b" in expected_aid and hs != 2048:
+            nl = int(cfg_d.get("num_hidden_layers", 0) or 0)
+            if "qwen3_1p7b" in expected_aid:
+                if hs != 2048 or (require_formal_qwen3_config and nl != 28):
                     return False
-                if "qwen3_4b" in expected_aid and hs != 2560:
+            if "qwen3_4b" in expected_aid:
+                if hs != 2560 or (require_formal_qwen3_config and nl != 36):
                     return False
         except Exception:
             return False
@@ -2474,6 +2478,127 @@ def _verify_base_model_dir_matches_aid_scale(base_path: Path, expected_aid: str)
     if re.search(r"(?<![0-9a-z])(?:\d+(?:[._]\d+|p\d+)?)b(?![0-9a-z])", b_name):
         return _matches_exact_qwen3_scale_token(b_name, expected_aid)
     return True
+
+
+def _extract_tensor_shape_map_fast(model_or_adapter_path: str | Path, *, canonicalize_lora: bool = False) -> Dict[str, Tuple[int, ...]]:
+    """Read `(tensor_key -> shape)` directly from safetensors slice headers (zero tensor payload reads) or `.bin` state_dict."""
+    from safetensors import safe_open
+
+    from .contract_audit_eval import canonicalize_lora_param_key
+
+    files = _resolve_exact_loaded_weight_files(model_or_adapter_path)
+    out: Dict[str, Tuple[int, ...]] = {}
+    for fp in files:
+        if fp.suffix.lower() == ".safetensors":
+            with safe_open(str(fp), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    ck = canonicalize_lora_param_key(str(k)) if canonicalize_lora else str(k)
+                    if ck in out:
+                        raise ValueError(f"Duplicate tensor key {ck!r} in {model_or_adapter_path}")
+                    out[ck] = tuple(int(s) for s in f.get_slice(k).get_shape())
+        else:
+            sd = torch.load(str(fp), map_location="cpu", weights_only=True)
+            if not isinstance(sd, Mapping):
+                raise ValueError(f"Expected state_dict mapping in {fp}")
+            for k, v in sd.items():
+                if not torch.is_tensor(v):
+                    continue
+                ck = canonicalize_lora_param_key(str(k)) if canonicalize_lora else str(k)
+                if ck in out:
+                    raise ValueError(f"Duplicate tensor key {ck!r} in {model_or_adapter_path}")
+                out[ck] = tuple(int(s) for s in v.shape)
+    return out
+
+
+def verify_lora_adapter_bijection_against_base(adapter_path: str | Path, base_path: str | Path) -> None:
+    """
+    Enforce exact normalized key-set bijection, 2D linear shape parity, and LoRA rank consistency
+    between a LoRA bundle/PEFT directory and its target `base_path` BEFORE cache reuse (`Astra R6 P0-01` fix!):
+      - Rejects any `unexpected_keys` (e.g., `model.layers.99...` ignored by `PeftModel.from_pretrained`)!
+      - Rejects any missing target linear projection or shape/rank mismatch!
+    """
+    ap = Path(str(adapter_path))
+    bp = Path(str(base_path))
+    rank: Optional[int] = None
+    raw_tmods: Any = None
+    if ap.is_dir() and (ap / "adapter_meta.json").is_file():
+        am = json.loads((ap / "adapter_meta.json").read_text(encoding="utf-8"))
+        if not isinstance(am, Mapping) or am.get("is_lora") is not True:
+            raise ValueError(f"LoRA bundle {ap} missing `is_lora: true` in adapter_meta.json")
+        if type(am.get("lora_rank")) is not int or int(am["lora_rank"]) <= 0:
+            raise ValueError(f"LoRA bundle {ap} missing positive integer `lora_rank`")
+        rank = int(am["lora_rank"])
+        raw_tmods = am.get("target_modules")
+    elif ap.is_dir() and (ap / "adapter_config.json").is_file():
+        ac = json.loads((ap / "adapter_config.json").read_text(encoding="utf-8"))
+        if not isinstance(ac, Mapping) or str(ac.get("peft_type") or "").upper() != "LORA":
+            raise ValueError(f"PEFT directory {ap} missing `peft_type: LORA`")
+        if type(ac.get("r")) is not int or int(ac["r"]) <= 0:
+            raise ValueError(f"PEFT directory {ap} missing positive integer `r`")
+        rank = int(ac["r"])
+        raw_tmods = ac.get("target_modules")
+    else:
+        raise ValueError(f"LoRA adapter directory {ap} must contain `adapter_meta.json` or `adapter_config.json` (`Astra R6 P0-01`)!")
+
+    if raw_tmods is None:
+        from .train_kd import resolve_scaling_spec
+
+        assert rank is not None
+        raw_tmods = resolve_scaling_spec("lora", "alpha_2r", lora_rank=rank, target_modules=None).target_modules
+    if isinstance(raw_tmods, str):
+        t_mods = {x.strip() for x in raw_tmods.split(",") if x.strip()}
+    elif isinstance(raw_tmods, (list, tuple, set)):
+        t_mods = {str(x).strip() for x in raw_tmods if str(x).strip()}
+    else:
+        t_mods = set()
+    if not t_mods:
+        raise ValueError(f"LoRA adapter {ap} missing non-empty `target_modules` (`Astra R6 P0-01`)!")
+
+    ad_shapes = _extract_tensor_shape_map_fast(ap, canonicalize_lora=True)
+    base_shapes = _extract_tensor_shape_map_fast(bp, canonicalize_lora=False)
+    if not ad_shapes or not base_shapes:
+        raise ValueError(f"Empty tensor map in adapter={ap} or base={bp}")
+
+    lora_a_by_prefix: Dict[str, Tuple[int, ...]] = {}
+    lora_b_by_prefix: Dict[str, Tuple[int, ...]] = {}
+    for ck, shp in ad_shapes.items():
+        if ck.endswith(".lora_A.weight"):
+            lora_a_by_prefix[ck[: -len(".lora_A.weight")]] = shp
+        elif ck.endswith(".lora_B.weight"):
+            lora_b_by_prefix[ck[: -len(".lora_B.weight")]] = shp
+        else:
+            raise ValueError(f"Unexpected non-LoRA tensor key {ck!r} in {ap} (`Astra R6 P0-01`)!")
+
+    if set(lora_a_by_prefix.keys()) != set(lora_b_by_prefix.keys()) or not lora_a_by_prefix:
+        raise ValueError(f"Unpaired or empty lora_A / lora_B module prefixes in {ap} (`Astra R6 P0-01`)!")
+
+    expected_prefixes = {
+        bk[: -len(".weight")]
+        for bk, bshp in base_shapes.items()
+        if bk.endswith(".weight")
+        and len(bshp) == 2
+        and bk[: -len(".weight")].split(".")[-1] in t_mods
+        and "lm_head" not in bk.split(".")
+    }
+    adapted_prefixes = set(lora_a_by_prefix.keys())
+    unexpected_p = sorted(adapted_prefixes - expected_prefixes)
+    missing_p = sorted(expected_prefixes - adapted_prefixes)
+    if unexpected_p or missing_p:
+        raise ValueError(
+            f"LoRA module bijection failure between {ap} and base {bp}: "
+            f"unexpected={unexpected_p[:4]}, missing={missing_p[:4]} (`Astra R6 P0-01`)!"
+        )
+
+    assert rank is not None
+    for pref in sorted(adapted_prefixes):
+        out_f, in_f = base_shapes[f"{pref}.weight"]
+        shp_a = lora_a_by_prefix[pref]
+        shp_b = lora_b_by_prefix[pref]
+        if shp_a != (rank, in_f) or shp_b != (out_f, rank):
+            raise ValueError(
+                f"LoRA shape/rank mismatch on {pref!r} in {ap}: "
+                f"lora_A={shp_a} (expected {(rank, in_f)}), lora_B={shp_b} (expected {(out_f, rank)}) (`Astra R6 P0-01`)!"
+            )
 
 
 def _verify_bundle_internal_run_id_and_base_family(
@@ -2514,17 +2639,22 @@ def _validate_and_recompute_cpd_cell(
     require_reverse_swap: bool,
     min_evaluable_stopping_loss_pp: float,
     expected_min_checked_prompts: int = 1,
+    expected_batch_size: int = 16,
+    expected_max_new_tokens: int = 2048,
 ) -> Optional[Dict[str, Any]]:
     """
     Validate cached or freshly computed `CPD-6x2` cell structure, both-side self-swap exact parity,
     non-negative finite probability/KL invariants (`KL_C <= 1e-4` matching `Addendum 4C §G1`), joint integer
-    count feasibility (`max(0, fa + stop - n) <= st <= min(fa, stop)`), and recompute all percentages,
-    2x2 factorial summaries, and evaluability/50%-recovery/non-harm from raw integer counts (`Astra R3 P1-03` fix!).
+    count feasibility (`max(0, fa + stop - n) <= st <= min(fa, stop)`), exact batch-decode trajectory bounds
+    (`J <= D <= J*L` and `N + D - J <= T <= min(B*D, N*L)`, `Astra R6 P1-01`), mandatory dual `total_generated_tokens`,
+    and recompute all percentages, 2x2 factorial summaries, and evaluability/50%-recovery/non-harm from raw integer counts.
     """
     try:
         if cell_doc.get("cell_provenance") != dict(expected_prov):
             return None
-        n_it = int(cell_doc.get("n_items", -1))
+        if type(cell_doc.get("n_items")) is not int:
+            return None
+        n_it = int(cell_doc["n_items"])
         if n_it != int(expected_n_items) or n_it <= 0:
             return None
 
@@ -2537,8 +2667,10 @@ def _validate_and_recompute_cpd_cell(
             if not (
                 isinstance(sp_d, Mapping)
                 and sp_d.get("word_for_word_exact_match") is True
-                and int(sp_d.get("token_sequence_mismatches", -1)) == 0
-                and int(sp_d.get("num_checked_prompts", 0)) >= req_chk
+                and type(sp_d.get("token_sequence_mismatches")) is int
+                and int(sp_d["token_sequence_mismatches"]) == 0
+                and type(sp_d.get("num_checked_prompts")) is int
+                and int(sp_d["num_checked_prompts"]) >= req_chk
             ):
                 return None
 
@@ -2553,7 +2685,10 @@ def _validate_and_recompute_cpd_cell(
             sc = ad.get("natural_stop_count")
             fac = ad.get("first_answer_count")
             stc = ad.get("self_terminated_count")
-            if not all(isinstance(v, int) and (not isinstance(v, bool)) and 0 <= v <= n_it for v in (sc, fac, stc)):
+            arm_tot_tok = ad.get("total_generated_tokens")
+            if not all(type(v) is int and 0 <= int(v) <= n_it for v in (sc, fac, stc)):
+                return None
+            if type(arm_tot_tok) is not int or int(arm_tot_tok) < n_it:
                 return None
             sc_i, fac_i, stc_i = int(sc), int(fac), int(stc)
             # Joint count feasibility (`Astra R3 P1-03`!): `ST = FA & Stop` => `max(0, FA + Stop - N) <= ST <= min(FA, Stop)`
@@ -2563,6 +2698,7 @@ def _validate_and_recompute_cpd_cell(
                 "natural_stop_count": sc_i,
                 "first_answer_count": fac_i,
                 "self_terminated_count": stc_i,
+                "total_generated_tokens": int(arm_tot_tok),
                 "natural_stop_pct": 100.0 * float(sc_i) / float(n_it),
                 "first_answer_pct": 100.0 * float(fac_i) / float(n_it),
                 "self_terminated_pct": 100.0 * float(stc_i) / float(n_it),
@@ -2577,8 +2713,14 @@ def _validate_and_recompute_cpd_cell(
             "c1_h0": "cpd_distilled_content_orig_hazard_10",
             "c0_h1": "reverse_orig_content_distilled_hazard_01",
         }
+        prov_bsz = expected_prov.get("batch_size")
+        bsz_raw = int(prov_bsz) if (type(prov_bsz) is int and int(prov_bsz) > 0) else int(expected_batch_size)
+        bsz_eff = min(max(1, bsz_raw), n_it)
+        n_batches = (n_it + bsz_eff - 1) // bsz_eff
         max_tok_prov = expected_prov.get("max_new_tokens")
-        max_tok_cap = int(max_tok_prov) if (type(max_tok_prov) is int and max_tok_prov > 0) else None
+        max_tok_cap = int(max_tok_prov) if (type(max_tok_prov) is int and int(max_tok_prov) > 0) else int(expected_max_new_tokens)
+        if max_tok_cap <= 0:
+            return None
         req_inv = ["orig_00", "dist_11", "c1_h0"] + (["c0_h1"] if require_reverse_swap else [])
         for ik in req_inv:
             id_d = inv.get(ik)
@@ -2593,26 +2735,23 @@ def _validate_and_recompute_cpd_cell(
                 return None
             d_steps_i = int(d_steps_raw)
             tot_tok_i = int(tot_tok_raw)
+            # Exact batch-loop feasibility (`Astra R6 P1-01`): `J <= D <= J*L` and `N + D - J <= T <= min(B*D, N*L)`!
             if not (
                 math.isfinite(kl_c)
                 and math.isfinite(p_err)
                 and math.isfinite(h_err)
-                and d_steps_i >= 1
-                and max(n_it, d_steps_i) <= tot_tok_i <= n_it * d_steps_i
-                and (max_tok_cap is None or tot_tok_i <= n_it * max_tok_cap)
+                and n_batches <= d_steps_i <= n_batches * max_tok_cap
+                and (n_it + d_steps_i - n_batches) <= tot_tok_i <= min(bsz_eff * d_steps_i, n_it * max_tok_cap)
                 and 0.0 <= kl_c <= 1e-4
                 and 0.0 <= p_err <= 1e-4
                 and 0.0 <= h_err <= 1e-4
             ):
                 return None
             ak_match = arm_for_inv[ik]
-            arm_raw_d = cell_doc.get(ak_match)
-            if isinstance(arm_raw_d, Mapping) and "total_generated_tokens" in arm_raw_d:
-                if type(arm_raw_d.get("total_generated_tokens")) is not int or int(arm_raw_d["total_generated_tokens"]) != tot_tok_i:
-                    return None
-                rebuilt_arms[ak_match]["total_generated_tokens"] = tot_tok_i
+            if rebuilt_arms[ak_match]["total_generated_tokens"] != tot_tok_i:
+                return None
             if ik in ("orig_00", "dist_11"):
-                # Require exact `int` full-trajectory (`n_it` prompts & `tot_tok_i` tokens) inline self-swap coverage (`Astra R5 P1-01` fix!)
+                # Require exact `int` full-trajectory (`n_it` prompts & `tot_tok_i` tokens) inline self-swap coverage (`Astra R5/R6 P1-01`)
                 chk_p = id_d.get("inline_self_swap_checked_prompts")
                 chk_t = id_d.get("inline_self_swap_checked_tokens")
                 chk_m = id_d.get("inline_self_swap_mismatches")
@@ -2719,6 +2858,8 @@ def run_cpd_6x2_existing_adapters(
     base_w_shas_by_aid: Dict[str, str] = {}
     base_sha_memo: Dict[Path, str] = {}
     bundle_run_id_verified_by_aid: Dict[str, bool] = {}
+    formal_qwen3_cfg_verified_by_aid: Dict[str, bool] = {}
+    pending_lora_bijections: List[Tuple[Path, Path]] = []
     for sp in adapter_specs:
         aid = str(sp["adapter_id"]).strip()
         if not aid or aid in seen_aids:
@@ -2728,8 +2869,11 @@ def run_cpd_6x2_existing_adapters(
         bp = Path(str(sp.get("base_model_path") or default_base_model_path))
         if not _verify_base_model_dir_matches_aid_scale(bp, aid):
             raise ValueError(
-                f"Base model path {bp} scale/config does not match adapter_id={aid!r} (`Astra R5 P0-01`)!"
+                f"Base model path {bp} scale/config does not match adapter_id={aid!r} (`Astra R5/R6 P0-01`)!"
             )
+        formal_qwen3_cfg_verified_by_aid[aid] = _verify_base_model_dir_matches_aid_scale(
+            bp, aid, require_formal_qwen3_config=True
+        )
         if ap.is_dir() and ((ap / "adapter_meta.json").is_file() or (ap / "TRAIN_DONE.json").is_file()):
             if not _verify_bundle_internal_run_id_and_base_family(ap, aid, actual_base_path=bp):
                 raise ValueError(
@@ -2739,6 +2883,7 @@ def run_cpd_6x2_existing_adapters(
             bundle_run_id_verified_by_aid[aid] = True
         else:
             bundle_run_id_verified_by_aid[aid] = False
+        ap_files = _resolve_exact_loaded_weight_files(ap)
         w_sha = compute_pure_weight_tensors_sha256(ap)
         if w_sha in seen_w_shas:
             raise ValueError(
@@ -2746,10 +2891,16 @@ def run_cpd_6x2_existing_adapters(
             )
         seen_w_shas.add(w_sha)
         adapter_w_shas[aid] = w_sha
+        if _is_lora_adapter_artifact(ap, ap_files):
+            pending_lora_bijections.append((ap, bp))
         bp_key = bp.resolve(strict=False)
         if bp_key not in base_sha_memo:
             base_sha_memo[bp_key] = compute_pure_weight_tensors_sha256(bp)
         base_w_shas_by_aid[aid] = base_sha_memo[bp_key]
+
+    # Enforce strict LoRA key/shape/rank bijection against target base BEFORE any cell cache reuse (`Astra R6 P0-01`)!
+    for ap_b, bp_b in pending_lora_bijections:
+        verify_lora_adapter_bijection_against_base(ap_b, bp_b)
 
     w_dir = assert_not_dev_shm_path(work_dir, "CPD-6x2 work_dir")
     tmp_d = assert_not_dev_shm_path(w_dir / "tmp", "CPD-6x2 tmp_dir")
@@ -3003,6 +3154,7 @@ def run_cpd_6x2_existing_adapters(
         len(adapter_specs) == 6
         and seen_aids == set(CANONICAL_G1_SIX_ADAPTER_IDS)
         and all(bundle_run_id_verified_by_aid.values())
+        and all(formal_qwen3_cfg_verified_by_aid.values())
         and len(base_shas_1p7b) == 1
         and len(base_shas_4b) == 1
         and (base_shas_1p7b != base_shas_4b)
@@ -3227,6 +3379,7 @@ def run_hcd_625_full_gatekeeper(
         _collect_eos_ids_from_local_or_hub,
         compute_tokenizer_files_sha256,
         ensure_transformers_pretrained_config_dtype_property,
+        verify_bundle_adapter_meta_for_merge,
     )
     from .orchestrator import ExperimentSpec, compute_spec_hash
     from .train_kd import merge_saved_bundle_to_export_dir
@@ -3349,6 +3502,20 @@ def run_hcd_625_full_gatekeeper(
                     expected_teacher_weights_sha256=tea_w_sha,
                     expected_student_tokenizer_sha256=stu_tok_sha,
                     expected_teacher_tokenizer_sha256=tea_tok_sha,
+                    expected_dataset_sha256=ds_sha,
+                    expected_probe_sha256=pr_sha,
+                )
+                and verify_bundle_adapter_meta_for_merge(
+                    rdir,
+                    expected_run_id=rid,
+                    expected_student_model=str(student_model_path),
+                    expected_lora_rank=int(lora_rank),
+                    expected_base_student_weights_sha256=stu_w_sha,
+                    expected_spec_hash=exp_sh,
+                    expected_parameterization="lora",
+                    expected_scaling_rule="alpha_2r",
+                    expected_ref_rank=64,
+                    expected_ref_scaling=2.0,
                 )
             )
         except Exception:
@@ -3461,23 +3628,30 @@ def run_hcd_625_full_gatekeeper(
         subprocess_timeout_sec=int(train_timeout_sec),
     )
 
-    def _resolve_authenticated_g2_merged_sha(rdir: Path, rid: str, exp_adapter_w_sha: str) -> Optional[str]:
+    def _verify_g2_merge_meta(rdir: Path, rid: str, exp_spec_hash: str) -> bool:
+        return verify_bundle_adapter_meta_for_merge(
+            rdir,
+            expected_run_id=rid,
+            expected_student_model=str(student_model_path),
+            expected_lora_rank=int(lora_rank),
+            expected_base_student_weights_sha256=stu_w_sha,
+            expected_spec_hash=exp_spec_hash,
+            expected_parameterization="lora",
+            expected_scaling_rule="alpha_2r",
+            expected_ref_rank=64,
+            expected_ref_scaling=2.0,
+        )
+
+    def _resolve_authenticated_g2_merged_sha(rdir: Path, rid: str, exp_adapter_w_sha: str, exp_spec_hash: str) -> Optional[str]:
         g2_dig_p = rdir / "g2_bundle_digests.json"
         am_p_g2 = rdir / "adapter_meta.json"
-        if not (g2_dig_p.is_file() and am_p_g2.is_file()):
+        if not (g2_dig_p.is_file() and am_p_g2.is_file() and _verify_g2_merge_meta(rdir, rid, exp_spec_hash)):
             return None
         try:
-            am_bytes = am_p_g2.read_bytes()
-            am_sha_now = hashlib.sha256(am_bytes).hexdigest()
-            am_doc_g2 = json.loads(am_bytes.decode("utf-8"))
+            am_sha_now = hashlib.sha256(am_p_g2.read_bytes()).hexdigest()
             gdig = json.loads(g2_dig_p.read_text(encoding="utf-8"))
             if (
                 isinstance(gdig, Mapping)
-                and isinstance(am_doc_g2, Mapping)
-                and am_doc_g2.get("run_id") == rid
-                and am_doc_g2.get("weights_file") == "adapter_weights.safetensors"
-                and str(am_doc_g2.get("student_model") or "") == str(student_model_path)
-                and str(am_doc_g2.get("scaling_rule") or "") == "alpha_2r"
                 and gdig.get("run_id") == rid
                 and gdig.get("adapter_meta_sha256") == am_sha_now
                 and gdig.get("adapter_file_weights_sha256") == exp_adapter_w_sha
@@ -3492,7 +3666,7 @@ def run_hcd_625_full_gatekeeper(
 
     def _is_valid_g2_audit_eval(rdir: Path, rid: str, exp_adapter_w_sha: str, exp_spec_hash: str) -> bool:
         prov_p = eval_root / f"g2_eval_provenance_{rid}.json"
-        exp_merged_sha = _resolve_authenticated_g2_merged_sha(rdir, rid, exp_adapter_w_sha)
+        exp_merged_sha = _resolve_authenticated_g2_merged_sha(rdir, rid, exp_adapter_w_sha, exp_spec_hash)
         if not (prov_p.is_file() and exp_merged_sha is not None):
             return False
         return verify_audit_eval_with_p0_paired(
@@ -3523,6 +3697,8 @@ def run_hcd_625_full_gatekeeper(
             stale_p.unlink(missing_ok=True)
         (eval_root / f"g2_eval_provenance_{arm.run_id}.json").unlink(missing_ok=True)
 
+        if not _verify_g2_merge_meta(rdir, arm.run_id, exp_sh):
+            raise RuntimeError(f"Gate G2 pre-merge `adapter_meta.json` configuration verification failed on {arm.run_id} (`Astra R6 P1-02`)!")
         m_dst = assert_not_dev_shm_path(merged_root / f"_merged_{arm.run_id}", "g2_merged_dst")
         shutil.rmtree(m_dst, ignore_errors=True)
         exp_list = merge_saved_bundle_to_export_dir(rdir, m_dst, wise_ft_lambdas="1.0", bf16=True)

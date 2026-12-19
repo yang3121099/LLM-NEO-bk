@@ -1,32 +1,27 @@
 """Spot-Preemption-Resumable, Low-Disk `Step-3` Paired Corpora Builder (`Addendum 4C v1.3.7`).
 
 Preserves 100% byte-for-byte immutability of all 13 locked files (`Addendum 3 v2.11` + `step3_scale_crossfamily_fleet.py`)
-and `olmo2_step2_source_r.jsonl` (`math_heldout_1600_manifest.json` SHA-256 lock) while adding three operational upgrades
-for elastic interruptible Spot `H100 / H200` execution:
+and `olmo2_step2_source_r.jsonl` (`math_heldout_1600_manifest.json` SHA-256 lock) while closing all Round-10
+`Opus 5.5 @ xhigh` and `Astra @ ultra` pre-run findings for elastic interruptible Spot `H100 / H200` execution:
 
-1. **Exact `Arm R` (`prefix_align=False`) Contract Validation on Frozen `olmo2_step2_source_r.jsonl`**:
-   - Locked `olmo2_step2_source_r.jsonl` (authenticated against `math_heldout_1600_manifest.json`) survives `10,000 / 10,000`
-     under `OLMo-2-1124-7B` at `teacher_chat_prefix_align=False` (its sole training contract in `Arm R` `objective='ce'`),
-     whereas adding `OLMo-2-1124-7B-Instruct` chat-template prefix tokens (`align=True`, never used on `Arm R`) pushes
-     exactly 1 row (`id='kodcode_4916'`, index `6618`) past `cutoff_len=4096` (`9,999 / 10,000`).
-   - Enforces `10,000 / 10,000` on `olmo2_step2_source_r` (`align=False`), pinpoints `kodcode_4916` as the sole `align=True`
-     overflow row, and enforces `10,000 / 10,000` on `olmo2_step2_teacher_t` plus `64 / 64` on `olmo2_probe` across
-     **BOTH `align=False` AND `align=True`**.
+1. **Exact `Arm R` (`prefix_align=False`) Contract on Frozen `olmo2_step2_source_r.jsonl` + Pre-Screening on `Qwen3-32B` `R`**:
+   - Frozen `olmo2_step2_source_r.jsonl` survives `10,000 / 10,000` at `align=False` (`Arm R` contract), with `kodcode_4916`
+     whitelisted as the sole `align=True` overflow row (`teacher_t` `10,000` and `probe` `64` pass `100%` at `align=False & True`).
+   - For `Qwen3-32B` (`is_q32`), pre-screens `(clean_r, clean_t)` and `(clean_res_r, clean_res_t)` pairs so every candidate `R`
+     row ALSO survives `align=True` against `(Qwen3-8B-Base, Qwen3-14B-Base) x Qwen3-32B`, guaranteeing locked
+     `verify_qwen3_8b_14b_joint_token_parity` (`step3_scale_crossfamily_fleet.py:1882`) passes `10,000 / 10,000` after generation (`Opus R10 P1`).
 
-2. **Sequential Teacher Weight Staging (`~75 GB` Peak Disk Instead of `206 GB`)**:
-   - Stages lightweight tokenizer & config files (`< 80 MB` total, excluding `.safetensors`/`.bin` weight blobs) for the
-     5 non-executed aliases (`Qwen3-8B-Base`, `Qwen3-14B-Base`, `Llama-3.1-8B-Base`, `OLMo-2-7B-Base`, `OLMo-2-7B-Instruct`),
-     authenticating all 7 EOS contracts via locked `verify_staged_local_model_eos_contracts(..., load_tokenizers=True)`.
-   - Downloads full weights ONLY for the active teacher (`Qwen3-32B` `~65 GB`, then `Llama-3.1-8B-Instruct` `~16 GB`),
-     reclaiming `Qwen3-32B` disk cache immediately once its chunks are vaulted.
+2. **Strict Sequential Teacher Disk Cap (`<= ~75 GB` Even Across Mid-Llama Spot Resume, `Astra R10 P1-03`)**:
+   - Purges any leftover `teacher_cache_*` from other teachers before downloading a teacher, and vaults completed per-teacher
+     `(source_r, teacher_t, report)` artifacts to Private HF so a preemption during `Llama-3.1-8B` NEVER re-downloads `65 GB` `Qwen3-32B`.
 
-3. **Cryptographically Bound Per-Chunk Private HF Checkpointing (`max Spot preemption loss <= ~3 min`)**:
-   - Keeps one persistent `vLLM` engine per GPU slot and streams `chunk_size` (`1,500`) prompts per step, writing and
-     immediately vaulting each verified chunk (`teacher_weights_sha256`, `decoding_config`, `input_prompts_sha256`,
-     `records_sha256`) to `llm_neo_stage2_2027/addendum4c_v137/stage0_ckpt/` on Private HF `yang31210999/gemini-icml2027-ops`.
-   - Atomically commits all 14 verified files (`12` `MANDATORY_STEP3_CORPORA_FILES` + `step3_corpora_manifest.json` +
-     `bfcl_simple.jsonl`) to **BOTH** `llm_neo_stage2_2027/step3_h200_scale_crossfamily_v1/corpora` and
-     `llm_neo_stage2_2027/step3_corpora`.
+3. **Full-Envelope + Per-Record Teacher Cryptographic Binding & Fail-Closed HF Chunk Sync (`Astra R10 P1-01 & P1-02`)**:
+   - Embeds `teacher_alias`, `teacher_weights_sha256`, and original `prompt` inside every record AND binds `chunk_envelope_sha256`
+     over the entire chunk envelope, preventing cross-teacher record transplantation.
+   - Back-fills local-only chunks to Private HF, retries HF commits with exponential backoff + warning logs, and refuses to
+     delete local teacher weights or declare completion unless `100%` of chunks are verified uploaded to Private HF.
+   - Escapes Unicode non-`\\n` line breaks (`U+2028`, `U+2029`, `U+0085`, `\\r`) and re-reads `.splitlines()` to guarantee
+     `10,000` exact lines for `train_kd.py:800` (`Opus R10 P2-5`).
 """
 
 from __future__ import annotations
@@ -108,6 +103,58 @@ def _canonical_json_sha256(obj: Any) -> str:
 def _prompt_chunk_digest(rows: Sequence[Mapping[str, Any]]) -> str:
     minimal = [{"id": str(r["id"]), "prompt": str(r["prompt"])} for r in rows]
     return _canonical_json_sha256(minimal)
+
+
+def serialize_jsonl_rows_splitlines_safe(rows: Sequence[Mapping[str, Any]], *, expected_count: Optional[int] = None) -> str:
+    """
+    Serialize JSONL rows escaping `\\r`, `U+0085`, `U+2028`, and `U+2029` so `str.splitlines()` in locked
+    `train_kd.py:800` ALWAYS yields the exact 1-line-per-record count (`Opus R10 P2-5` fix!).
+    """
+    lines: List[str] = []
+    for row in rows:
+        s = json.dumps(row, ensure_ascii=False, allow_nan=False)
+        s = (
+            s.replace("\r", "\\r")
+            .replace("\u0085", "\\u0085")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        if "\n" in s:
+            raise ValueError("Unexpected unescaped newline in JSONL record serialization!")
+        lines.append(s)
+    text = "\n".join(lines) + ("\n" if lines else "")
+    back = [ln for ln in text.splitlines() if ln.strip()]
+    if len(back) != len(rows):
+        raise RuntimeError(f"splitlines() round-trip count mismatch: {len(back)} != {len(rows)}!")
+    if expected_count is not None and len(back) != int(expected_count):
+        raise RuntimeError(f"Expected {expected_count} JSONL lines, got {len(back)}!")
+    return text
+
+
+def commit_files_atomic_with_retry(
+    broker: PrivateHfCredentialBroker,
+    *,
+    operations: Sequence[Tuple[str, Path]],
+    commit_message: str,
+    max_attempts: int = 4,
+    initial_backoff_sec: float = 2.0,
+) -> str:
+    """Retry atomic HF commits with exponential backoff and explicit diagnostics (`Astra R10 P1-02` & `Opus R10 P2-4`)."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        try:
+            return broker.commit_files_atomic(operations=operations, commit_message=commit_message)
+        except Exception as exc:
+            last_exc = exc
+            print(
+                f"[STAGE0_HF_COMMIT_WARN] attempt {attempt}/{max_attempts} failed for {commit_message!r}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if attempt < max_attempts:
+                time.sleep(float(initial_backoff_sec) * (2 ** (attempt - 1)))
+    assert last_exc is not None
+    raise RuntimeError(f"Failed to commit Stage-0 artifacts after {max_attempts} attempts: {commit_message}") from last_exc
 
 
 def verify_olmo2_7b_paired_corpora_arm_contract(
@@ -215,6 +262,75 @@ def verify_olmo2_7b_paired_corpora_arm_contract(
     }
 
 
+def filter_qwen3_r_pairs_surviving_align_true(
+    r_rows: Sequence[Mapping[str, Any]],
+    t_rows: Sequence[Mapping[str, Any]],
+    *,
+    qwen8b_tokenizer: Any,
+    qwen14b_tokenizer: Any,
+    qwen32b_tokenizer: Any,
+    cutoff_len: int = 4096,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """
+    Pre-filter paired `(r_rows, t_rows)` for `Qwen3-32B` so every candidate `R` row survives `align=True`
+    under BOTH `Qwen3-8B-Base` and `Qwen3-14B-Base` against `Qwen3-32B`, preventing post-generation failure
+    inside locked `verify_qwen3_8b_14b_joint_token_parity` (`Opus R10 P1` fix!).
+    """
+    if len(r_rows) != len(t_rows):
+        raise ValueError(f"Mismatched R/T pair counts: {len(r_rows)} != {len(t_rows)}")
+    kept_r: List[Dict[str, Any]] = []
+    kept_t: List[Dict[str, Any]] = []
+    dropped_ids: List[str] = []
+
+    it8_all, _ = tokenize_and_validate_sft_examples(
+        [dict(x) for x in r_rows],
+        qwen8b_tokenizer,
+        cutoff_len=cutoff_len,
+        truncation_policy="drop",
+        teacher_tokenizer=qwen32b_tokenizer,
+        teacher_chat_prefix_align=True,
+    )
+    it14_all, _ = tokenize_and_validate_sft_examples(
+        [dict(x) for x in r_rows],
+        qwen14b_tokenizer,
+        cutoff_len=cutoff_len,
+        truncation_policy="drop",
+        teacher_tokenizer=qwen32b_tokenizer,
+        teacher_chat_prefix_align=True,
+    )
+    if len(it8_all) == len(r_rows) and len(it14_all) == len(r_rows):
+        return [dict(x) for x in r_rows], [dict(x) for x in t_rows], []
+
+    for rr, tr in zip(r_rows, t_rows):
+        it8_one, _ = tokenize_and_validate_sft_examples(
+            [dict(rr)],
+            qwen8b_tokenizer,
+            cutoff_len=cutoff_len,
+            truncation_policy="drop",
+            teacher_tokenizer=qwen32b_tokenizer,
+            teacher_chat_prefix_align=True,
+        )
+        it14_one, _ = tokenize_and_validate_sft_examples(
+            [dict(rr)],
+            qwen14b_tokenizer,
+            cutoff_len=cutoff_len,
+            truncation_policy="drop",
+            teacher_tokenizer=qwen32b_tokenizer,
+            teacher_chat_prefix_align=True,
+        )
+        if (
+            len(it8_one) == 1
+            and len(it14_one) == 1
+            and it8_one[0]["input_ids"] == it14_one[0]["input_ids"]
+            and it8_one[0]["labels"] == it14_one[0]["labels"]
+        ):
+            kept_r.append(dict(rr))
+            kept_t.append(dict(tr))
+        else:
+            dropped_ids.append(str(rr.get("id") or ""))
+    return kept_r, kept_t, dropped_ids
+
+
 def snapshot_lightweight_tokenizer_and_config_alias(
     broker: PrivateHfCredentialBroker,
     *,
@@ -229,7 +345,6 @@ def snapshot_lightweight_tokenizer_and_config_alias(
     assert_not_dev_shm_path(alias_dir, "alias_dir")
     hf_cache_dir.mkdir(parents=True, exist_ok=True)
     alias_dir.parent.mkdir(parents=True, exist_ok=True)
-    # Access token strictly inside in-process trusted broker boundary (`_secret_token`), never via `os.environ`.
     tok_val = broker._secret_token  # noqa: SLF001
     snap_p = Path(
         snapshot_download(
@@ -249,19 +364,85 @@ def snapshot_lightweight_tokenizer_and_config_alias(
     return alias_dir
 
 
+def _compute_chunk_envelope_sha256(
+    *,
+    teacher_alias: str,
+    teacher_weights_sha256: str,
+    chunk_index: int,
+    input_prompts_sha256: str,
+    decoding_config: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]],
+) -> str:
+    return _canonical_json_sha256(
+        {
+            "schema": "stage0_vllm_chunk_v137",
+            "teacher_alias": str(teacher_alias),
+            "teacher_weights_sha256": str(teacher_weights_sha256),
+            "chunk_index": int(chunk_index),
+            "input_prompts_sha256": str(input_prompts_sha256),
+            "decoding_config": dict(decoding_config),
+            "records": list(records),
+        }
+    )
+
+
+def build_stage0_chunk_payload(
+    *,
+    teacher_alias: str,
+    teacher_weights_sha256: str,
+    decoding_config: Mapping[str, Any],
+    chunk_index: int,
+    input_prompts: Sequence[Mapping[str, Any]],
+    records: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Build Stage-0 chunk payload binding every record and the full envelope to `teacher_alias` & `teacher_weights_sha256`."""
+    clean_recs: List[Dict[str, Any]] = []
+    for r in records:
+        rec = dict(r)
+        rec["teacher_alias"] = str(teacher_alias)
+        rec["teacher_weights_sha256"] = str(teacher_weights_sha256)
+        clean_recs.append(rec)
+    inp_sha = _prompt_chunk_digest(input_prompts)
+    env_sha = _compute_chunk_envelope_sha256(
+        teacher_alias=teacher_alias,
+        teacher_weights_sha256=teacher_weights_sha256,
+        chunk_index=chunk_index,
+        input_prompts_sha256=inp_sha,
+        decoding_config=decoding_config,
+        records=clean_recs,
+    )
+    return {
+        "schema": "stage0_vllm_chunk_v137",
+        "teacher_alias": str(teacher_alias),
+        "teacher_weights_sha256": str(teacher_weights_sha256),
+        "chunk_index": int(chunk_index),
+        "num_input_prompts": len(input_prompts),
+        "num_valid_records": len(clean_recs),
+        "input_prompts_sha256": inp_sha,
+        "decoding_config": dict(decoding_config),
+        "records_sha256": _canonical_json_sha256(clean_recs),
+        "chunk_envelope_sha256": env_sha,
+        "records": clean_recs,
+    }
+
+
 def validate_stage0_chunk_payload(
     doc: Any,
     *,
     expected_teacher_alias: str,
     expected_teacher_weights_sha256: str,
     expected_decoding_config: Mapping[str, Any],
-    expected_prompts_sha256: str,
+    expected_input_prompts: Sequence[Mapping[str, Any]],
     expected_chunk_index: int,
-    expected_prompt_ids: Optional[Sequence[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Cryptographically validate a local or HF-restored Stage-0 teacher generation chunk."""
+    """
+    Cryptographically validate a local or HF-restored Stage-0 teacher generation chunk (`Astra R10 P1-01` fix):
+      - Verifies every record's embedded `teacher_alias` & `teacher_weights_sha256`, exact `(id, prompt)` match
+        against `expected_input_prompts`, duplicate-free IDs, `records_sha256`, AND `chunk_envelope_sha256`!
+    """
     if not isinstance(doc, Mapping):
         return None
+    expected_prompts_sha256 = _prompt_chunk_digest(expected_input_prompts)
     if (
         doc.get("schema") != "stage0_vllm_chunk_v137"
         or doc.get("teacher_alias") != expected_teacher_alias
@@ -275,7 +456,7 @@ def validate_stage0_chunk_payload(
     recs = doc.get("records")
     if not isinstance(recs, list):
         return None
-    allowed_ids = set(str(x) for x in expected_prompt_ids) if expected_prompt_ids is not None else None
+    prompt_by_id = {str(p["id"]): str(p["prompt"]) for p in expected_input_prompts}
     seen_rec_ids: Set[str] = set()
     for r in recs:
         if not isinstance(r, dict):
@@ -287,7 +468,10 @@ def validate_stage0_chunk_payload(
         if (
             not rid
             or rid in seen_rec_ids
-            or (allowed_ids is not None and rid not in allowed_ids)
+            or rid not in prompt_by_id
+            or r.get("prompt") != prompt_by_id[rid]
+            or r.get("teacher_alias") != expected_teacher_alias
+            or r.get("teacher_weights_sha256") != expected_teacher_weights_sha256
             or not resp
             or fin not in ("stop", "length")
             or len(rsha) != 64
@@ -297,37 +481,101 @@ def validate_stage0_chunk_payload(
         seen_rec_ids.add(rid)
     if doc.get("records_sha256") != _canonical_json_sha256(recs):
         return None
+    exp_env_sha = _compute_chunk_envelope_sha256(
+        teacher_alias=expected_teacher_alias,
+        teacher_weights_sha256=expected_teacher_weights_sha256,
+        chunk_index=expected_chunk_index,
+        input_prompts_sha256=expected_prompts_sha256,
+        decoding_config=expected_decoding_config,
+        records=recs,
+    )
+    if doc.get("chunk_envelope_sha256") != exp_env_sha:
+        return None
     return [dict(r) for r in recs]
 
 
-def build_stage0_chunk_payload(
+def _validate_completed_teacher_pair_bundle(
     *,
-    teacher_alias: str,
-    teacher_weights_sha256: str,
-    decoding_config: Mapping[str, Any],
-    chunk_index: int,
-    input_prompts: Sequence[Mapping[str, Any]],
-    records: Sequence[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    clean_recs = [dict(r) for r in records]
-    return {
-        "schema": "stage0_vllm_chunk_v137",
-        "teacher_alias": str(teacher_alias),
-        "teacher_weights_sha256": str(teacher_weights_sha256),
-        "chunk_index": int(chunk_index),
-        "num_input_prompts": len(input_prompts),
-        "num_valid_records": len(clean_recs),
-        "input_prompts_sha256": _prompt_chunk_digest(input_prompts),
-        "decoding_config": dict(decoding_config),
-        "records_sha256": _canonical_json_sha256(clean_recs),
-        "records": clean_recs,
-    }
+    r_rows: Sequence[Mapping[str, Any]],
+    t_rows: Sequence[Mapping[str, Any]],
+    rep_doc: Any,
+    expected_teacher_alias: str,
+    expected_source_revision: str,
+    expected_r_sha256: str,
+    expected_t_sha256: str,
+    allowed_prompt_by_id: Mapping[str, str],
+    bench_suites: Any,
+    is_q32: bool,
+    local_models: Path,
+    required_count: int = STEP2_REQUIRED_EXAMPLES,
+) -> bool:
+    """Validate an HF- or disk-restored completed per-teacher `(source_r, teacher_t)` bundle without 65GB weights (`Astra R10 P1-03`)."""
+    from transformers import AutoTokenizer
+
+    if not isinstance(rep_doc, Mapping):
+        return False
+    if (
+        rep_doc.get("schema") != "stage0_teacher_done_v137"
+        or rep_doc.get("teacher_alias") != expected_teacher_alias
+        or rep_doc.get("source_step2_revision") != expected_source_revision
+        or rep_doc.get("source_r_sha256") != expected_r_sha256
+        or rep_doc.get("teacher_t_sha256") != expected_t_sha256
+        or not isinstance(rep_doc.get("report"), Mapping)
+        or len(r_rows) != required_count
+        or len(t_rows) != required_count
+    ):
+        return False
+    t_w_sha = str(rep_doc.get("teacher_weights_sha256") or "")
+    if len(t_w_sha) != 64 or any(c not in "0123456789abcdef" for c in t_w_sha):
+        return False
+    r_ids = [str(r.get("id") or "") for r in r_rows]
+    t_ids = [str(t.get("id") or "") for t in t_rows]
+    if any(not x for x in r_ids) or len(set(r_ids)) != required_count or r_ids != t_ids:
+        return False
+    for rid, rr, tr in zip(r_ids, r_rows, t_rows):
+        if rid not in allowed_prompt_by_id:
+            return False
+        exp_p = allowed_prompt_by_id[rid]
+        if rr.get("prompt") != exp_p or tr.get("prompt") != exp_p:
+            return False
+        if _prompt_norm_sha256(str(rr.get("prompt", ""))) != _prompt_norm_sha256(str(tr.get("prompt", ""))):
+            return False
+        if tr.get("teacher_alias") != expected_teacher_alias or tr.get("teacher_weights_sha256") != t_w_sha:
+            return False
+    decon_r, decon_t, _ = filter_benchmark_contaminated_pairs([dict(x) for x in r_rows], [dict(x) for x in t_rows], bench_suites)
+    if len(decon_r) != required_count or len(decon_t) != required_count:
+        return False
+
+    t_tok = AutoTokenizer.from_pretrained(str(local_models / expected_teacher_alias))
+    if is_q32:
+        verify_qwen3_8b_14b_joint_token_parity(
+            r_rows,
+            t_rows,
+            qwen8b_tokenizer=AutoTokenizer.from_pretrained(str(local_models / "Qwen__Qwen3-8B-Base")),
+            qwen14b_tokenizer=AutoTokenizer.from_pretrained(str(local_models / "Qwen__Qwen3-14B-Base")),
+            qwen32b_tokenizer=t_tok,
+            required_count=required_count,
+        )
+    else:
+        s_tok = AutoTokenizer.from_pretrained(str(local_models / "meta-llama__Llama-3.1-8B-Base"))
+        it_r, _ = tokenize_and_validate_sft_examples(
+            [dict(x) for x in r_rows], s_tok, cutoff_len=4096, truncation_policy="drop", teacher_tokenizer=t_tok, teacher_chat_prefix_align=False
+        )
+        if len(it_r) != required_count:
+            return False
+        for af in (False, True):
+            it_t, _ = tokenize_and_validate_sft_examples(
+                [dict(x) for x in t_rows], s_tok, cutoff_len=4096, truncation_policy="drop", teacher_tokenizer=t_tok, teacher_chat_prefix_align=af
+            )
+            if len(it_t) != required_count:
+                return False
+    return True
 
 
 def _internal_chunked_vllm_teacher_worker(worker_req_json: Path) -> None:
     """
     Offline, secret-free child worker keeping ONE persistent `vLLM` engine on its assigned GPU slot and writing
-    verified atomic `chunk_{k}.json` files every `chunk_size` prompts (`Spot` preemption window <= ~3 min).
+    verified atomic `chunk_{k}.json` files every `chunk_size` prompts (`Spot` preemption window <= ~3 min on H200).
     """
     verify_step3_preregistration_binding()
     for k in list(os.environ.keys()):
@@ -407,6 +655,8 @@ def _internal_chunked_vllm_teacher_worker(worker_req_json: Path) -> None:
                     "teacher_finish_reason": "length" if fin == "length" else "stop",
                     "teacher_stop_reason": None,
                     "teacher_raw_text_sha256": hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(),
+                    "teacher_alias": teacher_alias,
+                    "teacher_weights_sha256": teacher_w_sha,
                 }
             )
             records.append(rec)
@@ -513,6 +763,7 @@ def run_spot_resumable_prepare_step3_assets(
         olmo_p_rows,
         student_tokenizer=AutoTokenizer.from_pretrained(str(local_models / "allenai__OLMo-2-1124-7B-Base")),
         teacher_tokenizer=AutoTokenizer.from_pretrained(str(local_models / "allenai__OLMo-2-1124-7B-Instruct")),
+        required_count=STEP2_REQUIRED_EXAMPLES,
     )
 
     # 4. Build decontaminated reserve prompts & validate `llama31_probe.jsonl`
@@ -568,23 +819,91 @@ def run_spot_resumable_prepare_step3_assets(
         if len(tok_items) != len(q_probe_rows):
             raise RuntimeError(f"Llama-3.1 probe dropped rows ({len(tok_items)} != {len(q_probe_rows)}) at align={align_flag}!")
     (corp_dir / "llama31_probe.jsonl").write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in q_probe_rows) + "\n",
+        serialize_jsonl_rows_splitlines_safe(q_probe_rows, expected_count=len(q_probe_rows)),
         encoding="utf-8",
     )
 
     all_input_rows = list(common_r_rows) + list(reserve_r_rows)
+    allowed_prompt_by_id = {str(r["id"]): str(r["prompt"]) for r in all_input_rows}
     chunks_all: List[List[Dict[str, Any]]] = [
         all_input_rows[start : start + int(chunk_size)]
         for start in range(0, len(all_input_rows), int(chunk_size))
     ]
     dec_cfg = dict(FROZEN_TEACHER_DECODING_CONFIG)
 
+    def _purge_other_teacher_weight_caches(active_cache_name: str) -> None:
+        for other_d in sorted(w_dir.glob("teacher_cache_*")):
+            if other_d.name != active_cache_name and other_d.is_dir():
+                other_tag = other_d.name[len("teacher_cache_") :]
+                other_alias = "Qwen__Qwen3-32B-Instruct" if "qwen3_32b" in other_tag else "meta-llama__Llama-3.1-8B-Instruct"
+                if other_alias in alias_to_repo:
+                    snapshot_lightweight_tokenizer_and_config_alias(
+                        broker,
+                        model_repo_id=alias_to_repo[other_alias],
+                        hf_cache_dir=hf_cache,
+                        alias_dir=local_models / other_alias,
+                    )
+                shutil.rmtree(other_d, ignore_errors=True)
+
     def _generate_teacher_corpus_spot_resumable(teacher_alias: str, tag_prefix: str) -> Tuple[Path, Path, Dict[str, Any]]:
         r_out = corp_dir / f"{tag_prefix}_source_r.jsonl"
         t_out = corp_dir / f"{tag_prefix}_teacher_t.jsonl"
+        done_rep_local = ckpt_dir / f"{tag_prefix}_done_report.json"
+        hf_r_done = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_source_r.jsonl"
+        hf_t_done = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_teacher_t.jsonl"
+        hf_rep_done = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_done_report.json"
+        is_q32 = "qwen3_32b" in tag_prefix
 
         teacher_repo_id = alias_to_repo[teacher_alias]
-        teacher_cache = assert_not_dev_shm_path(w_dir / f"teacher_cache_{tag_prefix}", "teacher_cache")
+        active_cache_name = f"teacher_cache_{tag_prefix}"
+        _purge_other_teacher_weight_caches(active_cache_name)
+
+        cur_rev = broker.verify_private_repo_and_get_revision()
+        cur_rfiles = broker.list_repo_files(revision=cur_rev)
+
+        # Fast-path (`Astra R10 P1-03`): if this teacher's completed 10,000-pair bundle already exists locally or on HF,
+        # validate it with lightweight tokenizers and skip downloading 65GB/16GB teacher weights altogether!
+        if not (r_out.is_file() and t_out.is_file() and done_rep_local.is_file()):
+            if {hf_r_done, hf_t_done, hf_rep_done}.issubset(cur_rfiles):
+                shutil.copy2(broker.download_private_file(filename=hf_r_done, revision=cur_rev, cache_dir=dl_cache), r_out)
+                shutil.copy2(broker.download_private_file(filename=hf_t_done, revision=cur_rev, cache_dir=dl_cache), t_out)
+                shutil.copy2(broker.download_private_file(filename=hf_rep_done, revision=cur_rev, cache_dir=dl_cache), done_rep_local)
+
+        if r_out.is_file() and t_out.is_file() and done_rep_local.is_file():
+            try:
+                r_bytes = r_out.read_bytes()
+                t_bytes = t_out.read_bytes()
+                r_cached = [json.loads(ln) for ln in r_bytes.decode("utf-8").splitlines() if ln.strip()]
+                t_cached = [json.loads(ln) for ln in t_bytes.decode("utf-8").splitlines() if ln.strip()]
+                rep_cached = json.loads(done_rep_local.read_text(encoding="utf-8"))
+                if _validate_completed_teacher_pair_bundle(
+                    r_rows=r_cached,
+                    t_rows=t_cached,
+                    rep_doc=rep_cached,
+                    expected_teacher_alias=teacher_alias,
+                    expected_source_revision=rev,
+                    expected_r_sha256=hashlib.sha256(r_bytes).hexdigest(),
+                    expected_t_sha256=hashlib.sha256(t_bytes).hexdigest(),
+                    allowed_prompt_by_id=allowed_prompt_by_id,
+                    bench_suites=bench_suites,
+                    is_q32=is_q32,
+                    local_models=local_models,
+                    required_count=STEP2_REQUIRED_EXAMPLES,
+                ):
+                    if not {hf_r_done, hf_t_done, hf_rep_done}.issubset(cur_rfiles):
+                        commit_files_atomic_with_retry(
+                            broker,
+                            operations=[(hf_r_done, r_out), (hf_t_done, t_out), (hf_rep_done, done_rep_local)],
+                            commit_message=f"[neo-stage0-ckpt] Back-fill completed {tag_prefix} bundle",
+                        )
+                    return r_out, t_out, dict(rep_cached["report"])
+            except Exception:
+                pass
+            r_out.unlink(missing_ok=True)
+            t_out.unlink(missing_ok=True)
+            done_rep_local.unlink(missing_ok=True)
+
+        teacher_cache = assert_not_dev_shm_path(w_dir / active_cache_name, "teacher_cache")
         t_path = broker.snapshot_model_to_local_alias(
             model_repo_id=teacher_repo_id,
             hf_cache_dir=teacher_cache,
@@ -592,34 +911,18 @@ def run_spot_resumable_prepare_step3_assets(
         )
         t_w_sha = compute_model_dir_weights_sha256(t_path)
 
-        # Pull any matching pre-existing Stage-0 chunks from Private HF
-        cur_rev = broker.verify_private_repo_and_get_revision()
-        cur_rfiles = broker.list_repo_files(revision=cur_rev)
         merged_t_by_id: Dict[str, Dict[str, Any]] = {}
         pending_chunks: List[Tuple[int, List[Dict[str, Any]], Path]] = []
+        remote_verified_indices: Set[int] = set()
+        local_only_backfill: List[Tuple[int, Path]] = []
 
         for c_idx, ch_rows in enumerate(chunks_all):
-            exp_p_sha = _prompt_chunk_digest(ch_rows)
-            exp_p_ids = [str(r["id"]) for r in ch_rows]
             local_cp = ckpt_dir / f"{tag_prefix}_chunk_{c_idx:03d}.json"
             hf_cp_rel = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_idx:03d}.json"
 
             restored_recs: Optional[List[Dict[str, Any]]] = None
-            if local_cp.is_file():
-                try:
-                    restored_recs = validate_stage0_chunk_payload(
-                        json.loads(local_cp.read_text(encoding="utf-8")),
-                        expected_teacher_alias=teacher_alias,
-                        expected_teacher_weights_sha256=t_w_sha,
-                        expected_decoding_config=dec_cfg,
-                        expected_prompts_sha256=exp_p_sha,
-                        expected_chunk_index=c_idx,
-                        expected_prompt_ids=exp_p_ids,
-                    )
-                except Exception:
-                    restored_recs = None
-
-            if restored_recs is None and hf_cp_rel in cur_rfiles:
+            from_hf = False
+            if hf_cp_rel in cur_rfiles:
                 dl_cp = broker.download_private_file(filename=hf_cp_rel, revision=cur_rev, cache_dir=dl_cache)
                 try:
                     doc_hf = json.loads(dl_cp.read_text(encoding="utf-8"))
@@ -628,12 +931,28 @@ def run_spot_resumable_prepare_step3_assets(
                         expected_teacher_alias=teacher_alias,
                         expected_teacher_weights_sha256=t_w_sha,
                         expected_decoding_config=dec_cfg,
-                        expected_prompts_sha256=exp_p_sha,
+                        expected_input_prompts=ch_rows,
                         expected_chunk_index=c_idx,
-                        expected_prompt_ids=exp_p_ids,
                     )
                     if restored_recs is not None:
                         shutil.copy2(dl_cp, local_cp)
+                        from_hf = True
+                        remote_verified_indices.add(c_idx)
+                except Exception:
+                    restored_recs = None
+
+            if restored_recs is None and local_cp.is_file():
+                try:
+                    restored_recs = validate_stage0_chunk_payload(
+                        json.loads(local_cp.read_text(encoding="utf-8")),
+                        expected_teacher_alias=teacher_alias,
+                        expected_teacher_weights_sha256=t_w_sha,
+                        expected_decoding_config=dec_cfg,
+                        expected_input_prompts=ch_rows,
+                        expected_chunk_index=c_idx,
+                    )
+                    if restored_recs is not None and not from_hf:
+                        local_only_backfill.append((c_idx, local_cp))
                 except Exception:
                     restored_recs = None
 
@@ -644,47 +963,68 @@ def run_spot_resumable_prepare_step3_assets(
                 local_cp.unlink(missing_ok=True)
                 pending_chunks.append((c_idx, ch_rows, local_cp))
 
+        if local_only_backfill:
+            bf_ops = [(f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_i:03d}.json", lp) for c_i, lp in local_only_backfill]
+            commit_files_atomic_with_retry(
+                broker,
+                operations=bf_ops,
+                commit_message=f"[neo-stage0-ckpt] Back-fill {len(bf_ops)} local chunks for {tag_prefix}",
+            )
+            for c_i, _ in local_only_backfill:
+                remote_verified_indices.add(c_i)
+
         if pending_chunks:
-            uploaded_indices: Set[int] = set()
             upload_lock = threading.Lock()
             stop_watcher = threading.Event()
 
-            def _upload_ready_chunks_once() -> None:
+            def _upload_ready_chunks_once(*, strict_raise: bool = False) -> None:
                 with upload_lock:
+                    batch_ops: List[Tuple[str, Path]] = []
+                    batch_indices: List[int] = []
                     for c_idx, ch_rows, local_cp in pending_chunks:
-                        if c_idx in uploaded_indices or not local_cp.is_file():
+                        if c_idx in remote_verified_indices or not local_cp.is_file():
                             continue
                         try:
                             doc_c = json.loads(local_cp.read_text(encoding="utf-8"))
                         except Exception:
+                            if strict_raise:
+                                raise
                             continue
                         valid_r = validate_stage0_chunk_payload(
                             doc_c,
                             expected_teacher_alias=teacher_alias,
                             expected_teacher_weights_sha256=t_w_sha,
                             expected_decoding_config=dec_cfg,
-                            expected_prompts_sha256=_prompt_chunk_digest(ch_rows),
+                            expected_input_prompts=ch_rows,
                             expected_chunk_index=c_idx,
-                            expected_prompt_ids=[str(r["id"]) for r in ch_rows],
                         )
                         if valid_r is None:
+                            if strict_raise:
+                                raise RuntimeError(f"Invalid generated Stage-0 chunk payload: {local_cp}")
                             continue
-                        hf_cp_rel = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_idx:03d}.json"
-                        try:
-                            broker.commit_files_atomic(
-                                operations=[(hf_cp_rel, local_cp)],
-                                commit_message=f"[neo-stage0-ckpt] Vault {tag_prefix} chunk {c_idx:03d}/{len(chunks_all) - 1:03d}",
-                            )
-                            uploaded_indices.add(c_idx)
-                        except Exception:
-                            pass
+                        batch_ops.append((f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_idx:03d}.json", local_cp))
+                        batch_indices.append(c_idx)
+                    if not batch_ops:
+                        return
+                    try:
+                        commit_files_atomic_with_retry(
+                            broker,
+                            operations=batch_ops,
+                            commit_message=f"[neo-stage0-ckpt] Vault {tag_prefix} chunks {batch_indices}",
+                            max_attempts=(4 if strict_raise else 2),
+                        )
+                        remote_verified_indices.update(batch_indices)
+                    except Exception:
+                        if strict_raise:
+                            raise
 
             def _watcher_loop() -> None:
                 while not stop_watcher.wait(15.0):
-                    _upload_ready_chunks_once()
+                    _upload_ready_chunks_once(strict_raise=False)
 
             watcher_t = threading.Thread(target=_watcher_loop, daemon=True)
             watcher_t.start()
+            worker_exc: Optional[BaseException] = None
             try:
                 n_s = len(slots)
                 per_slot_pending = [pending_chunks[i::n_s] for i in range(n_s)]
@@ -743,10 +1083,16 @@ def run_spot_resumable_prepare_step3_assets(
                     futs = [pool.submit(_run_slot, i) for i in range(n_s)]
                     for f in futs:
                         f.result()
+            except BaseException as exc_w:
+                worker_exc = exc_w
+                raise
             finally:
                 stop_watcher.set()
-                watcher_t.join(timeout=30.0)
-                _upload_ready_chunks_once()
+                watcher_t.join()
+                if worker_exc is None:
+                    _upload_ready_chunks_once(strict_raise=True)
+                else:
+                    _upload_ready_chunks_once(strict_raise=False)
 
             for c_idx, ch_rows, local_cp in pending_chunks:
                 if not local_cp.is_file():
@@ -756,14 +1102,19 @@ def run_spot_resumable_prepare_step3_assets(
                     expected_teacher_alias=teacher_alias,
                     expected_teacher_weights_sha256=t_w_sha,
                     expected_decoding_config=dec_cfg,
-                    expected_prompts_sha256=_prompt_chunk_digest(ch_rows),
+                    expected_input_prompts=ch_rows,
                     expected_chunk_index=c_idx,
-                    expected_prompt_ids=[str(r["id"]) for r in ch_rows],
                 )
                 if valid_r is None:
                     raise RuntimeError(f"Generated Stage-0 chunk {local_cp} failed cryptographic integrity check!")
                 for rec in valid_r:
                     merged_t_by_id[str(rec["id"])] = rec
+
+        if len(remote_verified_indices) != len(chunks_all):
+            missing_c = sorted(set(range(len(chunks_all))) - remote_verified_indices)
+            raise RuntimeError(
+                f"Fail-closed: refusing to reclaim weights or finalize {tag_prefix} with unvaulted HF chunks {missing_c} (`Astra R10 P1-02`)!"
+            )
 
         paired_r = [r for r in common_r_rows if str(r["id"]) in merged_t_by_id]
         paired_t = [merged_t_by_id[str(r["id"])] for r in paired_r]
@@ -773,10 +1124,29 @@ def run_spot_resumable_prepare_step3_assets(
         res_paired_t = [merged_t_by_id[str(r["id"])] for r in res_paired_r]
         clean_res_r, clean_res_t, _ = filter_benchmark_contaminated_pairs(res_paired_r, res_paired_t, bench_suites)
 
-        is_q32 = "qwen3_32b" in tag_prefix
         stu_alias = "Qwen__Qwen3-14B-Base" if is_q32 else "meta-llama__Llama-3.1-8B-Base"
         s_tok = AutoTokenizer.from_pretrained(str(local_models / stu_alias))
         t_tok = AutoTokenizer.from_pretrained(str(t_path))
+
+        r_align_true_filtered_ids: List[str] = []
+        if is_q32:
+            q8_tok = AutoTokenizer.from_pretrained(str(local_models / "Qwen__Qwen3-8B-Base"))
+            clean_r, clean_t, drop_main = filter_qwen3_r_pairs_surviving_align_true(
+                clean_r,
+                clean_t,
+                qwen8b_tokenizer=q8_tok,
+                qwen14b_tokenizer=s_tok,
+                qwen32b_tokenizer=t_tok,
+            )
+            clean_res_r, clean_res_t, drop_res = filter_qwen3_r_pairs_surviving_align_true(
+                clean_res_r,
+                clean_res_t,
+                qwen8b_tokenizer=q8_tok,
+                qwen14b_tokenizer=s_tok,
+                qwen32b_tokenizer=t_tok,
+            )
+            r_align_true_filtered_ids = drop_main + drop_res
+
         final_r, final_t, joint_rep = enforce_exact_joint_valid_pair_count(
             clean_r,
             clean_t,
@@ -795,11 +1165,36 @@ def run_spot_resumable_prepare_step3_assets(
                 qwen14b_tokenizer=s_tok,
                 qwen32b_tokenizer=t_tok,
             )
-        r_out.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in final_r) + "\n", encoding="utf-8")
-        t_out.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in final_t) + "\n", encoding="utf-8")
+
+        r_txt = serialize_jsonl_rows_splitlines_safe(final_r, expected_count=STEP2_REQUIRED_EXAMPLES)
+        t_txt = serialize_jsonl_rows_splitlines_safe(final_t, expected_count=STEP2_REQUIRED_EXAMPLES)
+        r_out.write_text(r_txt, encoding="utf-8")
+        t_out.write_text(t_txt, encoding="utf-8")
+
+        rep_body: Dict[str, Any] = {
+            "teacher_weights_sha256": t_w_sha,
+            "num_chunks": len(chunks_all),
+            "r_align_true_filtered_ids": r_align_true_filtered_ids,
+            "decontamination": decon_rep,
+            "joint_tokenization": joint_rep,
+        }
+        done_envelope = {
+            "schema": "stage0_teacher_done_v137",
+            "teacher_alias": teacher_alias,
+            "teacher_weights_sha256": t_w_sha,
+            "source_step2_revision": rev,
+            "source_r_sha256": hashlib.sha256(r_out.read_bytes()).hexdigest(),
+            "teacher_t_sha256": hashlib.sha256(t_out.read_bytes()).hexdigest(),
+            "report": rep_body,
+        }
+        done_rep_local.write_text(json.dumps(done_envelope, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        commit_files_atomic_with_retry(
+            broker,
+            operations=[(hf_r_done, r_out), (hf_t_done, t_out), (hf_rep_done, done_rep_local)],
+            commit_message=f"[neo-stage0-ckpt] Vault completed {tag_prefix} 10k R/T bundle",
+        )
 
         if reclaim_teacher_weights_after_use:
-            # Re-point alias back to lightweight tokenizer/config snapshot and delete ~65GB/16GB teacher weight blobs!
             snapshot_lightweight_tokenizer_and_config_alias(
                 broker,
                 model_repo_id=teacher_repo_id,
@@ -808,12 +1203,7 @@ def run_spot_resumable_prepare_step3_assets(
             )
             shutil.rmtree(teacher_cache, ignore_errors=True)
 
-        return r_out, t_out, {
-            "teacher_weights_sha256": t_w_sha,
-            "num_chunks": len(chunks_all),
-            "decontamination": decon_rep,
-            "joint_tokenization": joint_rep,
-        }
+        return r_out, t_out, rep_body
 
     _, _, q32_rep = _generate_teacher_corpus_spot_resumable("Qwen__Qwen3-32B-Instruct", "qwen3_32b_step3")
     _, _, l31_rep = _generate_teacher_corpus_spot_resumable("meta-llama__Llama-3.1-8B-Instruct", "llama31_8b_step3")
@@ -844,7 +1234,8 @@ def run_spot_resumable_prepare_step3_assets(
         upload_ops.append((f"{STEP3_CORPORA_HF_DIR}/{fn}", fp))
         upload_ops.append((f"{H20D_STEP3_CORPORA_HF_DIR}/{fn}", fp))
 
-    commit_url = broker.commit_files_atomic(
+    commit_url = commit_files_atomic_with_retry(
+        broker,
         operations=upload_ops,
         commit_message=(
             "[neo-step3] Freeze authenticated 32B & Llama-3.1-8B paired corpora + manifest + BFCL "

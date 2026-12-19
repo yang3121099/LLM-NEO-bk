@@ -2868,9 +2868,15 @@ def test_r7_all_31_batch04_specs_train_worker_flow_and_r7_counterexamples(tmp_pa
             (hcd_run_d / "TRAIN_DONE.json").write_text(td_txt_orig, encoding="utf-8")
 
 
-def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify OLMo-2 `kodcode_4916` `Arm R` (`align=False`) contract and Stage-0 chunk cryptographic validation."""
+def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify OLMo-2 `kodcode_4916` contract, Qwen R `align=True` pre-screen, envelope binding, fail-closed upload, and mid-Llama resume."""
+    import sys
+    import types
+    import transformers
     import neo_modern.prepare_step3_assets_spot as p_spot
+    from neo_modern.bfcl_agentic_audit import OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256
     from neo_modern.step2_supervision_matrix import FROZEN_TEACHER_DECODING_CONFIG
 
     def _fake_tokenize(rows: List[Dict[str, Any]], _s_tok: Any, *, teacher_chat_prefix_align: bool = False, **_kw: Any) -> Tuple[List[Dict[str, Any]], Any]:
@@ -2880,7 +2886,7 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monk
                 continue
             if (not teacher_chat_prefix_align) and r.get("_overflow_align_false"):
                 continue
-            kept.append({"id": r["id"], "input_ids": [1, 2], "labels": [-100, 2]})
+            kept.append({"id": r["id"], "sample_id": r["id"], "input_ids": [1, 2], "labels": [-100, 2]})
         return kept, None
 
     monkeypatch.setattr(p_spot, "tokenize_and_validate_sft_examples", _fake_tokenize)
@@ -2899,7 +2905,6 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monk
     assert rep["source_r_align_true_kept"] == 5
     assert rep["source_r_align_true_whitelisted_overflow_ids"] == ["kodcode_4916"]
 
-    # Non-whitelisted overflow ID at align=True MUST fail
     bad_r = [dict(x) for x in r_rows]
     bad_r[2]["_overflow_align_true"] = False
     bad_r[3]["_overflow_align_true"] = True
@@ -2908,7 +2913,6 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monk
             bad_r, t_rows, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
         )
 
-    # Overflow at align=False (Arm R actual training mode) MUST fail even for kodcode_4916
     bad_r_false = [dict(x) for x in r_rows]
     bad_r_false[2]["_overflow_align_false"] = True
     with pytest.raises(RuntimeError, match="failed OLMo-2-1124-7B Arm-R tokenization"):
@@ -2916,7 +2920,6 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monk
             bad_r_false, t_rows, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
         )
 
-    # Teacher T overflow at align=True MUST fail
     bad_t = [dict(x) for x in t_rows]
     bad_t[2]["_overflow_align_true"] = True
     with pytest.raises(RuntimeError, match="olmo2_step2_teacher_t failed OLMo-2-1124-7B joint tokenization"):
@@ -2924,11 +2927,17 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monk
             r_rows, bad_t, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
         )
 
-    # Stage-0 chunk cryptographic payload validation & tamper counterexamples
+    # Unicode line-separator safe JSONL serialization (`Opus R10 P2-5`)
+    u_txt = p_spot.serialize_jsonl_rows_splitlines_safe(
+        [{"id": "u1", "response": "lineA\u2028lineB\u2029lineC\u0085lineD\rend"}], expected_count=1
+    )
+    assert len([ln for ln in u_txt.splitlines() if ln.strip()]) == 1
+
+    # Stage-0 chunk cryptographic envelope + per-record teacher binding (`Astra R10 P1-01`)
     dec = dict(FROZEN_TEACHER_DECODING_CONFIG)
     w_sha = "a" * 64
     prompts = [{"id": "q1", "prompt": "What is 2+2?"}, {"id": "q2", "prompt": "What is 3+3?"}]
-    recs = [
+    recs_in = [
         {"id": "q1", "prompt": "What is 2+2?", "response": "4", "teacher_finish_reason": "stop", "teacher_stop_reason": None, "teacher_raw_text_sha256": "b" * 64},
         {"id": "q2", "prompt": "What is 3+3?", "response": "6", "teacher_finish_reason": "length", "teacher_stop_reason": None, "teacher_raw_text_sha256": "c" * 64},
     ]
@@ -2938,43 +2947,276 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monk
         decoding_config=dec,
         chunk_index=1,
         input_prompts=prompts,
-        records=recs,
+        records=recs_in,
     )
-    exp_p_sha = payload["input_prompts_sha256"]
-    assert p_spot.validate_stage0_chunk_payload(
+    val_out = p_spot.validate_stage0_chunk_payload(
         payload,
         expected_teacher_alias="Qwen__Qwen3-32B-Instruct",
         expected_teacher_weights_sha256=w_sha,
         expected_decoding_config=dec,
-        expected_prompts_sha256=exp_p_sha,
+        expected_input_prompts=prompts,
         expected_chunk_index=1,
-        expected_prompt_ids=["q1", "q2"],
-    ) == recs
+    )
+    assert val_out is not None and len(val_out) == 2
 
-    # Reject bool `chunk_index=True` vs `1`
-    p_bool = dict(payload, chunk_index=True)
+    # Cross-teacher record transplantation (`Astra R10 P1-01` exact counterexample) MUST fail!
+    transplanted = dict(
+        payload,
+        teacher_alias="meta-llama__Llama-3.1-8B-Instruct",
+        teacher_weights_sha256="d" * 64,
+    )
     assert p_spot.validate_stage0_chunk_payload(
-        p_bool, expected_teacher_alias="Qwen__Qwen3-32B-Instruct", expected_teacher_weights_sha256=w_sha,
-        expected_decoding_config=dec, expected_prompts_sha256=exp_p_sha, expected_chunk_index=1, expected_prompt_ids=["q1", "q2"],
+        transplanted,
+        expected_teacher_alias="meta-llama__Llama-3.1-8B-Instruct",
+        expected_teacher_weights_sha256="d" * 64,
+        expected_decoding_config=dec,
+        expected_input_prompts=prompts,
+        expected_chunk_index=1,
     ) is None
 
-    # Reject float `max_new_tokens=2048.0` in `decoding_config`
-    p_fdec = dict(payload, decoding_config=dict(dec, max_new_tokens=float(dec["max_new_tokens"])))
+    # Duplicate record ID MUST fail (`Opus R10 P2-6`)
+    dup_payload = p_spot.build_stage0_chunk_payload(
+        teacher_alias="Qwen__Qwen3-32B-Instruct",
+        teacher_weights_sha256=w_sha,
+        decoding_config=dec,
+        chunk_index=1,
+        input_prompts=prompts,
+        records=[dict(recs_in[0]), dict(recs_in[0])],
+    )
     assert p_spot.validate_stage0_chunk_payload(
-        p_fdec, expected_teacher_alias="Qwen__Qwen3-32B-Instruct", expected_teacher_weights_sha256=w_sha,
-        expected_decoding_config=dec, expected_prompts_sha256=exp_p_sha, expected_chunk_index=1, expected_prompt_ids=["q1", "q2"],
+        dup_payload,
+        expected_teacher_alias="Qwen__Qwen3-32B-Instruct",
+        expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec,
+        expected_input_prompts=prompts,
+        expected_chunk_index=1,
     ) is None
 
-    # Reject cross-chunk injected `id="q999"` even with recomputed `records_sha256`
+    # Reject bool `chunk_index=True`, float `decoding_config`, and cross-chunk ID injection
+    assert p_spot.validate_stage0_chunk_payload(
+        dict(payload, chunk_index=True),
+        expected_teacher_alias="Qwen__Qwen3-32B-Instruct",
+        expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec,
+        expected_input_prompts=prompts,
+        expected_chunk_index=1,
+    ) is None
+    assert p_spot.validate_stage0_chunk_payload(
+        dict(payload, decoding_config=dict(dec, max_new_tokens=float(dec["max_new_tokens"]))),
+        expected_teacher_alias="Qwen__Qwen3-32B-Instruct",
+        expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec,
+        expected_input_prompts=prompts,
+        expected_chunk_index=1,
+    ) is None
     p_inj = p_spot.build_stage0_chunk_payload(
         teacher_alias="Qwen__Qwen3-32B-Instruct",
         teacher_weights_sha256=w_sha,
         decoding_config=dec,
         chunk_index=1,
         input_prompts=prompts,
-        records=[dict(recs[0], id="q999")],
+        records=[dict(recs_in[0], id="q999")],
     )
     assert p_spot.validate_stage0_chunk_payload(
-        p_inj, expected_teacher_alias="Qwen__Qwen3-32B-Instruct", expected_teacher_weights_sha256=w_sha,
-        expected_decoding_config=dec, expected_prompts_sha256=exp_p_sha, expected_chunk_index=1, expected_prompt_ids=["q1", "q2"],
+        p_inj,
+        expected_teacher_alias="Qwen__Qwen3-32B-Instruct",
+        expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec,
+        expected_input_prompts=prompts,
+        expected_chunk_index=1,
     ) is None
+
+    # End-to-end `run_spot_resumable_prepare_step3_assets` test covering:
+    #   (a) Qwen `R` `align=True` overflow pre-screening + reserve replacement (`Opus R10 P1`)
+    #   (b) Fail-closed error when HF chunk commits fail (`Astra R10 P1-02`)
+    #   (c) Mid-Llama preemption resume skipping 65GB `Qwen3-32B` re-download (`Astra R10 P1-03`)
+    #   (d) 28-file dual-path atomic commit (`Opus R10 P2-6`)
+    monkeypatch.setattr(p_spot, "STEP2_REQUIRED_EXAMPLES", 4)
+    monkeypatch.setattr(p_spot, "verify_step3_preregistration_binding", lambda: {})
+    monkeypatch.setattr(p_spot, "verify_staged_local_model_eos_contracts", lambda *_a, **_kw: {})
+    monkeypatch.setattr(p_spot, "verify_step2_pinned_assets_against_heldout_manifest", lambda *_a, **_kw: {})
+    monkeypatch.setattr(p_spot, "load_benchmark_suites_from_hf", lambda **_kw: {})
+    monkeypatch.setattr(p_spot, "filter_benchmark_contaminated_rows", lambda rows, _b: (list(rows), {}))
+    monkeypatch.setattr(p_spot, "stratify_reserve_prompts_by_domain", lambda rows, **_kw: list(rows))
+    monkeypatch.setattr(p_spot, "filter_benchmark_contaminated_pairs", lambda r, t, _b: (list(r), list(t), {"dropped": 0}))
+    monkeypatch.setattr(
+        p_spot,
+        "load_bfcl_slice",
+        lambda *_a, **_kw: ([], OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256, "official_gorilla_bfcl_simple_jsonl"),
+    )
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_kw: object())
+
+    def _fake_enforce_joint(clean_r: Any, clean_t: Any, _s: Any, _t: Any, *, reserve_r: Any, reserve_t: Any, required_count: int, **_kw: Any) -> Any:
+        comb_r = (list(clean_r) + list(reserve_r))[:required_count]
+        comb_t = (list(clean_t) + list(reserve_t))[:required_count]
+        assert len(comb_r) == required_count
+        return comb_r, comb_t, {"kept": required_count}
+
+    def _fake_qwen_parity(final_r: Any, final_t: Any, **_kw: Any) -> None:
+        # Simulates locked `verify_qwen3_8b_14b_joint_token_parity` failing if ANY selected `R` row has `_overflow_align_true`!
+        assert len(final_r) == 4 and len(final_t) == 4
+        for rr in final_r:
+            if rr.get("_overflow_align_true"):
+                raise RuntimeError(f"Qwen3 8B/14B joint count mismatch on R (align=True): {rr['id']} overflowed!")
+
+    monkeypatch.setattr(p_spot, "enforce_exact_joint_valid_pair_count", _fake_enforce_joint)
+    monkeypatch.setattr(p_spot, "verify_qwen3_8b_14b_joint_token_parity", _fake_qwen_parity)
+    monkeypatch.setattr(
+        p_spot,
+        "snapshot_lightweight_tokenizer_and_config_alias",
+        lambda _b, *, model_repo_id, hf_cache_dir, alias_dir: (
+            alias_dir.mkdir(parents=True, exist_ok=True) or (alias_dir / "config.json").write_text("{}") or alias_dir
+        ),
+    )
+
+    fake_ds_mod = types.ModuleType("datasets")
+    fake_ds_mod.load_dataset = lambda *_a, **_kw: [  # type: ignore[attr-defined]
+        {"instruction": "Res Q1?", "output": "Res A1", "question": "Res Q1?", "answer": "Res A1"},
+        {"instruction": "Res Q2?", "output": "Res A2", "question": "Res Q2?", "answer": "Res A2"},
+    ]
+    monkeypatch.setitem(sys.modules, "datasets", fake_ds_mod)
+    monkeypatch.setattr(p_spot, "_extract_prompt_from_hf_row", lambda row, _s: row["question"])
+    monkeypatch.setattr(p_spot, "extract_ground_truth_response_from_hf_row", lambda row, **_kw: row["answer"])
+
+    remote_store: Dict[str, bytes] = {}
+    base_4_r = [
+        {"id": "kodcode_4916" if i == 1 else f"c_{i}", "prompt": f"Common Q{i}?", "response": f"Common A{i}", "_overflow_align_true": (i == 1)}
+        for i in range(4)
+    ]
+    base_4_t = [{"id": r["id"], "prompt": r["prompt"], "response": f"Olmo T{i}"} for i, r in enumerate(base_4_r)]
+    probe_2 = [{"id": f"p_{i}", "prompt": f"Probe {i}?", "response": f"PA {i}"} for i in range(2)]
+    monkeypatch.setattr(
+        p_spot,
+        "verify_olmo2_7b_paired_corpora_arm_contract",
+        lambda or_r, ot_r, op_r, **kw: p_spot.verify_olmo2_7b_paired_corpora_arm_contract.__wrapped__(or_r, ot_r, op_r, **kw)  # type: ignore[attr-defined]
+        if hasattr(p_spot.verify_olmo2_7b_paired_corpora_arm_contract, "__wrapped__")
+        else {"ok": True},
+    )
+
+    for rel_hf, loc_fn in p_spot.STEP3_PINNED_STEP2_ASSET_MAP.items():
+        if loc_fn in ("base_common_r.jsonl", "olmo2_step2_source_r.jsonl"):
+            remote_store[rel_hf] = ("\n".join(json.dumps(x) for x in base_4_r) + "\n").encode("utf-8")
+        elif loc_fn == "olmo2_step2_teacher_t.jsonl":
+            remote_store[rel_hf] = ("\n".join(json.dumps(x) for x in base_4_t) + "\n").encode("utf-8")
+        elif "probe" in loc_fn:
+            remote_store[rel_hf] = ("\n".join(json.dumps(x) for x in probe_2) + "\n").encode("utf-8")
+        else:
+            remote_store[rel_hf] = b"{}\n"
+    remote_store[f"{p_spot.H20D_STEP3_CORPORA_HF_DIR}/bfcl_simple.jsonl"] = b'{"id":"simple_0"}\n'
+
+    teacher_downloads: List[str] = []
+    fail_commits = {"enabled": False}
+    fail_on_llama = {"enabled": False}
+
+    class _FakeBroker:
+        _secret_token = "hf_fake_secret_token_value"
+
+        def verify_private_repo_and_get_revision(self) -> str:
+            return "f" * 40
+
+        def list_repo_files(self, *, revision: str) -> set[str]:
+            assert revision == "f" * 40
+            return set(remote_store.keys())
+
+        def download_private_file(self, *, filename: str, revision: str, cache_dir: Path) -> Path:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            out = cache_dir / Path(filename).name
+            out.write_bytes(remote_store[filename])
+            return out
+
+        def snapshot_model_to_local_alias(self, *, model_repo_id: str, hf_cache_dir: Path, alias_dir: Path) -> Path:
+            teacher_downloads.append(model_repo_id)
+            hf_cache_dir.mkdir(parents=True, exist_ok=True)
+            snap = hf_cache_dir / model_repo_id.replace("/", "__")
+            snap.mkdir(parents=True, exist_ok=True)
+            (snap / "config.json").write_text("{}")
+            (snap / "model.safetensors").write_bytes(model_repo_id.encode("utf-8"))
+            if alias_dir.is_symlink() or alias_dir.exists():
+                if alias_dir.is_symlink():
+                    alias_dir.unlink()
+                else:
+                    import shutil as _sh
+                    _sh.rmtree(alias_dir)
+            alias_dir.symlink_to(snap, target_is_directory=True)
+            return alias_dir
+
+        def commit_files_atomic(self, *, operations: Any, commit_message: str) -> str:
+            if fail_commits["enabled"]:
+                raise RuntimeError("Simulated HF network outage")
+            for rel_p, loc_p in operations:
+                remote_store[str(rel_p)] = Path(loc_p).read_bytes()
+            return "https://hf.co/commit/mock"
+
+    def _mock_worker(req_json: Path) -> None:
+        req = json.loads(req_json.read_text(encoding="utf-8"))
+        if fail_on_llama["enabled"] and "Llama-3.1" in req["teacher_alias"]:
+            raise RuntimeError("Simulated Spot preemption during Llama-3.1 generation")
+        for ch in req["pending_chunks"]:
+            recs_w = [
+                {
+                    **row,
+                    "response": f"Resp from {req['teacher_alias']} for {row['id']}\u2028ok",
+                    "teacher_finish_reason": "stop",
+                    "teacher_stop_reason": None,
+                    "teacher_raw_text_sha256": "e" * 64,
+                }
+                for row in ch["prompts"]
+            ]
+            pl = p_spot.build_stage0_chunk_payload(
+                teacher_alias=req["teacher_alias"],
+                teacher_weights_sha256=req["teacher_weights_sha256"],
+                decoding_config=dict(FROZEN_TEACHER_DECODING_CONFIG),
+                chunk_index=int(ch["chunk_index"]),
+                input_prompts=ch["prompts"],
+                records=recs_w,
+            )
+            Path(ch["chunk_out_json"]).write_text(json.dumps(pl, ensure_ascii=False), encoding="utf-8")
+
+    slots = resolve_fleet_v42_gpu_slots(execution_mode="node_pool", env={"CUDA_VISIBLE_DEVICES": "0"})
+    broker = _FakeBroker()
+
+    # (b) Upload failure MUST fail closed rather than silently continuing (`Astra R10 P1-02`)
+    monkeypatch.setattr(p_spot, "commit_files_atomic_with_retry", lambda b, *, operations, commit_message, **_kw: p_spot.commit_files_atomic_with_retry.__wrapped__(b, operations=operations, commit_message=commit_message, max_attempts=1, initial_backoff_sec=0.0) if hasattr(p_spot.commit_files_atomic_with_retry, "__wrapped__") else b.commit_files_atomic(operations=operations, commit_message=commit_message))
+    fail_commits["enabled"] = True
+    with pytest.raises(RuntimeError, match="Simulated HF network outage"):
+        p_spot.run_spot_resumable_prepare_step3_assets(
+            work_dir=tmp_path / "w_fail_upload",
+            broker=broker,  # type: ignore[arg-type]
+            slots=slots,
+            chunk_size=2,
+            worker_runner_override=_mock_worker,
+        )
+    fail_commits["enabled"] = False
+    teacher_downloads.clear()
+
+    # (c) Run Qwen3-32B to completion (filtering `kodcode_4916` via reserve!), then preempt on Llama-3.1
+    fail_on_llama["enabled"] = True
+    w_res = tmp_path / "w_spot_resume"
+    with pytest.raises(RuntimeError, match="Simulated Spot preemption during Llama-3.1"):
+        p_spot.run_spot_resumable_prepare_step3_assets(
+            work_dir=w_res,
+            broker=broker,  # type: ignore[arg-type]
+            slots=slots,
+            chunk_size=2,
+            worker_runner_override=_mock_worker,
+        )
+    assert teacher_downloads == ["Qwen/Qwen3-32B", "meta-llama/Llama-3.1-8B-Instruct"]
+    assert not (w_res / "teacher_cache_qwen3_32b_step3").exists(), "Qwen3-32B weights must be reclaimed before Llama!"
+
+    # Resume on fresh disk (`w_spot_resume_card2`): MUST NOT re-download `Qwen/Qwen3-32B` (`Astra R10 P1-03`)!
+    teacher_downloads.clear()
+    fail_on_llama["enabled"] = False
+    summary = p_spot.run_spot_resumable_prepare_step3_assets(
+        work_dir=tmp_path / "w_spot_resume_card2",
+        broker=broker,  # type: ignore[arg-type]
+        slots=slots,
+        chunk_size=2,
+        worker_runner_override=_mock_worker,
+    )
+    assert teacher_downloads == ["meta-llama/Llama-3.1-8B-Instruct"]
+    assert "kodcode_4916" in summary["qwen3_32b_report"]["r_align_true_filtered_ids"]
+
+    # (d) Verify all 28 files (14 x 2 HF paths) exist in `remote_store`
+    for hf_d in (p_spot.STEP3_CORPORA_HF_DIR, p_spot.H20D_STEP3_CORPORA_HF_DIR):
+        for fn in (*p_spot.MANDATORY_STEP3_CORPORA_FILES, "step3_corpora_manifest.json", "bfcl_simple.jsonl"):
+            assert f"{hf_d}/{fn}" in remote_store

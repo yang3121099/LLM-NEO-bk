@@ -22,7 +22,14 @@ from typing import Any, Dict, Iterable, Literal, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from .losses import DistillationObjective, _compute_token_divergence, _safe_p_log_ratio, _zero_loss_like
+from .losses import (
+    DistillationLossOutput,
+    DistillationObjective,
+    _compute_token_divergence,
+    _safe_p_log_ratio,
+    _zero_loss_like,
+    remap_teacher_eos_logits,
+)
 
 HcdStopMode = Literal["keep", "label", "mix", "free"]
 HcdArmObjective = Literal[
@@ -60,6 +67,8 @@ class HcdLossOutput:
     mean_student_stop_hazard: float
     mean_teacher_stop_hazard: float
     mean_orig_stop_hazard: float
+    ce_sum: Optional[torch.Tensor] = None
+    kd_sum: Optional[torch.Tensor] = None
 
 
 def resolve_union_stop_ids(*stop_id_collections: Iterable[int]) -> Tuple[int, ...]:
@@ -166,6 +175,9 @@ def compute_hcd_or_control_loss(
     chunk_size: int = 128,
     ignore_index: int = -100,
     shift_inputs: bool = True,
+    total_valid_tokens_in_step: Optional[float | torch.Tensor] = None,
+    total_content_tokens_in_step: Optional[float | torch.Tensor] = None,
+    loss_scale: float = 1.0,
 ) -> HcdLossOutput:
     """
     Compute chunked FP32 HCD loss (or exact matched competitor controls) aligned with CausalLM next-token shift.
@@ -246,6 +258,8 @@ def compute_hcd_or_control_loss(
             mean_student_stop_hazard=0.0,
             mean_teacher_stop_hazard=0.0,
             mean_orig_stop_hazard=0.0,
+            ce_sum=z.detach(),
+            kd_sum=z.detach(),
         )
 
     temp = float(temperature)
@@ -255,6 +269,7 @@ def compute_hcd_or_control_loss(
     stop_sum = torch.zeros((), dtype=torch.float32, device=s_shift.device)
     ce_sum = torch.zeros((), dtype=torch.float32, device=s_shift.device)
     n_content_total = 0
+    n_ce_content_total = 0
     sum_h_s = 0.0
     sum_h_t = 0.0
     sum_h_0 = 0.0
@@ -282,7 +297,7 @@ def compute_hcd_or_control_loss(
         y_chunk = lbl_shift[rc[:, 0], rc[:, 1]].long()
         o_chunk = o_shift[rc[:, 0], rc[:, 1], :].detach().float() if o_shift is not None else None
 
-        if kd_ratio < 1.0:
+        if kd_ratio < 1.0 and arm_mode != "hcd":
             ce_sum = ce_sum + F.cross_entropy(s_chunk, y_chunk, reduction="sum")
 
         s_scaled = s_chunk / temp
@@ -290,6 +305,20 @@ def compute_hcd_or_control_loss(
         o_scaled = (o_chunk / temp) if o_chunk is not None else None
 
         log_h_s, log_1m_h_s, log_qs_stop, log_qs_cont = compute_exact_stop_continue_logprobs(s_scaled, partition)
+        if kd_ratio < 1.0 and arm_mode == "hcd":
+            # Exact two-channel HCD content-conditioned hard-CE (`-log q_C(y_t)` on `y_t in C`, `Addendum 4C §1 E2`):
+            # Avoids full-vocab `-log(1 - h_S)` interior continuation stop-suppression on long teacher CoT traces!
+            _, _, _, log_qs_cont_t1 = (
+                (log_h_s, log_1m_h_s, log_qs_stop, log_qs_cont)
+                if abs(temp - 1.0) < 1e-12
+                else compute_exact_stop_continue_logprobs(s_chunk, partition)
+            )
+            y_is_cont = ~partition.is_stop_vocab_mask[y_chunk]
+            n_ce_c = int(y_is_cont.sum().item())
+            n_ce_content_total += n_ce_c
+            if n_ce_c > 0:
+                local_ce_targets = torch.searchsorted(partition.content_idx, y_chunk[y_is_cont])
+                ce_sum = ce_sum + F.nll_loss(log_qs_cont_t1[y_is_cont], local_ce_targets, reduction="sum")
         with torch.no_grad():
             log_h_t, log_1m_h_t, _, log_pt_cont = compute_exact_stop_continue_logprobs(t_scaled, partition)
             sum_h_s += float(log_h_s.detach().exp().sum().item())
@@ -420,30 +449,66 @@ def compute_hcd_or_control_loss(
         else:
             raise ValueError(f"Unsupported arm_mode: {arm_mode!r}")
 
-    denom_valid = float(max(n_valid, 1))
-    denom_cont = float(max(n_content_total, 1))
-    content_mean = content_sum / denom_cont if n_content_total > 0 else _zero_loss_like(student_logits)
-    stop_mean = stop_sum / denom_valid
-    kd_combined = content_mean + stop_mean
-    ce_mean = ce_sum / denom_valid
+    local_valid_f = float(max(n_valid, 1))
+    local_cont_f = float(max(n_content_total, 1))
+    local_ce_cont_f = float(max(n_ce_content_total, 1))
 
-    if kd_ratio >= 1.0:
-        total_loss = kd_combined
-    elif kd_ratio <= 0.0:
-        total_loss = ce_mean + _zero_loss_like(student_logits)
+    if total_valid_tokens_in_step is not None:
+        if torch.is_tensor(total_valid_tokens_in_step):
+            denom_valid_t = total_valid_tokens_in_step.to(device=s_shift.device, dtype=torch.float32).clamp_min(1.0)
+        else:
+            denom_valid_t = torch.tensor(max(float(total_valid_tokens_in_step), 1.0), dtype=torch.float32, device=s_shift.device)
     else:
-        total_loss = (1.0 - kd_ratio) * ce_mean + kd_ratio * kd_combined
+        denom_valid_t = torch.tensor(local_valid_f, dtype=torch.float32, device=s_shift.device)
+
+    if total_content_tokens_in_step is not None:
+        if torch.is_tensor(total_content_tokens_in_step):
+            denom_cont_t = total_content_tokens_in_step.to(device=s_shift.device, dtype=torch.float32).clamp_min(1.0)
+        else:
+            denom_cont_t = torch.tensor(max(float(total_content_tokens_in_step), 1.0), dtype=torch.float32, device=s_shift.device)
+    else:
+        denom_cont_t = torch.tensor(local_cont_f, dtype=torch.float32, device=s_shift.device)
+
+    content_mean = (content_sum / denom_cont_t) if n_content_total > 0 else _zero_loss_like(student_logits)
+    stop_mean = stop_sum / denom_valid_t
+
+    if arm_mode == "hcd":
+        ce_denom_t = (
+            denom_cont_t
+            if total_content_tokens_in_step is not None
+            else torch.tensor(local_ce_cont_f, dtype=torch.float32, device=s_shift.device)
+        )
+        ce_mean = (ce_sum / ce_denom_t) if n_ce_content_total > 0 else _zero_loss_like(student_logits)
+        if kd_ratio >= 1.0:
+            total_unscaled = content_mean + stop_mean
+        elif kd_ratio <= 0.0:
+            total_unscaled = ce_mean + stop_mean + _zero_loss_like(student_logits)
+        else:
+            total_unscaled = ((1.0 - kd_ratio) * ce_mean + kd_ratio * content_mean) + stop_mean
+    else:
+        kd_combined = content_mean + stop_mean
+        ce_mean = ce_sum / denom_valid_t
+        if kd_ratio >= 1.0:
+            total_unscaled = kd_combined
+        elif kd_ratio <= 0.0:
+            total_unscaled = ce_mean + _zero_loss_like(student_logits)
+        else:
+            total_unscaled = (1.0 - kd_ratio) * ce_mean + kd_ratio * kd_combined
+
+    total_loss = float(loss_scale) * total_unscaled
 
     return HcdLossOutput(
         loss=total_loss,
-        content_loss=content_mean.detach(),
-        stop_loss=stop_mean.detach(),
-        ce_loss=ce_mean.detach(),
+        content_loss=(content_sum / local_cont_f).detach() if n_content_total > 0 else _zero_loss_like(student_logits).detach(),
+        stop_loss=(stop_sum / local_valid_f).detach(),
+        ce_loss=(ce_sum / (local_ce_cont_f if arm_mode == "hcd" else local_valid_f)).detach(),
         valid_tokens=n_valid,
         content_tokens=n_content_total,
-        mean_student_stop_hazard=sum_h_s / denom_valid,
-        mean_teacher_stop_hazard=sum_h_t / denom_valid,
-        mean_orig_stop_hazard=(sum_h_0 / denom_valid) if orig_student_logits is not None else 0.0,
+        mean_student_stop_hazard=sum_h_s / local_valid_f,
+        mean_teacher_stop_hazard=sum_h_t / local_valid_f,
+        mean_orig_stop_hazard=(sum_h_0 / local_valid_f) if orig_student_logits is not None else 0.0,
+        ce_sum=ce_sum.detach(),
+        kd_sum=(content_sum + stop_sum).detach(),
     )
 
 
@@ -585,3 +650,443 @@ def summarize_2x2_cpd_factorial(
         "shapley_hazard_effect": 0.5 * (d_haz_path1 + d_haz_path2),
         "interaction_I": interaction,
     }
+
+
+def verify_teacher_stop_logit_perturbation_invariance(
+    *,
+    vocab_size: int = 128,
+    stop_token_ids: Sequence[int] = (2, 3),
+    delta_nats: float = 4.0,
+    kd_ratio: float = 0.5,
+    max_hcd_rel_diff: float = 1.0e-5,
+    min_baseline_rel_diff: float = 1.0e-2,
+    seed: int = 20261219,
+) -> Dict[str, Any]:
+    """
+    Execute `Addendum 4C §2 Gate G2` / `Wave-5 §2 Demo-3 GO` invariance test:
+      - Perturb teacher stop logits `z_{T, S} <- z_{T, S} +/- delta_nats` (`+/- 4.0 nats`).
+      - Assert HCD (`stop_mode='keep'`, `kd_ratio=0.5`) student logit gradient relative L2 change `<= 1e-5`.
+      - Assert standard full-vocab `SKL` and `RKL` (`kd_ratio=0.5`) exhibit substantial gradient drift (`>= 1e-2`).
+    """
+    g = torch.Generator().manual_seed(int(seed))
+    bsz, seqlen = 2, 10
+    z_s_base = torch.randn((bsz, seqlen, int(vocab_size)), generator=g, dtype=torch.float32) * 1.2
+    z_t_base = torch.randn((bsz, seqlen, int(vocab_size)), generator=g, dtype=torch.float32) * 1.2
+    z_0_base = torch.randn((bsz, seqlen, int(vocab_size)), generator=g, dtype=torch.float32) * 1.2
+
+    stop_set = set(int(x) for x in stop_token_ids)
+    content_candidates = [i for i in range(int(vocab_size)) if i not in stop_set]
+    labels = torch.full((bsz, seqlen), -100, dtype=torch.long)
+    for b in range(bsz):
+        for t in range(2, seqlen - 1):
+            labels[b, t] = content_candidates[(b * seqlen + t) % len(content_candidates)]
+        labels[b, seqlen - 1] = min(stop_set)
+
+    def _grad_for(arm_mode: HcdArmObjective, obj: DistillationObjective, shift_val: float) -> torch.Tensor:
+        zs = z_s_base.clone().detach().requires_grad_(True)
+        zt = z_t_base.clone().detach()
+        if shift_val != 0.0:
+            for sid in stop_set:
+                zt[..., sid] = zt[..., sid] + float(shift_val)
+        out = compute_hcd_or_control_loss(
+            zs,
+            labels,
+            zt,
+            stop_token_ids=tuple(sorted(stop_set)),
+            orig_student_logits=z_0_base,
+            arm_mode=arm_mode,
+            content_objective=obj,
+            stop_mode="keep" if arm_mode == "hcd" else "free",
+            mu_stop=1.0 if arm_mode == "hcd" else 0.0,
+            kd_ratio=float(kd_ratio),
+        )
+        out.loss.backward()
+        assert zs.grad is not None
+        return zs.grad.detach().clone()
+
+    def _rel_l2(g_ref: torch.Tensor, g_pert: torch.Tensor) -> float:
+        denom = max(float(torch.linalg.vector_norm(g_ref).item()), 1e-12)
+        return float(torch.linalg.vector_norm(g_pert - g_ref).item()) / denom
+
+    g_hcd_0 = _grad_for("hcd", "skl", 0.0)
+    hcd_plus = _rel_l2(g_hcd_0, _grad_for("hcd", "skl", +abs(float(delta_nats))))
+    hcd_minus = _rel_l2(g_hcd_0, _grad_for("hcd", "skl", -abs(float(delta_nats))))
+
+    g_skl_0 = _grad_for("standard_kd", "skl", 0.0)
+    skl_plus = _rel_l2(g_skl_0, _grad_for("standard_kd", "skl", +abs(float(delta_nats))))
+    skl_minus = _rel_l2(g_skl_0, _grad_for("standard_kd", "skl", -abs(float(delta_nats))))
+
+    g_rkl_0 = _grad_for("standard_kd", "rkl", 0.0)
+    rkl_plus = _rel_l2(g_rkl_0, _grad_for("standard_kd", "rkl", +abs(float(delta_nats))))
+    rkl_minus = _rel_l2(g_rkl_0, _grad_for("standard_kd", "rkl", -abs(float(delta_nats))))
+
+    hcd_max_rel = max(hcd_plus, hcd_minus)
+    skl_max_rel = max(skl_plus, skl_minus)
+    rkl_max_rel = max(rkl_plus, rkl_minus)
+    if hcd_max_rel > float(max_hcd_rel_diff):
+        raise RuntimeError(
+            f"HCD +/-{delta_nats} nat teacher stop-logit gradient invariance FAILED: "
+            f"rel_diff={hcd_max_rel:.3e} > {max_hcd_rel_diff:.1e}"
+        )
+    if skl_max_rel < float(min_baseline_rel_diff) or rkl_max_rel < float(min_baseline_rel_diff):
+        raise RuntimeError(
+            f"Baseline SKL/RKL unexpectedly insensitive to +/-{delta_nats} nat stop shift: "
+            f"skl={skl_max_rel:.3e}, rkl={rkl_max_rel:.3e}"
+        )
+    return {
+        "delta_nats": float(delta_nats),
+        "kd_ratio": float(kd_ratio),
+        "hcd_rel_grad_diff_plus": hcd_plus,
+        "hcd_rel_grad_diff_minus": hcd_minus,
+        "hcd_max_rel_grad_diff": hcd_max_rel,
+        "skl_max_rel_grad_diff": skl_max_rel,
+        "rkl_max_rel_grad_diff": rkl_max_rel,
+        "invariance_gate_passed": True,
+    }
+
+
+def evaluate_above_lora_scaling_pareto_curve(
+    *,
+    hcd_first_answer_pct: float,
+    hcd_self_terminated_pct: float,
+    lora_scaling_points: Sequence[Tuple[float, float]],
+    min_self_terminated_pct: float = 32.9,
+    min_first_answer_pct: float = 60.5,
+    restores_stopping_pct: float = 40.4,
+) -> Dict[str, Any]:
+    """
+    Compare `(hcd_first_answer_pct, hcd_self_terminated_pct)` against the zero-training `K_chat` LoRA-scaling
+    curve `[(first_ans_pct_lam, self_term_pct_lam), ...]` (`Addendum 4C §2 Gate G2` / `Wave-5 §2 Demo-3 GO`).
+    """
+    if len(lora_scaling_points) < 2:
+        raise ValueError("lora_scaling_points requires at least 2 (first_answer_pct, self_terminated_pct) points.")
+    pts = sorted((float(x), float(y)) for x, y in lora_scaling_points)
+    x_h = float(hcd_first_answer_pct)
+    y_h = float(hcd_self_terminated_pct)
+
+    # Evaluate piecewise-linear baseline self-terminated accuracy at x = x_h (clamped cleanly at endpoints)
+    if x_h <= pts[0][0]:
+        interp_y = pts[0][1]
+    elif x_h >= pts[-1][0]:
+        interp_y = pts[-1][1]
+    else:
+        interp_y = pts[-1][1]
+        for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
+            if x0 <= x_h <= x1:
+                if abs(x1 - x0) < 1e-12:
+                    interp_y = max(y0, y1)
+                else:
+                    alpha = (x_h - x0) / (x1 - x0)
+                    interp_y = (1.0 - alpha) * y0 + alpha * y1
+                break
+
+    strictly_dominating_curve_pts = [p for p in pts if p[0] >= x_h and p[1] >= y_h]
+    above_curve = (y_h > interp_y) and (len(strictly_dominating_curve_pts) == 0)
+    meets_st = y_h >= float(min_self_terminated_pct)
+    meets_fa = x_h >= float(min_first_answer_pct)
+    return {
+        "hcd_first_answer_pct": x_h,
+        "hcd_self_terminated_pct": y_h,
+        "lora_curve_self_terminated_at_matched_first_answer_pct": float(interp_y),
+        "margin_above_lora_curve_pp": float(y_h - interp_y),
+        "strictly_above_lora_scaling_curve": bool(above_curve),
+        "meets_min_self_terminated_32p9": bool(meets_st),
+        "meets_min_first_answer_60p5": bool(meets_fa),
+        "qualifies_restores_stopping_40p4": bool(y_h >= float(restores_stopping_pct)),
+        "method_paper_go": bool(above_curve and meets_st and meets_fa),
+    }
+
+
+def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
+    """Resolve union of config, generation_config, and tokenizer EOS IDs without path-suffix assumptions."""
+    import json
+    from pathlib import Path
+
+    ids = set()
+    p = Path(str(model_path).rstrip("/\\"))
+
+    def _add_raw(v: Any) -> None:
+        if isinstance(v, int) and v >= 0:
+            ids.add(int(v))
+        elif isinstance(v, (list, tuple, set)):
+            ids.update(int(x) for x in v if isinstance(x, int) and x >= 0)
+
+    if p.is_dir():
+        for fn in ("config.json", "generation_config.json"):
+            fp = p / fn
+            if fp.is_file():
+                try:
+                    _add_raw(json.loads(fp.read_text(encoding="utf-8")).get("eos_token_id"))
+                except Exception:
+                    pass
+    try:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(model_path), local_files_only=p.exists())
+        _add_raw(getattr(tok, "eos_token_id", None))
+    except Exception:
+        pass
+    if not ids:
+        raise ValueError(f"Unable to resolve EOS token IDs for {model_path!r}")
+    return tuple(sorted(ids))
+
+
+def run_train_kd_with_hcd_loss_override(
+    train_kd_argv: Sequence[str],
+    *,
+    arm_mode: HcdArmObjective = "hcd",
+    content_objective: DistillationObjective = "skl",
+    stop_mode: HcdStopMode = "keep",
+    mu_stop: float = 1.0,
+    kl_orig_coef: float = 0.5,
+    explicit_stop_token_ids: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """
+    Execute locked `neo_modern.train_kd` (`625` steps, `eff_bsz=16`, cosine warmup, probe milestones,
+    bundle export, and `TRAIN_DONE.json`) while substituting `compute_hcd_or_control_loss` ONLY on
+    gradient-enabled training micro-batches (leaving `@torch.no_grad()` probe evaluation 100% standard
+    so `orchestrator.py` post-export probe CE parity passes unchanged!).
+    """
+    import json
+    from pathlib import Path
+
+    from . import train_kd as tkd
+
+    cfg = tkd.parse_args_to_config(list(train_kd_argv))
+    if explicit_stop_token_ids is not None:
+        union_stops = resolve_union_stop_ids(explicit_stop_token_ids)
+    else:
+        stu_stops = _collect_eos_ids_from_local_or_hub(cfg.student_model)
+        tea_stops = _collect_eos_ids_from_local_or_hub(cfg.teacher_model) if cfg.teacher_model else stu_stops
+        union_stops = resolve_union_stop_ids(stu_stops, tea_stops)
+
+    needs_orig = (arm_mode == "hcd" and stop_mode in ("keep", "mix")) or (
+        arm_mode in ("simpleopd_mask_kl", "c2_top10_stop_anchor")
+    )
+    stop_set_py = set(int(x) for x in union_stops)
+
+    orig_apply_param = tkd.apply_parameterization
+    orig_compute_kd = tkd.compute_chunked_kd_loss
+    orig_count_kd_toks = tkd._count_step_kd_tokens
+
+    state_holder: Dict[str, Any] = {
+        "cached_orig_logits": None,
+        "in_orig_forward": False,
+    }
+
+    def _patched_apply_parameterization(model: Any, *args: Any, **kwargs: Any) -> Any:
+        peft_m = orig_apply_param(model, *args, **kwargs)
+        if needs_orig and hasattr(peft_m, "disable_adapter"):
+            raw_fwd = peft_m.forward
+
+            def _wrapped_forward(*f_args: Any, **f_kwargs: Any) -> Any:
+                if (
+                    torch.is_grad_enabled()
+                    and not state_holder["in_orig_forward"]
+                    and state_holder["cached_orig_logits"] is None
+                ):
+                    state_holder["in_orig_forward"] = True
+                    was_tr = bool(peft_m.training)
+                    try:
+                        peft_m.eval()
+                        with torch.no_grad(), peft_m.disable_adapter():
+                            o_out = raw_fwd(*f_args, **f_kwargs)
+                            o_log = o_out.logits if hasattr(o_out, "logits") else o_out[0]
+                            state_holder["cached_orig_logits"] = o_log.detach()
+                    finally:
+                        if was_tr:
+                            peft_m.train()
+                        state_holder["in_orig_forward"] = False
+                return raw_fwd(*f_args, **f_kwargs)
+
+            peft_m.forward = _wrapped_forward  # type: ignore[method-assign]
+        return peft_m
+
+    def _patched_count_step_kd_tokens(
+        micro_batches: Sequence[Dict[str, torch.Tensor]],
+        device: torch.device,
+        eos_token_id: Optional[int],
+        ignore_index: int = -100,
+    ) -> torch.Tensor:
+        local_count = 0
+        for mb in micro_batches:
+            lbl = mb["labels"]
+            if lbl.size(1) >= 2:
+                shifted = lbl[:, 1:]
+                valid_m = shifted.ne(ignore_index)
+                if bool(valid_m.any().item()):
+                    y_v = shifted[valid_m]
+                    not_stop_m = torch.ones_like(y_v, dtype=torch.bool)
+                    for sid in stop_set_py:
+                        not_stop_m = not_stop_m & y_v.ne(sid)
+                    local_count += int(not_stop_m.sum().item())
+        t = torch.tensor(float(local_count), dtype=torch.float32, device=device)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM)
+        return t
+
+    def _patched_compute_chunked_kd_loss(
+        student_logits: torch.Tensor,
+        labels: torch.Tensor,
+        teacher_logits: Optional[torch.Tensor] = None,
+        *,
+        teacher_labels: Optional[torch.Tensor] = None,
+        objective: DistillationObjective = "skl",
+        kd_ratio: float = 0.5,
+        temperature: float = 1.0,
+        skew_beta: float = 0.1,
+        chunk_size: int = 128,
+        ignore_index: int = -100,
+        total_valid_tokens_in_step: Optional[float | torch.Tensor] = None,
+        total_kd_tokens_in_step: Optional[float | torch.Tensor] = None,
+        loss_scale: float = 1.0,
+        vocab_policy: str = "strict",
+        student_eos_token_id: Optional[int] = None,
+        teacher_eos_token_id: Optional[int] = None,
+        **extra_kw: Any,
+    ) -> DistillationLossOutput:
+        if (not torch.is_grad_enabled()) or (not student_logits.requires_grad) or teacher_logits is None:
+            state_holder["cached_orig_logits"] = None
+            return orig_compute_kd(
+                student_logits,
+                labels,
+                teacher_logits=teacher_logits,
+                teacher_labels=teacher_labels,
+                objective=objective,
+                kd_ratio=kd_ratio,
+                temperature=temperature,
+                skew_beta=skew_beta,
+                chunk_size=chunk_size,
+                ignore_index=ignore_index,
+                total_valid_tokens_in_step=total_valid_tokens_in_step,
+                total_kd_tokens_in_step=total_kd_tokens_in_step,
+                loss_scale=loss_scale,
+                vocab_policy=vocab_policy,  # type: ignore[arg-type]
+                student_eos_token_id=student_eos_token_id,
+                teacher_eos_token_id=teacher_eos_token_id,
+                **extra_kw,
+            )
+
+        o_logits = state_holder["cached_orig_logits"]
+        state_holder["cached_orig_logits"] = None
+        if needs_orig and o_logits is None:
+            raise RuntimeError(f"Missing cached orig_student_logits for HCD arm_mode={arm_mode!r} stop_mode={stop_mode!r}!")
+
+        s_use = student_logits
+        t_use = teacher_logits
+        o_use = o_logits
+        if s_use.size(-1) != t_use.size(-1):
+            if vocab_policy != "truncate_shared":
+                raise ValueError(f"Vocab mismatch student={s_use.size(-1)} vs teacher={t_use.size(-1)} under vocab_policy={vocab_policy!r}")
+            v_min = min(int(s_use.size(-1)), int(t_use.size(-1)))
+            s_use = s_use[..., :v_min]
+            t_use = t_use[..., :v_min]
+            if o_use is not None:
+                o_use = o_use[..., :v_min]
+
+        if (
+            cfg.remap_teacher_eos
+            and student_eos_token_id is not None
+            and teacher_eos_token_id is not None
+            and int(student_eos_token_id) != int(teacher_eos_token_id)
+            and int(teacher_eos_token_id) < t_use.size(-1)
+            and int(student_eos_token_id) < t_use.size(-1)
+        ):
+            t_use = remap_teacher_eos_logits(t_use, int(student_eos_token_id), int(teacher_eos_token_id))
+
+        active_stops = tuple(sid for sid in union_stops if sid < s_use.size(-1))
+        hcd_out = compute_hcd_or_control_loss(
+            s_use,
+            labels,
+            t_use,
+            stop_token_ids=active_stops,
+            teacher_labels=teacher_labels,
+            orig_student_logits=o_use,
+            arm_mode=arm_mode,
+            content_objective=content_objective,
+            stop_mode=stop_mode,
+            mu_stop=float(mu_stop),
+            skew_beta=float(skew_beta),
+            kd_ratio=float(kd_ratio),
+            temperature=float(temperature),
+            kl_orig_coef=float(kl_orig_coef),
+            chunk_size=int(chunk_size),
+            ignore_index=int(ignore_index),
+            shift_inputs=True,
+            total_valid_tokens_in_step=total_valid_tokens_in_step,
+            total_content_tokens_in_step=total_kd_tokens_in_step,
+            loss_scale=float(loss_scale),
+        )
+        assert hcd_out.ce_sum is not None and hcd_out.kd_sum is not None
+        return DistillationLossOutput(
+            loss=hcd_out.loss,
+            ce_loss=hcd_out.ce_loss,
+            kd_loss=(hcd_out.content_loss + hcd_out.stop_loss).detach(),
+            valid_tokens=hcd_out.valid_tokens,
+            ce_sum=hcd_out.ce_sum,
+            kd_sum=hcd_out.kd_sum,
+            kd_tokens=hcd_out.content_tokens,
+        )
+
+    tkd.apply_parameterization = _patched_apply_parameterization  # type: ignore[assignment]
+    tkd.compute_chunked_kd_loss = _patched_compute_chunked_kd_loss  # type: ignore[assignment]
+    tkd._count_step_kd_tokens = _patched_count_step_kd_tokens  # type: ignore[assignment]
+    try:
+        res = tkd.run_training(cfg)
+    finally:
+        tkd.apply_parameterization = orig_apply_param  # type: ignore[assignment]
+        tkd.compute_chunked_kd_loss = orig_compute_kd  # type: ignore[assignment]
+        tkd._count_step_kd_tokens = orig_count_kd_toks  # type: ignore[assignment]
+
+    out_d = Path(cfg.output_dir)
+    hcd_meta = {
+        "run_id": cfg.run_id,
+        "spec_hash": cfg.spec_hash,
+        "hcd_driver_version": "addendum4c_v1.3",
+        "arm_mode": arm_mode,
+        "content_objective": content_objective,
+        "stop_mode": stop_mode,
+        "mu_stop": float(mu_stop),
+        "kl_orig_coef": float(kl_orig_coef),
+        "kd_ratio": float(cfg.kd_ratio),
+        "teacher_chat_prefix_align": bool(cfg.teacher_chat_prefix_align),
+        "union_stop_ids": list(union_stops),
+    }
+    (out_d / "hcd_arm_config.json").write_text(json.dumps(hcd_meta, indent=2) + "\n", encoding="utf-8")
+    return res
+
+
+def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+    import sys
+
+    from .step3_scale_crossfamily_fleet import verify_step3_preregistration_binding
+
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--" not in raw:
+        raise ValueError("Usage: python -m neo_modern.hcd [--arm_mode hcd ...] -- <train_kd args>")
+    sep = raw.index("--")
+    own_argv, tkd_argv = raw[:sep], raw[sep + 1 :]
+
+    p = argparse.ArgumentParser(description="HCD & Stop-Shift Control Wrapper over Locked train_kd.py")
+    p.add_argument("--arm_mode", default="hcd", choices=["hcd", "standard_kd", "jsd_0p1", "simpleopd_mask_kl", "c2_top10_stop_anchor"])
+    p.add_argument("--content_objective", default="skl", choices=["fkl", "rkl", "skl", "jsd"])
+    p.add_argument("--stop_mode", default="keep", choices=["keep", "label", "mix", "free"])
+    p.add_argument("--mu_stop", type=float, default=1.0)
+    p.add_argument("--kl_orig_coef", type=float, default=0.5)
+    args = p.parse_args(own_argv)
+
+    verify_step3_preregistration_binding()
+    run_train_kd_with_hcd_loss_override(
+        tkd_argv,
+        arm_mode=args.arm_mode,  # type: ignore[arg-type]
+        content_objective=args.content_objective,  # type: ignore[arg-type]
+        stop_mode=args.stop_mode,  # type: ignore[arg-type]
+        mu_stop=args.mu_stop,
+        kl_orig_coef=args.kl_orig_coef,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

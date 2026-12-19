@@ -73,7 +73,12 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.2"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3"
+BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
+    "P1_QWEN3_8B_FROM_32B",
+    "P3_LLAMA31_8B",
+)
+BATCH04_METHOD_EXTENSION_SEEDS: Tuple[int, ...] = (31001, 31002)
 
 LLAMA31_STOP_TOKENS: Dict[str, int] = {
     "end_of_text_128001": 128001,
@@ -135,7 +140,7 @@ def build_whitelisted_offline_worker_env(
     *,
     work_dir: Path,
     slot: LogicalGpuSlot,
-    vllm_v1_multiprocessing: str = "1",
+    vllm_v1_multiprocessing: str = "0",
     orch_vllm_util: str = "0.55",
     extra_env: Optional[Mapping[str, str]] = None,
     rpc_root_dir: Path = Path("/var/tmp"),
@@ -261,6 +266,149 @@ def resolve_selected_pillars(pillar_filter: str) -> List[Step3PillarConfig]:
     return selected
 
 
+def is_hcd_batch04_spec(sp: ExperimentSpec) -> bool:
+    """Return True iff `sp` is a Batch-04 `Arm HCD` (`_armHCD_`) two-channel hazard-contrastive spec."""
+    return "_armHCD_" in str(sp.run_id)
+
+
+def build_batch04_extended_step3_specs(
+    *,
+    local_models_root: Optional[Path] = None,
+    max_steps: int = 625,
+    include_method_extension: bool = True,
+) -> List[ExperimentSpec]:
+    """
+    Build the `Batch-04 v1.3` (`Addendum 4C §2 Gate G4` / `Wave-5 §1.6, §2`) specification registry:
+      - Inherits all 21 locked `Step-3` diagnostic specs untouched (`build_step3_specs`).
+      - Appends 2-seed (`31001, 31002`) `Arm P` (chat-template prefix only, `eos_kd_mode='standard'`),
+        2-seed (`31001, 31002`) `Arm HCD` (chat-aligned teacher content SKL + `Orig` stop-hazard anchor, `kd_ratio=0.5`),
+        and `Arm K_chat` seed-2 (`31002`, matching existing `31001`) on `P1 (Qwen3-8B <- 32B)` and `P3 (Llama-3.1-8B)`
+        (`21 + 10 = 31` total runs).
+    """
+    specs = list(build_step3_specs(local_models_root=local_models_root, max_steps=max_steps))
+    if not include_method_extension:
+        return specs
+
+    seen_ids = {sp.run_id for sp in specs}
+    pillar_slug_map = {
+        "P1_QWEN3_8B_FROM_32B": "qwen3_8b_base_from32b",
+        "P3_LLAMA31_8B": "llama31_8b_base",
+    }
+
+    for pid in BATCH04_METHOD_EXTENSION_PILLARS:
+        pil = PILLARS_BY_ID[pid]
+        slug = pillar_slug_map[pid]
+        stu_ref = (
+            os.path.abspath(str(local_models_root / pil.student_local_alias))
+            if local_models_root is not None
+            else pil.student_repo_id
+        )
+        tea_ref = (
+            os.path.abspath(str(local_models_root / pil.teacher_local_alias))
+            if local_models_root is not None
+            else pil.teacher_repo_id
+        )
+
+        def _append_ext(run_id_s: str, eos_mode: str, note_s: str, sd_val: int) -> None:
+            if run_id_s in seen_ids:
+                return
+            sp = ExperimentSpec(
+                run_id=run_id_s,
+                tier="tier1",
+                stage="stage3_h200_scale_crossfamily",
+                batch_group=pil.pillar_id,
+                dataset_tag=pil.teacher_t_dataset_tag,
+                probe_tag=pil.probe_tag,
+                teacher_model=tea_ref,
+                student_model=stu_ref,
+                parameterization="lora",
+                scaling_rule="alpha_2r",
+                lora_rank=8,
+                ref_rank=64,
+                ref_scaling=2.0,
+                learning_rate=2e-5,
+                objective="skl",
+                kd_ratio=0.5,
+                skew_beta=0.1,
+                cutoff_len=4096,
+                seed=int(sd_val),
+                max_steps=int(max_steps),
+                num_epochs=1.0,
+                eos_kd_mode=eos_mode,  # type: ignore[arg-type]
+                teacher_chat_prefix_align=True,
+                remap_teacher_eos=True,
+                retain_adapter=True,
+                retain_lora_adapter=True,
+                disallow_oom_mb_backoff=True,
+                require_min_vram_gib=80,
+                include_zebralogic=False,
+                notes=note_s,
+            )
+            sp.spec_hash = compute_spec_hash(sp)
+            seen_ids.add(sp.run_id)
+            specs.append(sp)
+
+        for sd in BATCH04_METHOD_EXTENSION_SEEDS:
+            _append_ext(
+                f"s3_{slug}_armP_r8_lr2e-05_s{sd}",
+                "standard",
+                f"{pil.pillar_id} Arm P (seed {sd}): Chat-prefix aligned teacher SKL + standard EOS (Addendum 4C Gate G4)",
+                sd,
+            )
+            _append_ext(
+                f"s3_{slug}_armHCD_r8_lr2e-05_s{sd}",
+                "masked",
+                f"{pil.pillar_id} Arm HCD (seed {sd}): Two-channel content SKL + Orig stop-hazard anchor (k=0.5, Addendum 4C Gate G4)",
+                sd,
+            )
+            if sd != 31001:
+                _append_ext(
+                    f"s3_{slug}_armKchat_r8_lr2e-05_s{sd}",
+                    "ce_only",
+                    f"{pil.pillar_id} Arm K_chat (r=8, seed {sd}): Matched 2nd seed for HCD vs max(P, K_chat) Gate G4",
+                    sd,
+                )
+    return specs
+
+
+def _build_batch04_train_cli_for_spec(
+    sp: ExperimentSpec,
+    *,
+    pillar: Step3PillarConfig,
+    dataset_jsonl: Path,
+    probe_jsonl: Path,
+    run_out_dir: Path,
+) -> List[str]:
+    """Build offline training CLI, routing `_armHCD_` specs through `neo_modern.hcd` over locked `train_kd.py`."""
+    base_cmd = _build_train_kd_cli_for_spec(
+        sp,
+        pillar=pillar,
+        dataset_jsonl=dataset_jsonl,
+        probe_jsonl=probe_jsonl,
+        run_out_dir=run_out_dir,
+    )
+    if not is_hcd_batch04_spec(sp):
+        return base_cmd
+    # base_cmd starts with `[sys.executable, "-u", "-m", "neo_modern.train_kd", ...flags...]`
+    tkd_flags = base_cmd[4:]
+    return [
+        sys.executable,
+        "-u",
+        "-m",
+        "neo_modern.hcd",
+        "--arm_mode",
+        "hcd",
+        "--content_objective",
+        "skl",
+        "--stop_mode",
+        "keep",
+        "--mu_stop",
+        "1.0",
+        "--",
+        *tkd_flags,
+    ]
+
+
 def plan_2gpu_lane_for_pillar(
     pillar: Step3PillarConfig,
     specs: Sequence[ExperimentSpec],
@@ -276,6 +424,8 @@ def plan_2gpu_lane_for_pillar(
 
     def _w(sp: ExperimentSpec) -> float:
         w = 1.25 if sp.objective != "ce" else 1.0
+        if is_hcd_batch04_spec(sp):
+            w *= 1.15
         if sp.lora_rank >= 64:
             w *= 1.15
         return w
@@ -362,6 +512,7 @@ def check_prestaged_pillar_models_and_corpora(
     *,
     load_tokenizers: bool = False,
     expected_manifest_sha256: str = "",
+    require_official_bfcl: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, List[int]], Dict[str, str], Dict[str, str]]:
     """Verify complete model weight shards and pillar-required corpora/probes/Heldout-1600."""
     missing_reasons: List[str] = []
@@ -425,6 +576,13 @@ def check_prestaged_pillar_models_and_corpora(
             if act_c_sha != exp_c_sha:
                 raise RuntimeError(f"Corpus SHA-256 mismatch on {fn}: disk={act_c_sha} != manifest={exp_c_sha}")
             verified_corp[fn] = act_c_sha
+
+    if require_official_bfcl:
+        bfcl_p = corp_dir / "bfcl_simple.jsonl"
+        if not bfcl_p.is_file() or bfcl_p.stat().st_size == 0:
+            missing_reasons.append("corpus:bfcl_simple.jsonl (mandatory official BFCL file missing)")
+        else:
+            verified_corp["bfcl_simple.jsonl"] = hashlib.sha256(bfcl_p.read_bytes()).hexdigest()
 
     return (len(missing_reasons) == 0), missing_reasons, verified_eos, model_shas, verified_corp
 
@@ -578,7 +736,13 @@ def _internal_bfcl_and_stop_mass_worker(req_json_path: Path) -> None:
         return res
 
     bfcl_p = Path(kw["bfcl_jsonl"]) if kw.get("bfcl_jsonl") else None
-    doc = evaluate_model_on_bfcl_three_score_hf_or_vllm(_gen, run_id=str(kw["run_id"]), bfcl_jsonl_path=bfcl_p)
+    req_official_bfcl = bool(kw.get("require_official_bfcl", False))
+    doc = evaluate_model_on_bfcl_three_score_hf_or_vllm(
+        _gen,
+        run_id=str(kw["run_id"]),
+        bfcl_jsonl_path=bfcl_p,
+        require_official_file=req_official_bfcl,
+    )
     hw = _collect_hardware_and_stack_provenance()
     eval_uuid = _extract_single_assigned_gpu_uuid_from_hw(hw, f"BFCL worker ({kw['run_id']})")
     doc["hardware_and_stack"] = hw
@@ -657,6 +821,7 @@ def _is_valid_cached_bfcl_json(
     expected_prov: Mapping[str, Any],
     require_llama_stop_mass: bool,
     max_llama_probe_rows: int = 64,
+    require_official_bfcl_source: bool = False,
 ) -> bool:
     """
     Authenticate body fields, exact ordered `expected_item_ids`, `Score C => ended_with_eos`, recomputed
@@ -673,6 +838,8 @@ def _is_valid_cached_bfcl_json(
             or cached.get("eval_gpu_uuid") != slot_gpu_uuid
             or cached.get("cache_provenance") != dict(expected_prov)
         ):
+            return False
+        if require_official_bfcl_source and cached.get("benchmark_source") == "embedded_synthetic_tool_ast_60":
             return False
         exp_ids = [str(x) for x in expected_item_ids]
         n_items = int(cached.get("num_items", 0))
@@ -765,6 +932,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
     llama_probe_jsonl: Optional[Path] = None,
     llama_probe_sha256: str = "",
     max_lora_rank: int = 64,
+    require_official_bfcl: bool = True,
 ) -> Path:
     """Launch `--_internal_bfcl_worker` with full cryptographic cache provenance & isolated PEFT export."""
     out_json = out_dir / f"bfcl_three_score_{run_id}.json"
@@ -791,6 +959,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
         expected_prov=expected_prov,
         require_llama_stop_mass=has_llama_probe,
         max_llama_probe_rows=max_pr_rows,
+        require_official_bfcl_source=require_official_bfcl,
     ):
         return out_json
     out_json.unlink(missing_ok=True)
@@ -810,6 +979,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
             "out_json": str(out_json),
             "peft_dir": str(peft_tmp) if peft_tmp is not None else None,
             "bfcl_jsonl": str(bfcl_jsonl_path) if (bfcl_jsonl_path and bfcl_jsonl_path.is_file()) else None,
+            "require_official_bfcl": bool(require_official_bfcl),
             "llama_probe_jsonl": str(llama_probe_jsonl) if has_llama_probe else None,
             "max_lora_rank": int(max_lora_rank),
             "expected_cache_provenance": expected_prov,
@@ -818,7 +988,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
         env_b = build_whitelisted_offline_worker_env(
             work_dir=work_dir,
             slot=slot,
-            vllm_v1_multiprocessing="1",
+            vllm_v1_multiprocessing="0",
             orch_vllm_util="0.55",
         )
         _run_local_offline_subprocess(
@@ -846,6 +1016,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
         expected_prov=expected_prov,
         require_llama_stop_mass=has_llama_probe,
         max_llama_probe_rows=max_pr_rows,
+        require_official_bfcl_source=require_official_bfcl,
     ):
         raise RuntimeError(f"Post-eval BFCL output verification failed on {run_id}!")
     return out_json
@@ -859,17 +1030,27 @@ def run_batch04_pillar_lane(
     output_root: Path,
     slots: Sequence[LogicalGpuSlot],
     is_smoke: bool = False,
-    allow_skip_missing_gated_llama: bool = True,
+    allow_skip_missing_gated_llama: bool = False,
     allow_single_gpu_lane: bool = False,
     verify_offline_datasets_preflight: bool = True,
+    include_method_extension: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute one 2-GPU pillar lane strictly `--local_only`:
       - Requires `len(slots) == 2` by default (`Astra R2 #15`: rejects accidental 1-GPU or un-sliced 8-GPU lane binding)
         and verifies distinct physical GPU UUIDs (`canon_uuid != bfcl_uuid`) BEFORE training starts!
+      - Enforces `Addendum 4C §2 Gate G4` (`Wave-5 §2`) non-negotiable integrity gates:
+        1. `vllm_v1_multiprocessing="0"` on all evaluation subprocesses.
+        2. Formal (non-smoke) lanes strictly forbid `allow_skip_missing_gated_llama` (`P3_LLAMA31_8B` mandatory!).
+        3. Formal (non-smoke) lanes strictly require pre-staged official `bfcl_simple.jsonl` (zero synthetic fallback!).
     """
     verify_step3_preregistration_binding()
     scrub_process_secret_env()
+    if allow_skip_missing_gated_llama and not is_smoke:
+        raise ValueError(
+            "`allow_skip_missing_gated_llama=True` is strictly prohibited outside `is_smoke=True` (`Addendum 4C §2 Gate G4`); "
+            "formal Batch-04 production runs MUST pre-stage complete P3_LLAMA31_8B weights!"
+        )
     if allow_single_gpu_lane and not is_smoke:
         raise ValueError(
             "`--allow_single_gpu_lane` is restricted strictly to `is_smoke=True` (`llmneo_smoke_step3`); "
@@ -895,10 +1076,10 @@ def run_batch04_pillar_lane(
     bfcl_jsonl = corp_dir / "bfcl_simple.jsonl"
 
     all_present, missing_reasons, verified_eos, model_shas, verified_corp_shas = check_prestaged_pillar_models_and_corpora(
-        pillar, models_root, corp_dir, load_tokenizers=False
+        pillar, models_root, corp_dir, load_tokenizers=False, require_official_bfcl=(not is_smoke)
     )
     if not all_present:
-        if pillar.pillar_id == "P3_LLAMA31_8B" and allow_skip_missing_gated_llama:
+        if pillar.pillar_id == "P3_LLAMA31_8B" and allow_skip_missing_gated_llama and is_smoke:
             skip_status = (
                 "SMOKE_SINGLE_GPU_DEBUG_ONLY"
                 if (is_smoke and (allow_single_gpu_lane or len(slots) == 1))
@@ -921,7 +1102,7 @@ def run_batch04_pillar_lane(
         )
 
     _, _, verified_eos, model_shas, verified_corp_shas = check_prestaged_pillar_models_and_corpora(
-        pillar, models_root, corp_dir, load_tokenizers=True
+        pillar, models_root, corp_dir, load_tokenizers=True, require_official_bfcl=(not is_smoke)
     )
     bind_and_verify_prestaged_hf_cache(
         w_dir, pre_dir, slot=slots[0], verify_offline_datasets=verify_offline_datasets_preflight
@@ -933,7 +1114,11 @@ def run_batch04_pillar_lane(
         raise RuntimeError(f"Lane slots mapped to duplicate physical GPU UUIDs before training: {probed_slot_uuids}!")
 
     target_steps = 4 if is_smoke else 625
-    all_specs = build_step3_specs(local_models_root=models_root, max_steps=target_steps)
+    all_specs = build_batch04_extended_step3_specs(
+        local_models_root=models_root,
+        max_steps=target_steps,
+        include_method_extension=include_method_extension,
+    )
     pillar_specs = [sp for sp in all_specs if sp.batch_group == pillar.pillar_id]
     if is_smoke:
         kd_smoke = [sp for sp in pillar_specs if "armKchat_r8" in sp.run_id]
@@ -974,7 +1159,8 @@ def run_batch04_pillar_lane(
             td_p = rdir / "TRAIN_DONE.json"
             w_p = rdir / "adapter_weights.safetensors"
             b_dig_p = rdir / "step3_bundle_digests.json"
-            if td_p.is_file() and w_p.is_file():
+            hcd_cfg_ok = (not is_hcd_batch04_spec(sp)) or (rdir / "hcd_arm_config.json").is_file()
+            if td_p.is_file() and w_p.is_file() and hcd_cfg_ok:
                 td_doc = json.loads(td_p.read_text(encoding="utf-8"))
                 act_fw = compute_model_dir_weights_sha256(w_p)
                 if (
@@ -990,13 +1176,15 @@ def run_batch04_pillar_lane(
             env_tr = build_whitelisted_offline_worker_env(
                 work_dir=w_dir,
                 slot=slot,
-                vllm_v1_multiprocessing="1",
+                vllm_v1_multiprocessing="0",
                 extra_env={
                     "NEO_EXPECTED_DATASET_SHA256": exp_ds_sha,
                     "NEO_EXPECTED_PROBE_SHA256": exp_pr_sha,
                 },
             )
-            cmd_tr = _build_train_kd_cli_for_spec(sp, pillar=pillar, dataset_jsonl=ds_p, probe_jsonl=pr_p, run_out_dir=rdir)
+            cmd_tr = _build_batch04_train_cli_for_spec(
+                sp, pillar=pillar, dataset_jsonl=ds_p, probe_jsonl=pr_p, run_out_dir=rdir
+            )
             _run_local_offline_subprocess(
                 cmd_tr,
                 env=env_tr,
@@ -1041,7 +1229,10 @@ def run_batch04_pillar_lane(
         orig_p0_spec.eval_limit = 16
         orig_p0_spec.spec_hash = compute_spec_hash(orig_p0_spec)
 
-    bfcl_items_loaded, bfcl_ds_sha, _ = load_bfcl_slice(bfcl_jsonl if bfcl_jsonl.is_file() else None)
+    bfcl_items_loaded, bfcl_ds_sha, _ = load_bfcl_slice(
+        bfcl_jsonl if bfcl_jsonl.is_file() else None,
+        require_official_file=(not is_smoke),
+    )
     bfcl_item_ids = [it.item_id for it in bfcl_items_loaded]
 
     def _run_canonical_evals_on_slot0() -> str:
@@ -1056,7 +1247,7 @@ def run_batch04_pillar_lane(
             env_p0 = build_whitelisted_offline_worker_env(
                 work_dir=w_dir,
                 slot=canon_slot,
-                vllm_v1_multiprocessing="1",
+                vllm_v1_multiprocessing="0",
                 orch_vllm_util="0.55",
                 extra_env={"NEO_ALLOW_80G_ALL_STAGE2": "1", "NEO_ALLOW_94G_FOR_130G_SPECS": "1"},
             )
@@ -1134,7 +1325,7 @@ def run_batch04_pillar_lane(
             for stale_a in res_dir.glob(f"audit_*_{rid}.json"):
                 if stale_a.is_file():
                     stale_a.unlink(missing_ok=True)
-            env_a = build_whitelisted_offline_worker_env(work_dir=w_dir, slot=canon_slot, vllm_v1_multiprocessing="1")
+            env_a = build_whitelisted_offline_worker_env(work_dir=w_dir, slot=canon_slot, vllm_v1_multiprocessing="0")
             payload = json.dumps(
                 {
                     "model_path": str(m_path),
@@ -1233,6 +1424,7 @@ def run_batch04_pillar_lane(
                 llama_probe_jsonl=llama_pr,
                 llama_probe_sha256=llama_pr_sha,
                 max_lora_rank=max_r,
+                require_official_bfcl=(not is_smoke),
             )
             b_doc = export_verified_json_copy(out_b, lane_out / out_b.name)
             if str(b_doc.get("eval_gpu_uuid") or "") != u1:
@@ -1336,7 +1528,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--output_root", default="/var/tmp/neo_batch04_work/outputs")
     p.add_argument("--pillar_filter", default="ALL")
     p.add_argument("--probe_unmasked_device_count", type=int, default=None)
-    p.add_argument("--strict_fail_on_missing_llama", action="store_true")
+    p.add_argument("--strict_fail_on_missing_llama", action="store_true", help="Default in formal runs; forces fail in smoke too")
+    p.add_argument("--diagnosis_only_21_specs", action="store_true", help="Disable +10 P/HCD/Kchat-s2 method extension")
     p.add_argument("--allow_single_gpu_lane", action="store_true")
     p.add_argument("--_internal_bfcl_worker", default="", help=argparse.SUPPRESS)
     return p
@@ -1374,7 +1567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         execution_mode="node_pool",
         probed_device_count=args.probe_unmasked_device_count,
     )
-    specs = build_step3_specs()
+    specs = build_batch04_extended_step3_specs(include_method_extension=(not args.diagnosis_only_21_specs))
 
     if args.task == "print_lane_plan":
         lane_plans = {}
@@ -1409,6 +1602,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise ValueError("Batch-04 execution tasks require `--local_only` to enforce zero external network I/O!")
 
     is_smoke = args.task == "llmneo_smoke_step3"
+    allow_skip_llama_eff = bool(is_smoke and (not args.strict_fail_on_missing_llama))
     if (args.task in ("llmneo_step3_all_8gpu", "llmneo_smoke_step3")) and len(pillars) == 4 and len(slots) == 8:
         lane_summaries: Dict[str, Any] = {}
 
@@ -1432,8 +1626,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_root=out_root,
                 slots=lane_slots,
                 is_smoke=is_smoke,
-                allow_skip_missing_gated_llama=(not args.strict_fail_on_missing_llama),
+                allow_skip_missing_gated_llama=allow_skip_llama_eff,
                 allow_single_gpu_lane=bool(args.allow_single_gpu_lane),
+                include_method_extension=(not args.diagnosis_only_21_specs),
             )
             return pil.pillar_id, rep
 
@@ -1455,16 +1650,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_root=out_root,
                 slots=slots,
                 is_smoke=is_smoke,
-                allow_skip_missing_gated_llama=(not args.strict_fail_on_missing_llama),
+                allow_skip_missing_gated_llama=allow_skip_llama_eff,
                 allow_single_gpu_lane=bool(args.allow_single_gpu_lane),
+                include_method_extension=(not args.diagnosis_only_21_specs),
             )
 
     out_sub = (out_root / "smoke_isolated") if is_smoke else out_root
     is_single_gpu_debug = bool(args.allow_single_gpu_lane or len(slots) == 1)
-    all_ok = (not is_single_gpu_debug) and all(
-        rep.get("status") in ("ACCEPTANCE_OK", "SKIPPED_NO_GATED_TOKEN") for rep in lane_summaries.values()
-    )
-    master_status = "ACCEPTANCE_OK" if all_ok else "SMOKE_SINGLE_GPU_DEBUG_ONLY"
+    any_skipped_llama = any(rep.get("status") == "SKIPPED_NO_GATED_TOKEN" for rep in lane_summaries.values())
+    all_ok = (not is_single_gpu_debug) and all(rep.get("status") == "ACCEPTANCE_OK" for rep in lane_summaries.values())
+    if all_ok:
+        master_status = "ACCEPTANCE_OK"
+    elif is_single_gpu_debug:
+        master_status = "SMOKE_SINGLE_GPU_DEBUG_ONLY"
+    elif any_skipped_llama:
+        master_status = "INCOMPLETE_SKIPPED_NO_GATED_LLAMA"
+    else:
+        master_status = "SMOKE_OR_PARTIAL_INCOMPLETE"
     master_out = write_strict_acceptance_json(
         out_sub / f"{args.task}_master" / "acceptance_summary.json",
         {

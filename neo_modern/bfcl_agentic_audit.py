@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 @dataclass(frozen=True)
 class BfclSimpleItem:
-    """Single-turn function-calling evaluation item with typed AST ground truth."""
+    """Single-turn function-calling evaluation item with typed AST ground truth (normalized or official Gorilla BFCL)."""
 
     item_id: str
     domain: str
@@ -32,6 +32,7 @@ class BfclSimpleItem:
     expected_func_name: str
     expected_args: Dict[str, Any]
     required_keys: Tuple[str, ...]
+    expected_arg_candidates: Optional[Dict[str, Tuple[Any, ...]]] = None
 
 
 def build_embedded_canonical_bfcl_slice() -> List[BfclSimpleItem]:
@@ -324,32 +325,117 @@ def build_embedded_canonical_bfcl_slice() -> List[BfclSimpleItem]:
     return items
 
 
-def load_bfcl_slice(jsonl_path: Optional[Path] = None) -> Tuple[List[BfclSimpleItem], str, str]:
+def _extract_gorilla_user_query(raw_q: Any) -> str:
+    """Extract user utterance from Gorilla BFCL `question` (`[[{'role': 'user', 'content': ...}]]` or str)."""
+    if isinstance(raw_q, str):
+        return raw_q.strip()
+    if isinstance(raw_q, (list, tuple)):
+        parts: List[str] = []
+        for turn in raw_q:
+            if isinstance(turn, (list, tuple)):
+                for msg in turn:
+                    if isinstance(msg, Mapping) and str(msg.get("content", "")).strip():
+                        parts.append(str(msg["content"]).strip())
+            elif isinstance(turn, Mapping) and str(turn.get("content", "")).strip():
+                parts.append(str(turn["content"]).strip())
+        if parts:
+            return "\n".join(parts)
+    raise ValueError(f"Unsupported Gorilla BFCL `question` structure: {raw_q!r}")
+
+
+def _parse_single_bfcl_jsonl_row(row: Mapping[str, Any]) -> Tuple[BfclSimpleItem, bool]:
+    """Parse either normalized `BfclSimpleItem` dict or official Gorilla BFCL (`id, question, function, ground_truth`)."""
+    if "question" in row and "function" in row and "ground_truth" in row:
+        iid = str(row.get("id") or row.get("item_id") or "")
+        if not iid:
+            raise ValueError(f"Official BFCL row missing `id`: {row!r}")
+        u_query = _extract_gorilla_user_query(row["question"])
+        raw_funcs = row["function"]
+        tools = tuple(dict(f) for f in (raw_funcs if isinstance(raw_funcs, (list, tuple)) else [raw_funcs]))
+        gt_raw = row["ground_truth"]
+        gt_entry = gt_raw[0] if isinstance(gt_raw, (list, tuple)) and gt_raw else gt_raw
+        if not isinstance(gt_entry, Mapping) or len(gt_entry) != 1:
+            raise ValueError(f"Expected single-function Gorilla BFCL `ground_truth` dict on {iid}, got {gt_raw!r}")
+        exp_fn, raw_arg_map = next(iter(gt_entry.items()))
+        if not isinstance(raw_arg_map, Mapping):
+            raise ValueError(f"Malformed Gorilla BFCL ground_truth args on {iid}: {raw_arg_map!r}")
+        cand_map: Dict[str, Tuple[Any, ...]] = {}
+        primary_args: Dict[str, Any] = {}
+        req_keys: List[str] = []
+        for ak, av in raw_arg_map.items():
+            cands = tuple(av) if isinstance(av, list) else (av,)
+            if not cands:
+                cands = ("",)
+            cand_map[str(ak)] = cands
+            non_empty = [c for c in cands if c != "" and c is not None]
+            primary_args[str(ak)] = non_empty[0] if non_empty else cands[0]
+            if "" not in cands and None not in cands:
+                req_keys.append(str(ak))
+        return (
+            BfclSimpleItem(
+                item_id=iid,
+                domain=str(row.get("domain") or iid.split("_")[0] or "bfcl_simple"),
+                user_query=u_query,
+                tools_schema=tools,
+                expected_func_name=str(exp_fn),
+                expected_args=primary_args,
+                required_keys=tuple(sorted(req_keys)),
+                expected_arg_candidates=cand_map,
+            ),
+            True,
+        )
+
+    return (
+        BfclSimpleItem(
+            item_id=str(row["item_id"]),
+            domain=str(row.get("domain", "general")),
+            user_query=str(row["user_query"]),
+            tools_schema=tuple(row["tools_schema"]),
+            expected_func_name=str(row["expected_func_name"]),
+            expected_args=dict(row["expected_args"]),
+            required_keys=tuple(row.get("required_keys") or sorted(row["expected_args"].keys())),
+            expected_arg_candidates=(
+                {str(k): tuple(v) for k, v in row["expected_arg_candidates"].items()}
+                if isinstance(row.get("expected_arg_candidates"), Mapping)
+                else None
+            ),
+        ),
+        False,
+    )
+
+
+def load_bfcl_slice(
+    jsonl_path: Optional[Path] = None,
+    *,
+    require_official_file: bool = False,
+) -> Tuple[List[BfclSimpleItem], str, str]:
     """
-    Load pre-staged `bfcl_simple.jsonl` if provided (`"prestaged_bfcl_simple_jsonl"`), else use the
-    deterministic 60-item embedded tool-AST slice (`"embedded_synthetic_tool_ast_60"`).
-    Returns `(items, sha256_hex, benchmark_source)`.
+    Load pre-staged `bfcl_simple.jsonl` (official Gorilla BFCL or normalized JSONL).
+    When `require_official_file=True` (formal non-smoke `Batch-04` acceptance, `Addendum 4C §2 Gate G4`),
+    fails closed if `jsonl_path` is missing instead of silently falling back to `embedded_synthetic_tool_ast_60`.
     """
     if jsonl_path is not None and Path(jsonl_path).is_file():
         raw_bytes = Path(jsonl_path).read_bytes()
         digest = hashlib.sha256(raw_bytes).hexdigest()
         items: List[BfclSimpleItem] = []
+        saw_gorilla = False
         for line in raw_bytes.decode("utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
-            items.append(
-                BfclSimpleItem(
-                    item_id=str(row["item_id"]),
-                    domain=str(row.get("domain", "general")),
-                    user_query=str(row["user_query"]),
-                    tools_schema=tuple(row["tools_schema"]),
-                    expected_func_name=str(row["expected_func_name"]),
-                    expected_args=dict(row["expected_args"]),
-                    required_keys=tuple(row.get("required_keys") or sorted(row["expected_args"].keys())),
-                )
-            )
-        return items, digest, "prestaged_bfcl_simple_jsonl"
+            parsed_it, is_gorilla = _parse_single_bfcl_jsonl_row(row)
+            items.append(parsed_it)
+            saw_gorilla = saw_gorilla or is_gorilla
+        if not items:
+            raise ValueError(f"Pre-staged BFCL file {jsonl_path} contains 0 valid items!")
+        src_tag = "official_gorilla_bfcl_simple_jsonl" if saw_gorilla else "prestaged_bfcl_simple_jsonl"
+        return items, digest, src_tag
+
+    if require_official_file:
+        raise FileNotFoundError(
+            f"Official pre-staged bfcl_simple.jsonl is mandatory for formal non-smoke evaluation "
+            f"(missing {jsonl_path}); silent fallback to 60-item synthetic slice is prohibited (`Addendum 4C §2 Gate G4`)!"
+        )
 
     items = build_embedded_canonical_bfcl_slice()
     canonical_json = json.dumps([asdict(x) for x in items], sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -558,11 +644,17 @@ def check_bfcl_ast_match(item: BfclSimpleItem, parsed: Optional[Tuple[str, Dict[
     fn_name, args = parsed
     if fn_name != item.expected_func_name:
         return False
-    allowed_keys = set(item.expected_args.keys())
+    allowed_keys = set(item.expected_arg_candidates.keys()) if item.expected_arg_candidates is not None else set(item.expected_args.keys())
     if not set(item.required_keys).issubset(args.keys()):
         return False
     if not set(args.keys()).issubset(allowed_keys):
         return False
+    if item.expected_arg_candidates is not None:
+        for k, actual_v in args.items():
+            cands = item.expected_arg_candidates[k]
+            if not any(_values_ast_equivalent(cv, actual_v) for cv in cands if cv != "" or actual_v == ""):
+                return False
+        return True
     for k, exp_v in item.expected_args.items():
         if k not in args or not _values_ast_equivalent(exp_v, args[k]):
             return False
@@ -683,9 +775,10 @@ def evaluate_model_on_bfcl_three_score_hf_or_vllm(
     run_id: str,
     bfcl_jsonl_path: Optional[Path] = None,
     max_new_tokens: int = 256,
+    require_official_file: bool = False,
 ) -> Dict[str, Any]:
     """Driver accepting deterministic batch generator `generate_fn(prompts, stop_strings, max_tokens)`."""
-    items, digest, src_kind = load_bfcl_slice(bfcl_jsonl_path)
+    items, digest, src_kind = load_bfcl_slice(bfcl_jsonl_path, require_official_file=require_official_file)
     raw_prompts = [format_bfcl_prompt(it, wrapped_contract=False) for it in items]
     wrap_prompts = [format_bfcl_prompt(it, wrapped_contract=True) for it in items]
 

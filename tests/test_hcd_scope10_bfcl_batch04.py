@@ -294,17 +294,40 @@ def test_batch04_short_vllm_rpc_orphan_shard_llama_strip_and_2slot_enforcement(
     export_verified_json_copy(src_j, dst_j)
     assert hashlib.sha256(src_j.read_bytes()).hexdigest() == hashlib.sha256(dst_j.read_bytes()).hexdigest()
 
-    # Orphan `model-00001-of-00004.safetensors` WITHOUT `index.json` -> clean SKIPPED_NO_GATED_TOKEN on P3 (`Astra R2 #12`)
+    # Orphan `model-00001-of-00004.safetensors` WITHOUT `index.json`:
+    # - In formal (`is_smoke=False`) mode: MUST fail closed (`FileNotFoundError`) and forbid `allow_skip_missing_gated_llama=True` (`Addendum 4C Gate G4`)!
+    # - In smoke (`is_smoke=True, allow_skip_missing_gated_llama=True`) mode: emits `SKIPPED_NO_GATED_TOKEN` (`Astra R2 #12`)
     pre = tmp_path / "pre"
     p3_dir = pre / "models" / "meta-llama__Llama-3.1-8B-Base"
     p3_dir.mkdir(parents=True)
     (p3_dir / "config.json").write_text('{"model_type": "llama", "eos_token_id": 128001}', encoding="utf-8")
     (p3_dir / "model-00001-of-00004.safetensors").write_bytes(b"orphan_shard")
     p3 = resolve_selected_pillars("P3")[0]
+    with pytest.raises(FileNotFoundError):
+        run_batch04_pillar_lane(
+            pillar=p3, work_dir=tmp_path / "w_formal", prestage_assets_dir=pre, output_root=tmp_path / "out_formal", slots=slots_2, is_smoke=False
+        )
+    with pytest.raises(ValueError, match="strictly prohibited outside `is_smoke=True`"):
+        run_batch04_pillar_lane(
+            pillar=p3,
+            work_dir=tmp_path / "w_formal2",
+            prestage_assets_dir=pre,
+            output_root=tmp_path / "out_formal2",
+            slots=slots_2,
+            is_smoke=False,
+            allow_skip_missing_gated_llama=True,
+        )
     rep = run_batch04_pillar_lane(
-        pillar=p3, work_dir=tmp_path / "w", prestage_assets_dir=pre, output_root=tmp_path / "out", slots=slots_2
+        pillar=p3,
+        work_dir=tmp_path / "w",
+        prestage_assets_dir=pre,
+        output_root=tmp_path / "out",
+        slots=slots_2,
+        is_smoke=True,
+        allow_skip_missing_gated_llama=True,
     )
     assert rep["status"] == "SKIPPED_NO_GATED_TOKEN"
+    assert w_env["VLLM_ENABLE_V1_MULTIPROCESSING"] == "0"
 
     # Reject accidental 1-GPU or 8-GPU lane binding unless explicitly overridden (`Astra R2 #15`)
     slots_1 = resolve_fleet_v42_gpu_slots(execution_mode="node_pool", env={"CUDA_VISIBLE_DEVICES": "GPU-1111"})
@@ -557,3 +580,209 @@ def test_round3_dual_vllm_util_patch_permissive_eos_bfcl_cache_and_single_gpu_gu
         (tmp_path / "out_sm1" / "smoke_isolated" / "llmneo_smoke_step3_master" / "acceptance_summary.json").read_text()
     )
     assert master_sm1["status"] == "SMOKE_SINGLE_GPU_DEBUG_ONLY"
+
+
+def test_addendum4c_wave5_hcd_k0p5_invariance_pareto_gorilla_bfcl_and_batch04_31specs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify all `Addendum 4C` / Wave-5 AC upgrades across `hcd.py`, `bfcl_agentic_audit.py`, Colab gates, and `Batch-04 v1.3`."""
+    from neo_modern.batch04_8xh200_lane_runner import (
+        _build_batch04_train_cli_for_spec,
+        _is_valid_cached_bfcl_json,
+        build_batch04_extended_step3_specs,
+        is_hcd_batch04_spec,
+        main as batch04_main,
+    )
+    from neo_modern.bfcl_agentic_audit import load_bfcl_slice
+    from neo_modern.colab_demos_and_dual_vllm import (
+        DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+        build_hcd_625_full_protocol_specs,
+        verify_cpd_self_swap_exact_greedy_parity,
+    )
+    from neo_modern.hcd import (
+        evaluate_above_lora_scaling_pareto_curve,
+        verify_teacher_stop_logit_perturbation_invariance,
+    )
+    from neo_modern.orchestrator import _canonical_dedup_key
+
+    # 1. +/- 4.0 nat teacher stop-logit perturbation invariance at kd_ratio=0.5 (`Wave-5 §2 Demo-3 GO`)
+    inv = verify_teacher_stop_logit_perturbation_invariance(delta_nats=4.0, kd_ratio=0.5)
+    assert inv["invariance_gate_passed"] is True
+    assert inv["hcd_max_rel_grad_diff"] == 0.0
+    assert inv["skl_max_rel_grad_diff"] > 0.01
+    assert inv["rkl_max_rel_grad_diff"] > 0.01
+
+    # Also verify `kd_ratio=0.5` HCD content-conditioned CE_C puts ZERO gradient on stop logits when `stop_mode='free'`!
+    z_s = torch.randn((2, 6, 16), requires_grad=True)
+    z_t = torch.randn((2, 6, 16))
+    lbl = torch.tensor([[-100, 4, 5, 6, 7, 1], [-100, 8, 9, 10, 11, 1]])
+    out_free = compute_hcd_or_control_loss(
+        z_s, lbl, z_t, stop_token_ids=(1, 2), arm_mode="hcd", stop_mode="free", mu_stop=0.0, kd_ratio=0.5
+    )
+    out_free.loss.backward()
+    assert z_s.grad is not None
+    assert float(z_s.grad[..., [1, 2]].abs().max().item()) == 0.0
+
+    # 2. Zero-training `K_chat` LoRA-scaling Pareto curve evaluation (`Wave-5 §1.6, §2`)
+    go_res = evaluate_above_lora_scaling_pareto_curve(
+        hcd_first_answer_pct=61.5,
+        hcd_self_terminated_pct=36.0,
+        lora_scaling_points=DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+    )
+    assert go_res["method_paper_go"] is True
+    assert go_res["strictly_above_lora_scaling_curve"] is True
+
+    nogo_below_curve = evaluate_above_lora_scaling_pareto_curve(
+        hcd_first_answer_pct=50.5625,
+        hcd_self_terminated_pct=34.0,  # >= 32.9%, >= 50.5%, but BELOW K_chat lambda=0.5 (35.625%) and < 60.5% 1st-ans!
+        lora_scaling_points=DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+    )
+    assert nogo_below_curve["strictly_above_lora_scaling_curve"] is False
+    assert nogo_below_curve["method_paper_go"] is False
+
+    # 3. Demo-3 rename (`A10_GKD_JSD0p1`) & 625-step Gate G2 plan (`6` core 3-seed runs, `14` with SimpleOPD sweep)
+    d3_codes = [a.arm_code for a in build_demo3_hcd_11arm_specs()]
+    assert "A10_GKD_JSD0p1" in d3_codes and "A10_TOPD_JSD0p1" not in d3_codes
+    assert len(build_hcd_625_full_protocol_specs()) == 6
+    full_g2 = build_hcd_625_full_protocol_specs(include_competitors_and_simpleopd_sweep=True)
+    assert len(full_g2) == 14
+    assert sum(1 for a in full_g2 if a.arm_code.startswith("SimpleOPD_Reimpl_KL")) == 4
+
+    # 4. CPD self-swap word-for-word greedy parity (`0` token mismatches)
+    class _TinyToyLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = torch.nn.Embedding(12, 8)
+            self.head = torch.nn.Linear(8, 12, bias=False)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: Any = None, **kw: Any) -> Any:
+            h = self.emb(input_ids)
+            return SimpleNamespace(logits=self.head(h), past_key_values=None)
+
+    class _TinyTok:
+        padding_side = "right"
+        pad_token_id = 0
+
+        def __call__(self, prompts: List[str], **kw: Any) -> Dict[str, torch.Tensor]:
+            rows = [[1, (i % 5) + 2] for i, _ in enumerate(prompts)]
+            return {"input_ids": torch.tensor(rows, dtype=torch.long), "attention_mask": torch.ones_like(torch.tensor(rows))}
+
+        def decode(self, ids: List[int], **kw: Any) -> str:
+            return " ".join(f"w{x}" for x in ids)
+
+    torch.manual_seed(42)
+    parity_rep = verify_cpd_self_swap_exact_greedy_parity(
+        model=_TinyToyLM(),
+        tokenizer=_TinyTok(),
+        prompts=["p0", "p1", "p2", "p3"],
+        stop_token_ids=[11],
+        max_new_tokens=10,
+    )
+    assert parity_rep["word_for_word_exact_match"] is True
+    assert parity_rep["token_sequence_mismatches"] == 0
+
+    # 5. Official Gorilla BFCL file requirement & candidate-list AST matching (`Wave-5 §2`)
+    with pytest.raises(FileNotFoundError, match="mandatory for formal non-smoke evaluation"):
+        load_bfcl_slice(tmp_path / "missing_bfcl.jsonl", require_official_file=True)
+
+    gorilla_p = tmp_path / "bfcl_simple.jsonl"
+    gorilla_row = {
+        "id": "simple_0",
+        "question": [[{"role": "user", "content": "Get weather for San Francisco in celsius."}]],
+        "function": [
+            {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {
+                    "type": "dict",
+                    "properties": {"city": {"type": "string"}, "unit": {"type": "string"}, "notes": {"type": "string"}},
+                    "required": ["city", "unit"],
+                },
+            }
+        ],
+        "ground_truth": [{"get_weather": {"city": ["San Francisco, CA", "San Francisco"], "unit": ["celsius", "C"], "notes": [""]}}],
+    }
+    gorilla_p.write_text(json.dumps(gorilla_row) + "\n", encoding="utf-8")
+    g_items, _, g_src = load_bfcl_slice(gorilla_p, require_official_file=True)
+    assert g_src == "official_gorilla_bfcl_simple_jsonl"
+    assert check_bfcl_ast_match(g_items[0], ("get_weather", {"city": "San Francisco", "unit": "C"}))
+    assert not check_bfcl_ast_match(g_items[0], ("get_weather", {"city": "Boston", "unit": "C"}))
+
+    # Reject synthetic BFCL cache in formal mode (`require_official_bfcl_source=True`)
+    syn_cache = tmp_path / "syn_bfcl.json"
+    syn_cache.write_text(
+        json.dumps(
+            {
+                "run_id": "r_syn",
+                "benchmark_source": "embedded_synthetic_tool_ast_60",
+                "dataset_sha256": "a" * 64,
+                "eval_gpu_uuid": "GPU-1",
+                "cache_provenance": {"k": 1},
+                "num_items": 1,
+                "paired_items": [
+                    {
+                        "item_id": "i0",
+                        "ended_with_eos": True,
+                        "score_c_self_terminated_ast": True,
+                        "score_a_first_call_ast": True,
+                        "score_b_wrapped_contract_ast": True,
+                    }
+                ],
+                "score_c_raw_self_terminated_ast_pct": 100.0,
+                "score_a_first_call_extracted_ast_pct": 100.0,
+                "score_b_contract_wrapped_ast_pct": 100.0,
+                "natural_eos_rate_pct": 100.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not _is_valid_cached_bfcl_json(
+        syn_cache,
+        run_id="r_syn",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="a" * 64,
+        expected_item_ids=["i0"],
+        expected_prov={"k": 1},
+        require_llama_stop_mass=False,
+        require_official_bfcl_source=True,
+    )
+
+    # 6. Batch-04 v1.3 31-spec registry (`21 + 10`) uniqueness, HCD CLI routing, and no `ACCEPTANCE_OK` on skipped Llama!
+    ext_specs = build_batch04_extended_step3_specs()
+    assert len(ext_specs) == 31
+    assert len({sp.run_id for sp in ext_specs}) == 31
+    assert len({sp.spec_hash for sp in ext_specs}) == 31
+    assert len({_canonical_dedup_key(sp) for sp in ext_specs}) == 31
+    hcd_specs = [sp for sp in ext_specs if is_hcd_batch04_spec(sp)]
+    assert len(hcd_specs) == 4
+    hcd_cmd = _build_batch04_train_cli_for_spec(
+        hcd_specs[0],
+        pillar=PILLARS_BY_ID[hcd_specs[0].batch_group],
+        dataset_jsonl=tmp_path / "ds.jsonl",
+        probe_jsonl=tmp_path / "pr.jsonl",
+        run_out_dir=tmp_path / "run_out",
+    )
+    assert hcd_cmd[2:4] == ["-m", "neo_modern.hcd"] and "--" in hcd_cmd
+
+    # Even on 2 GPUs in smoke mode, skipping P3 Llama emits `INCOMPLETE_SKIPPED_NO_GATED_LLAMA`, NEVER `ACCEPTANCE_OK`!
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-1111,GPU-2222")
+    rc2 = batch04_main(
+        [
+            "--task",
+            "llmneo_smoke_step3",
+            "--local_only",
+            "--pillar_filter",
+            "P3",
+            "--work_dir",
+            str(tmp_path / "w_sm2"),
+            "--prestage_assets_dir",
+            str(tmp_path / "pre_sm2"),
+            "--output_root",
+            str(tmp_path / "out_sm2"),
+        ]
+    )
+    assert rc2 == 0
+    master_sm2 = json.loads(
+        (tmp_path / "out_sm2" / "smoke_isolated" / "llmneo_smoke_step3_master" / "acceptance_summary.json").read_text()
+    )
+    assert master_sm2["status"] == "INCOMPLETE_SKIPPED_NO_GATED_LLAMA"

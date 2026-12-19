@@ -2455,8 +2455,9 @@ def _matches_exact_qwen3_scale_token(text: str, expected_aid: str) -> bool:
 def _verify_base_model_dir_matches_aid_scale(base_path: Path, expected_aid: str, *, require_formal_qwen3_config: bool = False) -> bool:
     """
     Verify actual `base_model_path` matches the declared `1.7B` vs `4B` scale via `config.json`
-    (`hidden_size=2048, num_hidden_layers=28` for Qwen3-1.7B vs `hidden_size=2560, num_hidden_layers=36` for Qwen3-4B;
-    NO `hidden_size < 1024` bypass!) and path scale token (`Astra R5 P0-01` & `Astra R6 P0-01` fix!).
+    (exact `int` `hidden_size=2048, num_hidden_layers=28` for Qwen3-1.7B vs `hidden_size=2560, num_hidden_layers=36`
+    for Qwen3-4B; NO `hidden_size < 1024` bypass and NO float truncation!) and path scale token
+    (`Astra R5/R6 P0-01` & `Astra R7 §四` fix!).
     """
     cfg_p = base_path / "config.json"
     if require_formal_qwen3_config and not cfg_p.is_file():
@@ -2464,13 +2465,19 @@ def _verify_base_model_dir_matches_aid_scale(base_path: Path, expected_aid: str,
     if cfg_p.is_file():
         try:
             cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
-            hs = int(cfg_d.get("hidden_size", 0) or 0)
-            nl = int(cfg_d.get("num_hidden_layers", 0) or 0)
+            if not isinstance(cfg_d, Mapping):
+                return False
+            raw_hs = cfg_d.get("hidden_size")
+            raw_nl = cfg_d.get("num_hidden_layers")
             if "qwen3_1p7b" in expected_aid:
-                if hs != 2048 or (require_formal_qwen3_config and nl != 28):
+                if type(raw_hs) is not int or int(raw_hs) != 2048:
+                    return False
+                if (require_formal_qwen3_config or raw_nl is not None) and (type(raw_nl) is not int or int(raw_nl) != 28):
                     return False
             if "qwen3_4b" in expected_aid:
-                if hs != 2560 or (require_formal_qwen3_config and nl != 36):
+                if type(raw_hs) is not int or int(raw_hs) != 2560:
+                    return False
+                if (require_formal_qwen3_config or raw_nl is not None) and (type(raw_nl) is not int or int(raw_nl) != 36):
                     return False
         except Exception:
             return False
@@ -2540,19 +2547,19 @@ def verify_lora_adapter_bijection_against_base(adapter_path: str | Path, base_pa
     else:
         raise ValueError(f"LoRA adapter directory {ap} must contain `adapter_meta.json` or `adapter_config.json` (`Astra R6 P0-01`)!")
 
-    if raw_tmods is None:
+    from .hcd import canonicalize_strict_target_modules_or_none
+
+    canon_tmods = canonicalize_strict_target_modules_or_none(raw_tmods)
+    if canon_tmods is None:
         from .train_kd import resolve_scaling_spec
 
         assert rank is not None
-        raw_tmods = resolve_scaling_spec("lora", "alpha_2r", lora_rank=rank, target_modules=None).target_modules
-    if isinstance(raw_tmods, str):
-        t_mods = {x.strip() for x in raw_tmods.split(",") if x.strip()}
-    elif isinstance(raw_tmods, (list, tuple, set)):
-        t_mods = {str(x).strip() for x in raw_tmods if str(x).strip()}
-    else:
-        t_mods = set()
-    if not t_mods:
+        canon_tmods = canonicalize_strict_target_modules_or_none(
+            resolve_scaling_spec("lora", "alpha_2r", lora_rank=rank, target_modules=None).target_modules
+        )
+    if not canon_tmods:
         raise ValueError(f"LoRA adapter {ap} missing non-empty `target_modules` (`Astra R6 P0-01`)!")
+    t_mods = set(canon_tmods)
 
     ad_shapes = _extract_tensor_shape_map_fast(ap, canonicalize_lora=True)
     base_shapes = _extract_tensor_shape_map_fast(bp, canonicalize_lora=False)
@@ -2599,6 +2606,110 @@ def verify_lora_adapter_bijection_against_base(adapter_path: str | Path, base_pa
                 f"LoRA shape/rank mismatch on {pref!r} in {ap}: "
                 f"lora_A={shp_a} (expected {(rank, in_f)}), lora_B={shp_b} (expected {(out_f, rank)}) (`Astra R6 P0-01`)!"
             )
+
+
+def compute_authenticated_cpd_adapter_config_sha256(adapter_path: str | Path, expected_aid: str) -> str:
+    """
+    Compute canonical SHA-256 over the effective LoRA/model loading & scaling configuration for `Gate G1`,
+    rejecting `adapter_meta.json` scaling/PiSSA/target_modules drift against `TRAIN_DONE.json` or canonical G1
+    `r8_alpha_2r` specifications (`Astra R7 P1-02` & `Opus R7 §三.2` fix!).
+    """
+    from .hcd import _strict_json_equal, canonicalize_strict_target_modules_or_none
+    from .train_kd import resolve_scaling_spec
+
+    ap = Path(str(adapter_path))
+    if ap.is_dir() and (ap / "adapter_meta.json").is_file():
+        am = json.loads((ap / "adapter_meta.json").read_text(encoding="utf-8"))
+        if not isinstance(am, Mapping) or am.get("is_lora") is not True:
+            raise ValueError(f"Invalid LoRA adapter_meta.json in {ap}")
+        if type(am.get("lora_rank")) is not int or type(am.get("ref_rank", 64)) is not int:
+            raise ValueError(f"Non-integer lora_rank/ref_rank in {ap}")
+        if not isinstance(am.get("ref_scaling", 2.0), (int, float)) or isinstance(am.get("ref_scaling", 2.0), bool):
+            raise ValueError(f"Non-numeric ref_scaling in {ap}")
+        canon_tm = canonicalize_strict_target_modules_or_none(am.get("target_modules"))
+        sc = resolve_scaling_spec(
+            am["parameterization"],
+            am.get("scaling_rule"),
+            lora_rank=int(am["lora_rank"]),
+            ref_rank=int(am.get("ref_rank", 64)),
+            ref_scaling=float(am.get("ref_scaling", 2.0)),
+            init_lora_weights=am.get("init_lora_weights"),
+            target_modules=list(canon_tm) if canon_tm is not None else None,
+        )
+        if sc is None or sc.use_dora:
+            raise ValueError(f"Unsupported non-LoRA or DoRA spec in {ap}")
+        if "lora_alpha" in am and am["lora_alpha"] is not None:
+            if not isinstance(am["lora_alpha"], (int, float)) or isinstance(am["lora_alpha"], bool) or not math.isclose(
+                float(am["lora_alpha"]), float(sc.lora_alpha), rel_tol=0.0, abs_tol=1e-9
+            ):
+                raise ValueError(f"Inconsistent lora_alpha={am.get('lora_alpha')} vs resolved {sc.lora_alpha} in {ap}")
+        if "scaling_s" in am and am["scaling_s"] is not None:
+            if not isinstance(am["scaling_s"], (int, float)) or isinstance(am["scaling_s"], bool) or not math.isclose(
+                float(am["scaling_s"]), float(sc.expected_scaling), rel_tol=0.0, abs_tol=1e-9
+            ):
+                raise ValueError(f"Inconsistent scaling_s={am.get('scaling_s')} vs resolved {sc.expected_scaling} in {ap}")
+        td_p = ap / "TRAIN_DONE.json"
+        if td_p.is_file():
+            td = json.loads(td_p.read_text(encoding="utf-8"))
+            pcfg = ((td.get("provenance") or {}).get("config") or {}) if isinstance(td, Mapping) else {}
+            if (
+                not isinstance(pcfg, Mapping)
+                or pcfg.get("parameterization") != am.get("parameterization")
+                or pcfg.get("scaling_rule") != am.get("scaling_rule")
+                or pcfg.get("lora_rank") != am.get("lora_rank")
+                or int(pcfg.get("ref_rank", 64)) != int(am.get("ref_rank", 64))
+                or not math.isclose(float(pcfg.get("ref_scaling", 2.0)), float(am.get("ref_scaling", 2.0)), rel_tol=0.0, abs_tol=1e-12)
+                or not _strict_json_equal(pcfg.get("init_lora_weights"), am.get("init_lora_weights"))
+                or canonicalize_strict_target_modules_or_none(pcfg.get("target_modules")) != canon_tm
+            ):
+                raise ValueError(f"Bundle {ap} adapter_meta.json contradicts TRAIN_DONE.provenance.config (`Astra R7 P1-02`)!")
+        if expected_aid in CANONICAL_G1_SIX_ADAPTER_IDS:
+            if (
+                sc.rule != "alpha_2r"
+                or int(sc.rank) != 8
+                or not math.isclose(float(sc.expected_scaling), 2.0, rel_tol=0.0, abs_tol=1e-12)
+                or am.get("init_lora_weights") is not None
+            ):
+                raise ValueError(
+                    f"Canonical G1 adapter {expected_aid!r} requires `r=8, alpha_2r, scaling=2.0, init_lora_weights=None`, "
+                    f"got rule={sc.rule}, r={sc.rank}, scaling={sc.expected_scaling}, init={am.get('init_lora_weights')!r} (`Astra R7 P1-02`)!"
+                )
+        eff_tmods = sc.target_modules if isinstance(sc.target_modules, list) else [str(sc.target_modules)]
+        payload = {
+            "kind": "neo_lora_bundle",
+            "rule": sc.rule,
+            "rank": int(sc.rank),
+            "lora_alpha": float(sc.lora_alpha),
+            "expected_scaling": float(sc.expected_scaling),
+            "use_rslora": bool(sc.use_rslora),
+            "use_dora": bool(sc.use_dora),
+            "lora_dropout": float(sc.lora_dropout),
+            "init_lora_weights": am.get("init_lora_weights"),
+            "target_modules": list(eff_tmods),
+        }
+    elif ap.is_dir() and (ap / "adapter_config.json").is_file():
+        ac = json.loads((ap / "adapter_config.json").read_text(encoding="utf-8"))
+        if not isinstance(ac, Mapping):
+            raise ValueError(f"Invalid adapter_config.json in {ap}")
+        canon_tm = canonicalize_strict_target_modules_or_none(ac.get("target_modules"))
+        payload = {
+            "kind": "peft_lora_dir",
+            "peft_type": str(ac.get("peft_type") or ""),
+            "r": ac.get("r"),
+            "lora_alpha": ac.get("lora_alpha"),
+            "use_rslora": bool(ac.get("use_rslora", False)),
+            "use_dora": bool(ac.get("use_dora", False)),
+            "lora_dropout": float(ac.get("lora_dropout", 0.0)),
+            "init_lora_weights": ac.get("init_lora_weights"),
+            "target_modules": list(canon_tm) if canon_tm is not None else [],
+        }
+    else:
+        cfg_p = ap / "config.json" if ap.is_dir() else None
+        payload = {
+            "kind": "full_model",
+            "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest() if (cfg_p is not None and cfg_p.is_file()) else "",
+        }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _verify_bundle_internal_run_id_and_base_family(
@@ -2717,6 +2828,7 @@ def _validate_and_recompute_cpd_cell(
         bsz_raw = int(prov_bsz) if (type(prov_bsz) is int and int(prov_bsz) > 0) else int(expected_batch_size)
         bsz_eff = min(max(1, bsz_raw), n_it)
         n_batches = (n_it + bsz_eff - 1) // bsz_eff
+        tail_bsz = n_it - (n_batches - 1) * bsz_eff
         max_tok_prov = expected_prov.get("max_new_tokens")
         max_tok_cap = int(max_tok_prov) if (type(max_tok_prov) is int and int(max_tok_prov) > 0) else int(expected_max_new_tokens)
         if max_tok_cap <= 0:
@@ -2735,13 +2847,16 @@ def _validate_and_recompute_cpd_cell(
                 return None
             d_steps_i = int(d_steps_raw)
             tot_tok_i = int(tot_tok_raw)
-            # Exact batch-loop feasibility (`Astra R6 P1-01`): `J <= D <= J*L` and `N + D - J <= T <= min(B*D, N*L)`!
+            # Exact tail-aware batch-loop feasibility (`Astra R6 P1-01` & `Astra R7 P1-03`):
+            # `J <= D <= J*L` and `N + D - J <= T <= min(N*L, B*D - (B - R)*max(1, D - (J - 1)*L))`!
+            min_tail_steps = max(1, d_steps_i - (n_batches - 1) * max_tok_cap)
+            max_feasible_tok = min(n_it * max_tok_cap, bsz_eff * d_steps_i - (bsz_eff - tail_bsz) * min_tail_steps)
             if not (
                 math.isfinite(kl_c)
                 and math.isfinite(p_err)
                 and math.isfinite(h_err)
                 and n_batches <= d_steps_i <= n_batches * max_tok_cap
-                and (n_it + d_steps_i - n_batches) <= tot_tok_i <= min(bsz_eff * d_steps_i, n_it * max_tok_cap)
+                and (n_it + d_steps_i - n_batches) <= tot_tok_i <= max_feasible_tok
                 and 0.0 <= kl_c <= 1e-4
                 and 0.0 <= p_err <= 1e-4
                 and 0.0 <= h_err <= 1e-4
@@ -2855,6 +2970,7 @@ def run_cpd_6x2_existing_adapters(
     seen_aids: Set[str] = set()
     seen_w_shas: Set[str] = set()
     adapter_w_shas: Dict[str, str] = {}
+    adapter_cfg_shas: Dict[str, str] = {}
     base_w_shas_by_aid: Dict[str, str] = {}
     base_sha_memo: Dict[Path, str] = {}
     bundle_run_id_verified_by_aid: Dict[str, bool] = {}
@@ -2898,9 +3014,12 @@ def run_cpd_6x2_existing_adapters(
             base_sha_memo[bp_key] = compute_pure_weight_tensors_sha256(bp)
         base_w_shas_by_aid[aid] = base_sha_memo[bp_key]
 
-    # Enforce strict LoRA key/shape/rank bijection against target base BEFORE any cell cache reuse (`Astra R6 P0-01`)!
+    # Enforce strict LoRA key/shape/rank bijection AND scaling/config authentication BEFORE any cell cache reuse (`Astra R6/R7`)!
     for ap_b, bp_b in pending_lora_bijections:
         verify_lora_adapter_bijection_against_base(ap_b, bp_b)
+    for sp in adapter_specs:
+        aid_c = str(sp["adapter_id"]).strip()
+        adapter_cfg_shas[aid_c] = compute_authenticated_cpd_adapter_config_sha256(sp["adapter_path"], aid_c)
 
     w_dir = assert_not_dev_shm_path(work_dir, "CPD-6x2 work_dir")
     tmp_d = assert_not_dev_shm_path(w_dir / "tmp", "CPD-6x2 tmp_dir")
@@ -2949,6 +3068,7 @@ def run_cpd_6x2_existing_adapters(
                 cell_prov = {
                     "adapter_id": aid,
                     "adapter_weights_sha256": adapter_w_shas[aid],
+                    "adapter_config_sha256": adapter_cfg_shas[aid],
                     "base_weights_sha256": b_w_sha,
                     "dataset_key": ds_key,
                     "dataset_sha256": ds_digests[ds_key],
@@ -3516,6 +3636,9 @@ def run_hcd_625_full_gatekeeper(
                     expected_scaling_rule="alpha_2r",
                     expected_ref_rank=64,
                     expected_ref_scaling=2.0,
+                    expected_init_lora_weights=None,
+                    expected_target_modules=None,
+                    require_train_done=True,
                 )
             )
         except Exception:
@@ -3640,6 +3763,9 @@ def run_hcd_625_full_gatekeeper(
             expected_scaling_rule="alpha_2r",
             expected_ref_rank=64,
             expected_ref_scaling=2.0,
+            expected_init_lora_weights=None,
+            expected_target_modules=None,
+            require_train_done=True,
         )
 
     def _resolve_authenticated_g2_merged_sha(rdir: Path, rid: str, exp_adapter_w_sha: str, exp_spec_hash: str) -> Optional[str]:

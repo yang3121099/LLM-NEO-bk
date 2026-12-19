@@ -81,8 +81,8 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.6"
-BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.6_mp0"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.7"
+BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.7_mp0"
 BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
     "P1_QWEN3_8B_FROM_32B",
     "P3_LLAMA31_8B",
@@ -1358,8 +1358,13 @@ def run_batch04_pillar_lane(
         verified_eos[pillar.teacher_local_alias],
     )
     exp_eff_bsz = int(pillar.per_device_batch_size) * int(pillar.grad_accum_steps)
-    stu_tok_sha_pillar = compute_tokenizer_files_sha256(models_root / pillar.student_local_alias)
-    tea_tok_sha_pillar = compute_tokenizer_files_sha256(models_root / pillar.teacher_local_alias)
+    stu_base_p = models_root / pillar.student_local_alias
+    tea_p = models_root / pillar.teacher_local_alias
+    pr_p = corp_dir / f"{pillar.probe_tag}.jsonl"
+    orig_w_sha = model_shas[pillar.student_local_alias]
+    tea_w_sha = model_shas[pillar.teacher_local_alias]
+    stu_tok_sha_pillar = compute_tokenizer_files_sha256(stu_base_p)
+    tea_tok_sha_pillar = compute_tokenizer_files_sha256(tea_p)
 
     def _verify_batch04_hcd_bundle(rdir: Path, sp: ExperimentSpec, act_fw: str, exp_ds_sha: str, exp_pr_sha: str) -> bool:
         req_steps = int(sp.max_steps or target_steps)
@@ -1385,8 +1390,8 @@ def run_batch04_pillar_lane(
             expected_lora_rank=int(sp.lora_rank or 8),
             expected_learning_rate=float(sp.learning_rate),
             expected_seed=int(sp.seed),
-            expected_student_weights_sha256=model_shas[pillar.student_local_alias],
-            expected_teacher_weights_sha256=model_shas[pillar.teacher_local_alias],
+            expected_student_weights_sha256=orig_w_sha,
+            expected_teacher_weights_sha256=tea_w_sha,
             expected_student_tokenizer_sha256=stu_tok_sha_pillar,
             expected_teacher_tokenizer_sha256=tea_tok_sha_pillar,
             expected_dataset_sha256=exp_ds_sha,
@@ -1397,14 +1402,17 @@ def run_batch04_pillar_lane(
         return verify_bundle_adapter_meta_for_merge(
             rdir,
             expected_run_id=sp.run_id,
-            expected_student_model=str(models_root / pillar.student_local_alias),
+            expected_student_model=str(stu_base_p),
             expected_lora_rank=int(sp.lora_rank or 8),
             expected_base_student_weights_sha256=orig_w_sha,
             expected_spec_hash=sp.spec_hash,
             expected_parameterization=str(sp.parameterization or "lora"),
             expected_scaling_rule=str(sp.scaling_rule or "alpha_2r"),
-            expected_ref_rank=64,
-            expected_ref_scaling=2.0,
+            expected_ref_rank=int(sp.ref_rank),
+            expected_ref_scaling=float(sp.ref_scaling),
+            expected_init_lora_weights=sp.init_lora_weights,
+            expected_target_modules=sp.target_modules,
+            require_train_done=True,
         )
 
     def _train_worker(slot: LogicalGpuSlot) -> List[str]:
@@ -1485,12 +1493,6 @@ def run_batch04_pillar_lane(
     side_idx = lane_plan["agentic_bfcl_and_stop_mass_eval_slot"]
     canon_slot = slots[canon_idx]
     side_slot = slots[side_idx]
-
-    stu_base_p = models_root / pillar.student_local_alias
-    tea_p = models_root / pillar.teacher_local_alias
-    pr_p = corp_dir / f"{pillar.probe_tag}.jsonl"
-    orig_w_sha = model_shas[pillar.student_local_alias]
-    tea_w_sha = model_shas[pillar.teacher_local_alias]
 
     orig_p0_spec = build_step3_orig_p0_spec(pillar, local_models_root=models_root)
     if is_smoke:

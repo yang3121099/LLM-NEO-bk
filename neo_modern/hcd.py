@@ -972,7 +972,7 @@ def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
-HCD_DRIVER_VERSION: str = "addendum4c_v1.3.6"
+HCD_DRIVER_VERSION: str = "addendum4c_v1.3.7"
 
 
 def compute_tokenizer_files_sha256(model_dir_or_id: "Any") -> str:
@@ -1023,6 +1023,56 @@ def _train_kd_config_from_argv(tkd: Any, argv: Sequence[str]) -> Any:
     tm = kw.get("target_modules")
     kw["target_modules"] = [x.strip() for x in str(tm).split(",") if x.strip()] if tm else None
     return tkd.TrainKDConfig(**kw)
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Recursive JSON value equality enforcing exact Python type parity (`True != 1`, `10 != 10.0`; `Astra R7 §四`)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        if math.isnan(a) or math.isnan(b):
+            return False
+        return a == b
+    return bool(a == b)
+
+
+def canonicalize_strict_target_modules_or_none(raw: Any) -> Optional[Tuple[str, ...]]:
+    """
+    Parse `target_modules` (`None`, comma-separated `str`, or `list[str]`) WITHOUT silently stripping
+    whitespace-padded elements like `'q_proj '` (`Astra R7 P0-03` fix!).
+    """
+    import re as _re
+
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if not raw or raw != raw.strip():
+            raise ValueError(f"Non-canonical whitespace or empty target_modules string: {raw!r}")
+        parts = raw.split(",")
+    elif isinstance(raw, list):
+        if not raw:
+            raise ValueError("Empty target_modules list prohibited!")
+        parts = raw
+    else:
+        raise ValueError(f"Unsupported target_modules type: {type(raw).__name__}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for elem in parts:
+        if not isinstance(elem, str) or not elem or elem != elem.strip() or _re.fullmatch(r"[A-Za-z0-9_]+", elem) is None:
+            raise ValueError(f"Non-canonical or whitespace-padded target_module token {elem!r} (`Astra R7 P0-03`)!")
+        if elem in seen:
+            raise ValueError(f"Duplicate target_module token {elem!r}!")
+        seen.add(elem)
+        out.append(elem)
+    return tuple(out)
 
 
 def verify_hcd_arm_config_file(
@@ -1151,8 +1201,8 @@ def verify_hcd_arm_config_file(
             return False
 
         # Locked `train_kd.py:3067,3120` writes the EXACT same `final_provenance` dict to `train_manifest.json`
-        # and `TRAIN_DONE.provenance` (`Astra R6 P1-03`: enforce full `prov == tm_doc` + strict top-level int/hash checks!)
-        if prov != tm_doc or pcfg != mcfg:
+        # and `TRAIN_DONE.provenance` (`Astra R6 P1-03` & `R7 §四`: enforce type-strict `_strict_json_equal(prov, tm_doc)`!)
+        if not _strict_json_equal(prov, tm_doc) or not _strict_json_equal(pcfg, mcfg):
             return False
         if (
             not _is_64hex(td_doc.get("dataset_sha256"))
@@ -1180,11 +1230,14 @@ def verify_hcd_arm_config_file(
             if expected_probe_sha256 and prov.get("probe_sha256") != str(expected_probe_sha256):
                 return False
 
-        # Cross-check `adapter_meta.json` merge/scaling configuration against `pcfg` (`Astra R6 P1-02` & `Opus R6 §二.1`)
+        # Cross-check `adapter_meta.json` merge/scaling/PiSSA/target_modules configuration against `pcfg` (`Astra R6 P1-02` & `R7 P1-01`)
         if (
             am_doc.get("is_lora") is not True
             or str(am_doc.get("parameterization") or "") != str(pcfg.get("parameterization") or "")
-            or str(am_doc.get("scaling_rule") or "") != str(pcfg.get("scaling_rule") or "")
+            or am_doc.get("scaling_rule") != pcfg.get("scaling_rule")
+            or not _strict_json_equal(am_doc.get("init_lora_weights"), pcfg.get("init_lora_weights"))
+            or canonicalize_strict_target_modules_or_none(am_doc.get("target_modules"))
+            != canonicalize_strict_target_modules_or_none(pcfg.get("target_modules"))
             or type(am_doc.get("ref_rank")) is not int
             or type(pcfg.get("ref_rank")) is not int
             or int(am_doc["ref_rank"]) != int(pcfg["ref_rank"])
@@ -1334,15 +1387,19 @@ def verify_bundle_adapter_meta_for_merge(
     expected_base_student_weights_sha256: Optional[str] = None,
     expected_spec_hash: Optional[str] = None,
     expected_parameterization: str = "lora",
-    expected_scaling_rule: str = "alpha_2r",
+    expected_scaling_rule: Optional[str] = "alpha_2r",
     expected_ref_rank: int = 64,
     expected_ref_scaling: float = 2.0,
+    expected_init_lora_weights: Any = None,
+    expected_target_modules: Any = None,
+    require_train_done: bool = True,
 ) -> bool:
     """
     Authenticate `adapter_meta.json` merge configuration (`student_model`, actual base weights SHA-256,
-    `parameterization`, `scaling_rule`, `lora_rank`, `ref_rank`, `ref_scaling`, `lora_alpha`, `scaling_s`,
-    `weights_file`, and `TRAIN_DONE.provenance.config` parity) BEFORE calling `merge_saved_bundle_to_export_dir`
-    or trusting cached `*_bundle_digests.json` (`Astra R6 P1-02` & `Opus R6 §二.1` fix!).
+    `parameterization`, `scaling_rule`, `lora_rank`, `ref_rank`, `ref_scaling`, `init_lora_weights`,
+    `target_modules`, `lora_alpha`, `scaling_s`, `weights_file`, and mandatory `TRAIN_DONE.provenance.config`
+    parity) BEFORE calling `merge_saved_bundle_to_export_dir` or trusting cached `*_bundle_digests.json`
+    (`Astra R6 P1-02` & `Astra R7 P1-01` & `Opus R7 §三.1` fix!).
     """
     import json
     from pathlib import Path
@@ -1353,13 +1410,18 @@ def verify_bundle_adapter_meta_for_merge(
     bdir = Path(bundle_dir)
     am_p = bdir / "adapter_meta.json"
     w_p = bdir / "adapter_weights.safetensors"
+    td_p = bdir / "TRAIN_DONE.json"
     if not (am_p.is_file() and w_p.is_file()):
+        return False
+    if require_train_done and not td_p.is_file():
         return False
     try:
         am_doc = json.loads(am_p.read_text(encoding="utf-8"))
         if not isinstance(am_doc, dict):
             return False
         act_fw = compute_model_dir_weights_sha256(w_p)
+        exp_tmods_canon = canonicalize_strict_target_modules_or_none(expected_target_modules)
+        am_tmods_canon = canonicalize_strict_target_modules_or_none(am_doc.get("target_modules"))
         if (
             am_doc.get("run_id") != expected_run_id
             or am_doc.get("weights_file") != "adapter_weights.safetensors"
@@ -1374,6 +1436,8 @@ def verify_bundle_adapter_meta_for_merge(
             or not isinstance(am_doc.get("ref_scaling"), (int, float))
             or isinstance(am_doc.get("ref_scaling"), bool)
             or not math.isclose(float(am_doc["ref_scaling"]), float(expected_ref_scaling), rel_tol=0.0, abs_tol=1e-12)
+            or not _strict_json_equal(am_doc.get("init_lora_weights"), expected_init_lora_weights)
+            or am_tmods_canon != exp_tmods_canon
         ):
             return False
         if expected_spec_hash is not None and str(am_doc.get("spec_hash") or "") != str(expected_spec_hash):
@@ -1386,7 +1450,7 @@ def verify_bundle_adapter_meta_for_merge(
             ref_rank=int(am_doc["ref_rank"]),
             ref_scaling=float(am_doc["ref_scaling"]),
             init_lora_weights=am_doc.get("init_lora_weights"),
-            target_modules=am_doc.get("target_modules"),
+            target_modules=list(am_tmods_canon) if am_tmods_canon is not None else None,
         )
         sc_spec = resolve_scaling_spec(
             expected_parameterization,
@@ -1394,10 +1458,10 @@ def verify_bundle_adapter_meta_for_merge(
             lora_rank=int(expected_lora_rank),
             ref_rank=int(expected_ref_rank),
             ref_scaling=float(expected_ref_scaling),
-            init_lora_weights=am_doc.get("init_lora_weights"),
-            target_modules=am_doc.get("target_modules"),
+            init_lora_weights=expected_init_lora_weights,
+            target_modules=list(exp_tmods_canon) if exp_tmods_canon is not None else None,
         )
-        if am_sc is None or sc_spec is None or am_sc.rule != sc_spec.rule:
+        if am_sc is None or sc_spec is None or am_sc.rule != sc_spec.rule or am_sc.use_dora != sc_spec.use_dora:
             return False
         if (
             not isinstance(am_doc.get("lora_alpha"), (int, float))
@@ -1414,19 +1478,21 @@ def verify_bundle_adapter_meta_for_merge(
             if not stu_p.exists() or compute_model_dir_weights_sha256(stu_p) != str(expected_base_student_weights_sha256):
                 return False
 
-        td_p = bdir / "TRAIN_DONE.json"
         if td_p.is_file():
             td_doc = json.loads(td_p.read_text(encoding="utf-8"))
             prov = td_doc.get("provenance") if isinstance(td_doc, dict) else None
             pcfg = prov.get("config") if isinstance(prov, dict) else None
             if not (isinstance(td_doc, dict) and isinstance(prov, dict) and isinstance(pcfg, dict)):
                 return False
+            pcfg_tmods_canon = canonicalize_strict_target_modules_or_none(pcfg.get("target_modules"))
             if (
                 td_doc.get("run_id") != expected_run_id
                 or str(td_doc.get("weights_sha256") or "") != act_fw
                 or str(pcfg.get("student_model") or "") != str(expected_student_model)
                 or str(pcfg.get("parameterization") or "") != str(expected_parameterization)
                 or am_doc.get("scaling_rule") != pcfg.get("scaling_rule")
+                or not _strict_json_equal(pcfg.get("init_lora_weights"), expected_init_lora_weights)
+                or pcfg_tmods_canon != exp_tmods_canon
                 or type(pcfg.get("lora_rank")) is not int
                 or int(pcfg["lora_rank"]) != int(expected_lora_rank)
                 or type(pcfg.get("ref_rank")) is not int

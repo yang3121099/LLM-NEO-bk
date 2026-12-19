@@ -2418,3 +2418,416 @@ def test_r5_all_opus_and_astra_counterexamples_and_independent_scalar_log_math(t
             (out_h / "TRAIN_DONE.json").write_text(td_orig, encoding="utf-8")
             (out_h / "train_manifest.json").write_text(tm_orig, encoding="utf-8")
 
+
+
+def test_r7_all_31_batch04_specs_train_worker_flow_and_r7_counterexamples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Round-7 exhaustive regression closing `Opus R7 P0-A, P0-B, §三` and `Astra R7 P0-01..03, P1-01..03, §四`:
+      1. Builds ALL 31/31 Batch-04 `ExperimentSpec`s across all 4 pillars (including the 4 `armKchat_r64_gamma05`
+         specs with `ref_rank=8`), exports real LoRA bundles via locked `save_trainable_bundle` + `TRAIN_DONE.json`,
+         and asserts 31/31 pass `verify_bundle_adapter_meta_for_merge` with `sp.ref_rank` / `sp.ref_scaling`.
+      2. Exercises actual `run_batch04_pillar_lane` through `_train_worker` (both fresh training AND cached resume!)
+         via mocked subprocesses so `orig_w_sha` closure scoping is verified end-to-end with zero `NameError`.
+      3. Verifies `"q_proj "` whitespace `target_modules` rejection (`P0-03`), `init_lora_weights: null -> "pissa"`
+         & missing `TRAIN_DONE.json` rejection (`P1-01`), G1 `compute_authenticated_cpd_adapter_config_sha256`
+         `ref_scaling=3` rejection (`P1-02`), GSM8K tail-batch bound `1319` items `D=200 => T_max=3191` (`P1-03`),
+         and strict Python type parity (`True != 1`, `345678 != 345678.0`, `(2048.9, 28.9)` float config rejected).
+    """
+    from dataclasses import asdict
+    import hashlib
+
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+
+    import neo_modern.batch04_8xh200_lane_runner as b04
+    from neo_modern.colab_demos_and_dual_vllm import (
+        _validate_and_recompute_cpd_cell,
+        _verify_base_model_dir_matches_aid_scale,
+        compute_authenticated_cpd_adapter_config_sha256,
+        verify_lora_adapter_bijection_against_base,
+    )
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+    from neo_modern.hcd import (
+        HCD_DRIVER_VERSION,
+        _train_kd_config_from_argv,
+        compute_tokenizer_files_sha256,
+        ensure_transformers_pretrained_config_dtype_property,
+        verify_bundle_adapter_meta_for_merge,
+        verify_hcd_arm_config_file,
+    )
+    from neo_modern.step3_scale_crossfamily_fleet import PILLARS_BY_ID
+    import neo_modern.train_kd as tkd
+
+    ensure_transformers_pretrained_config_dtype_property()
+
+    models_root = tmp_path / "models"
+    corp_dir = tmp_path / "corpora"
+    models_root.mkdir()
+    corp_dir.mkdir()
+
+    vocab = {"<pad>": 0, "<bos>": 1, "<eos>": 2, "q": 3, "a": 4, "<unk>": 5}
+    tok_obj = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok_obj.pre_tokenizer = Whitespace()
+    base_tok = PreTrainedTokenizerFast(tokenizer_object=tok_obj, bos_token="<bos>", eos_token="<eos>", pad_token="<pad>", unk_token="<unk>")
+
+    aliases = set()
+    for pil in PILLARS_BY_ID.values():
+        aliases.add(pil.student_local_alias)
+        aliases.add(pil.teacher_local_alias)
+    for idx_a, alias in enumerate(sorted(aliases)):
+        mdir = models_root / alias
+        mdir.mkdir(parents=True, exist_ok=True)
+        base_tok.save_pretrained(str(mdir))
+        torch.manual_seed(100 + idx_a)
+        m = LlamaForCausalLM(
+            LlamaConfig(vocab_size=8, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, bos_token_id=1, eos_token_id=2, pad_token_id=0)
+        )
+        m.save_pretrained(str(mdir))
+
+    # 1. All 31/31 Batch-04 specs (including the 4 `r64_gamma05` specs with `ref_rank=8`) MUST pass!
+    all_31_specs = b04.build_batch04_extended_step3_specs(local_models_root=models_root, include_method_extension=True)
+    assert len(all_31_specs) == 31
+    total_checked = 0
+    r64_checked = 0
+    for pid, pil in PILLARS_BY_ID.items():
+        specs = [sp for sp in all_31_specs if sp.batch_group == pid]
+        stu_p = models_root / pil.student_local_alias
+        stu_sha = compute_model_dir_weights_sha256(stu_p)
+        for sp in specs:
+            total_checked += 1
+            if "r64_gamma05" in sp.run_id:
+                assert int(sp.ref_rank) == 8
+                r64_checked += 1
+            bdir = tmp_path / "specs_31" / sp.run_id
+            bdir.mkdir(parents=True, exist_ok=True)
+            cmd_cli = b04._build_batch04_train_cli_for_spec(
+                sp, pillar=pil, dataset_jsonl=corp_dir / "ds.jsonl", probe_jsonl=corp_dir / "pr.jsonl", run_out_dir=bdir
+            )
+            argv_tkd = cmd_cli[cmd_cli.index("--") + 1 :] if "--" in cmd_cli else cmd_cli[cmd_cli.index("neo_modern.train_kd") + 1 :]
+            cfg = _train_kd_config_from_argv(tkd, argv_tkd)
+            base_m = LlamaForCausalLM.from_pretrained(str(stu_p))
+            sc_sp = tkd.resolve_scaling_spec(
+                cfg.parameterization, cfg.scaling_rule, lora_rank=cfg.lora_rank,
+                ref_rank=cfg.ref_rank, ref_scaling=cfg.ref_scaling,
+                init_lora_weights=cfg.init_lora_weights, target_modules=cfg.target_modules,
+            )
+            peft_m = tkd.apply_parameterization(base_m, cfg.parameterization, sc_sp)
+            w_p = tkd.save_trainable_bundle(peft_m, bdir, cfg)
+            fw_sha = compute_model_dir_weights_sha256(w_p)
+            (bdir / "TRAIN_DONE.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": sp.run_id,
+                        "status": "train_completed",
+                        "weights_sha256": fw_sha,
+                        "provenance": {"run_id": sp.run_id, "weights_sha256": fw_sha, "config": asdict(cfg)},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert verify_bundle_adapter_meta_for_merge(
+                bdir,
+                expected_run_id=sp.run_id,
+                expected_student_model=str(stu_p),
+                expected_lora_rank=int(sp.lora_rank or 8),
+                expected_base_student_weights_sha256=stu_sha,
+                expected_spec_hash=sp.spec_hash,
+                expected_parameterization=str(sp.parameterization or "lora"),
+                expected_scaling_rule=str(sp.scaling_rule or "alpha_2r"),
+                expected_ref_rank=int(sp.ref_rank),
+                expected_ref_scaling=float(sp.ref_scaling),
+                expected_init_lora_weights=sp.init_lora_weights,
+                expected_target_modules=sp.target_modules,
+                require_train_done=True,
+            ), f"Failed 31-spec pre-merge verification on {sp.run_id}!"
+    assert total_checked == 31 and r64_checked == 4
+
+    # 2. Exercise `run_batch04_pillar_lane` through `_train_worker` (fresh + cached resume) to prove `orig_w_sha` has zero NameError!
+    pil_p3 = PILLARS_BY_ID["P3_LLAMA31_8B"]
+    for fn in {f"{sp.dataset_tag}.jsonl" for sp in all_31_specs if sp.batch_group == "P3_LLAMA31_8B"} | {
+        f"{pil_p3.probe_tag}.jsonl"
+    }:
+        (corp_dir / fn).write_text(json.dumps({"id": "0", "prompt": "q", "response": "a"}) + "\n", encoding="utf-8")
+    hq = corp_dir / "math_heldout_1600_questions.jsonl"
+    ha = corp_dir / "math_heldout_1600_answers.jsonl"
+    hq.write_text("\n".join(json.dumps({"id": f"m_{i}", "question": f"Q{i}"}) for i in range(1600)) + "\n", encoding="utf-8")
+    ha.write_text("\n".join(json.dumps({"id": f"m_{i}", "answer": str(i)}) for i in range(1600)) + "\n", encoding="utf-8")
+    bfcl_f = corp_dir / "bfcl_simple.jsonl"
+    bfcl_f.write_text(
+        json.dumps(
+            {
+                "id": "simple_0",
+                "question": "Add 1 and 2",
+                "function": [{"name": "add", "description": "add", "parameters": {"type": "dict", "properties": {"a": {"type": "integer"}}}}],
+                "ground_truth": [{"add": {"a": [1]}}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(b04, "_probe_offline_slot_gpu_uuid", lambda w_dir, slot: f"GPU-FAKE-UUID-000{slot.slot_index}")
+    monkeypatch.setattr(b04, "bind_and_verify_prestaged_hf_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        b04,
+        "check_prestaged_pillar_models_and_corpora",
+        lambda pil, m_root, c_dir, **kw: (
+            True,
+            [],
+            {pil.student_local_alias: {2}, pil.teacher_local_alias: {2}},
+            {
+                pil.student_local_alias: compute_model_dir_weights_sha256(m_root / pil.student_local_alias),
+                pil.teacher_local_alias: compute_model_dir_weights_sha256(m_root / pil.teacher_local_alias),
+            },
+            {fp.name: hashlib.sha256(fp.read_bytes()).hexdigest() for fp in c_dir.glob("*.jsonl")},
+        ),
+    )
+    monkeypatch.setattr(b04, "merge_saved_bundle_to_export_dir", lambda bdir, dst, wise_ft_lambdas="1.0", bf16=True: [(1.0, str(models_root / pil_p3.student_local_alias))])
+
+    train_subproc_calls = {"n": 0}
+
+    def _fake_subproc(cmd, *, env, cwd=None, log_path=None):
+        s_cmd = " ".join(str(x) for x in cmd)
+        if "train_kd" in s_cmd or "neo_modern.hcd" in s_cmd:
+            train_subproc_calls["n"] += 1
+            is_h = "neo_modern.hcd" in s_cmd
+            argv_t = list(cmd[cmd.index("--") + 1 :]) if is_h else list(cmd[cmd.index("neo_modern.train_kd") + 1 :])
+            cfg_t = _train_kd_config_from_argv(tkd, argv_t)
+            r_out = Path(cfg_t.output_dir)
+            r_out.mkdir(parents=True, exist_ok=True)
+            bm = LlamaForCausalLM.from_pretrained(str(cfg_t.student_model))
+            sc_t = tkd.resolve_scaling_spec(
+                cfg_t.parameterization, cfg_t.scaling_rule, lora_rank=cfg_t.lora_rank,
+                ref_rank=cfg_t.ref_rank, ref_scaling=cfg_t.ref_scaling,
+                init_lora_weights=cfg_t.init_lora_weights, target_modules=cfg_t.target_modules,
+            )
+            pm = tkd.apply_parameterization(bm, cfg_t.parameterization, sc_t)
+            wp = tkd.save_trainable_bundle(pm, r_out, cfg_t)
+            fsha = compute_model_dir_weights_sha256(wp)
+            ds_sha_t = hashlib.sha256(Path(cfg_t.dataset_jsonl).read_bytes()).hexdigest()
+            pr_sha_t = hashlib.sha256(Path(cfg_t.probe_jsonl).read_bytes()).hexdigest()
+            pt_p = r_out / "probe_trace.jsonl"
+            pt_p.write_text(json.dumps({"run_id": cfg_t.run_id, "step": 0}) + "\n", encoding="utf-8")
+            pt_sha = hashlib.sha256(pt_p.read_bytes()).hexdigest()
+            am_d = json.loads((r_out / "adapter_meta.json").read_text(encoding="utf-8"))
+            am_d["probe_sha256"] = pr_sha_t
+            am_d["probe_trace_sha256"] = pt_sha
+            (r_out / "adapter_meta.json").write_text(json.dumps(am_d), encoding="utf-8")
+            prov_t = {
+                "run_id": cfg_t.run_id,
+                "spec_hash": cfg_t.spec_hash,
+                "weights_sha256": fsha,
+                "dataset_sha256": ds_sha_t,
+                "probe_sha256": pr_sha_t,
+                "probe_trace_sha256": pt_sha,
+                "training_hash": "th_123",
+                "world_size": 1,
+                "target_steps": int(cfg_t.max_steps),
+                "completed_steps": int(cfg_t.max_steps),
+                "samples_consumed": 16,
+                "effective_supervised_tokens": 64,
+                "student_eos_token_id": 2,
+                "teacher_eos_token_id": 2,
+                "remap_teacher_eos": True,
+                "config": asdict(cfg_t),
+            }
+            (r_out / "train_manifest.json").write_text(json.dumps(prov_t), encoding="utf-8")
+            (r_out / "TRAIN_DONE.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": cfg_t.run_id,
+                        "status": "train_completed",
+                        "target_steps": int(cfg_t.max_steps),
+                        "completed_steps": int(cfg_t.max_steps),
+                        "steps": int(cfg_t.max_steps),
+                        "effective_supervised_tokens": 64,
+                        "weights_sha256": fsha,
+                        "training_hash": "th_123",
+                        "dataset_sha256": ds_sha_t,
+                        "probe_sha256": pr_sha_t,
+                        "probe_trace_sha256": pt_sha,
+                        "provenance": prov_t,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            if is_h:
+                (r_out / "hcd_arm_config.json").write_text(
+                    json.dumps(
+                        {
+                            "hcd_driver_version": HCD_DRIVER_VERSION,
+                            "run_id": cfg_t.run_id,
+                            "spec_hash": cfg_t.spec_hash,
+                            "weights_sha256": fsha,
+                            "arm_mode": "hcd",
+                            "content_objective": "skl",
+                            "stop_mode": "keep",
+                            "mu_stop": 1.0,
+                            "kl_orig_coef": 0.5,
+                            "kd_ratio": float(cfg_t.kd_ratio),
+                            "teacher_chat_prefix_align": bool(cfg_t.teacher_chat_prefix_align),
+                            "union_stop_ids": [2],
+                            "student_model": str(cfg_t.student_model),
+                            "teacher_model": str(cfg_t.teacher_model),
+                            "student_weights_sha256": compute_model_dir_weights_sha256(Path(cfg_t.student_model)),
+                            "teacher_weights_sha256": compute_model_dir_weights_sha256(Path(cfg_t.teacher_model)),
+                            "student_tokenizer_sha256": compute_tokenizer_files_sha256(Path(cfg_t.student_model)),
+                            "teacher_tokenizer_sha256": compute_tokenizer_files_sha256(Path(cfg_t.teacher_model)),
+                            "per_device_batch_size": int(cfg_t.per_device_batch_size),
+                            "grad_accum_steps": int(cfg_t.grad_accum_steps),
+                            "world_size": 1,
+                            "effective_batch_size": int(cfg_t.per_device_batch_size) * int(cfg_t.grad_accum_steps),
+                            "max_steps": int(cfg_t.max_steps),
+                            "samples_consumed": 16,
+                            "lora_rank": int(cfg_t.lora_rank),
+                            "learning_rate": float(cfg_t.learning_rate),
+                            "seed": int(cfg_t.seed),
+                            "eos_kd_mode": str(cfg_t.eos_kd_mode),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return
+        raise RuntimeError("STOP_AFTER_TRAIN_WORKER_SUCCEEDED")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(b04, "_run_local_offline_subprocess", _fake_subproc)
+    lane_w = tmp_path / "lane_flow"
+    lane_out = tmp_path / "lane_out"
+    slots_2 = [b04.LogicalGpuSlot(0, 2, "0", False, "0,1"), b04.LogicalGpuSlot(1, 2, "1", False, "0,1")]
+    with pytest.raises(RuntimeError, match="STOP_AFTER_TRAIN_WORKER_SUCCEEDED"):
+        b04.run_batch04_pillar_lane(
+            pillar=pil_p3, work_dir=lane_w, prestage_assets_dir=tmp_path, output_root=lane_out,
+            slots=slots_2, is_smoke=True, verify_offline_datasets_preflight=False,
+        )
+    assert train_subproc_calls["n"] == 2
+    with pytest.raises(RuntimeError, match="STOP_AFTER_TRAIN_WORKER_SUCCEEDED"):
+        b04.run_batch04_pillar_lane(
+            pillar=pil_p3, work_dir=lane_w, prestage_assets_dir=tmp_path, output_root=lane_out,
+            slots=slots_2, is_smoke=True, verify_offline_datasets_preflight=False,
+        )
+    assert train_subproc_calls["n"] == 2
+
+    # 3. `Astra R7` counterexamples: `"q_proj "` whitespace, `init_lora_weights="pissa"`, missing `TRAIN_DONE`, G1 `ref_scaling=3`, GSM8K tail `3191`, strict JSON types!
+    hcd_run_d = next(p for p in lane_w.rglob("*armHCD*") if p.is_dir())
+    stu_p3 = models_root / pil_p3.student_local_alias
+    verify_lora_adapter_bijection_against_base(hcd_run_d, stu_p3)
+
+    am_txt_orig = (hcd_run_d / "adapter_meta.json").read_text(encoding="utf-8")
+    try:
+        d_ws = json.loads(am_txt_orig)
+        d_ws["target_modules"] = ["q_proj ", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        (hcd_run_d / "adapter_meta.json").write_text(json.dumps(d_ws), encoding="utf-8")
+        with pytest.raises(ValueError, match="Non-canonical or whitespace-padded target_module"):
+            verify_lora_adapter_bijection_against_base(hcd_run_d, stu_p3)
+    finally:
+        (hcd_run_d / "adapter_meta.json").write_text(am_txt_orig, encoding="utf-8")
+
+    stu_p3_sha = compute_model_dir_weights_sha256(stu_p3)
+    am_hcd = json.loads(am_txt_orig)
+    assert verify_bundle_adapter_meta_for_merge(
+        hcd_run_d, expected_run_id=am_hcd["run_id"], expected_student_model=str(stu_p3),
+        expected_lora_rank=int(am_hcd["lora_rank"]), expected_base_student_weights_sha256=stu_p3_sha,
+    )
+    try:
+        d_pissa = json.loads(am_txt_orig)
+        d_pissa["init_lora_weights"] = "pissa"
+        (hcd_run_d / "adapter_meta.json").write_text(json.dumps(d_pissa), encoding="utf-8")
+        assert not verify_bundle_adapter_meta_for_merge(
+            hcd_run_d, expected_run_id=am_hcd["run_id"], expected_student_model=str(stu_p3),
+            expected_lora_rank=int(am_hcd["lora_rank"]), expected_base_student_weights_sha256=stu_p3_sha,
+        )
+    finally:
+        (hcd_run_d / "adapter_meta.json").write_text(am_txt_orig, encoding="utf-8")
+
+    td_txt_orig = (hcd_run_d / "TRAIN_DONE.json").read_text(encoding="utf-8")
+    try:
+        (hcd_run_d / "TRAIN_DONE.json").unlink()
+        assert not verify_bundle_adapter_meta_for_merge(
+            hcd_run_d, expected_run_id=am_hcd["run_id"], expected_student_model=str(stu_p3),
+            expected_lora_rank=int(am_hcd["lora_rank"]), expected_base_student_weights_sha256=stu_p3_sha,
+        )
+    finally:
+        (hcd_run_d / "TRAIN_DONE.json").write_text(td_txt_orig, encoding="utf-8")
+
+    sha_cfg_ok = compute_authenticated_cpd_adapter_config_sha256(hcd_run_d, am_hcd["run_id"])
+    assert len(sha_cfg_ok) == 64
+    try:
+        d_rs3 = json.loads(am_txt_orig)
+        d_rs3["ref_scaling"] = 3.0
+        (hcd_run_d / "adapter_meta.json").write_text(json.dumps(d_rs3), encoding="utf-8")
+        with pytest.raises(ValueError):
+            compute_authenticated_cpd_adapter_config_sha256(hcd_run_d, am_hcd["run_id"])
+    finally:
+        (hcd_run_d / "adapter_meta.json").write_text(am_txt_orig, encoding="utf-8")
+
+    prov_gsm = {"adapter_id": "a1", "dataset_key": "gsm8k", "batch_size": 16, "max_new_tokens": 2048}
+
+    def _mk_gsm_cell(tot_t: int) -> dict:
+        return {
+            "cell_provenance": prov_gsm,
+            "n_items": 1319,
+            "self_swap_exact_parity": {
+                "orig": {"word_for_word_exact_match": True, "token_sequence_mismatches": 0, "num_checked_prompts": 8},
+                "distilled": {"word_for_word_exact_match": True, "token_sequence_mismatches": 0, "num_checked_prompts": 8},
+            },
+            "orig_00": {"natural_stop_count": 1000, "first_answer_count": 900, "self_terminated_count": 850, "total_generated_tokens": tot_t},
+            "cpd_distilled_content_orig_hazard_10": {"natural_stop_count": 990, "first_answer_count": 910, "self_terminated_count": 840, "total_generated_tokens": tot_t},
+            "reverse_orig_content_distilled_hazard_01": {"natural_stop_count": 950, "first_answer_count": 890, "self_terminated_count": 800, "total_generated_tokens": tot_t},
+            "distilled_11": {"natural_stop_count": 900, "first_answer_count": 920, "self_terminated_count": 780, "total_generated_tokens": tot_t},
+            "invariants": {
+                k: {
+                    "cpd_max_kl_content": 0.0,
+                    "cpd_max_prob_norm_error": 0.0,
+                    "cpd_max_hazard_adoption_error": 0.0,
+                    "decode_steps": 200,
+                    "total_generated_tokens": tot_t,
+                    **(
+                        {
+                            "inline_self_swap_checked_prompts": 1319,
+                            "inline_self_swap_checked_tokens": tot_t,
+                            "inline_self_swap_mismatches": 0,
+                        }
+                        if k in ("orig_00", "dist_11")
+                        else {}
+                    ),
+                }
+                for k in ("orig_00", "dist_11", "c1_h0", "c0_h1")
+            },
+        }
+
+    assert _validate_and_recompute_cpd_cell(
+        _mk_gsm_cell(3191), expected_prov=prov_gsm, expected_n_items=1319, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+    ) is not None
+    assert _validate_and_recompute_cpd_cell(
+        _mk_gsm_cell(3200), expected_prov=prov_gsm, expected_n_items=1319, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+    ) is None
+
+    tm_orig_hcd = (hcd_run_d / "train_manifest.json").read_text(encoding="utf-8")
+    fw_hcd = compute_model_dir_weights_sha256(hcd_run_d / "adapter_weights.safetensors")
+    kw_hcd_chk = dict(
+        expected_run_id=am_hcd["run_id"], expected_spec_hash=am_hcd["spec_hash"], expected_weights_sha256=fw_hcd,
+        expected_arm_mode="hcd", expected_content_objective="skl", expected_stop_mode="keep",
+        expected_mu_stop=1.0, expected_kl_orig_coef=0.5, expected_kd_ratio=0.5, expected_prefix_align=True,
+    )
+    assert verify_hcd_arm_config_file(hcd_run_d / "hcd_arm_config.json", **kw_hcd_chk)  # type: ignore[arg-type]
+    for mut_tm_type in (
+        lambda d: d.__setitem__("remap_teacher_eos", 1),
+        lambda d: d.__setitem__("effective_supervised_tokens", 64.0),
+    ):
+        try:
+            d_tm = json.loads(tm_orig_hcd)
+            mut_tm_type(d_tm)
+            (hcd_run_d / "train_manifest.json").write_text(json.dumps(d_tm), encoding="utf-8")
+            assert not verify_hcd_arm_config_file(hcd_run_d / "hcd_arm_config.json", **kw_hcd_chk)  # type: ignore[arg-type]
+        finally:
+            (hcd_run_d / "train_manifest.json").write_text(tm_orig_hcd, encoding="utf-8")
+
+    float_cfg_base = tmp_path / "float_cfg_base"
+    float_cfg_base.mkdir()
+    (float_cfg_base / "config.json").write_text(json.dumps({"hidden_size": 2048.9, "num_hidden_layers": 28.9}), encoding="utf-8")
+    assert not _verify_base_model_dir_matches_aid_scale(
+        float_cfg_base, "p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s31001", require_formal_qwen3_config=True
+    )

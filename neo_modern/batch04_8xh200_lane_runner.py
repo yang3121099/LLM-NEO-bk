@@ -80,8 +80,8 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.4"
-BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.4_mp0"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.5"
+BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.5_mp0"
 BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
     "P1_QWEN3_8B_FROM_32B",
     "P3_LLAMA31_8B",
@@ -1610,19 +1610,31 @@ def run_batch04_pillar_lane(
             aud_prov_p = res_dir / f"audit_eval_mp0_provenance_{rid}.json"
 
             # Resolve exact `expected_merged_sha` even when `m_path is None` via authenticated `step3_bundle_digests.json`
-            # bound to `adapter_file_weights_sha256` & `bundle_dir_weights_sha256` (`Astra R4 P1-02` fix!)
+            # bound to `adapter_file_weights_sha256`, `bundle_dir_weights_sha256`, `base_student_weights_sha256`, AND
+            # `adapter_meta_sha256` + validated `adapter_meta.json` merge config (`Astra R4 P1-02` & `R5 P1-02` fix!)
             pre_merged_sha: Optional[str] = None
+            exp_stu_dir_str = str(models_root / pillar.student_local_alias)
             if m_path is not None:
                 pre_merged_sha = compute_model_dir_weights_sha256(m_path)
             elif b_dir_for_runtime is not None:
                 bdig_p = b_dir_for_runtime / "step3_bundle_digests.json"
-                if bdig_p.is_file():
+                am_p_rt = b_dir_for_runtime / "adapter_meta.json"
+                if bdig_p.is_file() and am_p_rt.is_file():
                     try:
+                        am_bytes = am_p_rt.read_bytes()
+                        am_sha_now = hashlib.sha256(am_bytes).hexdigest()
+                        am_doc_rt = json.loads(am_bytes.decode("utf-8"))
                         bdig = json.loads(bdig_p.read_text(encoding="utf-8"))
                         act_fw_now = compute_model_dir_weights_sha256(b_dir_for_runtime / "adapter_weights.safetensors")
                         if (
                             isinstance(bdig, Mapping)
+                            and isinstance(am_doc_rt, Mapping)
+                            and am_doc_rt.get("run_id") == rid
+                            and am_doc_rt.get("weights_file") == "adapter_weights.safetensors"
+                            and str(am_doc_rt.get("student_model") or "") == exp_stu_dir_str
+                            and str(am_doc_rt.get("scaling_rule") or "") == "alpha_2r"
                             and bdig.get("run_id") == rid
+                            and bdig.get("adapter_meta_sha256") == am_sha_now
                             and bdig.get("adapter_file_weights_sha256") == act_fw_now
                             and bdig.get("bundle_dir_weights_sha256") == exp_w_sha
                             and bdig.get("base_student_weights_sha256") == orig_w_sha
@@ -1662,7 +1674,16 @@ def run_batch04_pillar_lane(
                 eff_merged_sha = compute_model_dir_weights_sha256(eff_m_path)
                 if b_dir_for_runtime is not None:
                     bdig_p = b_dir_for_runtime / "step3_bundle_digests.json"
-                    bdig_upd = json.loads(bdig_p.read_text(encoding="utf-8")) if bdig_p.is_file() else {"run_id": rid}
+                    bdig_upd: Dict[str, Any] = {"run_id": rid}
+                    if bdig_p.is_file():
+                        try:
+                            parsed_old = json.loads(bdig_p.read_text(encoding="utf-8"))
+                            if isinstance(parsed_old, dict):
+                                bdig_upd = parsed_old
+                        except Exception:
+                            bdig_upd = {"run_id": rid}
+                    bdig_upd["run_id"] = rid
+                    bdig_upd["adapter_meta_sha256"] = hashlib.sha256((b_dir_for_runtime / "adapter_meta.json").read_bytes()).hexdigest()
                     bdig_upd["adapter_file_weights_sha256"] = compute_model_dir_weights_sha256(b_dir_for_runtime / "adapter_weights.safetensors")
                     bdig_upd["bundle_dir_weights_sha256"] = exp_w_sha
                     bdig_upd["base_student_weights_sha256"] = orig_w_sha
@@ -1978,15 +1999,40 @@ def compute_batch04_gate_g4_method_verdict(
             all_int_exact = all_int_exact and ok1 and ok2 and ok3 and ok4 and ok5 and ok6
             if require_formal_1600 and not all_int_exact:
                 return {"evaluated": False, "reason": f"non_integer_1600_hits:{pid}:s{sd}", "gate_g4_method_go": False}
+            if n_it <= 0:
+                return {"evaluated": False, "reason": f"non_positive_n_items:{pid}:s{sd}", "gate_g4_method_go": False}
+
+            # Feasibility (`0 <= ST <= FA <= N`) & reported-percentage consistency (`Astra R5 §四` fix!)
+            if all_int_exact:
+                for arm_tag, m_arm, st_h_v, fa_h_v in (
+                    ("armHCD", m_hcd, hcd_st_h, hcd_fa_h),
+                    ("armP", m_p, p_st_h, p_fa_h),
+                    ("armKchat", m_kc, kc_st_h, kc_fa_h),
+                ):
+                    if not (0 <= st_h_v <= fa_h_v <= n_it):
+                        return {"evaluated": False, "reason": f"infeasible_hit_bounds:{pid}:s{sd}:{arm_tag}", "gate_g4_method_go": False}
+                    exp_st_p = 100.0 * float(st_h_v) / float(n_it)
+                    exp_fa_p = 100.0 * float(fa_h_v) / float(n_it)
+                    if "self_terminated_pct" in m_arm and not math.isclose(float(m_arm["self_terminated_pct"]), exp_st_p, abs_tol=1e-6):
+                        return {"evaluated": False, "reason": f"inconsistent_st_pct:{pid}:s{sd}:{arm_tag}", "gate_g4_method_go": False}
+                    if "first_answer_pct" in m_arm and not math.isclose(float(m_arm["first_answer_pct"]), exp_fa_p, abs_tol=1e-6):
+                        return {"evaluated": False, "reason": f"inconsistent_fa_pct:{pid}:s{sd}:{arm_tag}", "gate_g4_method_go": False}
+
+            hcd_st_pct = (100.0 * float(hcd_st_h) / float(n_it)) if all_int_exact else float(m_hcd["self_terminated_pct"])
+            p_st_pct = (100.0 * float(p_st_h) / float(n_it)) if all_int_exact else float(m_p["self_terminated_pct"])
+            kc_st_pct = (100.0 * float(kc_st_h) / float(n_it)) if all_int_exact else float(m_kc["self_terminated_pct"])
+            hcd_fa_pct = (100.0 * float(hcd_fa_h) / float(n_it)) if all_int_exact else float(m_hcd["first_answer_pct"])
+            p_fa_pct = (100.0 * float(p_fa_h) / float(n_it)) if all_int_exact else float(m_p["first_answer_pct"])
+            kc_fa_pct = (100.0 * float(kc_fa_h) / float(n_it)) if all_int_exact else float(m_kc["first_answer_pct"])
 
             # Componentwise `max(Arm P, Arm K_chat)` (`Addendum 4C.2 §4` / `Astra R2 §四`)
-            ref_st_pct = max(float(m_p["self_terminated_pct"]), float(m_kc["self_terminated_pct"]))
-            ref_fa_pct = max(float(m_p["first_answer_pct"]), float(m_kc["first_answer_pct"]))
+            ref_st_pct = max(p_st_pct, kc_st_pct)
+            ref_fa_pct = max(p_fa_pct, kc_fa_pct)
             ref_st_h = max(p_st_h, kc_st_h)
             ref_fa_h = max(p_fa_h, kc_fa_h)
 
-            d_st = float(m_hcd["self_terminated_pct"]) - ref_st_pct
-            d_fa = float(m_hcd["first_answer_pct"]) - ref_fa_pct
+            d_st = hcd_st_pct - ref_st_pct
+            d_fa = hcd_fa_pct - ref_fa_pct
             dst_h = hcd_st_h - ref_st_h
             dfa_h = hcd_fa_h - ref_fa_h
 
@@ -2001,18 +2047,18 @@ def compute_batch04_gate_g4_method_verdict(
                 {
                     "seed": sd,
                     "n_items": n_it,
-                    "stronger_st_baseline": "armP" if float(m_p["self_terminated_pct"]) >= float(m_kc["self_terminated_pct"]) else "armKchat",
-                    "stronger_fa_baseline": "armP" if float(m_p["first_answer_pct"]) >= float(m_kc["first_answer_pct"]) else "armKchat",
-                    "hcd_self_terminated_pct": float(m_hcd["self_terminated_pct"]),
+                    "stronger_st_baseline": "armP" if p_st_pct >= kc_st_pct else "armKchat",
+                    "stronger_fa_baseline": "armP" if p_fa_pct >= kc_fa_pct else "armKchat",
+                    "hcd_self_terminated_pct": hcd_st_pct,
                     "componentwise_max_self_terminated_pct": ref_st_pct,
                     "delta_self_terminated_pp": d_st,
-                    "delta_vs_armP_self_terminated_pp": float(m_hcd["self_terminated_pct"]) - float(m_p["self_terminated_pct"]),
-                    "delta_vs_armKchat_self_terminated_pp": float(m_hcd["self_terminated_pct"]) - float(m_kc["self_terminated_pct"]),
-                    "hcd_first_answer_pct": float(m_hcd["first_answer_pct"]),
+                    "delta_vs_armP_self_terminated_pp": hcd_st_pct - p_st_pct,
+                    "delta_vs_armKchat_self_terminated_pp": hcd_st_pct - kc_st_pct,
+                    "hcd_first_answer_pct": hcd_fa_pct,
                     "componentwise_max_first_answer_pct": ref_fa_pct,
                     "delta_first_answer_pp": d_fa,
-                    "delta_vs_armP_first_answer_pp": float(m_hcd["first_answer_pct"]) - float(m_p["first_answer_pct"]),
-                    "delta_vs_armKchat_first_answer_pp": float(m_hcd["first_answer_pct"]) - float(m_kc["first_answer_pct"]),
+                    "delta_vs_armP_first_answer_pp": hcd_fa_pct - p_fa_pct,
+                    "delta_vs_armKchat_first_answer_pp": hcd_fa_pct - kc_fa_pct,
                     "delta_self_terminated_hits": dst_h,
                     "delta_first_answer_hits": dfa_h,
                 }

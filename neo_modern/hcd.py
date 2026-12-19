@@ -972,7 +972,7 @@ def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
-HCD_DRIVER_VERSION: str = "addendum4c_v1.3.4"
+HCD_DRIVER_VERSION: str = "addendum4c_v1.3.5"
 
 
 def compute_tokenizer_files_sha256(model_dir_or_id: "Any") -> str:
@@ -1118,21 +1118,27 @@ def verify_hcd_arm_config_file(
 
         if (
             td_doc.get("run_id") != expected_run_id
+            or prov.get("run_id") != expected_run_id
+            or pcfg.get("run_id") != expected_run_id
+            or mcfg.get("run_id") != expected_run_id
             or am_doc.get("run_id") != expected_run_id
             or tm_doc.get("run_id") != expected_run_id
             or str(prov.get("spec_hash") or "") != str(expected_spec_hash or "")
+            or str(pcfg.get("spec_hash") or "") != str(expected_spec_hash or "")
+            or str(mcfg.get("spec_hash") or "") != str(expected_spec_hash or "")
             or str(am_doc.get("spec_hash") or "") != str(expected_spec_hash or "")
             or str(tm_doc.get("spec_hash") or "") != str(expected_spec_hash or "")
             or td_doc.get("status") != "train_completed"
             or str(td_doc.get("weights_sha256") or "") != str(expected_weights_sha256)
+            or str(prov.get("weights_sha256") or "") != str(expected_weights_sha256)
             or str(am_doc.get("weights_sha256") or "") != str(expected_weights_sha256)
             or str(tm_doc.get("weights_sha256") or "") != str(expected_weights_sha256)
         ):
             return False
 
-        # Enforce strict cross-file equality across `hcd_arm_config`, `TRAIN_DONE.provenance.config`,
-        # `train_manifest.config`, and `adapter_meta` (`Astra R3 P0-01` & `Astra R4 P1-01` fix!)
-        if str(am_doc.get("weights_file") or "") != "adapter_weights.safetensors":
+        # Enforce strict cross-file equality across `hcd_arm_config`, `TRAIN_DONE.provenance` (`== train_manifest`),
+        # and `adapter_meta` (`Astra R3 P0-01`, `R4 P1-01`, `R5 P1-03` fix!)
+        if am_doc.get("weights_file") != "adapter_weights.safetensors":
             return False
         w_disk = rdir / "adapter_weights.safetensors"
         if not w_disk.is_file():
@@ -1140,6 +1146,25 @@ def verify_hcd_arm_config_file(
         from .eval_harness import compute_model_dir_weights_sha256
 
         if compute_model_dir_weights_sha256(w_disk) != str(expected_weights_sha256):
+            return False
+
+        # Locked `train_kd.py:3067,3120` writes `final_provenance` identically to `train_manifest.json` and `TRAIN_DONE.provenance`!
+        if pcfg != mcfg:
+            return False
+        for dup_k in (
+            "run_id",
+            "weights_sha256",
+            "dataset_sha256",
+            "training_hash",
+            "world_size",
+            "target_steps",
+            "completed_steps",
+            "samples_consumed",
+            "effective_supervised_tokens",
+        ):
+            if dup_k not in prov or dup_k not in tm_doc or prov[dup_k] != tm_doc[dup_k]:
+                return False
+        if td_doc.get("dataset_sha256") != prov.get("dataset_sha256") or td_doc.get("training_hash") != prov.get("training_hash"):
             return False
 
         if str(am_doc.get("student_model") or "") != str(pcfg.get("student_model") or ""):
@@ -1173,27 +1198,39 @@ def verify_hcd_arm_config_file(
         if int(doc.get("effective_batch_size", -2)) != eff_bsz:
             return False
 
-        comp_steps = int(td_doc.get("completed_steps", -1))
+        if (
+            type(td_doc.get("completed_steps")) is not int
+            or type(prov.get("completed_steps")) is not int
+            or type(tm_doc.get("completed_steps")) is not int
+            or type(prov.get("target_steps")) is not int
+            or type(tm_doc.get("target_steps")) is not int
+            or type(pcfg.get("max_steps")) is not int
+            or type(mcfg.get("max_steps")) is not int
+        ):
+            return False
+        comp_steps = int(td_doc["completed_steps"])
         if (
             comp_steps <= 0
             or int(td_doc.get("target_steps", -2)) != comp_steps
-            or int(prov.get("target_steps", -2)) != comp_steps
-            or int(tm_doc.get("target_steps", comp_steps)) != comp_steps
-            or int(tm_doc.get("completed_steps", -2)) != comp_steps
+            or int(prov["target_steps"]) != comp_steps
+            or int(tm_doc["target_steps"]) != comp_steps
+            or int(prov["completed_steps"]) != comp_steps
+            or int(tm_doc["completed_steps"]) != comp_steps
+            or int(pcfg["max_steps"]) != comp_steps
+            or int(mcfg["max_steps"]) != comp_steps
             or int(doc.get("max_steps", -2)) != comp_steps
         ):
             return False
-        if "completed_steps" in prov and int(prov["completed_steps"]) != comp_steps:
+
+        if type(tm_doc.get("samples_consumed")) is not int or type(prov.get("samples_consumed")) is not int:
             return False
-        if pcfg.get("max_steps") is not None and int(pcfg["max_steps"]) != comp_steps:
-            return False
-        if mcfg.get("max_steps") is not None and int(mcfg["max_steps"]) != comp_steps:
+        samples_cons = int(tm_doc["samples_consumed"])
+        if samples_cons <= 0 or int(prov["samples_consumed"]) != samples_cons or int(doc.get("samples_consumed", -2)) != samples_cons:
             return False
 
-        samples_cons = int(tm_doc.get("samples_consumed", -1))
-        if samples_cons <= 0 or int(doc.get("samples_consumed", -2)) != samples_cons:
+        if not math.isclose(float(pcfg.get("kd_ratio", -1.0)), float(doc.get("kd_ratio", -2.0)), abs_tol=1e-9):
             return False
-        if "samples_consumed" in prov and int(prov["samples_consumed"]) != samples_cons:
+        if bool(pcfg.get("teacher_chat_prefix_align")) != bool(doc.get("teacher_chat_prefix_align")):
             return False
 
         rank_v = int(pcfg.get("lora_rank", -1))
@@ -1250,6 +1287,47 @@ def verify_hcd_arm_config_file(
         return True
     except Exception:
         return False
+
+
+def compute_stepwide_logged_ce_and_kd_sums(
+    hcd_out: HcdLossOutput,
+    *,
+    arm_mode: HcdArmObjective,
+    kd_ratio: float,
+    total_valid_tokens_in_step: Optional[float | int | torch.Tensor],
+    step_cont_denom: Optional[float | int | torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Convert unnormalized micro-batch `HcdLossOutput.{ce_sum, content_sum, stop_sum}` into the exact
+    `(logged_ce_sum, logged_kd_sum)` numerators expected by locked `train_kd.py` (`train/ce = step_ce / V`,
+    `train/kd = step_kd / (C if arm_mode=='hcd' else V)`) (`Opus R3 P1-D` & `Astra R3 P1-01`).
+    """
+    step_v_f = (
+        max(float(total_valid_tokens_in_step.item() if torch.is_tensor(total_valid_tokens_in_step) else total_valid_tokens_in_step), 1.0)
+        if total_valid_tokens_in_step is not None
+        else max(float(hcd_out.valid_tokens), 1.0)
+    )
+    step_kd_f = (
+        max(float(step_cont_denom.item() if torch.is_tensor(step_cont_denom) else step_cont_denom), 1.0)
+        if step_cont_denom is not None
+        else max(float(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens), 1.0)
+    )
+    raw_ce = hcd_out.ce_sum if hcd_out.ce_sum is not None else (
+        hcd_out.ce_loss * float(max(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens, 1))
+    )
+    raw_cont = (
+        (hcd_out.content_sum if hcd_out.content_sum is not None else (hcd_out.content_loss * float(max(hcd_out.content_tokens, 1))))
+        if float(kd_ratio) > 0.0
+        else torch.zeros_like(raw_ce)
+    )
+    raw_stop = hcd_out.stop_sum if hcd_out.stop_sum is not None else (hcd_out.stop_loss * float(max(hcd_out.valid_tokens, 1)))
+    if arm_mode == "hcd":
+        logged_ce_sum = (raw_ce * (step_v_f / step_kd_f)).detach()
+        logged_kd_sum = (raw_cont + raw_stop * (step_kd_f / step_v_f)).detach()
+    else:
+        logged_ce_sum = raw_ce.detach()
+        logged_kd_sum = (raw_cont + raw_stop).detach()
+    return logged_ce_sum, logged_kd_sum
 
 
 def run_train_kd_with_hcd_loss_override(
@@ -1468,32 +1546,13 @@ def run_train_kd_with_hcd_loss_override(
             total_content_tokens_in_step=step_cont_denom,
             loss_scale=float(loss_scale),
         )
-        # Exact step-wide logging from unnormalized micro-batch numerator sums (`Opus R3 P1-D` & `Astra R3 P1-01` fix!):
-        # `hcd_out.ce_loss / content_loss / stop_loss` are micro-batch local means, whereas `hcd_out.ce_sum`,
-        # `hcd_out.content_sum`, and `hcd_out.stop_sum` are the exact unnormalized micro-batch sums.
-        step_v_f = (
-            max(float(total_valid_tokens_in_step.item() if torch.is_tensor(total_valid_tokens_in_step) else total_valid_tokens_in_step), 1.0)
-            if total_valid_tokens_in_step is not None
-            else max(float(hcd_out.valid_tokens), 1.0)
+        logged_ce_sum, logged_kd_sum = compute_stepwide_logged_ce_and_kd_sums(
+            hcd_out,
+            arm_mode=arm_mode,
+            kd_ratio=float(kd_ratio),
+            total_valid_tokens_in_step=total_valid_tokens_in_step,
+            step_cont_denom=step_cont_denom,
         )
-        step_kd_f = (
-            max(float(step_cont_denom.item() if torch.is_tensor(step_cont_denom) else step_cont_denom), 1.0)
-            if step_cont_denom is not None
-            else max(float(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens), 1.0)
-        )
-        raw_ce = hcd_out.ce_sum if hcd_out.ce_sum is not None else (hcd_out.ce_loss * float(max(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens, 1)))
-        raw_cont = (
-            (hcd_out.content_sum if hcd_out.content_sum is not None else (hcd_out.content_loss * float(max(hcd_out.content_tokens, 1))))
-            if float(kd_ratio) > 0.0
-            else torch.zeros_like(raw_ce)
-        )
-        raw_stop = hcd_out.stop_sum if hcd_out.stop_sum is not None else (hcd_out.stop_loss * float(max(hcd_out.valid_tokens, 1)))
-        if arm_mode == "hcd":
-            logged_ce_sum = (raw_ce * (step_v_f / step_kd_f)).detach()
-            logged_kd_sum = (raw_cont + raw_stop * (step_kd_f / step_v_f)).detach()
-        else:
-            logged_ce_sum = raw_ce.detach()
-            logged_kd_sum = (raw_cont + raw_stop).detach()
         eff_content_loss = hcd_out.content_loss if float(kd_ratio) > 0.0 else torch.zeros_like(hcd_out.content_loss)
         return DistillationLossOutput(
             loss=hcd_out.loss,

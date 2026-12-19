@@ -386,32 +386,109 @@ def test_round3_dual_vllm_util_patch_permissive_eos_bfcl_cache_and_single_gpu_gu
     assert diag_cross["cpd_max_prob_norm_error"] < 1e-5
     assert diag_cross["cpd_max_kl_content"] < 1e-6
 
-    # 4. `_is_valid_cached_bfcl_json` rejects 200% fake summary, empty paired_items=[{}], and empty Llama mass (`Astra R3 #5`)
+    # 4. `_is_valid_cached_bfcl_json`: positive valid case + negative counterexamples (`Astra R4 #1` & `Opus Note #18`)
+    from neo_modern.batch04_8xh200_lane_runner import main as batch04_main
+    from neo_modern.colab_demos_and_dual_vllm import _compute_model_metadata_files_sha256
+
     prov = {"k": "v"}
-    fake_bfcl = tmp_path / "fake_bfcl.json"
-    fake_bfcl.write_text(
-        json.dumps(
+    exp_ids = ["bfcl_00", "bfcl_01"]
+    valid_bfcl = tmp_path / "valid_bfcl.json"
+    base_bfcl_doc = {
+        "run_id": "r1",
+        "dataset_sha256": "d" * 64,
+        "eval_gpu_uuid": "GPU-1",
+        "cache_provenance": prov,
+        "num_items": 2,
+        "paired_items": [
             {
-                "run_id": "r1",
-                "dataset_sha256": "d" * 64,
-                "eval_gpu_uuid": "GPU-1",
-                "cache_provenance": prov,
-                "num_items": 60,
-                "paired_items": [{}],
-                "score_c_raw_self_terminated_ast_pct": 200.0,
-                "score_a_first_call_extracted_ast_pct": 200.0,
-                "score_b_contract_wrapped_ast_pct": 200.0,
-                "natural_eos_rate_pct": 100.0,
-                "llama31_terminal_stop_mass": {},
-            }
-        ),
-        encoding="utf-8",
+                "item_id": "bfcl_00",
+                "ended_with_eos": True,
+                "score_c_self_terminated_ast": True,
+                "score_a_first_call_ast": True,
+                "score_b_wrapped_contract_ast": True,
+            },
+            {
+                "item_id": "bfcl_01",
+                "ended_with_eos": False,
+                "score_c_self_terminated_ast": False,
+                "score_a_first_call_ast": True,
+                "score_b_wrapped_contract_ast": False,
+            },
+        ],
+        "score_c_raw_self_terminated_ast_pct": 50.0,
+        "score_a_first_call_extracted_ast_pct": 100.0,
+        "score_b_contract_wrapped_ast_pct": 50.0,
+        "natural_eos_rate_pct": 50.0,
+        "llama31_terminal_stop_mass": {
+            "end_of_text_128001": 0.10,
+            "eom_id_128008": 0.25,
+            "eot_id_128009": 0.55,
+            "sum_all_3_stops": 0.90,
+            "num_evaluated_probe_sequences": 32,
+        },
+    }
+    valid_bfcl.write_text(json.dumps(base_bfcl_doc), encoding="utf-8")
+    assert _is_valid_cached_bfcl_json(
+        valid_bfcl,
+        run_id="r1",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="d" * 64,
+        expected_item_ids=exp_ids,
+        expected_prov=prov,
+        require_llama_stop_mass=True,
+        max_llama_probe_rows=32,
     )
+    # Wrong item_id order / subset -> rejected!
     assert not _is_valid_cached_bfcl_json(
-        fake_bfcl, run_id="r1", slot_gpu_uuid="GPU-1", bfcl_dataset_sha256="d" * 64, expected_prov=prov, require_llama_stop_mass=True
+        valid_bfcl,
+        run_id="r1",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="d" * 64,
+        expected_item_ids=["bfcl_00", "bfcl_01", "bfcl_02"],
+        expected_prov=prov,
+        require_llama_stop_mass=True,
+        max_llama_probe_rows=32,
+    )
+    # Score C=True with ended_with_eos=False -> rejected!
+    impossible_c_doc = json.loads(json.dumps(base_bfcl_doc))
+    impossible_c_doc["paired_items"][1]["score_c_self_terminated_ast"] = True
+    impossible_c_doc["score_c_raw_self_terminated_ast_pct"] = 100.0
+    bad_c_p = tmp_path / "bad_c.json"
+    bad_c_p.write_text(json.dumps(impossible_c_doc), encoding="utf-8")
+    assert not _is_valid_cached_bfcl_json(
+        bad_c_p,
+        run_id="r1",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="d" * 64,
+        expected_item_ids=exp_ids,
+        expected_prov=prov,
+        require_llama_stop_mass=True,
+        max_llama_probe_rows=32,
+    )
+    # Probe sequence count 65 > max 64 -> rejected!
+    bad_pr_doc = json.loads(json.dumps(base_bfcl_doc))
+    bad_pr_doc["llama31_terminal_stop_mass"]["num_evaluated_probe_sequences"] = 65
+    bad_pr_p = tmp_path / "bad_pr.json"
+    bad_pr_p.write_text(json.dumps(bad_pr_doc), encoding="utf-8")
+    assert not _is_valid_cached_bfcl_json(
+        bad_pr_p,
+        run_id="r1",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="d" * 64,
+        expected_item_ids=exp_ids,
+        expected_prov=prov,
+        require_llama_stop_mass=True,
+        max_llama_probe_rows=64,
     )
 
-    # 5. `allow_single_gpu_lane=True` rejected when `is_smoke=False` (`Astra R3 #6`)
+    # Demo-3 metadata SHA changes when generation_config.json changes (`Astra R4 #2`)
+    sha_before = _compute_model_metadata_files_sha256(snap_dir)
+    (snap_dir / "generation_config.json").write_text('{"eos_token_id": [151643, 151645]}', encoding="utf-8")
+    sha_after = _compute_model_metadata_files_sha256(snap_dir)
+    assert sha_before != sha_after
+
+    # 5. `allow_single_gpu_lane=True`: rejected when `is_smoke=False`, and single-GPU smoke P3 skip emits
+    #    `SMOKE_SINGLE_GPU_DEBUG_ONLY` (NEVER `ACCEPTANCE_OK`) at both lane and master level (`Astra R4 #3`)!
     slots_1 = resolve_fleet_v42_gpu_slots(execution_mode="node_pool", env={"CUDA_VISIBLE_DEVICES": "GPU-1111"})
     p3 = resolve_selected_pillars("P3")[0]
     with pytest.raises(ValueError, match="restricted strictly to `is_smoke=True`"):
@@ -424,3 +501,25 @@ def test_round3_dual_vllm_util_patch_permissive_eos_bfcl_cache_and_single_gpu_gu
             is_smoke=False,
             allow_single_gpu_lane=True,
         )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-1111")
+    rc = batch04_main(
+        [
+            "--task",
+            "llmneo_smoke_step3",
+            "--local_only",
+            "--pillar_filter",
+            "P3",
+            "--allow_single_gpu_lane",
+            "--work_dir",
+            str(tmp_path / "w_sm1"),
+            "--prestage_assets_dir",
+            str(tmp_path / "pre_sm1"),
+            "--output_root",
+            str(tmp_path / "out_sm1"),
+        ]
+    )
+    assert rc == 0
+    master_sm1 = json.loads(
+        (tmp_path / "out_sm1" / "smoke_isolated" / "llmneo_smoke_step3_master" / "acceptance_summary.json").read_text()
+    )
+    assert master_sm1["status"] == "SMOKE_SINGLE_GPU_DEBUG_ONLY"

@@ -559,6 +559,23 @@ def _load_selected_base_projection_weights(base_model_dir: Path) -> Dict[str, to
     return out
 
 
+def _compute_model_metadata_files_sha256(model_path: str | Path) -> str:
+    """Hash local tokenizer/model config JSON files (`config.json`, `generation_config.json`, `tokenizer*.json`, `special_tokens_map.json`)."""
+    p = Path(str(model_path).rstrip("/\\"))
+    if not p.is_dir():
+        return ""
+    h = hashlib.sha256()
+    for fn in (
+        "config.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenizer.json",
+    ):
+        fp = p / fn
+        if fp.is_file():
+            h.update(fn.encode("utf-8") + b"\0" + fp.read_bytes() + b"\0")
+    return h.hexdigest()
 def _infer_lr_from_run_id(run_id: str) -> Optional[float]:
     m = re.search(r"_lr([0-9]+(?:p[0-9]+)?e-[0-9]+)", run_id)
     if m is None:
@@ -1032,12 +1049,20 @@ def train_single_demo3_hcd_arm(
     ds_sha = hashlib.sha256(ds_bytes).hexdigest()
     stu_w_sha = compute_model_dir_weights_sha256(Path(student_model_path)) if Path(student_model_path).is_dir() else ""
     tea_w_sha = compute_model_dir_weights_sha256(Path(teacher_model_path)) if Path(teacher_model_path).is_dir() else ""
+    stu_meta_sha = _compute_model_metadata_files_sha256(student_model_path)
+    tea_meta_sha = _compute_model_metadata_files_sha256(teacher_model_path)
+    stu_eos_pre = sorted(collect_model_eos_ids_permissive(student_model_path)) if Path(student_model_path).is_dir() else []
+    tea_eos_pre = sorted(collect_model_eos_ids_permissive(teacher_model_path)) if Path(teacher_model_path).is_dir() else []
     cache_sig = {
         "arm_spec": asdict(arm),
         "student_model_path": str(student_model_path),
         "student_weights_sha256": stu_w_sha,
+        "student_metadata_sha256": stu_meta_sha,
+        "student_dir_eos_ids": stu_eos_pre,
         "teacher_model_path": str(teacher_model_path),
         "teacher_weights_sha256": tea_w_sha,
+        "teacher_metadata_sha256": tea_meta_sha,
+        "teacher_dir_eos_ids": tea_eos_pre,
         "dataset_sha256": ds_sha,
         "max_steps": int(max_steps),
         "per_device_batch_size": int(per_device_batch_size),

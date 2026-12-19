@@ -653,12 +653,14 @@ def _is_valid_cached_bfcl_json(
     run_id: str,
     slot_gpu_uuid: str,
     bfcl_dataset_sha256: str,
+    expected_item_ids: Sequence[str],
     expected_prov: Mapping[str, Any],
     require_llama_stop_mass: bool,
+    max_llama_probe_rows: int = 64,
 ) -> bool:
     """
-    Authenticate body fields, per-item integrity, recomputed summary percentages (`0..100`), Llama 3-stop
-    probability bounds, AND cryptographic provenance of cached/newly-written BFCL sidecars (`Astra R3 #5`).
+    Authenticate body fields, exact ordered `expected_item_ids`, `Score C => ended_with_eos`, recomputed
+    summary percentages (`0..100`), integer Llama probe count `1..max_llama_probe_rows`, AND provenance (`Astra R4 #1`).
     """
     if not out_json.is_file():
         return False
@@ -672,20 +674,19 @@ def _is_valid_cached_bfcl_json(
             or cached.get("cache_provenance") != dict(expected_prov)
         ):
             return False
+        exp_ids = [str(x) for x in expected_item_ids]
         n_items = int(cached.get("num_items", 0))
         items = cached.get("paired_items")
-        if n_items <= 0 or not isinstance(items, list) or len(items) != n_items:
+        if n_items <= 0 or n_items != len(exp_ids) or not isinstance(items, list) or len(items) != n_items:
             return False
 
-        seen_iids: Set[str] = set()
+        observed_ids: List[str] = []
         c_hits = a_hits = b_hits = eos_hits = 0
         for row in items:
             if not isinstance(row, Mapping):
                 return False
             iid = str(row.get("item_id") or "").strip()
-            if not iid or iid in seen_iids:
-                return False
-            seen_iids.add(iid)
+            observed_ids.append(iid)
             for req_bool_k in (
                 "ended_with_eos",
                 "score_c_self_terminated_ast",
@@ -694,10 +695,16 @@ def _is_valid_cached_bfcl_json(
             ):
                 if not isinstance(row.get(req_bool_k), bool):
                     return False
+            # Logical implication: Score C (self-terminated raw AST) CANNOT be True when ended_with_eos is False!
+            if bool(row["score_c_self_terminated_ast"]) and not bool(row["ended_with_eos"]):
+                return False
             eos_hits += int(row["ended_with_eos"])
             c_hits += int(row["score_c_self_terminated_ast"])
             a_hits += int(row["score_a_first_call_ast"])
             b_hits += int(row["score_b_wrapped_contract_ast"])
+
+        if observed_ids != exp_ids:
+            return False
 
         denom = float(n_items)
         for field_k, hits in (
@@ -716,7 +723,13 @@ def _is_valid_cached_bfcl_json(
             lm = cached.get("llama31_terminal_stop_mass")
             if not isinstance(lm, Mapping):
                 return False
-            if float(lm.get("num_evaluated_probe_sequences", 0.0)) < 1.0:
+            raw_n_pr = lm.get("num_evaluated_probe_sequences")
+            if (
+                isinstance(raw_n_pr, bool)
+                or not isinstance(raw_n_pr, (int, float))
+                or not float(raw_n_pr).is_integer()
+                or not (1 <= int(raw_n_pr) <= int(max_llama_probe_rows))
+            ):
                 return False
             s_total = 0.0
             for k_stop in LLAMA31_STOP_TOKENS:
@@ -746,6 +759,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
     adapter_weights_sha256: str = "",
     bfcl_jsonl_path: Optional[Path] = None,
     bfcl_dataset_sha256: str = "",
+    bfcl_expected_item_ids: Sequence[str] = (),
     llama_probe_jsonl: Optional[Path] = None,
     llama_probe_sha256: str = "",
     max_lora_rank: int = 64,
@@ -762,13 +776,19 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
         "llama_probe_sha256": llama_probe_sha256,
     }
     has_llama_probe = bool(llama_probe_jsonl and llama_probe_jsonl.is_file())
+    max_pr_rows = 64
+    if has_llama_probe and llama_probe_jsonl is not None:
+        total_pr_lines = sum(1 for ln in llama_probe_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip())
+        max_pr_rows = min(64, max(total_pr_lines, 1))
     if _is_valid_cached_bfcl_json(
         out_json,
         run_id=run_id,
         slot_gpu_uuid=slot_gpu_uuid,
         bfcl_dataset_sha256=bfcl_dataset_sha256,
+        expected_item_ids=bfcl_expected_item_ids,
         expected_prov=expected_prov,
         require_llama_stop_mass=has_llama_probe,
+        max_llama_probe_rows=max_pr_rows,
     ):
         return out_json
     out_json.unlink(missing_ok=True)
@@ -820,8 +840,10 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
         run_id=run_id,
         slot_gpu_uuid=slot_gpu_uuid,
         bfcl_dataset_sha256=bfcl_dataset_sha256,
+        expected_item_ids=bfcl_expected_item_ids,
         expected_prov=expected_prov,
         require_llama_stop_mass=has_llama_probe,
+        max_llama_probe_rows=max_pr_rows,
     ):
         raise RuntimeError(f"Post-eval BFCL output verification failed on {run_id}!")
     return out_json
@@ -875,9 +897,15 @@ def run_batch04_pillar_lane(
     )
     if not all_present:
         if pillar.pillar_id == "P3_LLAMA31_8B" and allow_skip_missing_gated_llama:
+            skip_status = (
+                "SMOKE_SINGLE_GPU_DEBUG_ONLY"
+                if (is_smoke and (allow_single_gpu_lane or len(slots) == 1))
+                else "SKIPPED_NO_GATED_TOKEN"
+            )
             skip_doc = {
                 "batch04_version": BATCH04_VERSION,
-                "status": "SKIPPED_NO_GATED_TOKEN",
+                "status": skip_status,
+                "skip_reason": "SKIPPED_NO_GATED_TOKEN",
                 "pillar_id": pillar.pillar_id,
                 "missing_assets": missing_reasons,
                 "ungated_mirror_candidates": UNGATED_LLAMA31_MIRROR_FALLBACKS,
@@ -1011,7 +1039,8 @@ def run_batch04_pillar_lane(
         orig_p0_spec.eval_limit = 16
         orig_p0_spec.spec_hash = compute_spec_hash(orig_p0_spec)
 
-    _, bfcl_ds_sha, _ = load_bfcl_slice(bfcl_jsonl if bfcl_jsonl.is_file() else None)
+    bfcl_items_loaded, bfcl_ds_sha, _ = load_bfcl_slice(bfcl_jsonl if bfcl_jsonl.is_file() else None)
+    bfcl_item_ids = [it.item_id for it in bfcl_items_loaded]
 
     def _run_canonical_evals_on_slot0() -> str:
         u0 = probed_slot_uuids[canon_idx]
@@ -1198,6 +1227,7 @@ def run_batch04_pillar_lane(
                 adapter_weights_sha256=ad_sha,
                 bfcl_jsonl_path=bfcl_jsonl if bfcl_jsonl.is_file() else None,
                 bfcl_dataset_sha256=bfcl_ds_sha,
+                bfcl_expected_item_ids=bfcl_item_ids,
                 llama_probe_jsonl=llama_pr,
                 llama_probe_sha256=llama_pr_sha,
                 max_lora_rank=max_r,
@@ -1428,7 +1458,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
     out_sub = (out_root / "smoke_isolated") if is_smoke else out_root
-    all_ok = all(rep.get("status") in ("ACCEPTANCE_OK", "SKIPPED_NO_GATED_TOKEN") for rep in lane_summaries.values())
+    is_single_gpu_debug = bool(args.allow_single_gpu_lane or len(slots) == 1)
+    all_ok = (not is_single_gpu_debug) and all(
+        rep.get("status") in ("ACCEPTANCE_OK", "SKIPPED_NO_GATED_TOKEN") for rep in lane_summaries.values()
+    )
     master_status = "ACCEPTANCE_OK" if all_ok else "SMOKE_SINGLE_GPU_DEBUG_ONLY"
     master_out = write_strict_acceptance_json(
         out_sub / f"{args.task}_master" / "acceptance_summary.json",

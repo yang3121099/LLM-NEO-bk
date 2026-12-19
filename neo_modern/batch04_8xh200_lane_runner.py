@@ -44,6 +44,7 @@ from .contract_audit_eval import (
 )
 from .eval_harness import compute_model_dir_weights_sha256
 from .hcd import (
+    compute_tokenizer_files_sha256,
     ensure_transformers_pretrained_config_dtype_property,
     resolve_union_stop_ids,
     verify_hcd_arm_config_file,
@@ -79,8 +80,8 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.3"
-BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.3_mp0"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.4"
+BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.4_mp0"
 BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
     "P1_QWEN3_8B_FROM_32B",
     "P3_LLAMA31_8B",
@@ -1356,6 +1357,8 @@ def run_batch04_pillar_lane(
         verified_eos[pillar.teacher_local_alias],
     )
     exp_eff_bsz = int(pillar.per_device_batch_size) * int(pillar.grad_accum_steps)
+    stu_tok_sha_pillar = compute_tokenizer_files_sha256(models_root / pillar.student_local_alias)
+    tea_tok_sha_pillar = compute_tokenizer_files_sha256(models_root / pillar.teacher_local_alias)
 
     def _verify_batch04_hcd_bundle(rdir: Path, sp: ExperimentSpec, act_fw: str) -> bool:
         req_steps = int(sp.max_steps or target_steps)
@@ -1383,6 +1386,8 @@ def run_batch04_pillar_lane(
             expected_seed=int(sp.seed),
             expected_student_weights_sha256=model_shas[pillar.student_local_alias],
             expected_teacher_weights_sha256=model_shas[pillar.teacher_local_alias],
+            expected_student_tokenizer_sha256=stu_tok_sha_pillar,
+            expected_teacher_tokenizer_sha256=tea_tok_sha_pillar,
         )
 
     def _train_worker(slot: LogicalGpuSlot) -> List[str]:
@@ -1604,23 +1609,44 @@ def run_batch04_pillar_lane(
             exp_pr_sha_opt = verified_corp_shas[pr_in.name] if pr_in is not None else None
             aud_prov_p = res_dir / f"audit_eval_mp0_provenance_{rid}.json"
 
-            # Check cache BEFORE expensive WiSE-FT merge when `m_path is None` (`b_dir_for_runtime` provided),
-            # or directly with `exp_merged_sha` when `m_path` is already materialized (`Astra R3 P1-02`)!
-            pre_merged_sha: Optional[str] = compute_model_dir_weights_sha256(m_path) if m_path is not None else None
-            if _has_mp0_audit_prov(
-                aud_prov_p,
-                rid,
-                exp_w_sha,
-                exp_merged_sha=pre_merged_sha,
-                exp_probe_sha=exp_pr_sha_opt,
-            ) and _is_valid_cached_audit_eval(
-                res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
-                expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
+            # Resolve exact `expected_merged_sha` even when `m_path is None` via authenticated `step3_bundle_digests.json`
+            # bound to `adapter_file_weights_sha256` & `bundle_dir_weights_sha256` (`Astra R4 P1-02` fix!)
+            pre_merged_sha: Optional[str] = None
+            if m_path is not None:
+                pre_merged_sha = compute_model_dir_weights_sha256(m_path)
+            elif b_dir_for_runtime is not None:
+                bdig_p = b_dir_for_runtime / "step3_bundle_digests.json"
+                if bdig_p.is_file():
+                    try:
+                        bdig = json.loads(bdig_p.read_text(encoding="utf-8"))
+                        act_fw_now = compute_model_dir_weights_sha256(b_dir_for_runtime / "adapter_weights.safetensors")
+                        if (
+                            isinstance(bdig, Mapping)
+                            and bdig.get("run_id") == rid
+                            and bdig.get("adapter_file_weights_sha256") == act_fw_now
+                            and bdig.get("bundle_dir_weights_sha256") == exp_w_sha
+                            and bdig.get("base_student_weights_sha256") == orig_w_sha
+                        ):
+                            cand_m = str(bdig.get("merged_bf16_lam1_weights_sha256") or "")
+                            if len(cand_m) == 64 and all(c in "0123456789abcdef" for c in cand_m):
+                                pre_merged_sha = cand_m
+                    except Exception:
+                        pre_merged_sha = None
+
+            if (
+                pre_merged_sha is not None
+                and _has_mp0_audit_prov(
+                    aud_prov_p,
+                    rid,
+                    exp_w_sha,
+                    exp_merged_sha=pre_merged_sha,
+                    exp_probe_sha=exp_pr_sha_opt,
+                )
+                and _is_valid_cached_audit_eval(
+                    res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
+                    expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
+                )
             ):
-                if m_path is None and b_dir_for_runtime is not None:
-                    # Verify stored `merged_weights_sha256` is a valid 64-hex digest!
-                    p_cached = json.loads(aud_prov_p.read_text(encoding="utf-8"))
-                    _assert_64hex(p_cached.get("merged_weights_sha256"), f"audit_eval_mp0_provenance[{rid}].merged_weights_sha256")
                 return
 
             merged_tmp_local: Optional[Path] = None
@@ -1634,6 +1660,14 @@ def run_batch04_pillar_lane(
                 else:
                     eff_m_path = m_path
                 eff_merged_sha = compute_model_dir_weights_sha256(eff_m_path)
+                if b_dir_for_runtime is not None:
+                    bdig_p = b_dir_for_runtime / "step3_bundle_digests.json"
+                    bdig_upd = json.loads(bdig_p.read_text(encoding="utf-8")) if bdig_p.is_file() else {"run_id": rid}
+                    bdig_upd["adapter_file_weights_sha256"] = compute_model_dir_weights_sha256(b_dir_for_runtime / "adapter_weights.safetensors")
+                    bdig_upd["bundle_dir_weights_sha256"] = exp_w_sha
+                    bdig_upd["base_student_weights_sha256"] = orig_w_sha
+                    bdig_upd["merged_bf16_lam1_weights_sha256"] = eff_merged_sha
+                    write_strict_acceptance_json(bdig_p, bdig_upd)
 
                 for stale_a in res_dir.glob(f"audit_*_{rid}.json"):
                     if stale_a.is_file():
@@ -1921,13 +1955,19 @@ def compute_batch04_gate_g4_method_verdict(
             m_hcd = h_map[r_hcd]
             m_p = h_map[r_p]
             m_kc = h_map[r_kc]
+            if require_formal_1600:
+                for m_arm in (m_hcd, m_p, m_kc):
+                    if not (
+                        isinstance(m_arm.get("n_items"), int)
+                        and (not isinstance(m_arm.get("n_items"), bool))
+                        and int(m_arm["n_items"]) == 1600
+                        and isinstance(m_arm.get("first_answer_hits"), int)
+                        and (not isinstance(m_arm.get("first_answer_hits"), bool))
+                        and isinstance(m_arm.get("self_terminated_hits"), int)
+                        and (not isinstance(m_arm.get("self_terminated_hits"), bool))
+                    ):
+                        return {"evaluated": False, "reason": f"missing_explicit_1600_integer_hits:{pid}:s{sd}", "gate_g4_method_go": False}
             n_it = int(m_hcd.get("n_items", 1600))
-            if require_formal_1600 and (
-                n_it != 1600
-                or int(m_p.get("n_items", 1600)) != 1600
-                or int(m_kc.get("n_items", 1600)) != 1600
-            ):
-                return {"evaluated": False, "reason": f"non_formal_item_count:{pid}:s{sd}", "gate_g4_method_go": False}
 
             hcd_st_h, ok1 = _resolve_hits(m_hcd, "self_terminated_hits", "self_terminated_pct", n_it)
             p_st_h, ok2 = _resolve_hits(m_p, "self_terminated_hits", "self_terminated_pct", n_it)

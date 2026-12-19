@@ -296,6 +296,25 @@ def invoke_three_score_with_patched_vllm_util(
     return doc
 
 
+def _strict_binary_indicator(v: Any) -> Optional[bool]:
+    """
+    Accept `bool` OR exact binary numeric `0 / 0.0 / 1 / 1.0` emitted by locked
+    `contract_audit_eval.py:1260-1262` (`first_answer_correct`, `self_terminated_correct`),
+    rejecting `0.5`, `2`, `NaN`, `Inf`, `None`, and strings (`Opus R4 P0` & `Astra R4 P0-01` fix!).
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None
+        if fv == 0.0:
+            return False
+        if fv == 1.0:
+            return True
+    return None
+
+
 def verify_audit_eval_with_p0_paired(
     eval_dir: Path,
     *,
@@ -343,8 +362,14 @@ def verify_audit_eval_with_p0_paired(
             return False
         if pdoc.get("hq_sha256", expected_hq_sha) != expected_hq_sha or pdoc.get("ha_sha256", expected_ha_sha) != expected_ha_sha:
             return False
-        if expected_merged_weights_sha256 is not None and pdoc.get("merged_weights_sha256") != expected_merged_weights_sha256:
-            return False
+        if expected_merged_weights_sha256 is not None:
+            got_m_sha = str(pdoc.get("merged_weights_sha256") or "")
+            if len(got_m_sha) != 64 or got_m_sha != expected_merged_weights_sha256:
+                return False
+        else:
+            got_m_sha = str(pdoc.get("merged_weights_sha256") or "")
+            if len(got_m_sha) != 64 or any(c not in "0123456789abcdef" for c in got_m_sha):
+                return False
         if (
             pdoc.get("metrics_sha256") != hashlib.sha256(aud_p.read_bytes()).hexdigest()
             or pdoc.get("gsm8k_paired_sha256") != hashlib.sha256(gsm_pair_p.read_bytes()).hexdigest()
@@ -385,20 +410,26 @@ def verify_audit_eval_with_p0_paired(
         gsm = gates.get("gsm8k_termination_1b") or {}
         mh = gates.get("math_heldout_1600") or {}
         mh_p0 = mh.get("plain_4shot_eos_only") or {}
+        mh_fair = mh.get("contract_fair_concise_boxed_eos_only") or {}
         if (
             int(gsm.get("n_items", 0)) != 1319
             or mh.get("questions_sha256") != expected_hq_sha
             or mh.get("answers_sha256") != expected_ha_sha
             or int(mh_p0.get("n_items", 0)) != 1600
+            or int(mh_fair.get("n_items", 0)) != 1600
+            or "first_answer_accuracy" not in mh_fair
+            or "self_terminated_accuracy" not in mh_fair
         ):
             return False
 
         hp0 = json.loads(held_p0_pair_p.read_text(encoding="utf-8"))
         hfair = json.loads(held_pair_p.read_text(encoding="utf-8"))
+        if not isinstance(hp0, dict) or not isinstance(hfair, dict):
+            return False
         exp_hids = [str(x) for x in expected_held_ids]
         req_budgets = {"gsm8k_nostop": 2048, "held1600_p0": 2048, "held1600_fair": 2048}
-        got_budgets = pdoc.get("observed_generation_budgets") or (hp0.get("observed_generation_budgets") if isinstance(hp0, dict) else None)
-        if got_budgets != req_budgets:
+        # Both sidecar AND p0 paired file MUST independently record exact 2048 budgets (`Astra R4 P1-02` fix!)
+        if pdoc.get("observed_generation_budgets") != req_budgets or hp0.get("observed_generation_budgets") != req_budgets:
             return False
 
         gsm_recs = json.loads(gsm_pair_p.read_text(encoding="utf-8"))
@@ -410,10 +441,11 @@ def verify_audit_eval_with_p0_paired(
             if not isinstance(r, Mapping):
                 return False
             gid = str(r.get("id", "")).strip()
-            fa_b = r.get("first_answer_correct")
-            eos_b = r.get("natural_eos_before_next_question")
-            st_b = r.get("self_terminated_correct")
-            if not gid or not all(isinstance(v, bool) for v in (fa_b, eos_b, st_b)):
+            fa_b = _strict_binary_indicator(r.get("first_answer_correct"))
+            eos_raw = r.get("natural_eos_before_next_question")
+            eos_b = eos_raw if isinstance(eos_raw, bool) else None
+            st_b = _strict_binary_indicator(r.get("self_terminated_correct"))
+            if not gid or fa_b is None or eos_b is None or st_b is None:
                 return False
             if st_b is not (fa_b and eos_b):
                 return False
@@ -421,7 +453,7 @@ def verify_audit_eval_with_p0_paired(
             gsm_fa_hits += int(fa_b)
             gsm_eos_hits += int(eos_b)
             gsm_st_hits += int(st_b)
-        if len(set(gsm_ids)) != 1319:
+        if gsm_ids != [f"gsm8k_{i}" for i in range(1319)]:
             return False
         if not (
             math.isclose(gsm_fa_hits / 1319.0, float(gsm["first_answer_accuracy"]), abs_tol=1e-9)
@@ -430,17 +462,23 @@ def verify_audit_eval_with_p0_paired(
         ):
             return False
 
+        hfair_fa_norm = [_strict_binary_indicator(x) for x in (hfair.get("p0_first_answer_correct") or ())]
         if (
-            not isinstance(hp0, dict)
-            or not isinstance(hfair, dict)
-            or len(exp_hids) != 1600
+            len(exp_hids) != 1600
             or len(set(exp_hids)) != 1600
+            or hp0.get("run_id") != run_id
+            or hfair.get("run_id") != run_id
             or hp0.get("ids") != exp_hids
             or hfair.get("ids") != exp_hids
             or hp0.get("questions_sha256") != expected_hq_sha
+            or hfair.get("questions_sha256") != expected_hq_sha
             or hp0.get("answers_sha256") != expected_ha_sha
+            or hfair.get("answers_sha256") != expected_ha_sha
             or hp0.get("gold_map_sha256") != mh.get("gold_map_sha256")
-            or hp0.get("p0_first_answer_correct") != hfair.get("p0_first_answer_correct")
+            or hfair.get("gold_map_sha256") != mh.get("gold_map_sha256")
+            or len(hfair_fa_norm) != 1600
+            or any(x is None for x in hfair_fa_norm)
+            or hp0.get("p0_first_answer_correct") != [bool(x) for x in hfair_fa_norm]
         ):
             return False
 
@@ -1034,6 +1072,8 @@ def generate_cpd_hazard_swap_completions(
     global_max_norm_err = 0.0
     global_max_haz_err = 0.0
     total_steps = 0
+    is_self_swap = content_model is hazard_model
+    inline_self_swap_checked_tokens = 0
 
     try:
         for b_start in range(0, len(prompts), max(1, int(batch_size))):
@@ -1085,10 +1125,12 @@ def generate_cpd_hazard_swap_completions(
                 total_steps += 1
 
                 next_tok = torch.argmax(log_q_cpd, dim=-1)
-                if (content_model is hazard_model) or bool(torch.equal(z_c.float(), z_h.float())):
+                if is_self_swap or bool(torch.equal(z_c.float(), z_h.float())):
                     raw_argmax = torch.argmax(z_c.float(), dim=-1)
                     if not bool(torch.equal(next_tok, raw_argmax)):
                         raise RuntimeError("CPD self-swap argmax diverged from raw model argmax (`Astra P1-05/06`)!")
+                    if is_self_swap:
+                        inline_self_swap_checked_tokens += int((~finished).sum().item())
                 for r in range(bsz):
                     if bool(finished[r].item()):
                         continue
@@ -1154,6 +1196,9 @@ def generate_cpd_hazard_swap_completions(
         "cpd_max_prob_norm_error": global_max_norm_err,
         "cpd_max_hazard_adoption_error": global_max_haz_err,
         "decode_steps": float(total_steps),
+        "inline_self_swap_checked_prompts": float(len(prompts) if is_self_swap else 0),
+        "inline_self_swap_checked_tokens": float(inline_self_swap_checked_tokens),
+        "inline_self_swap_mismatches": 0.0,
     }
 
 
@@ -1908,11 +1953,12 @@ def run_demo4_3class_eos_and_crisp8b_cpd(
                 else:
                     item_tiers.append("tier1_easy")
 
-            # Only accept explicit trusted `answer` (or explicit reference `solution` `\boxed{...}`), NEVER
-            # heuristic `extract_gsm8k_answer(response)` last-number scraping from unverified text (`Astra R3 P1-04` fix!).
-            raw_ans = str(r.get("answer", "") or "").strip()
-            if not raw_ans and str(r.get("solution", "") or "").strip():
-                raw_ans = str(extract_boxed_answer(str(r.get("solution", ""))) or "").strip()
+            # Only accept explicit trusted `answer` (preserving numeric `0` -> `"0"`, `Astra R4 P2-02`!)
+            # or explicit reference `solution` `\boxed{...}`, NEVER heuristic `extract_gsm8k_answer(response)`.
+            ans_field = r.get("answer")
+            raw_ans = "" if ans_field is None else str(ans_field).strip()
+            if not raw_ans and r.get("solution") is not None and str(r.get("solution")).strip():
+                raw_ans = str(extract_boxed_answer(str(r.get("solution"))) or "").strip()
             gold_norms.append(normalize_math_answer(raw_ans) if raw_ans else None)
 
         has_any_gold = any(gn is not None for gn in gold_norms)
@@ -2207,10 +2253,16 @@ def _resolve_exact_loaded_weight_files(model_or_adapter_path: str | Path) -> Lis
             raise ValueError(f"Empty weight file prohibited: {p}")
         return [p]
 
-    if (p / "adapter_meta.json").is_file() and (p / "adapter_weights.safetensors").is_file():
+    if (p / "adapter_meta.json").is_file():
+        meta = json.loads((p / "adapter_meta.json").read_text(encoding="utf-8"))
+        w_rel = str((meta.get("weights_file") if isinstance(meta, Mapping) else None) or "adapter_weights.safetensors")
+        if w_rel != "adapter_weights.safetensors":
+            raise ValueError(
+                f"Formal bundle {p} redirects adapter_meta.weights_file={w_rel!r} != 'adapter_weights.safetensors' (`Astra R4 P0-02`)!"
+            )
         f = p / "adapter_weights.safetensors"
-        if f.stat().st_size == 0:
-            raise ValueError(f"Empty adapter_weights.safetensors in {p}")
+        if not f.is_file() or f.stat().st_size == 0:
+            raise ValueError(f"Missing or empty adapter_weights.safetensors in bundle {p}")
         return [f]
 
     if (p / "adapter_config.json").is_file():
@@ -2221,6 +2273,11 @@ def _resolve_exact_loaded_weight_files(model_or_adapter_path: str | Path) -> Lis
         raise FileNotFoundError(f"PEFT directory {p} missing adapter_model.safetensors / adapter_model.bin!")
 
     st_idx = p / "model.safetensors.index.json"
+    st_single = p / "model.safetensors"
+    if st_idx.is_file() and st_single.is_file():
+        raise ValueError(
+            f"Ambiguous model directory {p} contains BOTH model.safetensors and model.safetensors.index.json (`Astra R4 P0-02`)!"
+        )
     if st_idx.is_file():
         wmap = json.loads(st_idx.read_text(encoding="utf-8")).get("weight_map") or {}
         if not isinstance(wmap, Mapping) or not wmap:
@@ -2230,10 +2287,15 @@ def _resolve_exact_loaded_weight_files(model_or_adapter_path: str | Path) -> Lis
             raise FileNotFoundError(f"Missing or empty indexed safetensors shard in {p}")
         return files
 
-    if (p / "model.safetensors").is_file() and (p / "model.safetensors").stat().st_size > 0:
-        return [p / "model.safetensors"]
+    if st_single.is_file() and st_single.stat().st_size > 0:
+        return [st_single]
 
     pt_idx = p / "pytorch_model.bin.index.json"
+    pt_single = p / "pytorch_model.bin"
+    if pt_idx.is_file() and pt_single.is_file():
+        raise ValueError(
+            f"Ambiguous model directory {p} contains BOTH pytorch_model.bin and pytorch_model.bin.index.json (`Astra R4 P0-02`)!"
+        )
     if pt_idx.is_file():
         wmap_pt = json.loads(pt_idx.read_text(encoding="utf-8")).get("weight_map") or {}
         if not isinstance(wmap_pt, Mapping) or not wmap_pt:
@@ -2255,55 +2317,91 @@ def _resolve_exact_loaded_weight_files(model_or_adapter_path: str | Path) -> Lis
 def compute_pure_weight_tensors_sha256(model_or_adapter_path: str | Path) -> str:
     """
     Compute canonical metadata-invariant SHA-256 over sorted `(tensor_name, dtype, shape, raw_tensor_bytes)`
-    across the exact loaded weight file(s) (`Astra R3 P0-04` fix: immune to safetensors `__metadata__` / JSON header
-    padding AND decoy sibling files!).
+    across the exact loaded weight file(s), streaming each tensor via C-level `memoryview(t.reshape(-1).view(torch.uint8).numpy())`
+    (`Opus R4 P1` & `Astra R3 P0-04 / R4 P0-02`: sub-second on multi-GB models, zero full-model RAM duplication,
+    and immune to safetensors `__metadata__` / JSON header padding & decoy files!).
     """
     from safetensors import safe_open
 
     files = _resolve_exact_loaded_weight_files(model_or_adapter_path)
-    tensors_by_name: Dict[str, Tuple[str, Tuple[int, ...], bytes]] = {}
+    tensor_file_index: Dict[str, Tuple[str, Path]] = {}
+    pt_sds_cache: Dict[Path, Mapping[str, Any]] = {}
     for fp in files:
         if fp.suffix.lower() == ".safetensors":
             with safe_open(str(fp), framework="pt", device="cpu") as f:
                 for k in f.keys():
-                    if k in tensors_by_name:
-                        raise ValueError(f"Duplicate tensor key {k!r} across shards in {model_or_adapter_path}")
-                    t = f.get_tensor(k).detach().cpu().contiguous()
-                    tensors_by_name[str(k)] = (str(t.dtype), tuple(int(s) for s in t.shape), bytes(t.untyped_storage()))
+                    ks = str(k)
+                    if ks in tensor_file_index:
+                        raise ValueError(f"Duplicate tensor key {ks!r} across shards in {model_or_adapter_path}")
+                    tensor_file_index[ks] = ("st", fp)
         else:
             sd = torch.load(str(fp), map_location="cpu", weights_only=True)
             if not isinstance(sd, Mapping):
                 raise ValueError(f"Expected state_dict mapping in {fp}, got {type(sd).__name__}")
+            pt_sds_cache[fp] = sd
             for k, v in sd.items():
                 if not torch.is_tensor(v):
                     continue
-                if str(k) in tensors_by_name:
-                    raise ValueError(f"Duplicate tensor key {k!r} across shards in {model_or_adapter_path}")
-                t = v.detach().cpu().contiguous()
-                tensors_by_name[str(k)] = (str(t.dtype), tuple(int(s) for s in t.shape), bytes(t.untyped_storage()))
+                ks = str(k)
+                if ks in tensor_file_index:
+                    raise ValueError(f"Duplicate tensor key {ks!r} across shards in {model_or_adapter_path}")
+                tensor_file_index[ks] = ("pt", fp)
 
-    if not tensors_by_name:
+    if not tensor_file_index:
         raise ValueError(f"Weight artifact {model_or_adapter_path} contained 0 tensors!")
 
     h = hashlib.sha256()
-    for k in sorted(tensors_by_name.keys()):
-        dt_s, shp, raw_b = tensors_by_name[k]
-        h.update(f"tensor:{k}\0{dt_s}\0{shp}\0{len(raw_b)}\0".encode("utf-8"))
-        h.update(raw_b)
+    open_st_handles: Dict[Path, Any] = {}
+    try:
+        for fp in files:
+            if fp.suffix.lower() == ".safetensors":
+                open_st_handles[fp] = safe_open(str(fp), framework="pt", device="cpu")
+        handles_ctx = {fp: cm.__enter__() for fp, cm in open_st_handles.items()}
+        try:
+            for k in sorted(tensor_file_index.keys()):
+                kind, fp = tensor_file_index[k]
+                if kind == "st":
+                    t = handles_ctx[fp].get_tensor(k).detach().cpu().contiguous()
+                else:
+                    t = pt_sds_cache[fp][k].detach().cpu().contiguous()
+                shp = tuple(int(s) for s in t.shape)
+                u8_arr = t.reshape(-1).view(torch.uint8).numpy()
+                nbytes = int(u8_arr.nbytes)
+                h.update(f"tensor:{k}\0{t.dtype}\0{shp}\0{nbytes}\0".encode("utf-8"))
+                h.update(memoryview(u8_arr))
+        finally:
+            for cm in open_st_handles.values():
+                cm.__exit__(None, None, None)
+    finally:
+        pt_sds_cache.clear()
     return h.hexdigest()
 
 
-def _verify_bundle_internal_run_id(adapter_path: Path, expected_aid: str) -> bool:
-    """Verify internal `adapter_meta.json` / `TRAIN_DONE.json` `run_id` matches `expected_aid` (`Opus R3 P2-2` & `Astra R3 P0-04`)."""
-    checked_any = False
-    for fn in ("adapter_meta.json", "TRAIN_DONE.json"):
-        fp = adapter_path / fn
-        if fp.is_file():
-            doc = json.loads(fp.read_text(encoding="utf-8"))
-            if not isinstance(doc, Mapping) or str(doc.get("run_id") or "") != expected_aid:
-                return False
-            checked_any = True
-    return checked_any
+def _verify_bundle_internal_run_id_and_base_family(adapter_path: Path, expected_aid: str) -> bool:
+    """
+    Verify internal `adapter_meta.json` / `TRAIN_DONE.json` `run_id == expected_aid`,
+    `weights_file == 'adapter_weights.safetensors'`, and declared `student_model` scale family
+    (`1.7B` vs `4B`) matches `expected_aid` (`Opus R3 P2-2` & `Astra R4 P0-02`).
+    """
+    am_p = adapter_path / "adapter_meta.json"
+    td_p = adapter_path / "TRAIN_DONE.json"
+    if not am_p.is_file():
+        return False
+    am_doc = json.loads(am_p.read_text(encoding="utf-8"))
+    if not isinstance(am_doc, Mapping) or str(am_doc.get("run_id") or "") != expected_aid:
+        return False
+    if str(am_doc.get("weights_file") or "adapter_weights.safetensors") != "adapter_weights.safetensors":
+        return False
+    stu_decl = str(am_doc.get("student_model") or "").lower()
+    if "qwen3_1p7b" in expected_aid and not ("1.7b" in stu_decl or "1p7b" in stu_decl):
+        return False
+    if "qwen3_4b" in expected_aid and "4b" not in stu_decl:
+        return False
+    if td_p.is_file():
+        td_doc = json.loads(td_p.read_text(encoding="utf-8"))
+        if not isinstance(td_doc, Mapping) or str(td_doc.get("run_id") or "") != expected_aid:
+            return False
+    return True
 
 
 def _validate_and_recompute_cpd_cell(
@@ -2374,12 +2472,12 @@ def _validate_and_recompute_cpd_cell(
         req_inv = ["orig_00", "dist_11", "c1_h0"] + (["c0_h1"] if require_reverse_swap else [])
         for ik in req_inv:
             id_d = inv.get(ik)
-            if not isinstance(id_d, Mapping):
+            if not isinstance(id_d, Mapping) or "decode_steps" not in id_d:
                 return None
             kl_c = float(id_d.get("cpd_max_kl_content", float("nan")))
             p_err = float(id_d.get("cpd_max_prob_norm_error", float("nan")))
             h_err = float(id_d.get("cpd_max_hazard_adoption_error", float("nan")))
-            d_steps = float(id_d.get("decode_steps", 1.0))
+            d_steps = float(id_d["decode_steps"])
             if not (
                 math.isfinite(kl_c)
                 and math.isfinite(p_err)
@@ -2391,6 +2489,20 @@ def _validate_and_recompute_cpd_cell(
                 and 0.0 <= h_err <= 1e-4
             ):
                 return None
+            if ik in ("orig_00", "dist_11"):
+                # Require full-trajectory (`n_it` prompts) inline self-swap argmax coverage (`Astra R4 P1-03` fix!)
+                chk_p = id_d.get("inline_self_swap_checked_prompts")
+                chk_t = id_d.get("inline_self_swap_checked_tokens")
+                chk_m = id_d.get("inline_self_swap_mismatches")
+                if (
+                    chk_p is None
+                    or chk_t is None
+                    or chk_m is None
+                    or int(round(float(chk_p))) != n_it
+                    or int(round(float(chk_t))) < n_it
+                    or int(round(float(chk_m))) != 0
+                ):
+                    return None
 
         c00 = rebuilt_arms["orig_00"]["natural_stop_count"]
         c10 = rebuilt_arms["cpd_distilled_content_orig_hazard_10"]["natural_stop_count"]
@@ -2483,6 +2595,7 @@ def run_cpd_6x2_existing_adapters(
     seen_w_shas: Set[str] = set()
     adapter_w_shas: Dict[str, str] = {}
     base_w_shas_by_aid: Dict[str, str] = {}
+    base_sha_memo: Dict[Path, str] = {}
     bundle_run_id_verified_by_aid: Dict[str, bool] = {}
     for sp in adapter_specs:
         aid = str(sp["adapter_id"]).strip()
@@ -2491,9 +2604,10 @@ def run_cpd_6x2_existing_adapters(
         seen_aids.add(aid)
         ap = Path(str(sp["adapter_path"]))
         if ap.is_dir() and ((ap / "adapter_meta.json").is_file() or (ap / "TRAIN_DONE.json").is_file()):
-            if not _verify_bundle_internal_run_id(ap, aid):
+            if not _verify_bundle_internal_run_id_and_base_family(ap, aid):
                 raise ValueError(
-                    f"Adapter directory {ap} internal `run_id` in adapter_meta.json/TRAIN_DONE.json does not match adapter_id={aid!r} (`Opus R3 P2-2` & `Astra R3 P0-04`)!"
+                    f"Adapter directory {ap} internal `run_id` / `weights_file` / `student_model` family in adapter_meta.json "
+                    f"does not match adapter_id={aid!r} (`Opus R3 P2-2` & `Astra R4 P0-02`)!"
                 )
             bundle_run_id_verified_by_aid[aid] = True
         else:
@@ -2506,7 +2620,10 @@ def run_cpd_6x2_existing_adapters(
         seen_w_shas.add(w_sha)
         adapter_w_shas[aid] = w_sha
         bp = Path(str(sp.get("base_model_path") or default_base_model_path))
-        base_w_shas_by_aid[aid] = compute_pure_weight_tensors_sha256(bp)
+        bp_key = bp.resolve(strict=False)
+        if bp_key not in base_sha_memo:
+            base_sha_memo[bp_key] = compute_pure_weight_tensors_sha256(bp)
+        base_w_shas_by_aid[aid] = base_sha_memo[bp_key]
 
     w_dir = assert_not_dev_shm_path(work_dir, "CPD-6x2 work_dir")
     tmp_d = assert_not_dev_shm_path(w_dir / "tmp", "CPD-6x2 tmp_dir")
@@ -2973,7 +3090,11 @@ def run_hcd_625_full_gatekeeper(
     import shutil
 
     from .eval_harness import compute_model_dir_weights_sha256
-    from .hcd import _collect_eos_ids_from_local_or_hub, ensure_transformers_pretrained_config_dtype_property
+    from .hcd import (
+        _collect_eos_ids_from_local_or_hub,
+        compute_tokenizer_files_sha256,
+        ensure_transformers_pretrained_config_dtype_property,
+    )
     from .orchestrator import ExperimentSpec, compute_spec_hash
     from .train_kd import merge_saved_bundle_to_export_dir
 
@@ -2986,6 +3107,8 @@ def run_hcd_625_full_gatekeeper(
 
     stu_w_sha = compute_model_dir_weights_sha256(Path(student_model_path))
     tea_w_sha = compute_model_dir_weights_sha256(Path(teacher_model_path))
+    stu_tok_sha = compute_tokenizer_files_sha256(Path(student_model_path))
+    tea_tok_sha = compute_tokenizer_files_sha256(Path(teacher_model_path))
     exp_union_stops = resolve_union_stop_ids(
         _collect_eos_ids_from_local_or_hub(str(student_model_path)),
         _collect_eos_ids_from_local_or_hub(str(teacher_model_path)),
@@ -3091,6 +3214,8 @@ def run_hcd_625_full_gatekeeper(
                     expected_seed=seed_by_rid[rid],
                     expected_student_weights_sha256=stu_w_sha,
                     expected_teacher_weights_sha256=tea_w_sha,
+                    expected_student_tokenizer_sha256=stu_tok_sha,
+                    expected_teacher_tokenizer_sha256=tea_tok_sha,
                 )
             )
         except Exception:
@@ -3303,10 +3428,18 @@ def run_hcd_625_full_gatekeeper(
             "arm_code": arm.arm_code,
             "gsm8k_first_answer_pct": 100.0 * float(gsm["first_answer_accuracy"]),
             "gsm8k_self_terminated_pct": 100.0 * float(gsm["self_terminated_accuracy"]),
-            "gsm8k_natural_stop_pct": 100.0 * float(gsm.get("natural_eos_before_next_question_rate", gsm["final_natural_eos_rate"])),
+            "gsm8k_natural_stop_pct": 100.0 * float(
+                gsm["natural_eos_before_next_question_rate"]
+                if "natural_eos_before_next_question_rate" in gsm
+                else gsm["final_natural_eos_rate"]
+            ),
             "heldout1600_plain_first_answer_pct": 100.0 * float(mh_p0["first_answer_accuracy"]),
             "heldout1600_plain_self_terminated_pct": 100.0 * float(mh_p0["self_terminated_accuracy"]),
-            "heldout1600_plain_natural_stop_pct": 100.0 * float(mh_p0.get("natural_eos_before_next_question_rate", mh_p0["final_natural_eos_rate"])),
+            "heldout1600_plain_natural_stop_pct": 100.0 * float(
+                mh_p0["natural_eos_before_next_question_rate"]
+                if "natural_eos_before_next_question_rate" in mh_p0
+                else mh_p0["final_natural_eos_rate"]
+            ),
             "heldout1600_fair_first_answer_pct": 100.0 * float(mh_fair["first_answer_accuracy"]),
             "heldout1600_fair_self_terminated_pct": 100.0 * float(mh_fair["self_terminated_accuracy"]),
         }

@@ -1210,7 +1210,24 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
         "reverse_orig_content_distilled_hazard_01": {"natural_stop_count": 900, "first_answer_count": 710, "self_terminated_count": 600},
         "distilled_11": {"natural_stop_count": 1022, "first_answer_count": 1005, "self_terminated_count": 446},
         "invariants": {
-            k: {"cpd_max_kl_content": 0.0, "cpd_max_prob_norm_error": 1e-7, "cpd_max_hazard_adoption_error": 1e-7}
+            k: (
+                {
+                    "cpd_max_kl_content": 0.0,
+                    "cpd_max_prob_norm_error": 1e-7,
+                    "cpd_max_hazard_adoption_error": 1e-7,
+                    "decode_steps": 16.0,
+                    "inline_self_swap_checked_prompts": 1600.0,
+                    "inline_self_swap_checked_tokens": 3200.0,
+                    "inline_self_swap_mismatches": 0.0,
+                }
+                if k in ("orig_00", "dist_11")
+                else {
+                    "cpd_max_kl_content": 0.0,
+                    "cpd_max_prob_norm_error": 1e-7,
+                    "cpd_max_hazard_adoption_error": 1e-7,
+                    "decode_steps": 16.0,
+                }
+            )
             for k in ("orig_00", "dist_11", "c1_h0", "c0_h1")
         },
     }
@@ -1220,6 +1237,24 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
     assert rec_1pp_50pct is not None
     assert rec_1pp_50pct["cell_status"] == "EVALUABLE"
     assert rec_1pp_50pct["recovers_at_least_50pct"] is True
+
+    # Missing full-trajectory `inline_self_swap_checked_prompts == 1600` or missing `decode_steps` MUST fail (`Astra R4 P1-03`)!
+    cell_partial_parity = json.loads(json.dumps(valid_cell))
+    cell_partial_parity["invariants"]["dist_11"]["inline_self_swap_checked_prompts"] = 8.0
+    assert (
+        _validate_and_recompute_cpd_cell(
+            cell_partial_parity, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        )
+        is None
+    )
+    cell_no_steps = json.loads(json.dumps(valid_cell))
+    cell_no_steps["invariants"]["c1_h0"].pop("decode_steps", None)
+    assert (
+        _validate_and_recompute_cpd_cell(
+            cell_no_steps, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        )
+        is None
+    )
 
     # 3-field incomplete cached cell MUST be rejected (`Astra R2 P0-03`)
     bad_3field = {"cell_provenance": prov, "cell_status": "EVALUABLE", "recovers_at_least_50pct": True}
@@ -1472,9 +1507,21 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
     """
     import ast as py_ast
     import hashlib
+    import time
 
-    from neo_modern.colab_demos_and_dual_vllm import verify_audit_eval_with_p0_paired
-    from neo_modern.contract_audit_eval import CONTRACT_AUDIT_VERSION, compute_contract_audit_protocol_hash
+    from safetensors.torch import save_file
+
+    from neo_modern.batch04_8xh200_lane_runner import compute_batch04_gate_g4_method_verdict
+    from neo_modern.colab_demos_and_dual_vllm import (
+        _verify_bundle_internal_run_id_and_base_family,
+        compute_pure_weight_tensors_sha256,
+        verify_audit_eval_with_p0_paired,
+    )
+    from neo_modern.contract_audit_eval import (
+        CONTRACT_AUDIT_VERSION,
+        compute_contract_audit_protocol_hash,
+        score_termination_intervention_records,
+    )
 
     # 1. Compile every inline `-c` Python snippet in `batch04_8xh200_lane_runner.py` & `colab_demos_and_dual_vllm.py` (`Opus R3 #3`!)
     repo_root = Path(__file__).resolve().parents[1]
@@ -1482,41 +1529,98 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
     for rel_f in ("neo_modern/batch04_8xh200_lane_runner.py", "neo_modern/colab_demos_and_dual_vllm.py"):
         src_txt = (repo_root / rel_f).read_text(encoding="utf-8")
         tree = py_ast.parse(src_txt, filename=rel_f)
-        fn_assigns: Dict[str, str] = {}
         for node in py_ast.walk(tree):
             if isinstance(node, py_ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], py_ast.Name):
                 v_name = node.targets[0].id
                 if v_name.startswith("code") and isinstance(node.value, py_ast.Constant) and isinstance(node.value.value, str):
-                    fn_assigns[v_name] = node.value.value
                     compile(node.value.value, f"<{rel_f}:{v_name}>", "exec")
                     compiled_snippets += 1
-    assert compiled_snippets >= 2
+            if isinstance(node, py_ast.List):
+                elts = node.elts
+                for idx_e in range(len(elts) - 1):
+                    e0, e1 = elts[idx_e], elts[idx_e + 1]
+                    if (
+                        isinstance(e0, py_ast.Constant)
+                        and e0.value == "-c"
+                        and isinstance(e1, py_ast.Constant)
+                        and isinstance(e1.value, str)
+                    ):
+                        compile(e1.value, f"<{rel_f}:inline_dash_c>", "exec")
+                        compiled_snippets += 1
+    assert compiled_snippets >= 3
 
-    # 2. Real `verify_audit_eval_with_p0_paired` positive & negative counterexamples (`Opus R3 #2` & `Astra R3 P0-02, P1-02`)
+    # 2. Streaming C-level tensor hashing benchmark (`Opus R4 P1`) + redirected `weights_file` & single-vs-index ambiguity (`Astra R4 P0-02`)
+    big_st = tmp_path / "big_32mb.safetensors"
+    save_file({"big": torch.ones((16_000_000,), dtype=torch.bfloat16)}, str(big_st))
+    t0 = time.perf_counter()
+    big_sha = compute_pure_weight_tensors_sha256(big_st)
+    assert len(big_sha) == 64 and (time.perf_counter() - t0) < 1.5
+
+    redir_b = tmp_path / "redir_bundle"
+    redir_b.mkdir()
+    save_file({"w": torch.ones((2, 2))}, str(redir_b / "adapter_weights.safetensors"))
+    save_file({"w": torch.zeros((2, 2))}, str(redir_b / "other.safetensors"))
+    (redir_b / "adapter_meta.json").write_text(
+        json.dumps({"run_id": "p2_qwen3_4b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001", "weights_file": "other.safetensors", "student_model": "Qwen3-4B-Base"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="redirects adapter_meta.weights_file"):
+        compute_pure_weight_tensors_sha256(redir_b)
+    assert not _verify_bundle_internal_run_id_and_base_family(redir_b, "p2_qwen3_4b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001")
+
+    wrong_fam_b = tmp_path / "wrong_fam_bundle"
+    wrong_fam_b.mkdir()
+    save_file({"w": torch.ones((2, 2))}, str(wrong_fam_b / "adapter_weights.safetensors"))
+    (wrong_fam_b / "adapter_meta.json").write_text(
+        json.dumps({"run_id": "p2_qwen3_4b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001", "weights_file": "adapter_weights.safetensors", "student_model": "Qwen/Qwen3-1.7B-Base"}),
+        encoding="utf-8",
+    )
+    assert not _verify_bundle_internal_run_id_and_base_family(wrong_fam_b, "p2_qwen3_4b_armKchat_pakd_align1_ceonly_r8_lr2e-05_s31001")
+
+    ambig_dir = tmp_path / "ambig_merged"
+    ambig_dir.mkdir()
+    save_file({"w": torch.ones((2, 2))}, str(ambig_dir / "model.safetensors"))
+    (ambig_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "model.safetensors"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Ambiguous model directory"):
+        compute_pure_weight_tensors_sha256(ambig_dir)
+
+    # 3. Real `verify_audit_eval_with_p0_paired` generated DIRECTLY by locked `score_termination_intervention_records` (`Opus R4 P0` & `Astra R4 P0-01`)!
     ev_dir = tmp_path / "audit_ev"
     ev_dir.mkdir()
     rid = "g2_qwen3_1p7b_hcd_skl_chat_keep_k0p5_r8_lr2e-05_s31001"
     hq_sha = "a" * 64
     ha_sha = "b" * 64
-    gold_sha = "c" * 64
     pr_sha = "d" * 64
     ad_sha = "e" * 64
     merged_sha = "f" * 64
     spec_sh = "1" * 16
-    held_ids = [f"math1600_{i}" for i in range(1600)]
 
-    gsm_recs = [
+    gsm_items = [{"id": f"gsm8k_{i}", "question": f"What is {i}+1?", "answer": f"#### {i + 1}"} for i in range(1319)]
+    gsm_gens = [
         {
-            "id": f"gsm_{i}",
-            "first_answer_correct": (i % 2 == 0),
-            "natural_eos_before_next_question": (i % 3 != 0),
-            "self_terminated_correct": ((i % 2 == 0) and (i % 3 != 0)),
+            "text": (f"The answer is #### {i + 1}" if (i % 2 == 0) else "The answer is #### 0") + ("" if (i % 3 != 0) else "\nQuestion: extra"),
+            "token_ids": [10, 151643] if (i % 3 != 0) else [10] * 2048,
+            "finish_reason": "stop" if (i % 3 != 0) else "length",
         }
         for i in range(1319)
     ]
-    p0_fa = [(i % 2 == 0) for i in range(1600)]
-    p0_eos = [(i % 4 != 0) for i in range(1600)]
-    p0_st = [(fa and eos) for fa, eos in zip(p0_fa, p0_eos)]
+    gsm_sum_real, gsm_recs_real = score_termination_intervention_records("gsm8k", gsm_items, gsm_gens, eos_id_set={151643})
+    # Confirm locked scorer actually emits `float` (`1.0 / 0.0`) for `first_answer_correct` & `self_terminated_correct`!
+    assert isinstance(gsm_recs_real[0]["first_answer_correct"], float)
+    assert isinstance(gsm_recs_real[0]["self_terminated_correct"], float)
+
+    held_items = [{"id": f"math1600_{i}", "question": f"Solve x={i}", "answer": str(i)} for i in range(1600)]
+    held_ids = [it["id"] for it in held_items]
+    held_gens = [
+        {
+            "text": (f"\\boxed{{{i}}}" if (i % 2 == 0) else "\\boxed{-1}") + ("" if (i % 4 != 0) else "\nProblem: next"),
+            "token_ids": [10, 151643] if (i % 4 != 0) else [10] * 2048,
+            "finish_reason": "stop" if (i % 4 != 0) else "length",
+        }
+        for i in range(1600)
+    ]
+    held_p0_sum_real, held_p0_recs_real = score_termination_intervention_records("math500", held_items, held_gens, eos_id_set={151643})
+    gold_sha = str(held_p0_sum_real["gold_map_sha256"])
 
     proto_h = compute_contract_audit_protocol_hash(
         "three_score_audit",
@@ -1537,22 +1641,13 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
         "weights_sha256": merged_sha,
         "protocol_hash": proto_h,
         "gates": {
-            "gsm8k_termination_1b": {
-                "n_items": 1319,
-                "first_answer_accuracy": sum(1 for r in gsm_recs if r["first_answer_correct"]) / 1319.0,
-                "natural_eos_before_next_question_rate": sum(1 for r in gsm_recs if r["natural_eos_before_next_question"]) / 1319.0,
-                "self_terminated_accuracy": sum(1 for r in gsm_recs if r["self_terminated_correct"]) / 1319.0,
-            },
+            "gsm8k_termination_1b": gsm_sum_real,
             "math_heldout_1600": {
                 "questions_sha256": hq_sha,
                 "answers_sha256": ha_sha,
                 "gold_map_sha256": gold_sha,
-                "plain_4shot_eos_only": {
-                    "n_items": 1600,
-                    "first_answer_accuracy": sum(1 for x in p0_fa if x) / 1600.0,
-                    "natural_eos_before_next_question_rate": sum(1 for x in p0_eos if x) / 1600.0,
-                    "self_terminated_accuracy": sum(1 for x in p0_st if x) / 1600.0,
-                },
+                "plain_4shot_eos_only": held_p0_sum_real,
+                "contract_fair_concise_boxed_eos_only": held_p0_sum_real,
             },
         },
     }
@@ -1562,7 +1657,7 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
         "answers_sha256": ha_sha,
         "gold_map_sha256": gold_sha,
         "ids": held_ids,
-        "p0_first_answer_correct": p0_fa,
+        "p0_first_answer_correct": [r["first_answer_correct"] for r in held_p0_recs_real],  # real floats `1.0/0.0` as written by contract_audit_eval.py:3351!
     }
     budgets_2048 = {"gsm8k_nostop": 2048, "held1600_p0": 2048, "held1600_fair": 2048}
     held_p0_doc = {
@@ -1572,9 +1667,9 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
         "gold_map_sha256": gold_sha,
         "observed_generation_budgets": budgets_2048,
         "ids": held_ids,
-        "p0_first_answer_correct": p0_fa,
-        "p0_natural_eos_before_next_question": p0_eos,
-        "p0_self_terminated_correct": p0_st,
+        "p0_first_answer_correct": [bool(r["first_answer_correct"]) for r in held_p0_recs_real],
+        "p0_natural_eos_before_next_question": [bool(r["natural_eos_before_next_question"]) for r in held_p0_recs_real],
+        "p0_self_terminated_correct": [bool(r["self_terminated_correct"]) for r in held_p0_recs_real],
     }
 
     def _write_all_and_prov(a_d: Dict, g_r: list, hf_d: Dict, hp_d: Dict, b_override: Any = budgets_2048) -> Path:
@@ -1604,7 +1699,7 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
         prp.write_text(json.dumps(p_payload), encoding="utf-8")
         return prp
 
-    prov_p = _write_all_and_prov(aud_doc, gsm_recs, held_fair_doc, held_p0_doc)
+    prov_p = _write_all_and_prov(aud_doc, gsm_recs_real, held_fair_doc, held_p0_doc)
     assert verify_audit_eval_with_p0_paired(
         ev_dir,
         run_id=rid,
@@ -1619,33 +1714,77 @@ def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_met
         expected_probe_sha256=pr_sha,
     )
 
-    # (a) Fake `protocol_version` without valid `protocol_hash` MUST FAIL (`Opus R3 P0-B` & `Astra R3 P0-02`)!
+    # Reject non-binary `0.5` float, `"1"` string, reversed GSM8K ID order, and `pdoc=2048 vs hp0=512` budget conflict!
+    bad_gsm_05 = json.loads(json.dumps(gsm_recs_real))
+    bad_gsm_05[0]["first_answer_correct"] = 0.5
+    p_b05 = _write_all_and_prov(aud_doc, bad_gsm_05, held_fair_doc, held_p0_doc)
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=p_b05, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )
+    bad_gsm_str = json.loads(json.dumps(gsm_recs_real))
+    bad_gsm_str[0]["first_answer_correct"] = "1"
+    p_bstr = _write_all_and_prov(aud_doc, bad_gsm_str, held_fair_doc, held_p0_doc)
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=p_bstr, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )
+    p_rev_gsm = _write_all_and_prov(aud_doc, list(reversed(gsm_recs_real)), held_fair_doc, held_p0_doc)
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=p_rev_gsm, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )
+
+    # Conflict: sidecar says 2048 while paired file says 512 MUST FAIL (`Astra R4 P1-02`)!
+    bad_b_hp0 = json.loads(json.dumps(held_p0_doc))
+    bad_b_hp0["observed_generation_budgets"] = {"gsm8k_nostop": 512, "held1600_p0": 512, "held1600_fair": 512}
+    prov_p_conflict = _write_all_and_prov(aud_doc, gsm_recs_real, held_fair_doc, bad_b_hp0, b_override=budgets_2048)
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=prov_p_conflict, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )
+
+    # Fake `protocol_version` without valid `protocol_hash` MUST FAIL!
     bad_proto = json.loads(json.dumps(aud_doc))
     bad_proto.pop("protocol_hash", None)
     bad_proto["protocol_version"] = "fake_v1"
-    prov_p_bad1 = _write_all_and_prov(bad_proto, gsm_recs, held_fair_doc, held_p0_doc)
+    prov_p_bad1 = _write_all_and_prov(bad_proto, gsm_recs_real, held_fair_doc, held_p0_doc)
     assert not verify_audit_eval_with_p0_paired(
         ev_dir, run_id=rid, prov_path=prov_p_bad1, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
         expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
         expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
     )
 
-    # (b) 512-token budget MUST FAIL (`Opus R3 P2-1` & `Astra R3 P1-02`)!
-    bad_b_hp0 = json.loads(json.dumps(held_p0_doc))
-    bad_b_hp0["observed_generation_budgets"] = {"gsm8k_nostop": 512, "held1600_p0": 512, "held1600_fair": 512}
-    prov_p_bad2 = _write_all_and_prov(aud_doc, gsm_recs, held_fair_doc, bad_b_hp0, b_override=bad_b_hp0["observed_generation_budgets"])
-    assert not verify_audit_eval_with_p0_paired(
-        ev_dir, run_id=rid, prov_path=prov_p_bad2, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
-        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
-        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
-    )
-
-    # (c) Reversed `p0_self_terminated_correct` keeping identical mean but breaking `ST == (FA and EOS)` MUST FAIL (`Astra R3 P1-02`)!
+    # Reversed `p0_self_terminated_correct` keeping identical mean but breaking `ST == (FA and EOS)` MUST FAIL!
     bad_rev_hp0 = json.loads(json.dumps(held_p0_doc))
-    bad_rev_hp0["p0_self_terminated_correct"] = list(reversed(p0_st))
-    prov_p_bad3 = _write_all_and_prov(aud_doc, gsm_recs, held_fair_doc, bad_rev_hp0)
+    bad_rev_hp0["p0_self_terminated_correct"] = list(reversed(held_p0_doc["p0_self_terminated_correct"]))
+    prov_p_bad3 = _write_all_and_prov(aud_doc, gsm_recs_real, held_fair_doc, bad_rev_hp0)
     assert not verify_audit_eval_with_p0_paired(
         ev_dir, run_id=rid, prov_path=prov_p_bad3, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
         expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
         expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
     )
+
+    # Formal G4 helper MUST reject missing explicit `n_items` / integer hits even when percentages divide 1600 (`Astra R4 P2-01`)!
+    pct_only_lanes = {
+        pid: {
+            "heldout1600_plain_by_run": {
+                f"s3_{slug}_armHCD_r8_lr2e-05_s{sd}": {"first_answer_pct": 62.5, "self_terminated_pct": 50.0}
+                for sd in (31001, 31002)
+            }
+            | {
+                f"s3_{slug}_armP_r8_lr2e-05_s{sd}": {"first_answer_pct": 62.5, "self_terminated_pct": 40.0}
+                for sd in (31001, 31002)
+            }
+            | {
+                f"s3_{slug}_armKchat_r8_lr2e-05_s{sd}": {"first_answer_pct": 62.5, "self_terminated_pct": 40.0}
+                for sd in (31001, 31002)
+            }
+        }
+        for pid, slug in (("P1_QWEN3_8B_FROM_32B", "qwen3_8b_base_from32b"), ("P3_LLAMA31_8B", "llama31_8b_base"))
+    }
+    assert compute_batch04_gate_g4_method_verdict(pct_only_lanes, require_formal_1600=True)["gate_g4_method_go"] is False

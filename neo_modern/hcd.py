@@ -972,7 +972,7 @@ def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
-HCD_DRIVER_VERSION: str = "addendum4c_v1.3.3"
+HCD_DRIVER_VERSION: str = "addendum4c_v1.3.4"
 
 
 def compute_tokenizer_files_sha256(model_dir_or_id: "Any") -> str:
@@ -1131,16 +1131,27 @@ def verify_hcd_arm_config_file(
             return False
 
         # Enforce strict cross-file equality across `hcd_arm_config`, `TRAIN_DONE.provenance.config`,
-        # `train_manifest.config`, and `adapter_meta` (`Astra R3 P0-01` priority counterexample fix!)
+        # `train_manifest.config`, and `adapter_meta` (`Astra R3 P0-01` & `Astra R4 P1-01` fix!)
+        if str(am_doc.get("weights_file") or "") != "adapter_weights.safetensors":
+            return False
+        w_disk = rdir / "adapter_weights.safetensors"
+        if not w_disk.is_file():
+            return False
+        from .eval_harness import compute_model_dir_weights_sha256
+
+        if compute_model_dir_weights_sha256(w_disk) != str(expected_weights_sha256):
+            return False
+
         if str(am_doc.get("student_model") or "") != str(pcfg.get("student_model") or ""):
             return False
         if str(mcfg.get("student_model") or "") != str(pcfg.get("student_model") or ""):
             return False
         if str(doc.get("student_model") or "") != str(pcfg.get("student_model") or ""):
             return False
-        if str(mcfg.get("teacher_model") or "") != str(pcfg.get("teacher_model") or ""):
+        tea_str = str(pcfg.get("teacher_model") or "")
+        if str(mcfg.get("teacher_model") or "") != tea_str or str(doc.get("teacher_model") or "") != tea_str:
             return False
-        if str(doc.get("teacher_model") or "") != str(pcfg.get("teacher_model") or ""):
+        if tea_str and not (_is_64hex(doc.get("teacher_weights_sha256")) and _is_64hex(doc.get("teacher_tokenizer_sha256"))):
             return False
 
         pd_bsz = int(pcfg.get("per_device_batch_size", -1))
@@ -1166,13 +1177,23 @@ def verify_hcd_arm_config_file(
         if (
             comp_steps <= 0
             or int(td_doc.get("target_steps", -2)) != comp_steps
+            or int(prov.get("target_steps", -2)) != comp_steps
+            or int(tm_doc.get("target_steps", comp_steps)) != comp_steps
             or int(tm_doc.get("completed_steps", -2)) != comp_steps
             or int(doc.get("max_steps", -2)) != comp_steps
         ):
             return False
+        if "completed_steps" in prov and int(prov["completed_steps"]) != comp_steps:
+            return False
+        if pcfg.get("max_steps") is not None and int(pcfg["max_steps"]) != comp_steps:
+            return False
+        if mcfg.get("max_steps") is not None and int(mcfg["max_steps"]) != comp_steps:
+            return False
 
         samples_cons = int(tm_doc.get("samples_consumed", -1))
         if samples_cons <= 0 or int(doc.get("samples_consumed", -2)) != samples_cons:
+            return False
+        if "samples_consumed" in prov and int(prov["samples_consumed"]) != samples_cons:
             return False
 
         rank_v = int(pcfg.get("lora_rank", -1))

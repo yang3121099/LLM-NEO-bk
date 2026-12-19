@@ -524,6 +524,7 @@ def _validate_completed_teacher_pair_bundle(
     expected_r_sha256: str,
     expected_t_sha256: str,
     allowed_prompt_by_id: Mapping[str, str],
+    allowed_response_by_id: Mapping[str, str],
     bench_suites: Any,
     is_q32: bool,
     local_models: Path,
@@ -557,10 +558,12 @@ def _validate_completed_teacher_pair_bundle(
     if any(not x for x in r_ids) or len(set(r_ids)) != required_count or r_ids != t_ids:
         return False
     for rid, rr, tr in zip(r_ids, r_rows, t_rows):
-        if rid not in allowed_prompt_by_id:
+        if rid not in allowed_prompt_by_id or rid not in allowed_response_by_id:
             return False
         exp_p = allowed_prompt_by_id[rid]
         if rr.get("prompt") != exp_p or tr.get("prompt") != exp_p:
+            return False
+        if rr.get("response") != allowed_response_by_id[rid]:
             return False
         if _prompt_norm_sha256(str(rr.get("prompt", ""))) != _prompt_norm_sha256(str(tr.get("prompt", ""))):
             return False
@@ -705,7 +708,7 @@ def run_spot_resumable_prepare_step3_assets(
     broker: PrivateHfCredentialBroker,
     slots: Sequence[LogicalGpuSlot],
     execution_mode: Literal["node_pool", "per_rank"] = "node_pool",
-    chunk_size: int = 1500,
+    chunk_size: int = 600,
     reclaim_teacher_weights_after_use: bool = True,
     worker_runner_override: Optional[Callable[[Path], None]] = None,
 ) -> Dict[str, Any]:
@@ -848,8 +851,11 @@ def run_spot_resumable_prepare_step3_assets(
     )
 
     all_input_rows = list(common_r_rows) + list(reserve_r_rows)
-    input_pool_sha256 = _prompt_chunk_digest(all_input_rows)
+    input_pool_sha256 = _canonical_json_sha256(
+        [{"id": str(r["id"]), "prompt": str(r["prompt"]), "response": str(r.get("response", ""))} for r in all_input_rows]
+    )
     allowed_prompt_by_id = {str(r["id"]): str(r["prompt"]) for r in all_input_rows}
+    allowed_response_by_id = {str(r["id"]): str(r.get("response", "")) for r in all_input_rows}
     chunks_all: List[List[Dict[str, Any]]] = [
         all_input_rows[start : start + int(chunk_size)]
         for start in range(0, len(all_input_rows), int(chunk_size))
@@ -916,6 +922,7 @@ def run_spot_resumable_prepare_step3_assets(
                     expected_r_sha256=hashlib.sha256(r_bytes).hexdigest(),
                     expected_t_sha256=hashlib.sha256(t_bytes).hexdigest(),
                     allowed_prompt_by_id=allowed_prompt_by_id,
+                    allowed_response_by_id=allowed_response_by_id,
                     bench_suites=bench_suites,
                     is_q32=is_q32,
                     local_models=local_models,
@@ -936,28 +943,66 @@ def run_spot_resumable_prepare_step3_assets(
                 fast_ok = False
 
             if fast_ok:
+                fast_t_w_sha = str(rep_cached["teacher_weights_sha256"])
                 backfill_done_ops: List[Tuple[str, Path]] = []
                 if not {hf_r_done, hf_t_done, hf_rep_done}.issubset(cur_rfiles):
                     backfill_done_ops.extend([(hf_r_done, r_out), (hf_t_done, t_out), (hf_rep_done, done_rep_local)])
-                for c_i in range(len(chunks_all)):
+                all_fast_chunks_valid = True
+                for c_i, ch_rows_fast in enumerate(chunks_all):
                     hf_c = f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_i:03d}.json"
                     loc_c = ckpt_dir / f"{tag_prefix}_chunk_{c_i:03d}.json"
-                    if hf_c not in cur_rfiles and loc_c.is_file():
-                        backfill_done_ops.append((hf_c, loc_c))
-                if backfill_done_ops:
-                    commit_files_atomic_with_retry(
-                        broker,
-                        operations=backfill_done_ops,
-                        commit_message=f"[neo-stage0-ckpt] Back-fill completed {tag_prefix} bundle & local chunks",
-                    )
-                    cur_rev = broker.verify_private_repo_and_get_revision()
-                    cur_rfiles = broker.list_repo_files(revision=cur_rev)
-                missing_fast_chunks = [
-                    c_i
-                    for c_i in range(len(chunks_all))
-                    if f"{STAGE0_CKPT_HF_DIR}/{tag_prefix}_chunk_{c_i:03d}.json" not in cur_rfiles
-                ]
-                if not missing_fast_chunks:
+                    chunk_ok = False
+                    if hf_c in cur_rfiles:
+                        try:
+                            dl_fc = broker.download_private_file(filename=hf_c, revision=cur_rev, cache_dir=dl_cache)
+                            if (
+                                validate_stage0_chunk_payload(
+                                    json.loads(dl_fc.read_text(encoding="utf-8")),
+                                    expected_teacher_alias=teacher_alias,
+                                    expected_teacher_weights_sha256=fast_t_w_sha,
+                                    expected_decoding_config=dec_cfg,
+                                    expected_input_prompts=ch_rows_fast,
+                                    expected_chunk_index=c_i,
+                                )
+                                is not None
+                            ):
+                                shutil.copy2(dl_fc, loc_c)
+                                chunk_ok = True
+                        except Exception:
+                            chunk_ok = False
+                    if not chunk_ok and loc_c.is_file():
+                        try:
+                            if (
+                                validate_stage0_chunk_payload(
+                                    json.loads(loc_c.read_text(encoding="utf-8")),
+                                    expected_teacher_alias=teacher_alias,
+                                    expected_teacher_weights_sha256=fast_t_w_sha,
+                                    expected_decoding_config=dec_cfg,
+                                    expected_input_prompts=ch_rows_fast,
+                                    expected_chunk_index=c_i,
+                                )
+                                is not None
+                            ):
+                                backfill_done_ops.append((hf_c, loc_c))
+                                chunk_ok = True
+                        except Exception:
+                            chunk_ok = False
+                    if not chunk_ok:
+                        all_fast_chunks_valid = False
+                        print(
+                            f"[STAGE0_RESUME_WARN] Completed bundle for {tag_prefix} has missing/invalid chunk {c_i:03d}; falling back to chunk regeneration.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+
+                if all_fast_chunks_valid:
+                    if backfill_done_ops:
+                        commit_files_atomic_with_retry(
+                            broker,
+                            operations=backfill_done_ops,
+                            commit_message=f"[neo-stage0-ckpt] Back-fill verified completed {tag_prefix} bundle & chunks",
+                        )
                     if reclaim_teacher_weights_after_use and (w_dir / active_cache_name).exists():
                         snapshot_lightweight_tokenizer_and_config_alias(
                             broker,
@@ -967,11 +1012,6 @@ def run_spot_resumable_prepare_step3_assets(
                         )
                         _remove_cache_dir_strict(w_dir / active_cache_name)
                     return r_out, t_out, dict(rep_cached["report"])
-                print(
-                    f"[STAGE0_RESUME_WARN] Completed bundle for {tag_prefix} missing remote chunks {missing_fast_chunks}; verifying chunks.",
-                    file=sys.stderr,
-                    flush=True,
-                )
 
             r_out.unlink(missing_ok=True)
             t_out.unlink(missing_ok=True)

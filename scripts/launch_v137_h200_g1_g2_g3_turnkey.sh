@@ -13,7 +13,7 @@ set -euo pipefail
 
 APPROVED_BRANCH="reboot/step3-h200-fleet-v42-2027"
 HF_OPS_REPO="yang31210999/gemini-icml2027-ops"
-VAULT_TOK_FILE="/workspace/.neo_hf_vault_token"
+VAULT_TOK_FILE="/tmp/.neo_hf_vault_token_$$"
 STAGE0_TOK_FILE="/workspace/work_step3_assets/.hf_token_stage2"
 SYNC_PID=""
 
@@ -40,9 +40,21 @@ fi
 
 mkdir -p /workspace /workspace/neo_v13_assets /workspace/work_v137_g2 /workspace/work_v137_g1 /workspace/work_v137_g3 /var/tmp/gemini_wave1
 rm -f /workspace/.stop_hf_sync
-printf "%s\n" "${RAW_HF_TOK}" > "${VAULT_TOK_FILE}"
-chmod 600 "${VAULT_TOK_FILE}"
-unset RAW_HF_TOK HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN HF_TOKEN_PATH HF_TOKEN_FILE HUGGING_FACE_TOKEN_PATH
+(
+  umask 077
+  printf "%s\n" "${RAW_HF_TOK}" > "${VAULT_TOK_FILE}"
+)
+unset RAW_HF_TOK
+
+# Scrub ALL credential environment keys & suffixes matching `step3_scale_crossfamily_fleet.py:131-156` (`Astra R12 P1-2` & `Opus R12 P2-1`)!
+while IFS='=' read -r _env_k _; do
+  case "${_env_k}" in
+    HF_TOKEN|HF_TOKEN_PATH|HF_TOKEN_FILE|HUGGING_FACE_HUB_TOKEN|HUGGING_FACE_TOKEN_PATH|HF_HUB_TOKEN|GH_TOKEN|GH_TOKEN_FILE|GITHUB_TOKEN|WANDB_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|*_API_KEY|*_AUTH_TOKEN|*_SECRET_KEY|*_TOKEN|*_TOKEN_FILE|*_TOKEN_PATH|*_KEY_FILE|*_PASSWORD|*_PASSPHRASE)
+      unset "${_env_k}" || true
+      ;;
+  esac
+done < <(env)
+unset _env_k
 
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 export VLLM_ENABLE_V1_MULTIPROCESSING="0"
@@ -66,10 +78,10 @@ if [[ -n "${EXPECTED_GIT_SHA:-}" && "${ACTUAL_SHA}" != "${EXPECTED_GIT_SHA}" ]];
 fi
 export PYTHONPATH="/workspace/LLM-Neo:${PYTHONPATH:-}"
 
-# Fail closed if outer `CUDA_VISIBLE_DEVICES` was explicitly set to empty/whitespace (`Astra R11 P1-04`)!
+# Fail closed if outer `CUDA_VISIBLE_DEVICES` was explicitly set to empty/whitespace (`Astra R11 P1-04` & `R12 P2-2`)!
 if [[ "${CUDA_VISIBLE_DEVICES+x}" == "x" ]]; then
-  if [[ -z "${CUDA_VISIBLE_DEVICES// /}" ]]; then
-    echo "[FATAL] Explicit empty CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES@Q} prohibited!" >&2
+  if [[ -z "${CUDA_VISIBLE_DEVICES//[[:space:]]/}" ]]; then
+    echo "[FATAL] Explicit empty/whitespace CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES@Q} prohibited!" >&2
     exit 1
   fi
   CVD_LIST="${CUDA_VISIBLE_DEVICES}"
@@ -126,8 +138,11 @@ if [[ "${RUN_PREPARE_STEP3_ASSETS:-1}" == "1" ]]; then
     fi
     echo "[STAGE 0] Running Spot-resumable low-disk Step-3 corpora builder (${STEP3_CHECK})..."
     mkdir -p /workspace/work_step3_assets
-    cp "${VAULT_TOK_FILE}" "${STAGE0_TOK_FILE}"
-    chmod 600 "${STAGE0_TOK_FILE}"
+    (
+      umask 077
+      cp "${VAULT_TOK_FILE}" "${STAGE0_TOK_FILE}"
+      chmod 600 "${STAGE0_TOK_FILE}"
+    )
     CUDA_VISIBLE_DEVICES="${CVD_LIST}" \
       python3 -m neo_modern.prepare_step3_assets_spot \
         --work_dir /workspace/work_step3_assets \
@@ -313,41 +328,43 @@ sync_once()
 PY
 SYNC_PID=$!
 
-# 4. Gate G2 4-Step Isolated Smoke (zero `HF_TOKEN` in environment!)
+# 4. Gate G2 4-Step Isolated Smoke (offline & zero credential keys in environment!)
 if [[ ! -f /workspace/work_g2_smoke/SMOKE_OK ]]; then
   echo "[STAGE 1/4] Running isolated 4-step Gate G2 smoke..."
   rm -rf /workspace/work_g2_smoke
-  CUDA_VISIBLE_DEVICES="${CVD_LIST}" python3 -m neo_modern.colab_demos_and_dual_vllm \
+  CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+    python3 -m neo_modern.colab_demos_and_dual_vllm \
+      --action hcd_625_gatekeeper \
+      --work_dir /workspace/work_g2_smoke \
+      --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
+      --teacher_model /workspace/neo_v13_assets/models/Qwen3-8B \
+      --dataset_jsonl /workspace/neo_v13_assets/corpora/qwen3_step2_teacher_t.jsonl \
+      --probe_jsonl /workspace/neo_v13_assets/corpora/qwen3_probe.jsonl \
+      --heldout_q_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_questions.jsonl \
+      --heldout_a_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_answers.jsonl \
+      --g2_max_steps 4 \
+      --seeds 31001 \
+      --max_parallel_streams "${G2_STREAMS}"
+  touch /workspace/work_g2_smoke/SMOKE_OK
+  rm -rf /workspace/work_g2_smoke/merged_models
+  echo "[STAGE 1/4] 4-step Gate G2 smoke PASSED!"
+fi
+
+# 5. Full Gate G2 (`625`-step 3-seed `1.7B HCD` Gatekeeper; offline & zero credential keys in environment!)
+echo "[STAGE 2/4] Running full 625-step 3-seed Gate G2 (`hcd_625_gatekeeper`)..."
+CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+  python3 -m neo_modern.colab_demos_and_dual_vllm \
     --action hcd_625_gatekeeper \
-    --work_dir /workspace/work_g2_smoke \
+    --work_dir /workspace/work_v137_g2 \
     --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
     --teacher_model /workspace/neo_v13_assets/models/Qwen3-8B \
     --dataset_jsonl /workspace/neo_v13_assets/corpora/qwen3_step2_teacher_t.jsonl \
     --probe_jsonl /workspace/neo_v13_assets/corpora/qwen3_probe.jsonl \
     --heldout_q_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_questions.jsonl \
     --heldout_a_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_answers.jsonl \
-    --g2_max_steps 4 \
-    --seeds 31001 \
+    --g2_max_steps 625 \
+    --seeds 31001,31002,31003 \
     --max_parallel_streams "${G2_STREAMS}"
-  touch /workspace/work_g2_smoke/SMOKE_OK
-  rm -rf /workspace/work_g2_smoke/merged_models
-  echo "[STAGE 1/4] 4-step Gate G2 smoke PASSED!"
-fi
-
-# 5. Full Gate G2 (`625`-step 3-seed `1.7B HCD` Gatekeeper; zero `HF_TOKEN` in environment!)
-echo "[STAGE 2/4] Running full 625-step 3-seed Gate G2 (`hcd_625_gatekeeper`)..."
-CUDA_VISIBLE_DEVICES="${CVD_LIST}" python3 -m neo_modern.colab_demos_and_dual_vllm \
-  --action hcd_625_gatekeeper \
-  --work_dir /workspace/work_v137_g2 \
-  --student_model /workspace/neo_v13_assets/models/Qwen3-1.7B-Base \
-  --teacher_model /workspace/neo_v13_assets/models/Qwen3-8B \
-  --dataset_jsonl /workspace/neo_v13_assets/corpora/qwen3_step2_teacher_t.jsonl \
-  --probe_jsonl /workspace/neo_v13_assets/corpora/qwen3_probe.jsonl \
-  --heldout_q_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_questions.jsonl \
-  --heldout_a_jsonl /workspace/neo_v13_assets/corpora/math_heldout_1600_answers.jsonl \
-  --g2_max_steps 625 \
-  --seeds 31001,31002,31003 \
-  --max_parallel_streams "${G2_STREAMS}"
 
 # 6. Train (with zero `HF_TOKEN` in child env!) & Vault 6th Canonical G1 Adapter if missing, then run Formal Gate G1 (`CPD-6x2`)
 VAULT_TOK_FILE="${VAULT_TOK_FILE}" CVD_LIST="${CVD_LIST}" python3 - <<'PY'
@@ -411,6 +428,7 @@ if not (ad4_dir / "TRAIN_DONE.json").is_file() or not (ad4_dir / "adapter_weight
     child_env["CUDA_VISIBLE_DEVICES"] = os.environ["CVD_LIST"]
     child_env["HF_HUB_OFFLINE"] = "1"
     child_env["TRANSFORMERS_OFFLINE"] = "1"
+    child_env["HF_DATASETS_OFFLINE"] = "1"
     subprocess.run(cmd, env=child_env, check=True)
     tgz_p = base / f"{aid4}_adapter_bundle.tar.gz"
     with tarfile.open(tgz_p, "w:gz") as tf:
@@ -444,8 +462,8 @@ for aid in [
 (Path("/workspace/work_v137_g1") / "cpd_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
-echo "[STAGE 3b/4] Running formal Gate G1 (`cpd_6x2_existing_adapters`, offline & zero `HF_TOKEN`)..."
-CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+echo "[STAGE 3b/4] Running formal Gate G1 (`cpd_6x2_existing_adapters`, offline & zero credentials)..."
+CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
   python3 -m neo_modern.colab_demos_and_dual_vllm \
     --action cpd_6x2_existing_adapters \
     --work_dir /workspace/work_v137_g1 \
@@ -457,9 +475,9 @@ CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     --max_new_tokens 2048 \
     --batch_size "${G1_BATCH}"
 
-# 7. Gate G3 (`Demo-4` 3-Class EOS Topology & CPD Diagnostic; offline & zero `HF_TOKEN`)
+# 7. Gate G3 (`Demo-4` 3-Class EOS Topology & CPD Diagnostic; offline & zero credentials)
 echo "[STAGE 4/4] Running Gate G3 (`demo4_topology_crisp`)..."
-CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+CUDA_VISIBLE_DEVICES="${CVD_LIST}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
   python3 -m neo_modern.colab_demos_and_dual_vllm \
     --action demo4_topology_crisp \
     --work_dir /workspace/work_v137_g3 \

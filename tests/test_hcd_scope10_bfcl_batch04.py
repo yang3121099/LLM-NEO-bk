@@ -3282,6 +3282,20 @@ def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(
     assert teacher_downloads == ["meta-llama/Llama-3.1-8B-Instruct"]
     assert "kodcode_4916" in summary["qwen3_32b_report"]["r_align_true_filtered_ids"]
 
+    # (`Astra R12 P1-1` & `Opus R12 P2-5`): corrupting a remote chunk to `{}` MUST NOT bypass fast-path chunk validation!
+    remote_store[f"{p_spot.STAGE0_CKPT_HF_DIR}/qwen3_32b_step3_chunk_000.json"] = b"{}\n"
+    teacher_downloads.clear()
+    _ = p_spot.run_spot_resumable_prepare_step3_assets(
+        work_dir=tmp_path / "w_spot_corrupt_chunk",
+        broker=broker,  # type: ignore[arg-type]
+        slots=slots,
+        chunk_size=2,
+        worker_runner_override=_mock_worker,
+    )
+    assert "Qwen/Qwen3-32B" in teacher_downloads
+    restored_c0 = json.loads(remote_store[f"{p_spot.STAGE0_CKPT_HF_DIR}/qwen3_32b_step3_chunk_000.json"].decode("utf-8"))
+    assert restored_c0.get("schema") == "stage0_vllm_chunk_v137"
+
     # (d) Verify all 28 files (14 x 2 HF paths) exist in `remote_store`
     for hf_d in (p_spot.STEP3_CORPORA_HF_DIR, p_spot.H20D_STEP3_CORPORA_HF_DIR):
         for fn in (*p_spot.MANDATORY_STEP3_CORPORA_FILES, "step3_corpora_manifest.json", "bfcl_simple.jsonl"):

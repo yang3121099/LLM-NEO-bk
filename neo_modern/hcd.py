@@ -69,6 +69,8 @@ class HcdLossOutput:
     mean_orig_stop_hazard: float
     ce_sum: Optional[torch.Tensor] = None
     kd_sum: Optional[torch.Tensor] = None
+    content_sum: Optional[torch.Tensor] = None
+    stop_sum: Optional[torch.Tensor] = None
 
 
 def resolve_union_stop_ids(*stop_id_collections: Iterable[int]) -> Tuple[int, ...]:
@@ -529,6 +531,8 @@ def compute_hcd_or_control_loss(
         mean_orig_stop_hazard=(sum_h_0 / local_valid_f) if orig_student_logits is not None else 0.0,
         ce_sum=ce_sum.detach(),
         kd_sum=(content_sum + stop_sum).detach(),
+        content_sum=content_sum.detach(),
+        stop_sum=stop_sum.detach(),
     )
 
 
@@ -968,7 +972,38 @@ def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
-HCD_DRIVER_VERSION: str = "addendum4c_v1.3.2"
+HCD_DRIVER_VERSION: str = "addendum4c_v1.3.3"
+
+
+def compute_tokenizer_files_sha256(model_dir_or_id: "Any") -> str:
+    """Deterministic SHA-256 over local tokenizer artifacts (`tokenizer.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt`, `tokenizer.model`, `special_tokens_map.json`)."""
+    import hashlib
+    from pathlib import Path
+
+    p = Path(str(model_dir_or_id))
+    h = hashlib.sha256()
+    if p.is_dir():
+        tok_names = (
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer.model",
+            "special_tokens_map.json",
+            "added_tokens.json",
+        )
+        found = 0
+        for fn in tok_names:
+            fp = p / fn
+            if fp.is_file():
+                found += 1
+                raw = fp.read_bytes()
+                h.update(f"{fn}\0{len(raw)}\0".encode("utf-8"))
+                h.update(raw)
+        if found > 0:
+            return h.hexdigest()
+    h.update(f"hub_tok:{model_dir_or_id}".encode("utf-8"))
+    return h.hexdigest()
 
 
 def _train_kd_config_from_argv(tkd: Any, argv: Sequence[str]) -> Any:
@@ -1014,13 +1049,19 @@ def verify_hcd_arm_config_file(
     expected_seed: Optional[int] = None,
     expected_student_weights_sha256: Optional[str] = None,
     expected_teacher_weights_sha256: Optional[str] = None,
+    expected_student_tokenizer_sha256: Optional[str] = None,
+    expected_teacher_tokenizer_sha256: Optional[str] = None,
 ) -> bool:
     """
-    Cryptographically authenticate `hcd_arm_config.json` AND cross-check `TRAIN_DONE.json`,
-    `train_manifest.json`, and `adapter_meta.json` training geometry/stop-IDs/weights (`Astra R2 P0-02`).
+    Cryptographically authenticate `hcd_arm_config.json` AND enforce strict cross-file consistency across
+    `TRAIN_DONE.json`, `train_manifest.json`, and `adapter_meta.json` (`Opus R3 P0-A` & `Astra R3 P0-01`).
     """
     import json
     from pathlib import Path
+
+    def _is_64hex(val: Any) -> bool:
+        s = str(val or "")
+        return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
 
     p = Path(cfg_path)
     if not p.is_file() or p.stat().st_size == 0:
@@ -1054,6 +1095,8 @@ def verify_hcd_arm_config_file(
             and math.isclose(float(doc.get("kl_orig_coef", -999.0)), float(expected_kl_orig_coef), abs_tol=1e-9)
             and math.isclose(float(doc.get("kd_ratio", -999.0)), float(expected_kd_ratio), abs_tol=1e-9)
             and bool(doc.get("teacher_chat_prefix_align")) is bool(expected_prefix_align)
+            and _is_64hex(doc.get("student_weights_sha256"))
+            and _is_64hex(doc.get("student_tokenizer_sha256"))
         )
         if not base_ok:
             return False
@@ -1067,8 +1110,19 @@ def verify_hcd_arm_config_file(
         td_doc = json.loads(td_p.read_text(encoding="utf-8"))
         am_doc = json.loads(am_p.read_text(encoding="utf-8"))
         tm_doc = json.loads(tm_p.read_text(encoding="utf-8"))
+        prov = td_doc.get("provenance")
+        pcfg = prov.get("config") if isinstance(prov, dict) else None
+        mcfg = tm_doc.get("config") if isinstance(tm_doc, dict) else None
+        if not (isinstance(prov, dict) and isinstance(pcfg, dict) and isinstance(mcfg, dict) and isinstance(am_doc, dict)):
+            return False
+
         if (
             td_doc.get("run_id") != expected_run_id
+            or am_doc.get("run_id") != expected_run_id
+            or tm_doc.get("run_id") != expected_run_id
+            or str(prov.get("spec_hash") or "") != str(expected_spec_hash or "")
+            or str(am_doc.get("spec_hash") or "") != str(expected_spec_hash or "")
+            or str(tm_doc.get("spec_hash") or "") != str(expected_spec_hash or "")
             or td_doc.get("status") != "train_completed"
             or str(td_doc.get("weights_sha256") or "") != str(expected_weights_sha256)
             or str(am_doc.get("weights_sha256") or "") != str(expected_weights_sha256)
@@ -1076,15 +1130,75 @@ def verify_hcd_arm_config_file(
         ):
             return False
 
-        prov = td_doc.get("provenance") or {}
-        pcfg = prov.get("config") or {}
-        pd_bsz = int(pcfg.get("per_device_batch_size", doc.get("per_device_batch_size", 0)) or 0)
-        g_acc = int(pcfg.get("grad_accum_steps", doc.get("grad_accum_steps", 0)) or 0)
-        w_sz = int(prov.get("world_size", doc.get("world_size", 1)) or 1)
+        # Enforce strict cross-file equality across `hcd_arm_config`, `TRAIN_DONE.provenance.config`,
+        # `train_manifest.config`, and `adapter_meta` (`Astra R3 P0-01` priority counterexample fix!)
+        if str(am_doc.get("student_model") or "") != str(pcfg.get("student_model") or ""):
+            return False
+        if str(mcfg.get("student_model") or "") != str(pcfg.get("student_model") or ""):
+            return False
+        if str(doc.get("student_model") or "") != str(pcfg.get("student_model") or ""):
+            return False
+        if str(mcfg.get("teacher_model") or "") != str(pcfg.get("teacher_model") or ""):
+            return False
+        if str(doc.get("teacher_model") or "") != str(pcfg.get("teacher_model") or ""):
+            return False
+
+        pd_bsz = int(pcfg.get("per_device_batch_size", -1))
+        g_acc = int(pcfg.get("grad_accum_steps", -1))
+        w_sz = int(prov.get("world_size", -1))
+        if (
+            pd_bsz <= 0
+            or g_acc <= 0
+            or w_sz <= 0
+            or int(mcfg.get("per_device_batch_size", -2)) != pd_bsz
+            or int(doc.get("per_device_batch_size", -2)) != pd_bsz
+            or int(mcfg.get("grad_accum_steps", -2)) != g_acc
+            or int(doc.get("grad_accum_steps", -2)) != g_acc
+            or int(tm_doc.get("world_size", -2)) != w_sz
+            or int(doc.get("world_size", -2)) != w_sz
+        ):
+            return False
         eff_bsz = pd_bsz * g_acc * w_sz
-        comp_steps = int(td_doc.get("completed_steps", 0) or 0)
-        samples_cons = int(tm_doc.get("samples_consumed", doc.get("samples_consumed", 0)) or 0)
-        eos_mode = str(pcfg.get("eos_kd_mode", doc.get("eos_kd_mode", "")))
+        if int(doc.get("effective_batch_size", -2)) != eff_bsz:
+            return False
+
+        comp_steps = int(td_doc.get("completed_steps", -1))
+        if (
+            comp_steps <= 0
+            or int(td_doc.get("target_steps", -2)) != comp_steps
+            or int(tm_doc.get("completed_steps", -2)) != comp_steps
+            or int(doc.get("max_steps", -2)) != comp_steps
+        ):
+            return False
+
+        samples_cons = int(tm_doc.get("samples_consumed", -1))
+        if samples_cons <= 0 or int(doc.get("samples_consumed", -2)) != samples_cons:
+            return False
+
+        rank_v = int(pcfg.get("lora_rank", -1))
+        if (
+            rank_v <= 0
+            or int(mcfg.get("lora_rank", -2)) != rank_v
+            or int(am_doc.get("lora_rank", -2)) != rank_v
+            or int(doc.get("lora_rank", -2)) != rank_v
+        ):
+            return False
+
+        lr_v = float(pcfg.get("learning_rate", -1.0))
+        if (
+            lr_v <= 0.0
+            or not math.isclose(float(mcfg.get("learning_rate", -2.0)), lr_v, rel_tol=1e-9, abs_tol=1e-12)
+            or not math.isclose(float(doc.get("learning_rate", -2.0)), lr_v, rel_tol=1e-9, abs_tol=1e-12)
+        ):
+            return False
+
+        seed_v = int(pcfg.get("seed", -1))
+        if int(mcfg.get("seed", -2)) != seed_v or int(doc.get("seed", -2)) != seed_v:
+            return False
+
+        eos_mode = str(pcfg.get("eos_kd_mode") or "")
+        if str(mcfg.get("eos_kd_mode") or "") != eos_mode or str(doc.get("eos_kd_mode") or "") != eos_mode:
+            return False
 
         if expected_arm_mode == "hcd" and eos_mode != "masked":
             return False
@@ -1098,25 +1212,20 @@ def verify_hcd_arm_config_file(
             return False
         if expected_min_samples_consumed is not None and samples_cons < int(expected_min_samples_consumed):
             return False
-        if expected_lora_rank is not None and int(pcfg.get("lora_rank", am_doc.get("lora_rank", -1))) != int(expected_lora_rank):
+        if expected_lora_rank is not None and rank_v != int(expected_lora_rank):
             return False
-        if expected_learning_rate is not None and not math.isclose(
-            float(pcfg.get("learning_rate", doc.get("learning_rate", -1.0))),
-            float(expected_learning_rate),
-            rel_tol=1e-6,
-            abs_tol=1e-12,
-        ):
+        if expected_learning_rate is not None and not math.isclose(lr_v, float(expected_learning_rate), rel_tol=1e-6, abs_tol=1e-12):
             return False
-        if expected_seed is not None and int(pcfg.get("seed", doc.get("seed", -1))) != int(expected_seed):
+        if expected_seed is not None and seed_v != int(expected_seed):
             return False
-        if expected_student_weights_sha256:
-            got_stu_sha = str(prov.get("student_weights_sha256") or doc.get("student_weights_sha256") or "")
-            if got_stu_sha != str(expected_student_weights_sha256):
-                return False
-        if expected_teacher_weights_sha256:
-            got_tea_sha = str(prov.get("teacher_weights_sha256") or doc.get("teacher_weights_sha256") or "")
-            if got_tea_sha != str(expected_teacher_weights_sha256):
-                return False
+        if expected_student_weights_sha256 and str(doc.get("student_weights_sha256") or "") != str(expected_student_weights_sha256):
+            return False
+        if expected_teacher_weights_sha256 and str(doc.get("teacher_weights_sha256") or "") != str(expected_teacher_weights_sha256):
+            return False
+        if expected_student_tokenizer_sha256 and str(doc.get("student_tokenizer_sha256") or "") != str(expected_student_tokenizer_sha256):
+            return False
+        if expected_teacher_tokenizer_sha256 and str(doc.get("teacher_tokenizer_sha256") or "") != str(expected_teacher_tokenizer_sha256):
+            return False
         return True
     except Exception:
         return False
@@ -1338,10 +1447,9 @@ def run_train_kd_with_hcd_loss_override(
             total_content_tokens_in_step=step_cont_denom,
             loss_scale=float(loss_scale),
         )
-        # Exact step-wide logging denominators (`Astra R2 P1-05` fix!):
-        # `hcd_out.ce_loss`, `hcd_out.content_loss`, and `hcd_out.stop_loss` are already divided by the
-        # step-wide denominators `C` (or `V` for non-HCD) and `V`. `train_kd.py:2865-2866` sums `ce_sum` and
-        # divides by `V` (`total_step_tokens`), and sums `kd_sum` and divides by `kd_tok_f` (`C` for HCD, `V` for non-HCD).
+        # Exact step-wide logging from unnormalized micro-batch numerator sums (`Opus R3 P1-D` & `Astra R3 P1-01` fix!):
+        # `hcd_out.ce_loss / content_loss / stop_loss` are micro-batch local means, whereas `hcd_out.ce_sum`,
+        # `hcd_out.content_sum`, and `hcd_out.stop_sum` are the exact unnormalized micro-batch sums.
         step_v_f = (
             max(float(total_valid_tokens_in_step.item() if torch.is_tensor(total_valid_tokens_in_step) else total_valid_tokens_in_step), 1.0)
             if total_valid_tokens_in_step is not None
@@ -1352,9 +1460,20 @@ def run_train_kd_with_hcd_loss_override(
             if step_cont_denom is not None
             else max(float(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens), 1.0)
         )
+        raw_ce = hcd_out.ce_sum if hcd_out.ce_sum is not None else (hcd_out.ce_loss * float(max(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens, 1)))
+        raw_cont = (
+            (hcd_out.content_sum if hcd_out.content_sum is not None else (hcd_out.content_loss * float(max(hcd_out.content_tokens, 1))))
+            if float(kd_ratio) > 0.0
+            else torch.zeros_like(raw_ce)
+        )
+        raw_stop = hcd_out.stop_sum if hcd_out.stop_sum is not None else (hcd_out.stop_loss * float(max(hcd_out.valid_tokens, 1)))
+        if arm_mode == "hcd":
+            logged_ce_sum = (raw_ce * (step_v_f / step_kd_f)).detach()
+            logged_kd_sum = (raw_cont + raw_stop * (step_kd_f / step_v_f)).detach()
+        else:
+            logged_ce_sum = raw_ce.detach()
+            logged_kd_sum = (raw_cont + raw_stop).detach()
         eff_content_loss = hcd_out.content_loss if float(kd_ratio) > 0.0 else torch.zeros_like(hcd_out.content_loss)
-        logged_ce_sum = (hcd_out.ce_loss * step_v_f).detach()
-        logged_kd_sum = ((eff_content_loss + hcd_out.stop_loss) * step_kd_f).detach()
         return DistillationLossOutput(
             loss=hcd_out.loss,
             ce_loss=hcd_out.ce_loss,
@@ -1391,11 +1510,17 @@ def run_train_kd_with_hcd_loss_override(
         if not isinstance(prov_out, dict):
             prov_out = {}
         w_sz_out = int(prov_out.get("world_size", 1) or 1)
+        stu_w_sha_direct = compute_model_dir_weights_sha256(cfg.student_model)
+        tea_w_sha_direct = compute_model_dir_weights_sha256(cfg.teacher_model) if cfg.teacher_model else ""
+        stu_tok_sha_direct = compute_tokenizer_files_sha256(cfg.student_model)
+        tea_tok_sha_direct = compute_tokenizer_files_sha256(cfg.teacher_model) if cfg.teacher_model else ""
         hcd_meta = {
             "run_id": cfg.run_id,
             "spec_hash": cfg.spec_hash or "",
             "weights_sha256": w_sha,
             "hcd_driver_version": HCD_DRIVER_VERSION,
+            "student_model": str(cfg.student_model),
+            "teacher_model": str(cfg.teacher_model or ""),
             "arm_mode": arm_mode,
             "content_objective": content_objective,
             "stop_mode": stop_mode,
@@ -1414,8 +1539,10 @@ def run_train_kd_with_hcd_loss_override(
             "effective_batch_size": int(cfg.per_device_batch_size) * int(cfg.grad_accum_steps) * w_sz_out,
             "max_steps": int(res.get("completed_steps", cfg.max_steps or 0)) if isinstance(res, dict) else int(cfg.max_steps or 0),
             "samples_consumed": int(res.get("samples_consumed", 0)) if isinstance(res, dict) else 0,
-            "student_weights_sha256": str(prov_out.get("student_weights_sha256") or ""),
-            "teacher_weights_sha256": str(prov_out.get("teacher_weights_sha256") or ""),
+            "student_weights_sha256": stu_w_sha_direct,
+            "teacher_weights_sha256": tea_w_sha_direct,
+            "student_tokenizer_sha256": stu_tok_sha_direct,
+            "teacher_tokenizer_sha256": tea_tok_sha_direct,
         }
         cfg_dst = out_d / "hcd_arm_config.json"
         cfg_tmp = out_d / f".hcd_arm_config.json.tmp_{os.getpid()}"

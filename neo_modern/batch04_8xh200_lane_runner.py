@@ -79,8 +79,8 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.2"
-BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.2_mp0"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.3"
+BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.3_mp0"
 BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
     "P1_QWEN3_8B_FROM_32B",
     "P3_LLAMA31_8B",
@@ -829,6 +829,169 @@ def _internal_bfcl_and_stop_mass_worker(req_json_path: Path) -> None:
     write_strict_acceptance_json(Path(kw["out_json"]), doc)
 
 
+def _internal_p0_eval_worker(req_json_path: Path) -> None:
+    """Compiled module worker for single-card P0 Core-6 evaluation (`Astra R3 P2-04`: installs legacy dtype property before merge)."""
+    from .contract_audit_eval import _collect_hardware_and_stack_provenance
+    from .orchestrator import ExperimentSpec, detect_hardware_profile, run_single_experiment
+    from .step3_scale_crossfamily_fleet import _locate_unique_p0_paired_file
+
+    verify_step3_preregistration_binding()
+    scrub_process_secret_env()
+    ensure_transformers_pretrained_config_dtype_property()
+    if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
+        raise RuntimeError("P0 evaluation worker requires VLLM_ENABLE_V1_MULTIPROCESSING=0!")
+    kw = json.loads(req_json_path.read_text(encoding="utf-8"))
+    sp = ExperimentSpec(**kw["spec"])
+    prof = detect_hardware_profile()
+    assert_not_dev_shm_path(prof.merged_temp_root, "profile.merged_temp_root")
+    run_single_experiment(
+        sp,
+        dataset_jsonl=kw["dataset_jsonl"],
+        probe_jsonl=kw["probe_jsonl"],
+        output_root=kw["runs_dir"],
+        results_dir=kw["res_p0_dir"],
+        profile=prof,
+        eval_pending_only=(not bool(kw["is_orig"])),
+        skip_blind_freeze_barrier=True,
+        hf_sync=False,
+    )
+    hw_ev = _collect_hardware_and_stack_provenance()
+    res_d = Path(kw["res_p0_dir"])
+    mp = res_d / f"metrics_{sp.run_id}.json"
+    pp = _locate_unique_p0_paired_file(res_d, sp.run_id)
+    if not (mp.is_file() and pp is not None):
+        raise RuntimeError(f"Missing P0 metrics/paired file after run_single_experiment on {sp.run_id}!")
+    write_strict_acceptance_json(
+        res_d / f"p0_eval_gpu_provenance_{sp.run_id}.json",
+        {
+            "run_id": sp.run_id,
+            "spec_hash": sp.spec_hash,
+            "batch04_eval_schema": kw["eval_schema"],
+            "vllm_v1_multiprocessing": "0",
+            "source_weights_sha256": kw["expected_source_weights_sha256"],
+            "metrics_sha256": hashlib.sha256(mp.read_bytes()).hexdigest(),
+            "paired_sha256": hashlib.sha256(pp.read_bytes()).hexdigest(),
+            "eval_hardware_and_stack": hw_ev,
+        },
+    )
+
+
+def _internal_three_score_audit_worker(req_json_path: Path) -> None:
+    """
+    Compiled module worker for Three-Score + Heldout-1600 evaluation (`Opus R3 P0-C` & `Astra R3 P0-03 & P1-02`):
+    Eliminates fragile inline `python -c` strings, verifies actual `merged_weights_sha256`, records generation
+    budgets (`2,048`), and writes `audit_heldout1600_p0_paired_<rid>.json` + `audit_eval_mp0_provenance_<rid>.json`.
+    """
+    from . import contract_audit_eval as cae
+
+    verify_step3_preregistration_binding()
+    scrub_process_secret_env()
+    if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
+        raise RuntimeError("Three-Score audit worker requires VLLM_ENABLE_V1_MULTIPROCESSING=0!")
+    kw = json.loads(req_json_path.read_text(encoding="utf-8"))
+    out_d = assert_not_dev_shm_path(kw["out_dir"], "audit_worker out_dir")
+    rid = str(kw["run_id"])
+    m_path_str = str(kw["model_path"])
+    act_merged_sha = compute_model_dir_weights_sha256(Path(m_path_str))
+    if act_merged_sha != str(kw["merged_weights_sha256"]):
+        raise RuntimeError(
+            f"Merged model SHA-256 drift inside audit worker on {rid}: {act_merged_sha} != {kw['merged_weights_sha256']}"
+        )
+
+    hq_b = Path(kw["hq"]).read_bytes()
+    ha_b = Path(kw["ha"]).read_bytes()
+    hq_sha = hashlib.sha256(hq_b).hexdigest()
+    ha_sha = hashlib.sha256(ha_b).hexdigest()
+    exp_hids = [str(json.loads(ln)["id"]) for ln in hq_b.decode("utf-8").splitlines() if ln.strip()]
+
+    captured: Dict[str, Any] = {}
+    observed_budgets: Dict[str, int] = {}
+    orig_gen = cae._vllm_generate_multi_batches
+    orig_st = cae.score_termination_intervention_records
+
+    def _wrap_gen(mp_arg: Any, reqs: Any, *ga: Any, **gk: Any) -> Any:
+        if isinstance(reqs, (list, tuple)):
+            for rq in reqs:
+                if isinstance(rq, Mapping) and "tag" in rq and "max_tokens" in rq:
+                    observed_budgets[str(rq["tag"])] = int(rq["max_tokens"])
+        for btag in ("gsm8k_nostop", "held1600_p0", "held1600_fair"):
+            if observed_budgets.get(btag) != 2048:
+                raise RuntimeError(f"Batch-04 Three-Score generation budget drift on {rid}: {observed_budgets}")
+        return orig_gen(mp_arg, reqs, *ga, **gk)
+
+    def _wrap_st(bench: str, items: Any, gens: Any, *sa: Any, **sk: Any) -> Any:
+        s_d, r_l = orig_st(bench, items, gens, *sa, **sk)
+        if (
+            bench == "math500"
+            and "p0" not in captured
+            and isinstance(r_l, list)
+            and [str(x.get("id")) for x in r_l] == exp_hids
+        ):
+            captured["p0"] = (s_d, r_l)
+        return s_d, r_l
+
+    cae._vllm_generate_multi_batches = _wrap_gen  # type: ignore[assignment]
+    cae.score_termination_intervention_records = _wrap_st  # type: ignore[assignment]
+    try:
+        doc = cae.run_three_score_model_audit(
+            m_path_str,
+            run_id=rid,
+            out_dir=out_d,
+            orig_model_path=kw["orig_model_path"],
+            probe_jsonl=Path(kw["probe_jsonl"]) if kw.get("probe_jsonl") else None,
+            heldout_math_questions_jsonl=Path(kw["hq"]),
+            heldout_math_answers_jsonl=Path(kw["ha"]),
+            bundle_dir_for_runtime=Path(kw["bundle_dir"]) if kw.get("bundle_dir") else None,
+            max_lora_rank=int(kw["max_lora_rank"]),
+            include_code_grid=True,
+            include_mcq_cyclic=True,
+        )
+    finally:
+        cae._vllm_generate_multi_batches = orig_gen
+        cae.score_termination_intervention_records = orig_st  # type: ignore[assignment]
+
+    if "p0" not in captured:
+        raise RuntimeError(f"Failed to capture Heldout-1600 plain_4shot_eos_only records on {rid}!")
+    p0_s, p0_r = captured["p0"]
+    req_b_dict = {k: int(observed_budgets[k]) for k in ("gsm8k_nostop", "held1600_p0", "held1600_fair")}
+    p0_pair_p = out_d / f"audit_heldout1600_p0_paired_{rid}.json"
+    write_strict_acceptance_json(
+        p0_pair_p,
+        {
+            "run_id": rid,
+            "questions_sha256": hq_sha,
+            "answers_sha256": ha_sha,
+            "gold_map_sha256": str(p0_s.get("gold_map_sha256") or ""),
+            "observed_generation_budgets": req_b_dict,
+            "ids": [str(r["id"]) for r in p0_r],
+            "p0_first_answer_correct": [bool(r["first_answer_correct"]) for r in p0_r],
+            "p0_self_terminated_correct": [bool(r["self_terminated_correct"]) for r in p0_r],
+            "p0_natural_eos_before_next_question": [bool(r["natural_eos_before_next_question"]) for r in p0_r],
+        },
+    )
+    aud_p = out_d / f"audit_metrics_{rid}.json"
+    write_strict_acceptance_json(aud_p, doc)
+    gsm_p = out_d / f"audit_gsm8k_paired_{rid}.json"
+    held_p = out_d / f"audit_heldout1600_paired_{rid}.json"
+    write_strict_acceptance_json(
+        out_d / f"audit_eval_mp0_provenance_{rid}.json",
+        {
+            "run_id": rid,
+            "weights_sha256": kw["weights_sha256"],
+            "merged_weights_sha256": act_merged_sha,
+            "hq_sha256": hq_sha,
+            "ha_sha256": ha_sha,
+            "observed_generation_budgets": req_b_dict,
+            "batch04_eval_schema": kw["eval_schema"],
+            "vllm_v1_multiprocessing": "0",
+            "metrics_sha256": hashlib.sha256(aud_p.read_bytes()).hexdigest(),
+            "gsm8k_paired_sha256": hashlib.sha256(gsm_p.read_bytes()).hexdigest(),
+            "heldout1600_paired_sha256": hashlib.sha256(held_p.read_bytes()).hexdigest(),
+            "heldout1600_p0_paired_sha256": hashlib.sha256(p0_pair_p.read_bytes()).hexdigest(),
+        },
+    )
+
+
 def _probe_offline_slot_gpu_uuid(work_dir: Path, slot: LogicalGpuSlot) -> str:
     out_u = work_dir / "tmp" / f"_b04_slot_uuid_{slot.slot_index}_{os.getpid()}.json"
     out_u.parent.mkdir(parents=True, exist_ok=True)
@@ -1337,52 +1500,28 @@ def run_batch04_pillar_lane(
             except Exception:
                 return False
 
-        def _has_mp0_audit_prov(prov_p: Path, rid: str, exp_w_sha: str) -> bool:
-            aud_p = res_dir / f"audit_metrics_{rid}.json"
-            gsm_p = res_dir / f"audit_gsm8k_paired_{rid}.json"
-            held_p = res_dir / f"audit_heldout1600_paired_{rid}.json"
-            held_p0_p = res_dir / f"audit_heldout1600_p0_paired_{rid}.json"
-            if not all(fp.is_file() for fp in (prov_p, aud_p, gsm_p, held_p, held_p0_p)):
-                return False
-            try:
-                pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
-                if (
-                    pdoc.get("run_id") != rid
-                    or pdoc.get("weights_sha256") != exp_w_sha
-                    or pdoc.get("vllm_v1_multiprocessing") != "0"
-                    or pdoc.get("batch04_eval_schema") != BATCH04_EVAL_SCHEMA_MP0
-                    or pdoc.get("metrics_sha256") != hashlib.sha256(aud_p.read_bytes()).hexdigest()
-                    or pdoc.get("gsm8k_paired_sha256") != hashlib.sha256(gsm_p.read_bytes()).hexdigest()
-                    or pdoc.get("heldout1600_paired_sha256") != hashlib.sha256(held_p.read_bytes()).hexdigest()
-                    or pdoc.get("heldout1600_p0_paired_sha256") != hashlib.sha256(held_p0_p.read_bytes()).hexdigest()
-                ):
-                    return False
-                adoc = json.loads(aud_p.read_text(encoding="utf-8"))
-                mh_p0 = (((adoc.get("gates") or {}).get("math_heldout_1600") or {}).get("plain_4shot_eos_only")) or {}
-                hp0 = json.loads(held_p0_p.read_text(encoding="utf-8"))
-                if (
-                    hp0.get("ids") != expected_held_ids
-                    or len(expected_held_ids) != 1600
-                    or len(set(expected_held_ids)) != 1600
-                    or hp0.get("questions_sha256") != exp_hq_sha
-                    or hp0.get("answers_sha256") != exp_ha_sha
-                ):
-                    return False
-                fa_vec = hp0.get("p0_first_answer_correct") or []
-                st_vec = hp0.get("p0_self_terminated_correct") or []
-                if len(fa_vec) != 1600 or len(st_vec) != 1600:
-                    return False
-                return math.isclose(
-                    sum(1.0 if x else 0.0 for x in fa_vec) / 1600.0,
-                    float(mh_p0["first_answer_accuracy"]),
-                    abs_tol=1e-9,
-                ) and math.isclose(
-                    sum(1.0 if x else 0.0 for x in st_vec) / 1600.0,
-                    float(mh_p0["self_terminated_accuracy"]),
-                    abs_tol=1e-9,
-                )
-            except Exception:
-                return False
+        def _has_mp0_audit_prov(
+            prov_p: Path,
+            rid: str,
+            exp_w_sha: str,
+            *,
+            exp_merged_sha: Optional[str] = None,
+            exp_probe_sha: Optional[str] = None,
+        ) -> bool:
+            from .colab_demos_and_dual_vllm import verify_audit_eval_with_p0_paired
+
+            return verify_audit_eval_with_p0_paired(
+                res_dir,
+                run_id=rid,
+                prov_path=prov_p,
+                expected_hq_sha=exp_hq_sha,
+                expected_ha_sha=exp_ha_sha,
+                expected_held_ids=expected_held_ids,
+                expected_audit_weights_sha256=exp_w_sha,
+                expected_merged_weights_sha256=exp_merged_sha,
+                expected_probe_sha256=exp_probe_sha,
+                expected_eval_schema=BATCH04_EVAL_SCHEMA_MP0,
+            )
 
         def _p0_one(sp_obj: ExperimentSpec, exp_sw_sha: str, ds_p: Optional[Path], pr_in: Optional[Path], is_orig: bool) -> None:
             p0_prov_p = res_p0_dir / f"p0_eval_gpu_provenance_{sp_obj.run_id}.json"
@@ -1399,52 +1538,46 @@ def run_batch04_pillar_lane(
                 orch_vllm_util="0.55",
                 extra_env={"NEO_ALLOW_80G_ALL_STAGE2": "1", "NEO_ALLOW_94G_FOR_130G_SPECS": "1"},
             )
-            payload = json.dumps(
-                {
-                    "spec": asdict(sp_obj),
-                    "runs_dir": str(runs_dir),
-                    "res_p0_dir": str(res_p0_dir),
-                    "dataset_jsonl": str(ds_p) if ds_p else "",
-                    "probe_jsonl": str(pr_in) if pr_in else None,
-                    "is_orig": bool(is_orig),
-                    "expected_source_weights_sha256": exp_sw_sha,
-                    "eval_schema": BATCH04_EVAL_SCHEMA_MP0,
-                }
+            req_p0 = w_dir / "tmp" / f"_p0_req_{sp_obj.run_id}_{os.getpid()}.json"
+            req_p0.parent.mkdir(parents=True, exist_ok=True)
+            req_p0.write_text(
+                json.dumps(
+                    {
+                        "spec": asdict(sp_obj),
+                        "runs_dir": str(runs_dir),
+                        "res_p0_dir": str(res_p0_dir),
+                        "dataset_jsonl": str(ds_p) if ds_p else "",
+                        "probe_jsonl": str(pr_in) if pr_in else None,
+                        "is_orig": bool(is_orig),
+                        "expected_source_weights_sha256": exp_sw_sha,
+                        "eval_schema": BATCH04_EVAL_SCHEMA_MP0,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
             )
-            code = (
-                "import hashlib, json, os, sys; from pathlib import Path; "
-                "from neo_modern.contract_audit_eval import _collect_hardware_and_stack_provenance; "
-                "from neo_modern.orchestrator import ExperimentSpec, detect_hardware_profile, run_single_experiment; "
-                "from neo_modern.step3_scale_crossfamily_fleet import _locate_unique_p0_paired_file, assert_not_dev_shm_path; "
-                "assert os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING') == '0'; "
-                "kw = json.loads(sys.argv[1]); sp = ExperimentSpec(**kw['spec']); prof = detect_hardware_profile(); "
-                "assert_not_dev_shm_path(prof.merged_temp_root, 'profile.merged_temp_root'); "
-                "run_single_experiment(sp, dataset_jsonl=kw['dataset_jsonl'], probe_jsonl=kw['probe_jsonl'], "
-                "output_root=kw['runs_dir'], results_dir=kw['res_p0_dir'], profile=prof, "
-                "eval_pending_only=(not kw['is_orig']), skip_blind_freeze_barrier=True, hf_sync=False); "
-                "hw_ev = _collect_hardware_and_stack_provenance(); res_d = Path(kw['res_p0_dir']); "
-                "mp = res_d / f'metrics_{sp.run_id}.json'; pp = _locate_unique_p0_paired_file(res_d, sp.run_id); "
-                "assert mp.is_file() and pp is not None; "
-                "(res_d / f'p0_eval_gpu_provenance_{sp.run_id}.json').write_text(json.dumps({"
-                "'run_id': sp.run_id, 'spec_hash': sp.spec_hash, "
-                "'batch04_eval_schema': kw['eval_schema'], 'vllm_v1_multiprocessing': '0', "
-                "'source_weights_sha256': kw['expected_source_weights_sha256'], "
-                "'metrics_sha256': hashlib.sha256(mp.read_bytes()).hexdigest(), "
-                "'paired_sha256': hashlib.sha256(pp.read_bytes()).hexdigest(), "
-                "'eval_hardware_and_stack': hw_ev}, indent=2))"
-            )
-            _run_local_offline_subprocess(
-                [sys.executable, "-u", "-c", code, payload],
-                env=env_p0,
-                log_path=w_dir / "logs" / f"eval_p0_{sp_obj.run_id}_slot{canon_slot.slot_index}.log",
-            )
+            try:
+                _run_local_offline_subprocess(
+                    [
+                        sys.executable,
+                        "-u",
+                        "-m",
+                        "neo_modern.batch04_8xh200_lane_runner",
+                        "--_internal_p0_worker",
+                        str(req_p0),
+                    ],
+                    env=env_p0,
+                    log_path=w_dir / "logs" / f"eval_p0_{sp_obj.run_id}_slot{canon_slot.slot_index}.log",
+                )
+            finally:
+                req_p0.unlink(missing_ok=True)
             if not (_has_mp0_p0_prov(p0_prov_p, sp_obj.run_id, exp_sw_sha) and _is_valid_cached_p0_eval(
                 res_p0_dir, sp_obj, expected_source_weights_sha256=exp_sw_sha, expected_eval_gpu_uuid=u0
             )):
                 raise RuntimeError(f"Post-eval P0 artifact/provenance validation failed for {sp_obj.run_id}!")
 
         def _audit_one(
-            m_path: Path,
+            m_path: Optional[Path],
             rid: str,
             exp_w_sha: str,
             orig_in: Optional[Path],
@@ -1453,6 +1586,7 @@ def run_batch04_pillar_lane(
             max_r: int = 64,
         ) -> None:
             if is_smoke:
+                assert m_path is not None
                 env_sm = build_whitelisted_offline_worker_env(work_dir=w_dir, slot=canon_slot)
                 out_sm = res_dir / f"audit_metrics_{rid}.json"
                 code_sm = (
@@ -1467,83 +1601,100 @@ def run_batch04_pillar_lane(
                 _run_local_offline_subprocess([sys.executable, "-u", "-c", code_sm, rid, exp_w_sha, str(out_sm)], env=env_sm)
                 return
 
+            exp_pr_sha_opt = verified_corp_shas[pr_in.name] if pr_in is not None else None
             aud_prov_p = res_dir / f"audit_eval_mp0_provenance_{rid}.json"
-            if _has_mp0_audit_prov(aud_prov_p, rid, exp_w_sha) and _is_valid_cached_audit_eval(
+
+            # Check cache BEFORE expensive WiSE-FT merge when `m_path is None` (`b_dir_for_runtime` provided),
+            # or directly with `exp_merged_sha` when `m_path` is already materialized (`Astra R3 P1-02`)!
+            pre_merged_sha: Optional[str] = compute_model_dir_weights_sha256(m_path) if m_path is not None else None
+            if _has_mp0_audit_prov(
+                aud_prov_p,
+                rid,
+                exp_w_sha,
+                exp_merged_sha=pre_merged_sha,
+                exp_probe_sha=exp_pr_sha_opt,
+            ) and _is_valid_cached_audit_eval(
                 res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
                 expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
             ):
+                if m_path is None and b_dir_for_runtime is not None:
+                    # Verify stored `merged_weights_sha256` is a valid 64-hex digest!
+                    p_cached = json.loads(aud_prov_p.read_text(encoding="utf-8"))
+                    _assert_64hex(p_cached.get("merged_weights_sha256"), f"audit_eval_mp0_provenance[{rid}].merged_weights_sha256")
                 return
-            for stale_a in res_dir.glob(f"audit_*_{rid}.json"):
-                if stale_a.is_file():
-                    stale_a.unlink(missing_ok=True)
-            aud_prov_p.unlink(missing_ok=True)
-            env_a = build_whitelisted_offline_worker_env(work_dir=w_dir, slot=canon_slot, vllm_v1_multiprocessing="0")
-            payload = json.dumps(
-                {
-                    "model_path": str(m_path),
-                    "run_id": rid,
-                    "out_dir": str(res_dir),
-                    "orig_model_path": str(orig_in) if orig_in else None,
-                    "probe_jsonl": str(pr_in) if pr_in else None,
-                    "hq": str(hq_p),
-                    "ha": str(ha_p),
-                    "bundle_dir": str(b_dir_for_runtime) if b_dir_for_runtime else None,
-                    "max_lora_rank": int(max_r),
-                    "eval_schema": BATCH04_EVAL_SCHEMA_MP0,
-                    "weights_sha256": exp_w_sha,
-                }
-            )
-            code = (
-                "import hashlib, json, os, sys; from pathlib import Path; "
-                "import neo_modern.contract_audit_eval as cae; "
-                "from neo_modern.batch04_8xh200_lane_runner import write_strict_acceptance_json; "
-                "assert os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING') == '0'; "
-                "kw = json.loads(sys.argv[1]); out_d = Path(kw['out_dir']); rid = kw['run_id']; "
-                "hq_b = Path(kw['hq']).read_bytes(); ha_b = Path(kw['ha']).read_bytes(); "
-                "hq_sha = hashlib.sha256(hq_b).hexdigest(); ha_sha = hashlib.sha256(ha_b).hexdigest(); "
-                "exp_hids = [str(json.loads(l)['id']) for l in hq_b.decode('utf-8').splitlines() if l.strip()]; "
-                "cap = {}; orig_st = cae.score_termination_intervention_records; "
-                "def _wrap_st(bench, items, gens, *a, **k):\n"
-                "    s_d, r_l = orig_st(bench, items, gens, *a, **k)\n"
-                "    if bench == 'math500' and 'p0' not in cap and isinstance(r_l, list) and [str(x.get('id')) for x in r_l] == exp_hids:\n"
-                "        cap['p0'] = (s_d, r_l)\n"
-                "    return s_d, r_l\n"
-                "cae.score_termination_intervention_records = _wrap_st\n"
-                "try:\n"
-                "    doc = cae.run_three_score_model_audit(kw['model_path'], run_id=rid, out_dir=out_d, "
-                "orig_model_path=kw['orig_model_path'], probe_jsonl=Path(kw['probe_jsonl']) if kw['probe_jsonl'] else None, "
-                "heldout_math_questions_jsonl=Path(kw['hq']), heldout_math_answers_jsonl=Path(kw['ha']), "
-                "bundle_dir_for_runtime=Path(kw['bundle_dir']) if kw['bundle_dir'] else None, "
-                "max_lora_rank=int(kw['max_lora_rank']), include_code_grid=True, include_mcq_cyclic=True)\n"
-                "finally:\n"
-                "    cae.score_termination_intervention_records = orig_st\n"
-                "p0_s, p0_r = cap['p0']; "
-                "p0_pair_p = out_d / f'audit_heldout1600_p0_paired_{rid}.json'; "
-                "write_strict_acceptance_json(p0_pair_p, {'run_id': rid, 'questions_sha256': hq_sha, 'answers_sha256': ha_sha, "
-                "'gold_map_sha256': str(p0_s.get('gold_map_sha256') or ''), 'ids': [str(r['id']) for r in p0_r], "
-                "'p0_first_answer_correct': [bool(r['first_answer_correct']) for r in p0_r], "
-                "'p0_self_terminated_correct': [bool(r['self_terminated_correct']) for r in p0_r], "
-                "'p0_natural_eos_before_next_question': [bool(r['natural_eos_before_next_question']) for r in p0_r]}); "
-                "aud_p = out_d / f'audit_metrics_{rid}.json'; write_strict_acceptance_json(aud_p, doc); "
-                "gsm_p = out_d / f'audit_gsm8k_paired_{rid}.json'; held_p = out_d / f'audit_heldout1600_paired_{rid}.json'; "
-                "write_strict_acceptance_json(out_d / f'audit_eval_mp0_provenance_{rid}.json', {"
-                "'run_id': rid, 'weights_sha256': kw['weights_sha256'], "
-                "'batch04_eval_schema': kw['eval_schema'], 'vllm_v1_multiprocessing': '0', "
-                "'metrics_sha256': hashlib.sha256(aud_p.read_bytes()).hexdigest(), "
-                "'gsm8k_paired_sha256': hashlib.sha256(gsm_p.read_bytes()).hexdigest(), "
-                "'heldout1600_paired_sha256': hashlib.sha256(held_p.read_bytes()).hexdigest(), "
-                "'heldout1600_p0_paired_sha256': hashlib.sha256(p0_pair_p.read_bytes()).hexdigest()})"
-            )
-            _run_local_offline_subprocess(
-                [sys.executable, "-u", "-c", code, payload],
-                env=env_a,
-                log_path=w_dir / "logs" / f"eval_audit_{rid}_slot{canon_slot.slot_index}.log",
-            )
-            if not (_has_mp0_audit_prov(aud_prov_p, rid, exp_w_sha) and _is_valid_cached_audit_eval(
-                res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
-                expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
-            )):
-                raise RuntimeError(f"Post-eval Three-Score/Heldout-1600 validation failed for {rid}!")
+
+            merged_tmp_local: Optional[Path] = None
+            try:
+                if m_path is None:
+                    assert b_dir_for_runtime is not None
+                    merged_tmp_local = assert_not_dev_shm_path(w_dir / "tmp" / f"_merged_{rid}", "merged_tmp")
+                    shutil.rmtree(merged_tmp_local, ignore_errors=True)
+                    exp_list = merge_saved_bundle_to_export_dir(b_dir_for_runtime, merged_tmp_local, wise_ft_lambdas="1.0", bf16=True)
+                    eff_m_path = Path(exp_list[0][1])
+                else:
+                    eff_m_path = m_path
+                eff_merged_sha = compute_model_dir_weights_sha256(eff_m_path)
+
+                for stale_a in res_dir.glob(f"audit_*_{rid}.json"):
+                    if stale_a.is_file():
+                        stale_a.unlink(missing_ok=True)
+                aud_prov_p.unlink(missing_ok=True)
+                env_a = build_whitelisted_offline_worker_env(work_dir=w_dir, slot=canon_slot, vllm_v1_multiprocessing="0")
+                req_aud = w_dir / "tmp" / f"_audit_req_{rid}_{os.getpid()}.json"
+                req_aud.parent.mkdir(parents=True, exist_ok=True)
+                req_aud.write_text(
+                    json.dumps(
+                        {
+                            "model_path": str(eff_m_path),
+                            "run_id": rid,
+                            "out_dir": str(res_dir),
+                            "orig_model_path": str(orig_in) if orig_in else None,
+                            "probe_jsonl": str(pr_in) if pr_in else None,
+                            "hq": str(hq_p),
+                            "ha": str(ha_p),
+                            "bundle_dir": str(b_dir_for_runtime) if b_dir_for_runtime else None,
+                            "max_lora_rank": int(max_r),
+                            "eval_schema": BATCH04_EVAL_SCHEMA_MP0,
+                            "weights_sha256": exp_w_sha,
+                            "merged_weights_sha256": eff_merged_sha,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                try:
+                    _run_local_offline_subprocess(
+                        [
+                            sys.executable,
+                            "-u",
+                            "-m",
+                            "neo_modern.batch04_8xh200_lane_runner",
+                            "--_internal_audit_worker",
+                            str(req_aud),
+                        ],
+                        env=env_a,
+                        log_path=w_dir / "logs" / f"eval_audit_{rid}_slot{canon_slot.slot_index}.log",
+                    )
+                finally:
+                    req_aud.unlink(missing_ok=True)
+
+                if not (
+                    _has_mp0_audit_prov(
+                        aud_prov_p,
+                        rid,
+                        exp_w_sha,
+                        exp_merged_sha=eff_merged_sha,
+                        exp_probe_sha=exp_pr_sha_opt,
+                    )
+                    and _is_valid_cached_audit_eval(
+                        res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
+                        expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
+                    )
+                ):
+                    raise RuntimeError(f"Post-eval Three-Score/Heldout-1600 validation failed for {rid}!")
+            finally:
+                if merged_tmp_local is not None:
+                    shutil.rmtree(merged_tmp_local, ignore_errors=True)
 
         _p0_one(orig_p0_spec, orig_w_sha, None, None, True)
         _audit_one(stu_base_p, pillar.orig_run_id, orig_w_sha, stu_base_p, pr_p)
@@ -1555,13 +1706,26 @@ def run_batch04_pillar_lane(
             fw_sha = compute_model_dir_weights_sha256(b_dir / "adapter_weights.safetensors")
             dw_sha = compute_model_dir_weights_sha256(b_dir)
             _p0_one(sp, fw_sha, corp_dir / f"{sp.dataset_tag}.jsonl", pr_p, False)
-            merged_tmp = assert_not_dev_shm_path(w_dir / "tmp" / f"_merged_{sp.run_id}", "merged_tmp")
-            shutil.rmtree(merged_tmp, ignore_errors=True)
-            exp_list = merge_saved_bundle_to_export_dir(b_dir, merged_tmp, wise_ft_lambdas="1.0", bf16=True)
-            m_dir = Path(exp_list[0][1])
-            try:
+            if is_smoke:
+                merged_tmp = assert_not_dev_shm_path(w_dir / "tmp" / f"_merged_{sp.run_id}", "merged_tmp")
+                shutil.rmtree(merged_tmp, ignore_errors=True)
+                exp_list = merge_saved_bundle_to_export_dir(b_dir, merged_tmp, wise_ft_lambdas="1.0", bf16=True)
+                m_dir = Path(exp_list[0][1])
+                try:
+                    _audit_one(
+                        m_dir,
+                        sp.run_id,
+                        dw_sha,
+                        stu_base_p,
+                        pr_p,
+                        b_dir_for_runtime=b_dir,
+                        max_r=max(int(sp.lora_rank or 8), 8),
+                    )
+                finally:
+                    shutil.rmtree(merged_tmp, ignore_errors=True)
+            else:
                 _audit_one(
-                    m_dir,
+                    None,
                     sp.run_id,
                     dw_sha,
                     stu_base_p,
@@ -1569,8 +1733,6 @@ def run_batch04_pillar_lane(
                     b_dir_for_runtime=b_dir,
                     max_r=max(int(sp.lora_rank or 8), 8),
                 )
-            finally:
-                shutil.rmtree(merged_tmp, ignore_errors=True)
         return u0
 
     def _run_bfcl_sidecars_on_side_slot() -> Tuple[str, Dict[str, Any]]:
@@ -1712,6 +1874,8 @@ def run_batch04_pillar_lane(
 
 def compute_batch04_gate_g4_method_verdict(
     lane_summaries: Mapping[str, Mapping[str, Any]],
+    *,
+    require_formal_1600: bool = True,
 ) -> Dict[str, Any]:
     """
     Evaluate `Addendum 4C §2 Gate G4` + `Addendum 4C.2 §4` (`Astra R2 P1-02 & §四`, `Opus R2 P2-4`):
@@ -1758,6 +1922,12 @@ def compute_batch04_gate_g4_method_verdict(
             m_p = h_map[r_p]
             m_kc = h_map[r_kc]
             n_it = int(m_hcd.get("n_items", 1600))
+            if require_formal_1600 and (
+                n_it != 1600
+                or int(m_p.get("n_items", 1600)) != 1600
+                or int(m_kc.get("n_items", 1600)) != 1600
+            ):
+                return {"evaluated": False, "reason": f"non_formal_item_count:{pid}:s{sd}", "gate_g4_method_go": False}
 
             hcd_st_h, ok1 = _resolve_hits(m_hcd, "self_terminated_hits", "self_terminated_pct", n_it)
             p_st_h, ok2 = _resolve_hits(m_p, "self_terminated_hits", "self_terminated_pct", n_it)
@@ -1766,6 +1936,8 @@ def compute_batch04_gate_g4_method_verdict(
             p_fa_h, ok5 = _resolve_hits(m_p, "first_answer_hits", "first_answer_pct", n_it)
             kc_fa_h, ok6 = _resolve_hits(m_kc, "first_answer_hits", "first_answer_pct", n_it)
             all_int_exact = all_int_exact and ok1 and ok2 and ok3 and ok4 and ok5 and ok6
+            if require_formal_1600 and not all_int_exact:
+                return {"evaluated": False, "reason": f"non_integer_1600_hits:{pid}:s{sd}", "gate_g4_method_go": False}
 
             # Componentwise `max(Arm P, Arm K_chat)` (`Addendum 4C.2 §4` / `Astra R2 §四`)
             ref_st_pct = max(float(m_p["self_terminated_pct"]), float(m_kc["self_terminated_pct"]))
@@ -1870,13 +2042,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--diagnosis_only_21_specs", action="store_true", help="Disable +10 P/HCD/Kchat-s2 method extension")
     p.add_argument("--allow_single_gpu_lane", action="store_true")
     p.add_argument("--_internal_bfcl_worker", default="", help=argparse.SUPPRESS)
+    p.add_argument("--_internal_p0_worker", default="", help=argparse.SUPPRESS)
+    p.add_argument("--_internal_audit_worker", default="", help=argparse.SUPPRESS)
     return p
 
 
+def _pre_unlink_master_acceptance_from_raw_argv(argv: Optional[Sequence[str]]) -> None:
+    """Unlink stale `acceptance_summary.json` BEFORE `argparse.parse_args()` can exit on bad flags (`Astra R3 P2-02`)."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if any(k in raw for k in ("--_internal_bfcl_worker", "--_internal_p0_worker", "--_internal_audit_worker")):
+        return
+    out_r = "/var/tmp/neo_batch04_work/outputs"
+    tsk = "print_lane_plan"
+    for i, tok in enumerate(raw):
+        if tok == "--output_root" and i + 1 < len(raw):
+            out_r = raw[i + 1]
+        elif tok.startswith("--output_root="):
+            out_r = tok.split("=", 1)[1]
+        elif tok == "--task" and i + 1 < len(raw):
+            tsk = raw[i + 1]
+        elif tok.startswith("--task="):
+            tsk = tok.split("=", 1)[1]
+    if tsk and tsk != "print_lane_plan":
+        try:
+            op = Path(out_r)
+            sub = (op / "smoke_isolated") if tsk == "llmneo_smoke_step3" else op
+            (sub / f"{tsk}_master" / "acceptance_summary.json").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _pre_unlink_master_acceptance_from_raw_argv(argv)
     args = build_arg_parser().parse_args(argv)
     if args._internal_bfcl_worker:
         _internal_bfcl_and_stop_mass_worker(assert_not_dev_shm_path(args._internal_bfcl_worker, "--_internal_bfcl_worker"))
+        return 0
+    if args._internal_p0_worker:
+        _internal_p0_eval_worker(assert_not_dev_shm_path(args._internal_p0_worker, "--_internal_p0_worker"))
+        return 0
+    if args._internal_audit_worker:
+        _internal_three_score_audit_worker(assert_not_dev_shm_path(args._internal_audit_worker, "--_internal_audit_worker"))
         return 0
 
     w_dir = assert_not_dev_shm_path(args.work_dir, "--work_dir")
@@ -1966,6 +2172,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     allow_skip_llama_eff = bool(is_smoke and (not args.strict_fail_on_missing_llama))
     if (args.task in ("llmneo_step3_all_8gpu", "llmneo_smoke_step3")) and len(pillars) == 4 and len(slots) == 8:
+        # Upfront global 8-GPU physical UUID uniqueness preflight BEFORE launching 4 lanes (`Opus R3 P2-3`)!
+        upfront_8_uuids = [_probe_offline_slot_gpu_uuid(w_dir, sl) for sl in slots]
+        if len(set(upfront_8_uuids)) != 8:
+            raise RuntimeError(
+                f"Batch-04 8-GPU preflight detected duplicate physical GPU UUIDs across lanes BEFORE training: {upfront_8_uuids}!"
+            )
         lane_summaries: Dict[str, Any] = {}
 
         def _launch_2gpu_lane(idx_pil: Tuple[int, Step3PillarConfig]) -> Tuple[str, Dict[str, Any]]:
@@ -2091,9 +2303,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         master_status = "SMOKE_OR_PARTIAL_INCOMPLETE"
 
     g4_method_verdict = (
-        compute_batch04_gate_g4_method_verdict(lane_summaries)
-        if (not is_smoke and not args.diagnosis_only_21_specs)
-        else {"evaluated": False, "reason": "smoke_or_diagnosis_only", "gate_g4_method_go": False}
+        compute_batch04_gate_g4_method_verdict(lane_summaries, require_formal_1600=True)
+        if full_4pillar_31run_ok
+        else {"evaluated": False, "reason": f"requires_full_4pillar_31run_acceptance_ok:{master_status}", "gate_g4_method_go": False}
     )
 
     master_out = write_strict_acceptance_json(

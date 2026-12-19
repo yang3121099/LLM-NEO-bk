@@ -462,25 +462,29 @@ def load_bfcl_slice(
     require_official_file: bool = False,
     expected_official_num_items: Optional[int] = OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS,
     expected_official_sha256: str = "",
-    enforce_pinned_canonical_sha256: bool = False,
+    enforce_pinned_canonical_sha256: Optional[bool] = None,
 ) -> Tuple[List[BfclSimpleItem], str, str]:
     """
     Load pre-staged `bfcl_simple.jsonl` (official Gorilla BFCL or normalized JSONL).
-    When `require_official_file=True` (`Opus P1-6` & `Astra R2 P0-04` strict formal gate):
+    When `require_official_file=True` (`Opus P1-6` & `Astra R2 P0-04 / R3 P2-03` strict formal gate):
       - Requires `jsonl_path` on disk.
-      - Requires non-empty 64-hex `expected_official_sha256` (zero empty-digest bypass!) and, when
-        `enforce_pinned_canonical_sha256=True`, verifies exact match to `OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256`.
-      - Requires EVERY row to follow official Gorilla BFCL schema (`question, function, ground_truth`) with
-        validated non-empty question, tool schema, target function existence, and parameter keys.
+      - Defaults `enforce_pinned_canonical_sha256` to `True` on the formal 400-item count so trailing-newline
+        or unauthenticated 400-row files are rejected automatically even without explicit caller flags.
+      - Validates row schema and `expected_official_num_items` FIRST, then enforces 64-hex SHA-256 parity.
     """
+    eff_enforce_pinned = (
+        bool(require_official_file and expected_official_num_items == OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS)
+        if enforce_pinned_canonical_sha256 is None
+        else bool(enforce_pinned_canonical_sha256)
+    )
     if require_official_file:
-        if expected_official_sha256 != "" or enforce_pinned_canonical_sha256:
+        if expected_official_sha256 != "" or eff_enforce_pinned:
             exp_norm = (
                 _assert_64hex_sha(expected_official_sha256, "expected_official_sha256")
                 if expected_official_sha256 != ""
                 else OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256
             )
-            if enforce_pinned_canonical_sha256 and exp_norm != OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256:
+            if eff_enforce_pinned and exp_norm != OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256:
                 raise ValueError(
                     f"Manifest BFCL SHA-256 ({exp_norm}) does not match pre-registered canonical Gorilla BFCL SHA-256 "
                     f"({OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256}; `Addendum 4C.2 §1` / `Astra R2 P0-04`)!"
@@ -493,14 +497,6 @@ def load_bfcl_slice(
     if jsonl_path is not None and Path(jsonl_path).is_file():
         raw_bytes = Path(jsonl_path).read_bytes()
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        if exp_norm and digest != exp_norm:
-            raise ValueError(
-                f"Official BFCL SHA-256 mismatch on {jsonl_path}: disk={digest} != expected={exp_norm}"
-            )
-        if enforce_pinned_canonical_sha256 and digest != OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256:
-            raise ValueError(
-                f"Official BFCL SHA-256 on {jsonl_path} ({digest}) != pinned canonical Gorilla SHA-256 ({OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256})!"
-            )
         items: List[BfclSimpleItem] = []
         seen_ids = set()
         gorilla_flags: List[bool] = []
@@ -533,6 +529,14 @@ def load_bfcl_slice(
                     f"Official Gorilla BFCL simple item count mismatch in {jsonl_path}: "
                     f"got {len(items)} != expected {expected_official_num_items}!"
                 )
+        if exp_norm and digest != exp_norm:
+            raise ValueError(
+                f"Official BFCL SHA-256 mismatch on {jsonl_path}: disk={digest} != expected={exp_norm}"
+            )
+        if eff_enforce_pinned and digest != OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256:
+            raise ValueError(
+                f"Official BFCL SHA-256 on {jsonl_path} ({digest}) != pinned canonical Gorilla SHA-256 ({OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256})!"
+            )
         return items, digest, src_tag
 
     if require_official_file:
@@ -931,7 +935,7 @@ def evaluate_model_on_bfcl_three_score_hf_or_vllm(
     require_official_file: bool = False,
     expected_official_num_items: Optional[int] = OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS,
     expected_official_sha256: str = "",
-    enforce_pinned_canonical_sha256: bool = False,
+    enforce_pinned_canonical_sha256: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Driver accepting deterministic batch generator `generate_fn(prompts, stop_strings, max_tokens)`."""
     items, digest, src_kind = load_bfcl_slice(

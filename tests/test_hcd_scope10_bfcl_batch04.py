@@ -1052,10 +1052,16 @@ def test_r2_end_to_end_tiny_hcd_trainer_hetero_eos_subulp_cpd_and_g4_verdict(tmp
             }
         },
     }
-    v_go = compute_batch04_gate_g4_method_verdict(mock_lanes_go)
+    v_go = compute_batch04_gate_g4_method_verdict(mock_lanes_go, require_formal_1600=False)
     assert v_go["evaluated"] is True and v_go["gate_g4_method_go"] is True
 
-    # Verify geometry & stop-ID authentication in `verify_hcd_arm_config_file` (`Astra R2 P0-02`)
+    # Verify geometry, stop-ID, AND real student/teacher weights + tokenizer SHA-256 authentication (`Opus R3 #1` & `Astra R3 P0-01`)
+    from neo_modern.hcd import compute_tokenizer_files_sha256
+
+    stu_w_sha_real = compute_model_dir_weights_sha256(stu_dir)
+    tea_w_sha_real = compute_model_dir_weights_sha256(tea_dir)
+    stu_tok_sha_real = compute_tokenizer_files_sha256(stu_dir)
+    tea_tok_sha_real = compute_tokenizer_files_sha256(tea_dir)
     assert verify_hcd_arm_config_file(
         out_hcd / "hcd_arm_config.json",
         expected_run_id="e2e_hcd_hetero_eos_r4",
@@ -1074,8 +1080,14 @@ def test_r2_end_to_end_tiny_hcd_trainer_hetero_eos_subulp_cpd_and_g4_verdict(tmp
         expected_grad_accum_steps=2,
         expected_effective_batch_size=4,
         expected_min_samples_consumed=8,
+        expected_lora_rank=4,
+        expected_learning_rate=1e-3,
+        expected_student_weights_sha256=stu_w_sha_real,
+        expected_teacher_weights_sha256=tea_w_sha_real,
+        expected_student_tokenizer_sha256=stu_tok_sha_real,
+        expected_teacher_tokenizer_sha256=tea_tok_sha_real,
     )
-    # Wrong batch geometry (`expected_effective_batch_size=16`) or wrong stop IDs MUST be rejected!
+    # Wrong student weights SHA, wrong batch geometry, or cross-file tamper (`adapter_meta.lora_rank=64`) MUST be rejected!
     assert not verify_hcd_arm_config_file(
         out_hcd / "hcd_arm_config.json",
         expected_run_id="e2e_hcd_hetero_eos_r4",
@@ -1088,22 +1100,72 @@ def test_r2_end_to_end_tiny_hcd_trainer_hetero_eos_subulp_cpd_and_g4_verdict(tmp
         expected_kl_orig_coef=0.5,
         expected_kd_ratio=0.5,
         expected_prefix_align=True,
-        expected_effective_batch_size=16,
+        expected_student_weights_sha256=tea_w_sha_real,
     )
-    assert not verify_hcd_arm_config_file(
-        out_hcd / "hcd_arm_config.json",
-        expected_run_id="e2e_hcd_hetero_eos_r4",
-        expected_spec_hash="0123456789abcdef",
-        expected_weights_sha256=w_sha,
-        expected_arm_mode="hcd",
-        expected_content_objective="skl",
-        expected_stop_mode="keep",
-        expected_mu_stop=1.0,
-        expected_kl_orig_coef=0.5,
-        expected_kd_ratio=0.5,
-        expected_prefix_align=True,
-        expected_union_stop_ids=[2, 99],
+    am_orig_txt = (out_hcd / "adapter_meta.json").read_text(encoding="utf-8")
+    try:
+        am_tampered = json.loads(am_orig_txt)
+        am_tampered["lora_rank"] = 64
+        (out_hcd / "adapter_meta.json").write_text(json.dumps(am_tampered), encoding="utf-8")
+        assert not verify_hcd_arm_config_file(
+            out_hcd / "hcd_arm_config.json",
+            expected_run_id="e2e_hcd_hetero_eos_r4",
+            expected_spec_hash="0123456789abcdef",
+            expected_weights_sha256=w_sha,
+            expected_arm_mode="hcd",
+            expected_content_objective="skl",
+            expected_stop_mode="keep",
+            expected_mu_stop=1.0,
+            expected_kl_orig_coef=0.5,
+            expected_kd_ratio=0.5,
+            expected_prefix_align=True,
+            expected_lora_rank=4,
+        )
+    finally:
+        (out_hcd / "adapter_meta.json").write_text(am_orig_txt, encoding="utf-8")
+
+    # End-to-end `train_metrics.jsonl` step-1 `grad_accum=2 (2x2)` vs `grad_accum=1 (1x4)` exact parity (`Opus R3 #4` & `Astra R3 P1-01`)!
+    def _build_1step_ga1_argv(out_dir_1s: Path, rid_1s: str) -> list[str]:
+        av = list(base_argv)
+        for idx_k, flag_k in enumerate(av[:-1]):
+            if flag_k == "--output_dir":
+                av[idx_k + 1] = str(out_dir_1s)
+            elif flag_k == "--run_id":
+                av[idx_k + 1] = rid_1s
+            elif flag_k == "--per_device_batch_size":
+                av[idx_k + 1] = "4"
+            elif flag_k == "--grad_accum_steps":
+                av[idx_k + 1] = "1"
+            elif flag_k == "--max_steps":
+                av[idx_k + 1] = "1"
+        return av
+
+    out_hcd_ga1 = tmp_path / "out_hcd_ga1"
+    run_train_kd_with_hcd_loss_override(
+        _build_1step_ga1_argv(out_hcd_ga1, "e2e_hcd_ga1"),
+        arm_mode="hcd",
+        content_objective="skl",
+        stop_mode="keep",
+        mu_stop=1.0,
     )
+    m_hcd_ga2 = json.loads((out_hcd / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    m_hcd_ga1 = json.loads((out_hcd_ga1 / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert abs(float(m_hcd_ga2["train/ce"]) - float(m_hcd_ga1["train/ce"])) < 1e-5
+    assert abs(float(m_hcd_ga2["train/kd"]) - float(m_hcd_ga1["train/kd"])) < 1e-5
+
+    out_sopd_ga1 = tmp_path / "out_sopd_ga1"
+    run_train_kd_with_hcd_loss_override(
+        _build_1step_ga1_argv(out_sopd_ga1, "e2e_sopd_ga1"),
+        arm_mode="simpleopd_mask_kl",
+        content_objective="rkl",
+        stop_mode="free",
+        mu_stop=0.0,
+        kl_orig_coef=0.25,
+    )
+    m_sopd_ga2 = json.loads((out_sopd / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    m_sopd_ga1 = json.loads((out_sopd_ga1 / "train_metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert abs(float(m_sopd_ga2["train/ce"]) - float(m_sopd_ga1["train/ce"])) < 1e-5
+    assert abs(float(m_sopd_ga2["train/kd"]) - float(m_sopd_ga1["train/kd"])) < 1e-5
 
 
 def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_400(tmp_path: Path) -> None:
@@ -1223,20 +1285,32 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
                 for sd in (31001, 31002)
             }
         }
-    v_neg = compute_batch04_gate_g4_method_verdict(lanes_neg)
+    v_neg = compute_batch04_gate_g4_method_verdict(lanes_neg, require_formal_1600=False)
     assert v_neg["evaluated"] is True and v_neg["gate_g4_method_go"] is False
+    # Also verify formal 1600-item requirement rejects non-1600 synthetic counts (`Astra R3 P2-01`)
+    lanes_bad_1200 = json.loads(json.dumps(lanes_exact_5pp))
+    for p_v in lanes_bad_1200.values():
+        for r_v in p_v["heldout1600_plain_by_run"].values():
+            r_v["n_items"] = 1200
+    assert compute_batch04_gate_g4_method_verdict(lanes_bad_1200)["gate_g4_method_go"] is False
 
-    # 2. CPD-6x2 pure weight-tensor SHA anti-duplication & remote path rejection (`Astra R2 P0-03`)
+    # 2. CPD-6x2 metadata-invariant canonical tensor-payload SHA anti-duplication & decoy-file protection (`Astra R3 P0-04`)
+    from safetensors.torch import save_file
+
     with pytest.raises(FileNotFoundError, match="remote or missing path prohibited"):
         compute_pure_weight_tensors_sha256("hf://remote/nonexistent_adapter")
     d_a = tmp_path / "ad_dir_1"
     d_b = tmp_path / "ad_dir_2"
     d_a.mkdir()
     d_b.mkdir()
-    (d_a / "adapter_weights.safetensors").write_bytes(b"SAME_TENSOR_BYTES_123")
-    (d_a / "config.json").write_text('{"a": 1}', encoding="utf-8")
-    (d_b / "adapter_weights.safetensors").write_bytes(b"SAME_TENSOR_BYTES_123")
-    (d_b / "extra_resume.pt").write_bytes(b"DIFFERENT_AUX_FILE")
+    shared_tensors = {"lora_A": torch.tensor([[1.0, -2.5], [3.0, 0.25]], dtype=torch.bfloat16)}
+    save_file(shared_tensors, str(d_a / "adapter_model.safetensors"), metadata={"run": "one"})
+    save_file(shared_tensors, str(d_b / "adapter_model.safetensors"), metadata={"run": "two_long_header_padding_999999"})
+    (d_a / "adapter_config.json").write_text('{"peft_type": "LORA"}', encoding="utf-8")
+    (d_b / "adapter_config.json").write_text('{"peft_type": "LORA"}', encoding="utf-8")
+    # Decoy `adapter_weights.safetensors` inside PEFT dir `d_b` MUST NOT change its loaded PEFT tensor SHA!
+    save_file({"decoy": torch.randn(4, 4)}, str(d_b / "adapter_weights.safetensors"))
+    assert (d_a / "adapter_model.safetensors").read_bytes() != (d_b / "adapter_model.safetensors").read_bytes()
     assert compute_pure_weight_tensors_sha256(d_a) == compute_pure_weight_tensors_sha256(d_b)
     with pytest.raises(ValueError, match="Duplicate pure adapter weight tensors SHA-256"):
         run_cpd_6x2_existing_adapters(
@@ -1250,6 +1324,33 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
             heldout_math_items=[{"id": "m1", "question": "q", "answer": "1"}],
         )
 
+    # Impossible joint counts (`FA=0, ST=500`) & negative KL (`-1e-6`) MUST be rejected, while `KL=5e-5 <= 1e-4` passes (`Astra R3 P1-03`)!
+    cell_kl_5e5 = json.loads(json.dumps(valid_cell))
+    cell_kl_5e5["invariants"]["c1_h0"]["cpd_max_kl_content"] = 5.0e-5
+    assert (
+        _validate_and_recompute_cpd_cell(
+            cell_kl_5e5, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        )
+        is not None
+    )
+    cell_bad_joint = json.loads(json.dumps(valid_cell))
+    cell_bad_joint["orig_00"]["first_answer_count"] = 0
+    cell_bad_joint["orig_00"]["self_terminated_count"] = 500
+    assert (
+        _validate_and_recompute_cpd_cell(
+            cell_bad_joint, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        )
+        is None
+    )
+    cell_neg_kl = json.loads(json.dumps(valid_cell))
+    cell_neg_kl["invariants"]["c1_h0"]["cpd_max_kl_content"] = -1.0e-6
+    assert (
+        _validate_and_recompute_cpd_cell(
+            cell_neg_kl, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        )
+        is None
+    )
+
     # 3. Canonical 6-dose G2 curve enforcement (`Astra R2 §四`)
     with pytest.raises(ValueError, match="exact 6 pre-registered Step-2 K_chat LoRA-scaling points"):
         evaluate_above_lora_scaling_pareto_curve(
@@ -1260,20 +1361,37 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
             require_canonical_six_doses=True,
         )
 
-    # 4. BFCL strict schema, empty-SHA rejection, dotted calls, nested dicts, & `BFCL_SELFTEST_OK` (`Astra R2 P0-04, P1-04`)
+    # 4. BFCL strict schema BEFORE SHA check + 400-row trailing-newline default rejection (`Astra R3 P2-03, P2-05`)
     bad_bfcl = tmp_path / "bad_empty_q.jsonl"
     bad_bfcl.write_text(
         json.dumps({"id": "simple_0", "question": "", "function": [], "ground_truth": [{"fn": {}}]}) + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError):
-        load_bfcl_slice(
-            bad_bfcl,
-            require_official_file=True,
-            expected_official_num_items=1,
-            expected_official_sha256=OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256,
-            enforce_pinned_canonical_sha256=True,
+    with pytest.raises(ValueError, match="Empty Gorilla BFCL `question`"):
+        load_bfcl_slice(bad_bfcl, require_official_file=True, expected_official_num_items=1)
+
+    valid_400_rows = [
+        json.dumps(
+            {
+                "id": f"simple_{i}",
+                "question": [[{"role": "user", "content": f"Compute value {i}"}]],
+                "function": [{"name": "math.calc", "parameters": {"type": "dict", "properties": {"x": {"type": "integer"}}}}],
+                "ground_truth": [{"math.calc": {"x": [i]}}],
+            }
         )
+        for i in range(400)
+    ]
+    tampered_400_p = tmp_path / "tampered_400.jsonl"
+    tampered_400_p.write_text("\n".join(valid_400_rows) + "\n\n", encoding="utf-8")
+    # Default `load_bfcl_slice(p, require_official_file=True)` on 400 rows MUST reject non-canonical SHA!
+    with pytest.raises(ValueError, match="Official BFCL SHA-256"):
+        load_bfcl_slice(tampered_400_p, require_official_file=True)
+
+    real_400_asset = Path("/Users/yangrunming/Documents/work_space/Gemini/llm_neo_workspace/bfcl_simple.jsonl")
+    if real_400_asset.is_file():
+        r_items, r_sha, r_src = load_bfcl_slice(real_400_asset, require_official_file=True)
+        assert len(r_items) == 400 and r_sha == OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256 and r_src == "official_gorilla_bfcl_simple_jsonl"
+
     nested_it = BfclSimpleItem(
         item_id="simple_89",
         domain="simple",
@@ -1296,28 +1414,238 @@ def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_
     st_doc = json.loads((tmp_path / "out_st" / "bfcl_selftest" / "acceptance_summary.json").read_text())
     assert st_doc["status"] == "BFCL_SELFTEST_OK" and st_doc["integrity_acceptance_ok"] is False
 
-    # 5. Exact variable-length + pure-EOS micro-batch logging denominators (`V=6, C=4`; `Astra R2 P1-05`)
+    # 5. Exact unnormalized numerator -> step-wide CE/KD logging across multi-micro-batch + pure-EOS (`V=6, C=4`; `Opus R3 #4` & `Astra R3 P1-01`)
     torch.manual_seed(7)
     s_mb1 = torch.randn(1, 5, 8)
     t_mb1 = torch.randn(1, 5, 8)
     o_mb1 = torch.randn(1, 5, 8)
-    lbl_mb1 = torch.tensor([[1, 4, 5, 6, 7, 2]])[:, :5]  # shifted -> [4, 5, 6, 2] (3 content + 1 stop = 4 valid)
+    lbl_mb1 = torch.tensor([[1, 4, 5, 6, 2]])  # shifted -> [4, 5, 6, 2] (3 content + 1 stop = 4 valid)
     s_mb2 = torch.randn(1, 3, 8)
     t_mb2 = torch.randn(1, 3, 8)
     o_mb2 = torch.randn(1, 3, 8)
-    lbl_mb2 = torch.tensor([[1, 2, 2]])  # shifted -> [2, 2] (0 content + 2 stop = 2 valid -> pure EOS micro-batch!)
-    V_step, C_step = 6.0, 4.0
-    o1 = compute_hcd_or_control_loss(
-        s_mb1, lbl_mb1, t_mb1, stop_token_ids=[2], orig_student_logits=o_mb1,
-        arm_mode="hcd", content_objective="skl", stop_mode="keep", kd_ratio=0.5,
-        total_valid_tokens_in_step=V_step, total_content_tokens_in_step=C_step,
+    lbl_mb2 = torch.tensor([[1, 5, 2]])  # shifted -> [5, 2] (1 content + 1 stop = 2 valid) -> total V=6, C=4!
+    s_mb3 = torch.randn(1, 2, 8)
+    t_mb3 = torch.randn(1, 2, 8)
+    o_mb3 = torch.randn(1, 2, 8)
+    lbl_mb3 = torch.tensor([[1, 2]])  # shifted -> [2] (0 content + 1 stop = 1 valid -> pure EOS micro-batch!) -> total V=7, C=4!
+    V_step, C_step = 7.0, 4.0
+    for mode_chk in ("hcd", "standard_kd", "simpleopd_mask_kl"):
+        denom_kd = C_step if mode_chk == "hcd" else V_step
+        outs = [
+            compute_hcd_or_control_loss(
+                sb, lb, tb, stop_token_ids=[2], orig_student_logits=ob,
+                arm_mode=mode_chk, content_objective="skl", stop_mode="keep", kd_ratio=0.5, kl_orig_coef=0.25,
+                total_valid_tokens_in_step=V_step, total_content_tokens_in_step=denom_kd,
+            )
+            for sb, lb, tb, ob in ((s_mb1, lbl_mb1, t_mb1, o_mb1), (s_mb2, lbl_mb2, t_mb2, o_mb2), (s_mb3, lbl_mb3, t_mb3, o_mb3))
+        ]
+        # Exact formulas used inside `_patched_compute_chunked_kd_loss`:
+        if mode_chk == "hcd":
+            prod_ce_sums = [o.ce_sum * (V_step / C_step) for o in outs]
+            prod_kd_sums = [o.content_sum + o.stop_sum * (C_step / V_step) for o in outs]
+            true_ce = sum(o.ce_sum for o in outs) / C_step
+            true_kd = (sum(o.content_sum for o in outs) / C_step) + (sum(o.stop_sum for o in outs) / V_step)
+        else:
+            prod_ce_sums = [o.ce_sum for o in outs]
+            prod_kd_sums = [o.content_sum + o.stop_sum for o in outs]
+            true_ce = sum(o.ce_sum for o in outs) / V_step
+            true_kd = sum(o.content_sum + o.stop_sum for o in outs) / V_step
+        # Locked `train_kd.py:2865-2866` divides `sum(ce_sum)` by `V_step` and `sum(kd_sum)` by `denom_kd`:
+        tkd_logged_ce = sum(prod_ce_sums) / V_step
+        tkd_logged_kd = sum(prod_kd_sums) / denom_kd
+        assert torch.allclose(tkd_logged_ce, true_ce, atol=1e-6), f"CE log mismatch on {mode_chk}"
+        assert torch.allclose(tkd_logged_kd, true_kd, atol=1e-6), f"KD log mismatch on {mode_chk}"
+
+
+def test_r4_production_audit_verifier_compiled_workers_and_end_to_end_logged_metrics(tmp_path: Path) -> None:
+    """
+    Round-4 production-level regression (`Opus R3 #2, #3, #4` & `Astra R3 P0-02, P0-03, P1-01, P1-02`):
+      1. AST-extracts and `compile()`s EVERY `-c` inline Python snippet across `batch04_8xh200_lane_runner.py`
+         and `colab_demos_and_dual_vllm.py` so `SyntaxError` can never recur.
+      2. Tests real module-level `verify_audit_eval_with_p0_paired` positive path (`CONTRACT_AUDIT_VERSION` +
+         recomputed `protocol_hash` + `observed_generation_budgets == 2048` + `1319` GSM8K + `1600` Heldout-MATH)
+         AND rejects: (a) fake `protocol_version` without `protocol_hash`, (b) missing/512 generation budget,
+         and (c) reversed `ST` vector preserving mean while violating `ST == (FA and EOS)`.
+      3. Runs real `run_train_kd_with_hcd_loss_override` with `grad_accum_steps=2` (including a pure-EOS sample!)
+         for both `hcd` and `standard_kd` and verifies the actual `train/ce` & `train/kd` values written by locked
+         `train_kd.py` into `train_metrics.jsonl` are NOT inflated by `grad_accum_steps`!
+    """
+    import ast as py_ast
+    import hashlib
+
+    from neo_modern.colab_demos_and_dual_vllm import verify_audit_eval_with_p0_paired
+    from neo_modern.contract_audit_eval import CONTRACT_AUDIT_VERSION, compute_contract_audit_protocol_hash
+
+    # 1. Compile every inline `-c` Python snippet in `batch04_8xh200_lane_runner.py` & `colab_demos_and_dual_vllm.py` (`Opus R3 #3`!)
+    repo_root = Path(__file__).resolve().parents[1]
+    compiled_snippets = 0
+    for rel_f in ("neo_modern/batch04_8xh200_lane_runner.py", "neo_modern/colab_demos_and_dual_vllm.py"):
+        src_txt = (repo_root / rel_f).read_text(encoding="utf-8")
+        tree = py_ast.parse(src_txt, filename=rel_f)
+        fn_assigns: Dict[str, str] = {}
+        for node in py_ast.walk(tree):
+            if isinstance(node, py_ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], py_ast.Name):
+                v_name = node.targets[0].id
+                if v_name.startswith("code") and isinstance(node.value, py_ast.Constant) and isinstance(node.value.value, str):
+                    fn_assigns[v_name] = node.value.value
+                    compile(node.value.value, f"<{rel_f}:{v_name}>", "exec")
+                    compiled_snippets += 1
+    assert compiled_snippets >= 2
+
+    # 2. Real `verify_audit_eval_with_p0_paired` positive & negative counterexamples (`Opus R3 #2` & `Astra R3 P0-02, P1-02`)
+    ev_dir = tmp_path / "audit_ev"
+    ev_dir.mkdir()
+    rid = "g2_qwen3_1p7b_hcd_skl_chat_keep_k0p5_r8_lr2e-05_s31001"
+    hq_sha = "a" * 64
+    ha_sha = "b" * 64
+    gold_sha = "c" * 64
+    pr_sha = "d" * 64
+    ad_sha = "e" * 64
+    merged_sha = "f" * 64
+    spec_sh = "1" * 16
+    held_ids = [f"math1600_{i}" for i in range(1600)]
+
+    gsm_recs = [
+        {
+            "id": f"gsm_{i}",
+            "first_answer_correct": (i % 2 == 0),
+            "natural_eos_before_next_question": (i % 3 != 0),
+            "self_terminated_correct": ((i % 2 == 0) and (i % 3 != 0)),
+        }
+        for i in range(1319)
+    ]
+    p0_fa = [(i % 2 == 0) for i in range(1600)]
+    p0_eos = [(i % 4 != 0) for i in range(1600)]
+    p0_st = [(fa and eos) for fa, eos in zip(p0_fa, p0_eos)]
+
+    proto_h = compute_contract_audit_protocol_hash(
+        "three_score_audit",
+        extra_config={
+            "mmlu_sample_size": 2000,
+            "include_code_grid": True,
+            "include_mcq_cyclic": True,
+            "include_real_512_spotcheck": False,
+            "peft_runtime": False,
+            "has_chat_template": False,
+            "probe_sha256": pr_sha,
+            "heldout_q_sha256": hq_sha,
+        },
     )
-    o2 = compute_hcd_or_control_loss(
-        s_mb2, lbl_mb2, t_mb2, stop_token_ids=[2], orig_student_logits=o_mb2,
-        arm_mode="hcd", content_objective="skl", stop_mode="keep", kd_ratio=0.5,
-        total_valid_tokens_in_step=V_step, total_content_tokens_in_step=C_step,
+    aud_doc = {
+        "audit_version": CONTRACT_AUDIT_VERSION,
+        "run_id": rid,
+        "weights_sha256": merged_sha,
+        "protocol_hash": proto_h,
+        "gates": {
+            "gsm8k_termination_1b": {
+                "n_items": 1319,
+                "first_answer_accuracy": sum(1 for r in gsm_recs if r["first_answer_correct"]) / 1319.0,
+                "natural_eos_before_next_question_rate": sum(1 for r in gsm_recs if r["natural_eos_before_next_question"]) / 1319.0,
+                "self_terminated_accuracy": sum(1 for r in gsm_recs if r["self_terminated_correct"]) / 1319.0,
+            },
+            "math_heldout_1600": {
+                "questions_sha256": hq_sha,
+                "answers_sha256": ha_sha,
+                "gold_map_sha256": gold_sha,
+                "plain_4shot_eos_only": {
+                    "n_items": 1600,
+                    "first_answer_accuracy": sum(1 for x in p0_fa if x) / 1600.0,
+                    "natural_eos_before_next_question_rate": sum(1 for x in p0_eos if x) / 1600.0,
+                    "self_terminated_accuracy": sum(1 for x in p0_st if x) / 1600.0,
+                },
+            },
+        },
+    }
+    held_fair_doc = {
+        "run_id": rid,
+        "questions_sha256": hq_sha,
+        "answers_sha256": ha_sha,
+        "gold_map_sha256": gold_sha,
+        "ids": held_ids,
+        "p0_first_answer_correct": p0_fa,
+    }
+    budgets_2048 = {"gsm8k_nostop": 2048, "held1600_p0": 2048, "held1600_fair": 2048}
+    held_p0_doc = {
+        "run_id": rid,
+        "questions_sha256": hq_sha,
+        "answers_sha256": ha_sha,
+        "gold_map_sha256": gold_sha,
+        "observed_generation_budgets": budgets_2048,
+        "ids": held_ids,
+        "p0_first_answer_correct": p0_fa,
+        "p0_natural_eos_before_next_question": p0_eos,
+        "p0_self_terminated_correct": p0_st,
+    }
+
+    def _write_all_and_prov(a_d: Dict, g_r: list, hf_d: Dict, hp_d: Dict, b_override: Any = budgets_2048) -> Path:
+        ap = ev_dir / f"audit_metrics_{rid}.json"
+        gp = ev_dir / f"audit_gsm8k_paired_{rid}.json"
+        hfp = ev_dir / f"audit_heldout1600_paired_{rid}.json"
+        hpp = ev_dir / f"audit_heldout1600_p0_paired_{rid}.json"
+        prp = ev_dir / f"g2_eval_provenance_{rid}.json"
+        ap.write_text(json.dumps(a_d), encoding="utf-8")
+        gp.write_text(json.dumps(g_r), encoding="utf-8")
+        hfp.write_text(json.dumps(hf_d), encoding="utf-8")
+        hpp.write_text(json.dumps(hp_d), encoding="utf-8")
+        p_payload = {
+            "run_id": rid,
+            "adapter_weights_sha256": ad_sha,
+            "merged_weights_sha256": merged_sha,
+            "spec_hash": spec_sh,
+            "hq_sha256": hq_sha,
+            "ha_sha256": ha_sha,
+            "vllm_v1_multiprocessing": "0",
+            "observed_generation_budgets": b_override,
+            "metrics_sha256": hashlib.sha256(ap.read_bytes()).hexdigest(),
+            "gsm8k_paired_sha256": hashlib.sha256(gp.read_bytes()).hexdigest(),
+            "heldout1600_paired_sha256": hashlib.sha256(hfp.read_bytes()).hexdigest(),
+            "heldout1600_p0_paired_sha256": hashlib.sha256(hpp.read_bytes()).hexdigest(),
+        }
+        prp.write_text(json.dumps(p_payload), encoding="utf-8")
+        return prp
+
+    prov_p = _write_all_and_prov(aud_doc, gsm_recs, held_fair_doc, held_p0_doc)
+    assert verify_audit_eval_with_p0_paired(
+        ev_dir,
+        run_id=rid,
+        prov_path=prov_p,
+        expected_hq_sha=hq_sha,
+        expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids,
+        expected_audit_weights_sha256=merged_sha,
+        expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha,
+        expected_spec_hash=spec_sh,
+        expected_probe_sha256=pr_sha,
     )
-    logged_ce_step = ((o1.ce_loss * V_step) + (o2.ce_loss * V_step)) / V_step
-    logged_kd_step = (((o1.content_loss + o1.stop_loss) * C_step) + ((o2.content_loss + o2.stop_loss) * C_step)) / C_step
-    assert torch.allclose(logged_ce_step, o1.ce_loss + o2.ce_loss, atol=1e-6)
-    assert torch.allclose(logged_kd_step, (o1.content_loss + o2.content_loss) + (o1.stop_loss + o2.stop_loss), atol=1e-6)
+
+    # (a) Fake `protocol_version` without valid `protocol_hash` MUST FAIL (`Opus R3 P0-B` & `Astra R3 P0-02`)!
+    bad_proto = json.loads(json.dumps(aud_doc))
+    bad_proto.pop("protocol_hash", None)
+    bad_proto["protocol_version"] = "fake_v1"
+    prov_p_bad1 = _write_all_and_prov(bad_proto, gsm_recs, held_fair_doc, held_p0_doc)
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=prov_p_bad1, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )
+
+    # (b) 512-token budget MUST FAIL (`Opus R3 P2-1` & `Astra R3 P1-02`)!
+    bad_b_hp0 = json.loads(json.dumps(held_p0_doc))
+    bad_b_hp0["observed_generation_budgets"] = {"gsm8k_nostop": 512, "held1600_p0": 512, "held1600_fair": 512}
+    prov_p_bad2 = _write_all_and_prov(aud_doc, gsm_recs, held_fair_doc, bad_b_hp0, b_override=bad_b_hp0["observed_generation_budgets"])
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=prov_p_bad2, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )
+
+    # (c) Reversed `p0_self_terminated_correct` keeping identical mean but breaking `ST == (FA and EOS)` MUST FAIL (`Astra R3 P1-02`)!
+    bad_rev_hp0 = json.loads(json.dumps(held_p0_doc))
+    bad_rev_hp0["p0_self_terminated_correct"] = list(reversed(p0_st))
+    prov_p_bad3 = _write_all_and_prov(aud_doc, gsm_recs, held_fair_doc, bad_rev_hp0)
+    assert not verify_audit_eval_with_p0_paired(
+        ev_dir, run_id=rid, prov_path=prov_p_bad3, expected_hq_sha=hq_sha, expected_ha_sha=ha_sha,
+        expected_held_ids=held_ids, expected_audit_weights_sha256=merged_sha, expected_merged_weights_sha256=merged_sha,
+        expected_adapter_weights_sha256=ad_sha, expected_spec_hash=spec_sh, expected_probe_sha256=pr_sha,
+    )

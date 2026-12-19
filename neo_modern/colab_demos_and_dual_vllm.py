@@ -1,0 +1,1717 @@
+"""Colab `96GB` (`~84 GiB` Saturated) Dual-vLLM Parallel Evaluator & Complete `Demo-0..4` Executable Suite.
+
+Closes all Round-2 `Opus 5.5 @ xhigh` and `Astra @ ultra` pre-run findings:
+  1. `Demo-0`: Recognizes locked `contract_audit_eval.py:1279-1285` real schema (`final_natural_eos`,
+     `natural_eos_before_next_question`) and defaults to the locked `2048`-token GSM8K budget (`Opus R2-P0 #2` & `Astra R2-P0 #1`).
+  2. `Demo-1`: Uses locked `neo_modern.probes.compute_weight_delta_spectrum` (`W_0 + Delta_W` top-16 vs all `W_0`
+     singular vectors) via `scope10.py` (`Opus R2-P1 #3` & `Astra R2-P1 #4`).
+  3. `Demo-3`: Reuses locked `_format_teacher_chat_prompt` (`enable_thinking=False`) + `encode(..., add_special_tokens=False)`
+     (`Opus R2-P1 #4`), binds `DEMO3_ARM_DONE.json` cache to full `(student, teacher, dataset_sha256, max_steps, lr, rank)`
+     provenance, and runs unified held-out content CE + stop-hazard drift evaluation across all 11 trained arms (`Astra R2-P1 #9`).
+  4. `Demo-4`: Uses a family-agnostic local EOS collector (`collect_model_eos_ids_permissive`) so `Olmo-3`,
+     `SmolLM3`, and local `Qwen3-4B` paths never hit Stage-2's `OLMo-2 == {100257}` family assertion (`Opus R2-P1 #5` &
+     `Astra R2-P0 #3`), computes interior `FKL/RKL` strictly on response tokens (excluding prompt!), logs terminal
+     `FKL/RKL`, and fails closed if zero valid items were evaluated (`Astra R2-P1 #10`).
+  5. `Dual-vLLM`: Provides real checkpoint evaluation driver `run_dual_vllm_checkpoint_eval_queue` (`--action dual_vllm_eval`)
+     passing `primary_vllm_util=0.42` (`Addendum 4B` pre-registered `0.42 -> 0.36 -> solo 0.72`) directly into vLLM
+     `NEO_ORCH_VLLM_UTIL` + short `VLLM_RPC_BASE_PATH`, with precise vLLM OOM patterns (`Astra R2-P1 #8`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+from dataclasses import asdict, dataclass
+import hashlib
+import inspect
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from .batch04_8xh200_lane_runner import (
+    prepare_short_vllm_rpc_base_path,
+    write_strict_acceptance_json,
+)
+from .contract_audit_eval import resolve_model_eos_id_set
+from .hcd import (
+    HcdArmObjective,
+    HcdStopMode,
+    build_vocab_stop_partition,
+    compute_exact_stop_continue_logprobs,
+    compute_hcd_or_control_loss,
+    cpd_hazard_swap_logprobs,
+    resolve_union_stop_ids,
+    summarize_2x2_cpd_factorial,
+)
+from .losses import _compute_token_divergence, remap_teacher_eos_logits
+from .step3_scale_crossfamily_fleet import (
+    assert_not_dev_shm_path,
+    parse_outer_cuda_visible_devices,
+    verify_step3_preregistration_binding,
+)
+from .tools.scope10 import (
+    SCOPE10_DIVERGENCES,
+    _should_audit_base_intruder_layer,
+    analyze_lora_state_dict_spectrum,
+    compute_gate_closed_mass,
+    compute_logit_gradient_matrix_for_divergence,
+    load_safetensors_or_pt_state,
+    summarize_scope10_gradient_accumulators,
+)
+from .train_kd import _format_teacher_chat_prompt
+
+
+OOM_ERROR_SUBSTRINGS: Tuple[str, ...] = (
+    "CUDA out of memory",
+    "torch.OutOfMemoryError",
+    "OutOfMemoryError",
+    "CUBLAS_STATUS_ALLOC_FAILED",
+    "Failed to allocate memory",
+    "Free memory on device",
+    "EngineCore encountered an issue",
+    "Engine core initialization failed",
+    "No available memory for the cache blocks",
+    "Increase gpu_memory_utilization",
+    "decrease gpu_memory_utilization",
+    "Error in memory profiling",
+    "hipErrorOutOfMemory",
+)
+
+KNOWN_STOP_TOKEN_STRINGS: Tuple[str, ...] = (
+    "<|endoftext|>",
+    "<|im_end|>",
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<|end_of_text|>",
+    "</s>",
+    "<end_of_turn>",
+)
+
+
+def is_probable_vram_oom(stderr_or_stdout: str) -> bool:
+    """Detect PyTorch CUDA and vLLM v0/v1 KV-cache memory profiling OOM signatures (without false hits on 'KV cache')."""
+    low = stderr_or_stdout.lower()
+    return any(pat.lower() in low for pat in OOM_ERROR_SUBSTRINGS)
+
+
+def collect_model_eos_ids_permissive(model_path: str | Path, tokenizer: Any = None) -> Set[int]:
+    """
+    Path-independent, family-agnostic EOS/stop token ID collector (`Opus R3-P1 #2` fix):
+      1. Takes the exact union of `config.eos_token_id`, `generation_config.eos_token_id` (reading local JSONs
+         when `model_path` is a directory, or loading `AutoConfig` / `GenerationConfig` when `model_path` is a Hub ID),
+         and `tokenizer.eos_token_id`.
+      2. Never inspects path substrings like `endswith("-base")` (immune to trailing slashes or HF snapshot hashes),
+         and probes `chat_template` stop symbols ONLY as a last resort if `ids` is still empty.
+    """
+    ids: Set[int] = set()
+    raw_s = str(model_path).rstrip("/\\")
+    p = Path(raw_s) if raw_s else Path(str(model_path))
+
+    def _collect_raw_eos(raw_val: Any) -> None:
+        if isinstance(raw_val, int) and raw_val >= 0:
+            ids.add(int(raw_val))
+        elif isinstance(raw_val, (list, tuple, set)):
+            ids.update(int(x) for x in raw_val if isinstance(x, int) and x >= 0)
+
+    if p.is_dir():
+        for fn in ("config.json", "generation_config.json"):
+            fp = p / fn
+            if fp.is_file():
+                try:
+                    doc = json.loads(fp.read_text(encoding="utf-8"))
+                    _collect_raw_eos(doc.get("eos_token_id"))
+                except Exception:
+                    pass
+    else:
+        try:
+            from transformers import AutoConfig, GenerationConfig
+
+            try:
+                cfg = AutoConfig.from_pretrained(raw_s)
+                _collect_raw_eos(getattr(cfg, "eos_token_id", None))
+            except Exception:
+                pass
+            try:
+                gcfg = GenerationConfig.from_pretrained(raw_s)
+                _collect_raw_eos(getattr(gcfg, "eos_token_id", None))
+            except Exception:
+                pass
+        except ImportError:
+            pass
+
+    if tokenizer is not None:
+        _collect_raw_eos(getattr(tokenizer, "eos_token_id", None))
+        if not ids and hasattr(tokenizer, "convert_tokens_to_ids"):
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            vocab_dict = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+            chat_tmpl = str(getattr(tokenizer, "chat_template", "") or "")
+            for sym in KNOWN_STOP_TOKEN_STRINGS:
+                if sym in chat_tmpl and sym in vocab_dict:
+                    tid = tokenizer.convert_tokens_to_ids(sym)
+                    if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                        ids.add(int(tid))
+
+    if not ids:
+        raise ValueError(f"Could not resolve any valid EOS token ID for {model_path}!")
+    return ids
+
+
+def invoke_three_score_with_patched_vllm_util(
+    *,
+    vllm_util: float,
+    model_path: str,
+    run_id: str,
+    out_dir: str | Path,
+    orig_model_path: Optional[str] = None,
+    probe_jsonl: Optional[str | Path] = None,
+    heldout_math_questions_jsonl: Optional[str | Path] = None,
+    heldout_math_answers_jsonl: Optional[str | Path] = None,
+    include_code_grid: bool = True,
+    include_mcq_cyclic: bool = True,
+) -> Dict[str, Any]:
+    """
+    Invoke locked `contract_audit_eval.run_three_score_model_audit` with its exact locked signature while
+    patching `contract_audit_eval._vllm_generate_multi_batches` in-process to enforce `gpu_memory_utilization=vllm_util`
+    (`0.42 / 0.36 / 0.72`, `Opus R3-P0 #1` & `Astra R3-P0 #1` fix!).
+    """
+    import functools
+
+    from . import contract_audit_eval as cae
+
+    u_val = float(vllm_util)
+    if not (0.05 <= u_val <= 0.98):
+        raise ValueError(f"vllm_util out of valid range [0.05, 0.98]: {vllm_util!r}")
+
+    orig_fn = cae._vllm_generate_multi_batches
+    cae._vllm_generate_multi_batches = functools.partial(orig_fn, gpu_memory_utilization=u_val)
+    try:
+        return cae.run_three_score_model_audit(
+            model_path,
+            run_id=run_id,
+            out_dir=out_dir,
+            orig_model_path=orig_model_path,
+            probe_jsonl=probe_jsonl,
+            heldout_math_questions_jsonl=heldout_math_questions_jsonl,
+            heldout_math_answers_jsonl=heldout_math_answers_jsonl,
+            include_code_grid=include_code_grid,
+            include_mcq_cyclic=include_mcq_cyclic,
+        )
+    finally:
+        cae._vllm_generate_multi_batches = orig_fn
+
+
+def _validate_worker_env_and_log_against_outer_boundary(
+    env: Mapping[str, str],
+    log_path: Path,
+    outer_env: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Fail closed if builder writes logs to `/dev/shm` or escapes outer `CUDA_VISIBLE_DEVICES`."""
+    assert_not_dev_shm_path(log_path, "dual_vllm worker log_path")
+    for path_k in ("TMPDIR", "HF_HOME", "NEO_MERGED_ROOT", "VLLM_RPC_BASE_PATH"):
+        if path_k in env and str(env[path_k]).strip():
+            assert_not_dev_shm_path(env[path_k], f"worker env[{path_k}]")
+
+    ref_env = os.environ if outer_env is None else outer_env
+    if "CUDA_VISIBLE_DEVICES" in ref_env:
+        allowed = set(parse_outer_cuda_visible_devices(ref_env["CUDA_VISIBLE_DEVICES"]))
+        if "CUDA_VISIBLE_DEVICES" not in env or not str(env["CUDA_VISIBLE_DEVICES"]).strip():
+            raise ValueError("Worker builder dropped outer CUDA_VISIBLE_DEVICES restriction!")
+        got = set(parse_outer_cuda_visible_devices(env["CUDA_VISIBLE_DEVICES"]))
+        if not got.issubset(allowed):
+            raise ValueError(f"Worker CUDA_VISIBLE_DEVICES={got} escapes outer boundary {allowed}!")
+
+
+def run_dual_vllm_worker_pool(
+    tasks: Sequence[Dict[str, Any]],
+    worker_cmd_builder: Callable[[Dict[str, Any], float], Tuple[List[str], Dict[str, str], Path]],
+    *,
+    max_parallel_workers: int = 2,
+    primary_vllm_util: float = 0.42,
+    backoff_vllm_util: float = 0.36,
+    solo_fallback_vllm_util: float = 0.72,
+    launch_stagger_sec: float = 1.5,
+    subprocess_timeout_sec: int = 3600,
+    outer_env: Optional[Mapping[str, str]] = None,
+    runner_fn: Optional[Callable[[List[str], Dict[str, str], Path], int]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Execute a queue of isolated OS `vLLM` evaluation subprocesses at `2` concurrent streams
+    (`primary_vllm_util=0.42` matching `Addendum 4B` pre-registration -> `0.42 -> 0.36 -> solo 0.72` backoff).
+    """
+    if max_parallel_workers < 1:
+        raise ValueError(f"max_parallel_workers must be >= 1, got {max_parallel_workers}")
+    if subprocess_timeout_sec <= 0:
+        raise ValueError(f"subprocess_timeout_sec must be > 0, got {subprocess_timeout_sec}")
+
+    rw_lock = threading.Condition()
+    active_parallel = 0
+    solo_active = False
+    waiting_solo = 0
+    last_launch_ts = 0.0
+
+    def _default_runner(cmd: List[str], env: Dict[str, str], log_path: Path) -> int:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as lf:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=subprocess_timeout_sec,
+            )
+        return int(proc.returncode)
+
+    exec_fn = runner_fn if runner_fn is not None else _default_runner
+
+    def _acquire_parallel() -> None:
+        nonlocal active_parallel, last_launch_ts
+        with rw_lock:
+            while solo_active or waiting_solo > 0 or active_parallel >= max_parallel_workers:
+                rw_lock.wait()
+            active_parallel += 1
+            now = time.monotonic()
+            wait_stagger = max(0.0, (last_launch_ts + float(launch_stagger_sec)) - now)
+            last_launch_ts = now + wait_stagger
+        if wait_stagger > 0.0 and runner_fn is None:
+            time.sleep(wait_stagger)
+
+    def _release_parallel() -> None:
+        nonlocal active_parallel
+        with rw_lock:
+            active_parallel -= 1
+            rw_lock.notify_all()
+
+    def _acquire_solo() -> None:
+        nonlocal solo_active, waiting_solo
+        with rw_lock:
+            waiting_solo += 1
+            try:
+                while solo_active or active_parallel > 0:
+                    rw_lock.wait()
+                solo_active = True
+            finally:
+                waiting_solo -= 1
+
+    def _release_solo() -> None:
+        nonlocal solo_active
+        with rw_lock:
+            solo_active = False
+            rw_lock.notify_all()
+
+    def _run_one(task: Dict[str, Any]) -> Dict[str, Any]:
+        tid = str(task.get("task_id", "unknown"))
+        for stage_name, util, is_solo in (
+            ("dual_primary", float(primary_vllm_util), False),
+            ("dual_backoff", float(backoff_vllm_util), False),
+            ("solo_fallback", float(solo_fallback_vllm_util), True),
+        ):
+            if max_parallel_workers == 1 and not is_solo:
+                continue
+            if is_solo:
+                _acquire_solo()
+            else:
+                _acquire_parallel()
+            try:
+                cmd, env, log_p = worker_cmd_builder(task, util)
+                _validate_worker_env_and_log_against_outer_boundary(env, log_p, outer_env=outer_env)
+                t0 = time.time()
+                rc = exec_fn(cmd, env, log_p)
+                dt = time.time() - t0
+                if rc == 0:
+                    return {
+                        "task_id": tid,
+                        "status": "ok",
+                        "stage": stage_name,
+                        "vllm_util": util,
+                        "elapsed_sec": round(dt, 2),
+                    }
+                tail_txt = ""
+                if log_p.is_file():
+                    tail_txt = log_p.read_text(encoding="utf-8", errors="replace")[-8000:]
+                if not is_solo and is_probable_vram_oom(tail_txt):
+                    continue
+                raise RuntimeError(f"Worker {tid} failed (rc={rc}, stage={stage_name}):\n{tail_txt[-1500:]}")
+            finally:
+                if is_solo:
+                    _release_solo()
+                else:
+                    _release_parallel()
+        raise RuntimeError(f"Unreachable worker termination for {tid}")
+
+    results: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel_workers) as pool:
+        futs = [pool.submit(_run_one, t) for t in tasks]
+        for f in futs:
+            results.append(f.result())
+    return results
+
+
+def run_dual_vllm_checkpoint_eval_queue(
+    *,
+    work_dir: Path,
+    eval_jobs: Sequence[Mapping[str, Any]],
+    heldout_questions_jsonl: Path,
+    heldout_answers_jsonl: Path,
+    primary_vllm_util: float = 0.42,
+) -> List[Dict[str, Any]]:
+    """
+    Real Dual-vLLM checkpoint evaluation driver (`Astra R2-P1 #8` fix):
+    Evaluates multiple independent checkpoints (`[{"task_id": rid, "model_path": ..., "out_dir": ...}, ...]`)
+    at 2 concurrent vLLM instances per `96GB` GPU, binding `util` (`0.42 -> 0.36 -> 0.72`) directly into
+    `NEO_ORCH_VLLM_UTIL` / `NEO_EVAL_MAX_UTIL` and `run_three_score_model_audit(..., gpu_memory_utilization=util)`.
+    """
+    w_dir = assert_not_dev_shm_path(work_dir, "dual_vllm_eval work_dir")
+    hq = assert_not_dev_shm_path(heldout_questions_jsonl, "heldout_questions_jsonl")
+    ha = assert_not_dev_shm_path(heldout_answers_jsonl, "heldout_answers_jsonl")
+
+    def _builder(idx_job: Dict[str, Any], util: float) -> Tuple[List[str], Dict[str, str], Path]:
+        rid = str(idx_job["task_id"])
+        slot_num = int(idx_job.get("seq_idx", 0)) % 2
+        rpc_dir = prepare_short_vllm_rpc_base_path(slot_num)
+        out_d = assert_not_dev_shm_path(idx_job["out_dir"], f"out_dir[{rid}]")
+        req_p = w_dir / "tmp" / f"dual_eval_req_{rid}_{int(util * 100)}.json"
+        req_p.parent.mkdir(parents=True, exist_ok=True)
+        req_p.write_text(
+            json.dumps(
+                {
+                    "run_id": rid,
+                    "model_path": str(idx_job["model_path"]),
+                    "out_dir": str(out_d),
+                    "orig_model_path": str(idx_job["orig_model_path"]) if idx_job.get("orig_model_path") else None,
+                    "probe_jsonl": str(idx_job["probe_jsonl"]) if idx_job.get("probe_jsonl") else None,
+                    "hq": str(hq),
+                    "ha": str(ha),
+                    "vllm_util": float(util),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.update(
+            {
+                "TMPDIR": str(assert_not_dev_shm_path(w_dir / "tmp", "TMPDIR")),
+                "VLLM_RPC_BASE_PATH": str(rpc_dir),
+                "VLLM_ENABLE_V1_MULTIPROCESSING": "1",
+                "NEO_ORCH_VLLM_UTIL": f"{util:.2f}",
+                "NEO_EVAL_MAX_UTIL": f"{util:.2f}",
+            }
+        )
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "neo_modern.colab_demos_and_dual_vllm",
+            "--_internal_dual_eval_worker",
+            str(req_p),
+        ]
+        return cmd, env, (w_dir / "logs" / f"dual_vllm_eval_{rid}.log")
+
+    indexed_tasks = [{**dict(j), "seq_idx": i} for i, j in enumerate(eval_jobs)]
+    return run_dual_vllm_worker_pool(indexed_tasks, _builder, primary_vllm_util=primary_vllm_util)
+
+
+# ==============================================================================
+# Demo-0: Split-Half Stop-Margin Carry-Over Calibration Check (Real Locked Schema!)
+# ==============================================================================
+
+
+def _normalize_demo0_audit_doc(raw: Any, default_max_tokens: int = 2048) -> Dict[str, Any]:
+    """
+    Normalize locked `contract_audit_eval.py:1272-1295` `audit_gsm8k_paired_<rid>.json` list-of-dicts
+    (recognizing `final_natural_eos` and `natural_eos_before_next_question`, with locked `2048` budget!)
+    as well as `{ "max_new_tokens": ..., "items": [...] }` (`Opus R2-P0 #2` & `Astra R2-P0 #1` fix!).
+    """
+    if isinstance(raw, Mapping) and "items" in raw:
+        items_in = list(raw["items"])
+        budget = int(raw.get("max_new_tokens", default_max_tokens))
+    elif isinstance(raw, list):
+        items_in = raw
+        budget = int(default_max_tokens)
+    else:
+        raise ValueError(f"Unsupported Demo-0 audit record format: {type(raw).__name__}")
+
+    norm_items: List[Dict[str, Any]] = []
+    for idx, rec in enumerate(items_in):
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"Demo-0 item[{idx}] is not a dict!")
+        if "final_natural_eos" in rec:
+            ended = bool(rec["final_natural_eos"])
+        elif "natural_eos_before_next_question" in rec:
+            ended = bool(rec["natural_eos_before_next_question"])
+        elif "ended_with_eos" in rec:
+            ended = bool(rec["ended_with_eos"])
+        elif "natural_eos" in rec:
+            ended = bool(rec["natural_eos"])
+        elif "hit_eos" in rec:
+            ended = bool(rec["hit_eos"])
+        else:
+            raise ValueError(f"Demo-0 item[{idx}] missing final_natural_eos / ended_with_eos key: {list(rec.keys())}")
+
+        tok_n = rec.get("num_tokens", rec.get("non_eos_num_tokens", rec.get("output_tokens")))
+        if tok_n is None:
+            tok_n = 128 if ended else budget
+        norm_items.append({"id": str(rec.get("id", idx)), "num_tokens": int(tok_n), "ended_with_eos": ended})
+    return {"max_new_tokens": budget, "items": norm_items}
+
+
+def run_demo0_stop_margin_carryover(
+    audit_records_by_arm: Mapping[str, Any],
+    *,
+    orig_arm_id: str,
+    default_max_tokens: int = 2048,
+) -> Dict[str, Any]:
+    """Split-half GSM8K carry-over test (`odd` fit -> `even` prediction) across locked 2048-token audit records."""
+    if orig_arm_id not in audit_records_by_arm:
+        raise ValueError(f"orig_arm_id {orig_arm_id!r} missing from audit_records_by_arm")
+    norm_by_arm = {k: _normalize_demo0_audit_doc(v, default_max_tokens=default_max_tokens) for k, v in audit_records_by_arm.items()}
+    orig_doc = norm_by_arm[orig_arm_id]
+    orig_items = orig_doc["items"]
+    max_budget = int(orig_doc["max_new_tokens"])
+    if len(orig_items) < 4:
+        raise ValueError("Need at least 4 paired items for split-half Demo-0 carry-over check.")
+
+    orig_logit_h: List[float] = []
+    for row in orig_items:
+        tok_l = max(float(row["num_tokens"]), 2.0)
+        ended = bool(row["ended_with_eos"])
+        h_est = min(max((1.0 if ended else 0.05) / tok_l, 1e-5), 0.5)
+        orig_logit_h.append(math.log(h_est / (1.0 - h_est)))
+
+    def _pred_eos_prob(logit_h0: float, delta: float) -> float:
+        z = min(max(logit_h0 + delta, -25.0), 25.0)
+        h = 1.0 / (1.0 + math.exp(-z))
+        log_surv = float(max_budget) * math.log1p(-min(h, 1.0 - 1e-12))
+        return 1.0 - math.exp(max(log_surv, -60.0))
+
+    arm_reports: Dict[str, Any] = {}
+    abs_errors: List[float] = []
+    for arm_id, doc in norm_by_arm.items():
+        items = doc["items"]
+        if len(items) != len(orig_items):
+            raise ValueError(f"Item count mismatch on {arm_id}: {len(items)} vs {len(orig_items)}")
+        odd_idx = [i for i in range(len(items)) if i % 2 == 1]
+        even_idx = [i for i in range(len(items)) if i % 2 == 0]
+
+        obs_odd = sum(1.0 if bool(items[i]["ended_with_eos"]) else 0.0 for i in odd_idx) / float(len(odd_idx))
+        obs_even = sum(1.0 if bool(items[i]["ended_with_eos"]) else 0.0 for i in even_idx) / float(len(even_idx))
+
+        lo, hi = -15.0, 15.0
+        for _ in range(48):
+            mid = 0.5 * (lo + hi)
+            p_odd = sum(_pred_eos_prob(orig_logit_h[i], mid) for i in odd_idx) / float(len(odd_idx))
+            if p_odd < obs_odd:
+                lo = mid
+            else:
+                hi = mid
+        delta_hat = 0.5 * (lo + hi)
+        pred_even = sum(_pred_eos_prob(orig_logit_h[i], delta_hat) for i in even_idx) / float(len(even_idx))
+        err_pp = abs(100.0 * pred_even - 100.0 * obs_even)
+        abs_errors.append(err_pp)
+        arm_reports[arm_id] = {
+            "fitted_delta_logit_hazard_odd": delta_hat,
+            "observed_odd_eos_pct": 100.0 * obs_odd,
+            "observed_even_eos_pct": 100.0 * obs_even,
+            "predicted_even_eos_pct": 100.0 * pred_even,
+            "abs_error_pp": err_pp,
+            "within_5pp": bool(err_pp <= 5.0),
+        }
+
+    return {
+        "demo": "Demo-0_stop_margin_split_half_carryover",
+        "orig_arm_id": orig_arm_id,
+        "max_new_tokens_budget": max_budget,
+        "mean_abs_error_pp": sum(abs_errors) / float(len(abs_errors)),
+        "all_arms_within_5pp": all(e <= 5.0 for e in abs_errors),
+        "arms": arm_reports,
+    }
+
+
+# ==============================================================================
+# Demo-1: Weights-Only SVD + Locked `probes.py` Intruder Count Across `Batch 2D.1`
+# ==============================================================================
+
+
+def _load_selected_base_projection_weights(base_model_dir: Path) -> Dict[str, torch.Tensor]:
+    from safetensors import safe_open
+
+    out: Dict[str, torch.Tensor] = {}
+    for sf in sorted(base_model_dir.glob("*.safetensors")):
+        with safe_open(str(sf), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.endswith(".weight"):
+                    mod_pref = k[: -len(".weight")]
+                    if _should_audit_base_intruder_layer(mod_pref):
+                        t = f.get_tensor(k)
+                        out[k] = t
+                        out[mod_pref] = t
+    return out
+
+
+def _infer_lr_from_run_id(run_id: str) -> Optional[float]:
+    m = re.search(r"_lr([0-9]+(?:p[0-9]+)?e-[0-9]+)", run_id)
+    if m is None:
+        return None
+    try:
+        return float(m.group(1).replace("p", "."))
+    except ValueError:
+        return None
+
+
+def run_demo1_2d1_svd_intruder_spectrum(
+    adapter_paths_by_run_id: Mapping[str, Path],
+    *,
+    base_model_dir: Optional[Path] = None,
+    macro_score_by_run_id: Optional[Mapping[str, float]] = None,
+) -> Dict[str, Any]:
+    """Compute exact QR-SVD invariants, `Addendum 4` `(u_1, u_{1/2})`, and locked `probes.py` intruder counts."""
+    base_w_map = _load_selected_base_projection_weights(base_model_dir) if base_model_dir is not None else None
+    u0_cache: Dict[str, torch.Tensor] = {}
+    by_run: Dict[str, Any] = {}
+    for rid, ap in sorted(adapter_paths_by_run_id.items()):
+        sd = load_safetensors_or_pt_state(ap)
+        base_dir = ap if ap.is_dir() else ap.parent
+        alpha: Optional[float] = None
+        lr_val: Optional[float] = _infer_lr_from_run_id(rid)
+        for meta_fn in ("adapter_config.json", "adapter_meta.json", "train_manifest.json"):
+            mp = base_dir / meta_fn
+            if mp.is_file():
+                mdoc = json.loads(mp.read_text(encoding="utf-8"))
+                if alpha is None and "lora_alpha" in mdoc:
+                    alpha = float(mdoc["lora_alpha"])
+                if lr_val is None and "learning_rate" in mdoc:
+                    lr_val = float(mdoc["learning_rate"])
+        spec_summary = analyze_lora_state_dict_spectrum(
+            sd,
+            lora_alpha=alpha,
+            learning_rate=lr_val,
+            base_weights_by_module=base_w_map,
+            cached_base_u0_by_module=u0_cache if base_w_map is not None else None,
+        )
+        spec_summary.pop("per_layer", None)
+        if macro_score_by_run_id and rid in macro_score_by_run_id:
+            spec_summary["core6_macro_pct"] = float(macro_score_by_run_id[rid])
+        by_run[rid] = spec_summary
+    return {
+        "demo": "Demo-1_2d1_weights_svd_and_intruder_spectrum",
+        "intruder_audited_against_base": bool(base_w_map is not None and len(base_w_map) > 0),
+        "num_adapters": len(by_run),
+        "runs": by_run,
+    }
+
+
+# ==============================================================================
+# Demo-2: Executable 10-Step `SCOPE-10` Predictor (`fkl, jsd, skl, rkl, seqkd` + `G_beta`)
+# ==============================================================================
+
+
+@torch.no_grad()
+def run_demo2_scope10_predictor(
+    *,
+    student_model_path: str | Path,
+    teacher_model_path: str | Path,
+    probe_jsonl: Path,
+    num_batches: int = 10,
+    batch_size: int = 2,
+    probe_rank: int = 16,
+    target_high_rank: int = 64,
+    max_seq_len: int = 1024,
+) -> Dict[str, Any]:
+    """Run 10-step zero-tuning `SCOPE-10` readout-gradient spectrum & `G_beta` audit on real models."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    rows = [json.loads(ln) for ln in probe_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows = rows[: max(1, int(num_batches) * int(batch_size))]
+    if not rows:
+        raise ValueError(f"Empty probe_jsonl in Demo-2 SCOPE-10: {probe_jsonl}")
+
+    tok = AutoTokenizer.from_pretrained(str(student_model_path), local_files_only=Path(student_model_path).exists())
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    stu = AutoModelForCausalLM.from_pretrained(
+        str(student_model_path), torch_dtype=dt, local_files_only=Path(student_model_path).exists()
+    ).to(dev).eval()
+    tea = AutoModelForCausalLM.from_pretrained(
+        str(teacher_model_path), torch_dtype=dt, local_files_only=Path(teacher_model_path).exists()
+    ).to(dev).eval()
+
+    v_min = min(int(stu.config.vocab_size), int(tea.config.vocab_size))
+    grad_acc: Dict[str, torch.Tensor] = {}
+    g_beta_vals: List[float] = []
+
+    for b_idx in range(0, len(rows), max(1, int(batch_size))):
+        chunk = rows[b_idx : b_idx + max(1, int(batch_size))]
+        input_ids_list: List[List[int]] = []
+        labels_list: List[List[int]] = []
+        for r in chunk:
+            p_ids = list(tok.encode(str(r.get("prompt", "")), add_special_tokens=True))
+            r_ids = list(tok.encode(str(r.get("response", "")), add_special_tokens=False))
+            if tok.eos_token_id is not None and (not r_ids or r_ids[-1] != tok.eos_token_id):
+                r_ids = r_ids + [int(tok.eos_token_id)]
+            full = (p_ids + r_ids)[: int(max_seq_len)]
+            lbl = ([-100] * min(len(p_ids), len(full))) + full[min(len(p_ids), len(full)) :]
+            input_ids_list.append(full)
+            labels_list.append(lbl)
+
+        max_l = max(len(x) for x in input_ids_list)
+        pad_id = int(tok.pad_token_id or 0)
+        in_t = torch.tensor([x + [pad_id] * (max_l - len(x)) for x in input_ids_list], dtype=torch.long, device=dev)
+        att_t = torch.tensor([[1] * len(x) + [0] * (max_l - len(x)) for x in input_ids_list], dtype=torch.long, device=dev)
+        lbl_t = torch.tensor([x + [-100] * (max_l - len(x)) for x in labels_list], dtype=torch.long, device=dev)
+
+        out_s = stu(input_ids=in_t, attention_mask=att_t, output_hidden_states=True, return_dict=True)
+        out_t = tea(input_ids=in_t, attention_mask=att_t, output_hidden_states=False, return_dict=True)
+        h_last = out_s.hidden_states[-1]
+        zs = out_s.logits[..., :v_min]
+        zt = out_t.logits[..., :v_min]
+
+        vm = lbl_t[:, 1:].ne(-100)
+        if bool(vm.any().item()):
+            g_beta_vals.append(compute_gate_closed_mass(zt[:, :-1, :], zs[:, :-1, :], skew_beta=0.1, valid_mask=vm))
+
+        for div_name in SCOPE10_DIVERGENCES:
+            g_mat = compute_logit_gradient_matrix_for_divergence(h_last, zs, zt, lbl_t, divergence=div_name)
+            grad_acc[div_name] = (grad_acc[div_name] + g_mat.detach().cpu()) if div_name in grad_acc else g_mat.detach().cpu()
+
+    mean_g_beta = (sum(g_beta_vals) / float(len(g_beta_vals))) if g_beta_vals else 0.0
+    summary = summarize_scope10_gradient_accumulators(
+        {d: [m] for d, m in grad_acc.items()},
+        probe_rank=probe_rank,
+        target_high_rank=target_high_rank,
+        gate_closed_mass_beta01=mean_g_beta,
+    )
+    summary["demo"] = "Demo-2_SCOPE10_zero_tuning_predictor"
+    summary["student_model"] = str(student_model_path)
+    summary["teacher_model"] = str(teacher_model_path)
+    summary["num_evaluated_batches"] = len(g_beta_vals)
+    return summary
+
+
+# ==============================================================================
+# Zero-Training Dual-Model KV-Cached `CPD` Autoregressive Decoder
+# ==============================================================================
+
+
+def _supports_logits_to_keep(model: torch.nn.Module) -> bool:
+    try:
+        sig = inspect.signature(model.forward)
+        return "logits_to_keep" in sig.parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@torch.no_grad()
+def generate_cpd_hazard_swap_completions(
+    *,
+    content_model: torch.nn.Module,
+    hazard_model: torch.nn.Module,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    stop_token_ids: Sequence[int],
+    max_new_tokens: int = 512,
+    batch_size: int = 16,
+    stop_strings: Sequence[str] = (),
+    add_special_tokens: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, float]]:
+    """Hardened KV-cached greedy autoregressive `CPD` decoder."""
+    content_model.eval()
+    hazard_model.eval()
+    dev_c = next(content_model.parameters()).device
+    dev_h = next(hazard_model.parameters()).device
+    stop_set = {int(x) for x in stop_token_ids}
+    if not stop_set:
+        raise ValueError("stop_token_ids must be non-empty")
+
+    orig_pad_side = getattr(tokenizer, "padding_side", "right")
+    had_pad_attr = hasattr(tokenizer, "pad_token_id")
+    orig_pad_id = getattr(tokenizer, "pad_token_id", None)
+    tokenizer.padding_side = "left"
+    if orig_pad_id is None:
+        tokenizer.pad_token_id = min(stop_set)
+
+    keep_kw_c = {"logits_to_keep": 1} if _supports_logits_to_keep(content_model) else {}
+    keep_kw_h = {"logits_to_keep": 1} if _supports_logits_to_keep(hazard_model) else {}
+
+    outputs: List[Dict[str, Any]] = []
+    global_max_kl_c = 0.0
+    global_max_norm_err = 0.0
+    global_max_haz_err = 0.0
+    total_steps = 0
+
+    try:
+        for b_start in range(0, len(prompts), max(1, int(batch_size))):
+            b_prompts = list(prompts[b_start : b_start + max(1, int(batch_size))])
+            enc = tokenizer(b_prompts, return_tensors="pt", padding=True, add_special_tokens=add_special_tokens)
+            full_ids_c = enc["input_ids"].to(dev_c)
+            attn_c = enc["attention_mask"].to(dev_c)
+            full_ids_h = enc["input_ids"].to(dev_h)
+            attn_h = enc["attention_mask"].to(dev_h)
+
+            bsz = full_ids_c.size(0)
+            finished = torch.zeros((bsz,), dtype=torch.bool, device=dev_c)
+            ended_eos = torch.zeros((bsz,), dtype=torch.bool, device=dev_c)
+            gen_tokens: List[List[int]] = [[] for _ in range(bsz)]
+
+            past_c = None
+            past_h = None
+            cur_ids_c = full_ids_c
+            cur_ids_h = full_ids_h
+
+            for _ in range(int(max_new_tokens)):
+                out_c = content_model(
+                    input_ids=cur_ids_c,
+                    attention_mask=attn_c,
+                    past_key_values=past_c,
+                    use_cache=True,
+                    return_dict=True,
+                    **keep_kw_c,
+                )
+                out_h = hazard_model(
+                    input_ids=cur_ids_h,
+                    attention_mask=attn_h,
+                    past_key_values=past_h,
+                    use_cache=True,
+                    return_dict=True,
+                    **keep_kw_h,
+                )
+                past_c = getattr(out_c, "past_key_values", None)
+                past_h = getattr(out_h, "past_key_values", None)
+
+                z_c = out_c.logits[:, -1, :]
+                z_h = out_h.logits[:, -1, :].to(dev_c)
+                log_q_cpd, diag = cpd_hazard_swap_logprobs(z_c, z_h, stop_token_ids)
+                global_max_kl_c = max(global_max_kl_c, diag["cpd_max_kl_content"])
+                global_max_norm_err = max(global_max_norm_err, diag["cpd_max_prob_norm_error"])
+                global_max_haz_err = max(global_max_haz_err, diag["cpd_max_hazard_adoption_error"])
+                total_steps += 1
+
+                next_tok = torch.argmax(log_q_cpd, dim=-1)
+                for r in range(bsz):
+                    if bool(finished[r].item()):
+                        continue
+                    tid = int(next_tok[r].item())
+                    if tid in stop_set:
+                        finished[r] = True
+                        ended_eos[r] = True
+                    else:
+                        gen_tokens[r].append(tid)
+                        if stop_strings:
+                            txt_so_far = tokenizer.decode(gen_tokens[r], skip_special_tokens=False)
+                            if any(ss in txt_so_far for ss in stop_strings):
+                                finished[r] = True
+
+                if bool(finished.all().item()):
+                    break
+
+                full_ids_c = torch.cat([full_ids_c, next_tok.unsqueeze(-1)], dim=-1)
+                full_ids_h = torch.cat([full_ids_h, next_tok.to(dev_h).unsqueeze(-1)], dim=-1)
+                attn_c = torch.cat([attn_c, (~finished).long().unsqueeze(-1)], dim=-1)
+                attn_h = torch.cat([attn_h, (~finished).to(dev_h).long().unsqueeze(-1)], dim=-1)
+                cur_ids_c = next_tok.unsqueeze(-1) if past_c is not None else full_ids_c
+                cur_ids_h = next_tok.to(dev_h).unsqueeze(-1) if past_h is not None else full_ids_h
+
+            for r in range(bsz):
+                txt = tokenizer.decode(gen_tokens[r], skip_special_tokens=False)
+                for ss in stop_strings:
+                    if ss in txt:
+                        txt = txt.split(ss)[0]
+                outputs.append(
+                    {
+                        "text": txt,
+                        "ended_with_eos": bool(ended_eos[r].item()),
+                        "num_tokens": len(gen_tokens[r]) + (1 if bool(ended_eos[r].item()) else 0),
+                    }
+                )
+    finally:
+        tokenizer.padding_side = orig_pad_side
+        if had_pad_attr:
+            tokenizer.pad_token_id = orig_pad_id
+
+    return outputs, {
+        "cpd_max_kl_content": global_max_kl_c,
+        "cpd_max_prob_norm_error": global_max_norm_err,
+        "cpd_max_hazard_adoption_error": global_max_haz_err,
+        "decode_steps": float(total_steps),
+    }
+
+
+# ==============================================================================
+# Demo-3: Executable 11-Arm `HCD` + Competitor Dual-Stream Trainer & `2x2 CPD`
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class Demo3HcdArmSpec:
+    """Specification of one arm in the pre-registered `Demo-3` 11-Arm HCD & Competitor Matrix."""
+
+    arm_code: str
+    run_id: str
+    plain_description: str
+    arm_mode: HcdArmObjective
+    content_objective: Literal["fkl", "rkl", "skl", "jsd"]
+    stop_mode: HcdStopMode
+    mu_stop: float
+    remap_teacher_eos: bool
+    teacher_chat_prefix_align: bool
+    kl_orig_coef: float = 0.5
+
+
+def build_demo3_hcd_11arm_specs(*, model_tag: str = "qwen3_1p7b", seed: int = 31001) -> List[Demo3HcdArmSpec]:
+    """Build the 11 trained arms of `Demo-3` (`Addendum 4 v1.3` + `Addendum 4B`)."""
+    return [
+        Demo3HcdArmSpec(
+            arm_code="A1_Kbare_merged",
+            run_id=f"d3_{model_tag}_A1_kbare_merged_skl_r8_s{seed}",
+            plain_description="Bare prompt SKL with merged teacher->student EOS (2609.20511 Fix 3)",
+            arm_mode="standard_kd",
+            content_objective="skl",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A2_HCD_SKL_keep",
+            run_id=f"d3_{model_tag}_A2_hcd_skl_keep_r8_s{seed}",
+            plain_description="HCD-SKL (content SKL on C + Orig stop-hazard anchor)",
+            arm_mode="hcd",
+            content_objective="skl",
+            stop_mode="keep",
+            mu_stop=1.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A3_HCD_FKL_keep",
+            run_id=f"d3_{model_tag}_A3_hcd_fkl_keep_r8_s{seed}",
+            plain_description="HCD-FKL (content FKL on C + Orig stop-hazard anchor)",
+            arm_mode="hcd",
+            content_objective="fkl",
+            stop_mode="keep",
+            mu_stop=1.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A4_HCD_RKL_keep",
+            run_id=f"d3_{model_tag}_A4_hcd_rkl_keep_r8_s{seed}",
+            plain_description="HCD-RKL (content RKL on C + Orig stop-hazard anchor)",
+            arm_mode="hcd",
+            content_objective="rkl",
+            stop_mode="keep",
+            mu_stop=1.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A5_HCD_SKL_label",
+            run_id=f"d3_{model_tag}_A5_hcd_skl_label_r8_s{seed}",
+            plain_description="HCD-SKL (label BCE stop supervision without Orig logit pass)",
+            arm_mode="hcd",
+            content_objective="skl",
+            stop_mode="label",
+            mu_stop=1.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A6_HCD_SKL_free",
+            run_id=f"d3_{model_tag}_A6_hcd_skl_free_r8_s{seed}",
+            plain_description="HCD-SKL ablation with mu_stop=0 (pure content distillation)",
+            arm_mode="hcd",
+            content_objective="skl",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A7_ChatPrefix_Aligned",
+            run_id=f"d3_{model_tag}_A7_chat_prefix_align_skl_r8_s{seed}",
+            plain_description="Teacher chat-prefix context alignment control with 1-to-1 teacher_labels alignment",
+            arm_mode="standard_kd",
+            content_objective="skl",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=True,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A8_Kbare_unmerged",
+            run_id=f"d3_{model_tag}_A8_kbare_unmerged_skl_r8_s{seed}",
+            plain_description="Bare prompt SKL WITHOUT merging teacher EOS (raw unmerged baseline)",
+            arm_mode="standard_kd",
+            content_objective="skl",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=False,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A9_C2_Top10_Stop_Anchor",
+            run_id=f"d3_{model_tag}_A9_c2_top10_stop_anchor_r8_s{seed}",
+            plain_description="C2 (2611.32131)-style selective full-vocab KL(q||q0) on top-10% entropy & stop",
+            arm_mode="c2_top10_stop_anchor",
+            content_objective="skl",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+            kl_orig_coef=0.5,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A10_TOPD_JSD0p1",
+            run_id=f"d3_{model_tag}_A10_topd_jsd0p1_r8_s{seed}",
+            plain_description="TOP-D (2607.04751) one-step proximal-teacher JSD(0.1) on bare prompt",
+            arm_mode="jsd_0p1",
+            content_objective="jsd",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+        ),
+        Demo3HcdArmSpec(
+            arm_code="A11_SimpleOPD_Mask_KL",
+            run_id=f"d3_{model_tag}_A11_simpleopd_mask_kl0p5_r8_s{seed}",
+            plain_description="SimpleOPD (2608.14277)-style stop-token mask + 0.5*KL(q||q0) without content conditioning",
+            arm_mode="simpleopd_mask_kl",
+            content_objective="rkl",
+            stop_mode="free",
+            mu_stop=0.0,
+            remap_teacher_eos=True,
+            teacher_chat_prefix_align=False,
+            kl_orig_coef=0.5,
+        ),
+    ]
+
+
+def train_single_demo3_hcd_arm(
+    *,
+    arm: Demo3HcdArmSpec,
+    student_model_path: str | Path,
+    teacher_model_path: str | Path,
+    dataset_jsonl: Path,
+    out_dir: Path,
+    max_steps: int = 64,
+    per_device_batch_size: int = 2,
+    grad_accum_steps: int = 8,
+    learning_rate: float = 2e-5,
+    lora_rank: int = 8,
+    max_seq_len: int = 1536,
+    seed: int = 31001,
+) -> Dict[str, Any]:
+    """
+    Executable single-arm PEFT LoRA trainer for `Demo-3`:
+      - Reuses locked `_format_teacher_chat_prompt(prompt, tea_tok)` + `encode(..., add_special_tokens=False)`
+        (`Opus R2-P1 #4` fix: guarantees `enable_thinking=False` and `list[int]` across Transformers 4.x/5.x).
+      - Cryptographically binds `DEMO3_ARM_DONE.json` cache to `(student, teacher, dataset_sha256, steps, lr, rank, seed)`
+        and evaluates held-out content CE + stop log-odds drift `delta_bar_b` on unseen rows (`Astra R2-P1 #9` fix).
+    """
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from .eval_harness import compute_model_dir_weights_sha256
+
+    assert_not_dev_shm_path(out_dir, "Demo-3 arm out_dir")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ds_bytes = dataset_jsonl.read_bytes()
+    ds_sha = hashlib.sha256(ds_bytes).hexdigest()
+    stu_w_sha = compute_model_dir_weights_sha256(Path(student_model_path)) if Path(student_model_path).is_dir() else ""
+    tea_w_sha = compute_model_dir_weights_sha256(Path(teacher_model_path)) if Path(teacher_model_path).is_dir() else ""
+    cache_sig = {
+        "arm_spec": asdict(arm),
+        "student_model_path": str(student_model_path),
+        "student_weights_sha256": stu_w_sha,
+        "teacher_model_path": str(teacher_model_path),
+        "teacher_weights_sha256": tea_w_sha,
+        "dataset_sha256": ds_sha,
+        "max_steps": int(max_steps),
+        "per_device_batch_size": int(per_device_batch_size),
+        "grad_accum_steps": int(grad_accum_steps),
+        "learning_rate": float(learning_rate),
+        "lora_rank": int(lora_rank),
+        "max_seq_len": int(max_seq_len),
+        "seed": int(seed),
+    }
+
+    done_p = out_dir / "DEMO3_ARM_DONE.json"
+    peft_save_dir = out_dir / "peft_adapter"
+    peft_w_file = peft_save_dir / "adapter_model.safetensors"
+    if done_p.is_file() and (peft_save_dir / "adapter_config.json").is_file() and peft_w_file.is_file() and peft_w_file.stat().st_size > 0:
+        cached = json.loads(done_p.read_text(encoding="utf-8"))
+        if (
+            cached.get("cache_provenance") == cache_sig
+            and cached.get("adapter_weights_sha256") == compute_model_dir_weights_sha256(peft_w_file)
+        ):
+            return cached
+
+    torch.manual_seed(int(seed))
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+
+    stu_tok = AutoTokenizer.from_pretrained(str(student_model_path), local_files_only=Path(student_model_path).exists())
+    tea_tok = AutoTokenizer.from_pretrained(str(teacher_model_path), local_files_only=Path(teacher_model_path).exists())
+    if stu_tok.pad_token_id is None:
+        stu_tok.pad_token_id = stu_tok.eos_token_id
+
+    stu_eos_set = collect_model_eos_ids_permissive(student_model_path, stu_tok)
+    tea_eos_set = collect_model_eos_ids_permissive(teacher_model_path, tea_tok)
+    stu_primary_eos = min(stu_eos_set)
+    foreign_tea_eos = sorted(tea_eos_set - stu_eos_set)
+    tea_primary_eos = foreign_tea_eos[0] if foreign_tea_eos else min(tea_eos_set)
+    union_stops = resolve_union_stop_ids(stu_eos_set, tea_eos_set)
+
+    rows = [json.loads(ln) for ln in ds_bytes.decode("utf-8").splitlines() if ln.strip()]
+    needed_examples = int(max_steps) * int(per_device_batch_size) * int(grad_accum_steps)
+    heldout_count = 32
+    tokenized_pairs: List[Dict[str, Any]] = []
+    for row_idx, row in enumerate(rows):
+        if len(tokenized_pairs) >= (needed_examples + heldout_count):
+            break
+        prompt_s = str(row.get("prompt", ""))
+        resp_s = str(row.get("response", ""))
+        if not prompt_s or not resp_s:
+            continue
+        s_p_ids = list(stu_tok.encode(prompt_s, add_special_tokens=True))
+        resp_ids = list(stu_tok.encode(resp_s, add_special_tokens=False))
+        if not resp_ids:
+            continue
+        if resp_ids[-1] not in union_stops:
+            resp_ids = resp_ids + [stu_primary_eos]
+        else:
+            resp_ids[-1] = stu_primary_eos
+
+        # ALWAYS compute chat-prefixed teacher prompt length for joint filtering (`Astra R3-P1 #2` fix!)
+        # so `A1..A11` (both bare and `A7` chat-aligned) share the EXACT SAME `train_pool` & `heldout_pool` IDs!
+        chat_prompt_txt = _format_teacher_chat_prompt(prompt_s, tea_tok)
+        chat_t_p_ids = list(tea_tok.encode(chat_prompt_txt, add_special_tokens=False))
+        if (
+            len(s_p_ids) + len(resp_ids) > int(max_seq_len)
+            or len(chat_t_p_ids) + len(resp_ids) > int(max_seq_len)
+        ):
+            continue
+
+        t_p_ids = chat_t_p_ids if arm.teacher_chat_prefix_align else list(s_p_ids)
+        row_uid = str(row.get("id", f"row_{row_idx}"))
+        tokenized_pairs.append(
+            {
+                "uid": row_uid,
+                "s_ids": s_p_ids + resp_ids,
+                "s_lbl": ([-100] * len(s_p_ids)) + resp_ids,
+                "t_ids": t_p_ids + resp_ids,
+                "t_lbl": ([-100] * len(t_p_ids)) + resp_ids,
+            }
+        )
+
+    if len(tokenized_pairs) < 4:
+        raise RuntimeError(f"Insufficient valid tokenized examples <= {max_seq_len} in {dataset_jsonl} for {arm.run_id}!")
+    if len(tokenized_pairs) > needed_examples + 4:
+        train_pool = tokenized_pairs[:needed_examples]
+        heldout_pool = tokenized_pairs[needed_examples:]
+    else:
+        split_k = max(2, len(tokenized_pairs) - max(2, len(tokenized_pairs) // 5))
+        train_pool = tokenized_pairs[:split_k]
+        heldout_pool = tokenized_pairs[split_k:]
+
+    base_stu = AutoModelForCausalLM.from_pretrained(
+        str(student_model_path), torch_dtype=dt, local_files_only=Path(student_model_path).exists()
+    ).to(dev)
+    lora_cfg = LoraConfig(
+        r=int(lora_rank),
+        lora_alpha=2 * int(lora_rank),
+        lora_dropout=0.0,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    stu_peft = get_peft_model(base_stu, lora_cfg)
+    stu_peft.train()
+
+    tea_mdl = AutoModelForCausalLM.from_pretrained(
+        str(teacher_model_path), torch_dtype=dt, local_files_only=Path(teacher_model_path).exists()
+    ).to(dev).eval()
+
+    needs_orig = (arm.arm_mode == "hcd" and arm.stop_mode in ("keep", "mix")) or (
+        arm.arm_mode in ("simpleopd_mask_kl", "c2_top10_stop_anchor")
+    )
+    v_min = min(int(base_stu.config.vocab_size), int(tea_mdl.config.vocab_size))
+    opt = torch.optim.AdamW([p for p in stu_peft.parameters() if p.requires_grad], lr=float(learning_rate))
+    pad_id = int(stu_tok.pad_token_id or 0)
+
+    cursor = 0
+    last_metrics: Dict[str, float] = {}
+    for _ in range(int(max_steps)):
+        opt.zero_grad(set_to_none=True)
+        step_loss = 0.0
+        for _ in range(int(grad_accum_steps)):
+            mb = [train_pool[(cursor + j) % len(train_pool)] for j in range(int(per_device_batch_size))]
+            cursor += int(per_device_batch_size)
+
+            s_max = max(len(x["s_ids"]) for x in mb)
+            t_max = max(len(x["t_ids"]) for x in mb)
+            s_in = torch.tensor([x["s_ids"] + [pad_id] * (s_max - len(x["s_ids"])) for x in mb], dtype=torch.long, device=dev)
+            s_at = torch.tensor([[1] * len(x["s_ids"]) + [0] * (s_max - len(x["s_ids"])) for x in mb], dtype=torch.long, device=dev)
+            s_lb = torch.tensor([x["s_lbl"] + [-100] * (s_max - len(x["s_lbl"])) for x in mb], dtype=torch.long, device=dev)
+
+            t_in = torch.tensor([x["t_ids"] + [pad_id] * (t_max - len(x["t_ids"])) for x in mb], dtype=torch.long, device=dev)
+            t_at = torch.tensor([[1] * len(x["t_ids"]) + [0] * (t_max - len(x["t_ids"])) for x in mb], dtype=torch.long, device=dev)
+            t_lb = torch.tensor([x["t_lbl"] + [-100] * (t_max - len(x["t_lbl"])) for x in mb], dtype=torch.long, device=dev)
+
+            with torch.no_grad():
+                t_logits = tea_mdl(input_ids=t_in, attention_mask=t_at, return_dict=True).logits[..., :v_min]
+                if arm.remap_teacher_eos and tea_primary_eos != stu_primary_eos:
+                    t_logits = remap_teacher_eos_logits(t_logits, stu_primary_eos, tea_primary_eos)
+                o_logits = None
+                if needs_orig:
+                    stu_peft.eval()
+                    with stu_peft.disable_adapter():
+                        o_logits = stu_peft(input_ids=s_in, attention_mask=s_at, return_dict=True).logits[..., :v_min].detach()
+                    stu_peft.train()
+
+            s_logits = stu_peft(input_ids=s_in, attention_mask=s_at, return_dict=True).logits[..., :v_min]
+            out_l = compute_hcd_or_control_loss(
+                s_logits,
+                s_lb,
+                t_logits,
+                stop_token_ids=union_stops,
+                teacher_labels=t_lb if arm.teacher_chat_prefix_align else None,
+                orig_student_logits=o_logits,
+                arm_mode=arm.arm_mode,
+                content_objective=arm.content_objective,
+                stop_mode=arm.stop_mode,
+                mu_stop=arm.mu_stop,
+                kl_orig_coef=arm.kl_orig_coef,
+            )
+            (out_l.loss / float(grad_accum_steps)).backward()
+            step_loss += float(out_l.loss.detach().item()) / float(grad_accum_steps)
+            last_metrics = {
+                "loss": step_loss,
+                "content_loss": float(out_l.content_loss.item()),
+                "stop_loss": float(out_l.stop_loss.item()),
+                "mean_student_stop_hazard": out_l.mean_student_stop_hazard,
+                "mean_teacher_stop_hazard": out_l.mean_teacher_stop_hazard,
+                "mean_orig_stop_hazard": out_l.mean_orig_stop_hazard,
+            }
+        torch.nn.utils.clip_grad_norm_(stu_peft.parameters(), 1.0)
+        opt.step()
+
+    # Post-training unified held-out content CE & stop log-odds drift `delta_bar_b` evaluation (`Astra R2-P1 #9`)
+    stu_peft.eval()
+    partition = build_vocab_stop_partition(v_min, union_stops, device=dev)
+    heldout_ce_list: List[float] = []
+    heldout_orig_ce_list: List[float] = []
+    delta_b_list: List[float] = []
+    with torch.no_grad():
+        for ex in heldout_pool:
+            in_1 = torch.tensor([ex["s_ids"]], dtype=torch.long, device=dev)
+            lb_1 = torch.tensor([ex["s_lbl"]], dtype=torch.long, device=dev)
+            vm = lb_1[0, 1:].ne(-100)
+            if not bool(vm.any().item()):
+                continue
+            z_trained = stu_peft(input_ids=in_1, return_dict=True).logits[0, :-1, :v_min][vm].float()
+            with stu_peft.disable_adapter():
+                z_orig = stu_peft(input_ids=in_1, return_dict=True).logits[0, :-1, :v_min][vm].float()
+            y_val = lb_1[0, 1:][vm].long()
+            not_stop_y = ~partition.is_stop_vocab_mask[y_val]
+
+            log_hs, log_1m_hs, _, log_qs_c = compute_exact_stop_continue_logprobs(z_trained, partition)
+            log_h0, log_1m_h0, _, log_q0_c = compute_exact_stop_continue_logprobs(z_orig, partition)
+            b_s = log_hs - log_1m_hs
+            b_0 = log_h0 - log_1m_h0
+            delta_b_list.append(float((b_s - b_0).mean().item()))
+
+            if bool(not_stop_y.any().item()):
+                y_cont_ids = y_val[not_stop_y]
+                local_c_targets = torch.searchsorted(partition.content_idx, y_cont_ids)
+                heldout_ce_list.append(float(F.nll_loss(log_qs_c[not_stop_y], local_c_targets, reduction="mean").item()))
+                heldout_orig_ce_list.append(float(F.nll_loss(log_q0_c[not_stop_y], local_c_targets, reduction="mean").item()))
+
+    stu_peft.save_pretrained(str(peft_save_dir))
+    train_split_sha = hashlib.sha256(json.dumps([x["uid"] for x in train_pool]).encode("utf-8")).hexdigest()
+    heldout_split_sha = hashlib.sha256(json.dumps([x["uid"] for x in heldout_pool]).encode("utf-8")).hexdigest()
+    adapter_w_sha = compute_model_dir_weights_sha256(peft_w_file) if peft_w_file.is_file() else ""
+    summary = {
+        "arm_code": arm.arm_code,
+        "run_id": arm.run_id,
+        "completed_steps": int(max_steps),
+        "peft_adapter_dir": str(peft_save_dir),
+        "adapter_weights_sha256": adapter_w_sha,
+        "train_pool_ids_sha256": train_split_sha,
+        "heldout_pool_ids_sha256": heldout_split_sha,
+        "union_stop_ids": list(union_stops),
+        "final_step_metrics": last_metrics,
+        "heldout_eval": {
+            "num_heldout_sequences": len(delta_b_list),
+            "mean_stop_log_odds_shift_delta_bar_b_nats": (
+                sum(delta_b_list) / float(len(delta_b_list)) if delta_b_list else 0.0
+            ),
+            "heldout_content_nll_trained": (
+                sum(heldout_ce_list) / float(len(heldout_ce_list)) if heldout_ce_list else 0.0
+            ),
+            "heldout_content_nll_orig": (
+                sum(heldout_orig_ce_list) / float(len(heldout_orig_ce_list)) if heldout_orig_ce_list else 0.0
+            ),
+        },
+        "cache_provenance": cache_sig,
+    }
+    write_strict_acceptance_json(done_p, summary)
+    return summary
+
+
+def run_demo3_hcd_11arm_and_cpd(
+    *,
+    work_dir: Path,
+    student_model_path: str | Path,
+    teacher_model_path: str | Path,
+    dataset_jsonl: Path,
+    eval_prompts_jsonl: Optional[Path] = None,
+    max_steps: int = 64,
+    max_parallel_streams: int = 2,
+) -> Dict[str, Any]:
+    """Pack all 11 `Demo-3` HCD & competitor arms across 2 concurrent GPU training streams."""
+    w_dir = assert_not_dev_shm_path(work_dir, "Demo-3 work_dir")
+    arms = build_demo3_hcd_11arm_specs()
+    tasks = [{"task_id": a.run_id, "arm": asdict(a)} for a in arms]
+
+    def _cmd_builder(task: Dict[str, Any], _util: float) -> Tuple[List[str], Dict[str, str], Path]:
+        rid = str(task["task_id"])
+        arm_out = w_dir / "demo3_runs" / rid
+        req_p = w_dir / "tmp" / f"demo3_req_{rid}.json"
+        req_p.parent.mkdir(parents=True, exist_ok=True)
+        req_p.write_text(
+            json.dumps(
+                {
+                    "arm": task["arm"],
+                    "student_model_path": str(student_model_path),
+                    "teacher_model_path": str(teacher_model_path),
+                    "dataset_jsonl": str(dataset_jsonl),
+                    "out_dir": str(arm_out),
+                    "max_steps": int(max_steps),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["TMPDIR"] = str(assert_not_dev_shm_path(w_dir / "tmp", "TMPDIR"))
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "neo_modern.colab_demos_and_dual_vllm",
+            "--_internal_demo3_train_worker",
+            str(req_p),
+        ]
+        return cmd, env, (w_dir / "logs" / f"demo3_train_{rid}.log")
+
+    pool_res = run_dual_vllm_worker_pool(
+        tasks,
+        _cmd_builder,
+        max_parallel_workers=max_parallel_streams,
+    )
+    arm_summaries = {
+        a.arm_code: json.loads((w_dir / "demo3_runs" / a.run_id / "DEMO3_ARM_DONE.json").read_text(encoding="utf-8"))
+        for a in arms
+    }
+    train_shas = {c: s.get("train_pool_ids_sha256") for c, s in arm_summaries.items()}
+    held_shas = {c: s.get("heldout_pool_ids_sha256") for c, s in arm_summaries.items()}
+    if len(set(train_shas.values())) != 1 or len(set(held_shas.values())) != 1:
+        raise RuntimeError(f"Demo-3 cross-arm train/heldout split mismatch (`Astra R3-P1 #2`): {held_shas}")
+
+    report: Dict[str, Any] = {
+        "demo": "Demo-3_HCD_11arm_and_CPD",
+        "max_steps": int(max_steps),
+        "stream_executions": pool_res,
+        "arms": arm_summaries,
+    }
+    if eval_prompts_jsonl is not None and eval_prompts_jsonl.is_file():
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        prompts = [
+            str(json.loads(ln)["prompt"])
+            for ln in eval_prompts_jsonl.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ][:64]
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+        tok = AutoTokenizer.from_pretrained(str(student_model_path), local_files_only=Path(student_model_path).exists())
+        eos_ids = sorted(collect_model_eos_ids_permissive(student_model_path, tok))
+        orig_m = AutoModelForCausalLM.from_pretrained(
+            str(student_model_path), torch_dtype=dt, local_files_only=Path(student_model_path).exists()
+        ).to(dev).eval()
+
+        # Evaluate natural EOS across Orig + key trained arms + 2x2 CPD surgery
+        arm_gen_eos: Dict[str, float] = {}
+        g_00, d_00 = generate_cpd_hazard_swap_completions(
+            content_model=orig_m, hazard_model=orig_m, tokenizer=tok, prompts=prompts, stop_token_ids=eos_ids, max_new_tokens=256
+        )
+        eos_rate = lambda gs: 100.0 * sum(1.0 if x["ended_with_eos"] else 0.0 for x in gs) / float(max(len(gs), 1))
+        arm_gen_eos["Orig"] = eos_rate(g_00)
+
+        for acode in ("A1_Kbare_merged", "A2_HCD_SKL_keep", "A5_HCD_SKL_label", "A8_Kbare_unmerged", "A10_TOPD_JSD0p1", "A11_SimpleOPD_Mask_KL"):
+            if acode not in arm_summaries:
+                continue
+            m_base = AutoModelForCausalLM.from_pretrained(
+                str(student_model_path), torch_dtype=dt, local_files_only=Path(student_model_path).exists()
+            ).to(dev).eval()
+            m_arm = PeftModel.from_pretrained(m_base, str(arm_summaries[acode]["peft_adapter_dir"])).eval()
+            g_arm, _ = generate_cpd_hazard_swap_completions(
+                content_model=m_arm, hazard_model=m_arm, tokenizer=tok, prompts=prompts, stop_token_ids=eos_ids, max_new_tokens=256
+            )
+            arm_gen_eos[acode] = eos_rate(g_arm)
+            if acode == "A1_Kbare_merged":
+                g_10, d_10 = generate_cpd_hazard_swap_completions(
+                    content_model=m_arm, hazard_model=orig_m, tokenizer=tok, prompts=prompts, stop_token_ids=eos_ids, max_new_tokens=256
+                )
+                g_01, d_01 = generate_cpd_hazard_swap_completions(
+                    content_model=orig_m, hazard_model=m_arm, tokenizer=tok, prompts=prompts, stop_token_ids=eos_ids, max_new_tokens=256
+                )
+                report["cpd_2x2_natural_eos_pct"] = summarize_2x2_cpd_factorial(
+                    y_00_orig=arm_gen_eos["Orig"],
+                    y_10_distilled_content_orig_hazard=eos_rate(g_10),
+                    y_01_orig_content_distilled_hazard=eos_rate(g_01),
+                    y_11_distilled=arm_gen_eos["A1_Kbare_merged"],
+                )
+                report["cpd_2x2_invariants"] = {"orig_self": d_00, "c1_h0": d_10, "c0_h1": d_01}
+            del m_arm, m_base
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+        report["arm_generation_natural_eos_pct"] = arm_gen_eos
+
+    write_strict_acceptance_json(w_dir / "demo3_hcd_11arm_report.json", report)
+    return report
+
+
+# ==============================================================================
+# Demo-4: Executable 3-Class EOS Topology & Third-Party `CRISP-8B x Orig` 2x2 CPD
+# ==============================================================================
+
+
+@torch.no_grad()
+def run_demo4_3class_eos_and_crisp8b_cpd(
+    *,
+    base_or_orig_model_path: str | Path,
+    partner_or_crisp_model_path: str | Path,
+    probe_jsonl: Path,
+    run_2x2_cpd: bool = True,
+    max_probe_items: int = 64,
+    max_new_tokens: int = 384,
+) -> Dict[str, Any]:
+    """
+    Executable driver for `Demo-4`:
+      - Uses permissive EOS resolution (`collect_model_eos_ids_permissive`) supporting `Olmo-3`, `SmolLM3`,
+        `Qwen3`, and `OLMo-2` (`Opus R2-P1 #5` & `Astra R2-P0 #3`).
+      - Separates prompt from response so `interior_fkl/rkl` covers ONLY response body positions, logs
+        `terminal_fkl/rkl` at the exact stop boundary, and fails closed if 0 valid items fit (`Astra R2-P1 #10`).
+    """
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    rows = [json.loads(ln) for ln in probe_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()][: int(max_probe_items)]
+    if not rows:
+        raise ValueError(f"Empty probe_jsonl in Demo-4: {probe_jsonl}")
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    tok_0 = AutoTokenizer.from_pretrained(str(base_or_orig_model_path), local_files_only=Path(base_or_orig_model_path).exists())
+    tok_1 = AutoTokenizer.from_pretrained(str(partner_or_crisp_model_path), local_files_only=Path(partner_or_crisp_model_path).exists())
+
+    b_s = collect_model_eos_ids_permissive(base_or_orig_model_path, tok_0)
+    b_t = collect_model_eos_ids_permissive(partner_or_crisp_model_path, tok_1)
+    foreign_f = sorted(b_t - b_s)
+    union_stops = resolve_union_stop_ids(b_s, b_t)
+    if b_s == b_t:
+        topo_class = "shared_eos"
+    elif b_s.issubset(b_t):
+        topo_class = "superset_split"
+    else:
+        topo_class = "disjoint_split"
+
+    m0 = AutoModelForCausalLM.from_pretrained(
+        str(base_or_orig_model_path), torch_dtype=dt, local_files_only=Path(base_or_orig_model_path).exists()
+    ).to(dev).eval()
+    m1 = AutoModelForCausalLM.from_pretrained(
+        str(partner_or_crisp_model_path), torch_dtype=dt, local_files_only=Path(partner_or_crisp_model_path).exists()
+    ).to(dev).eval()
+    v_min = min(int(m0.config.vocab_size), int(m1.config.vocab_size))
+
+    term_canonical_m1: List[float] = []
+    term_foreign_m1: List[float] = []
+    interior_fkl: List[float] = []
+    interior_rkl: List[float] = []
+    terminal_fkl: List[float] = []
+    terminal_rkl: List[float] = []
+
+    for r in rows:
+        p_txt = str(r.get("prompt", ""))
+        resp_txt = str(r.get("response", ""))
+        if not resp_txt.strip():
+            continue
+        # Tokenize prompt and response separately (`p_ids + r_ids`) so `full_ids[:len(p_ids)] == p_ids`
+        # is an exact token-boundary identity with ZERO BPE cross-boundary prompt/response merge (`Astra R3-P1 #4` fix!)
+        p_ids = list(tok_0.encode(p_txt, add_special_tokens=True))
+        while p_ids and int(p_ids[-1]) in union_stops:
+            p_ids.pop()
+        r_ids = list(tok_0.encode(resp_txt, add_special_tokens=False))
+        while r_ids and int(r_ids[-1]) in union_stops:
+            r_ids.pop()
+        full_ids = p_ids + r_ids
+        if len(r_ids) < 2 or len(full_ids) > 2048 or len(p_ids) < 1:
+            continue
+
+        in_t = torch.tensor([full_ids], dtype=torch.long, device=dev)
+        z0 = m0(input_ids=in_t, return_dict=True).logits[0, :, :v_min].float()
+        z1 = m1(input_ids=in_t, return_dict=True).logits[0, :, :v_min].float()
+
+        # Logit at `len(p_ids) - 1 .. len(full_ids) - 2` predicts interior response body tokens;
+        # Logit at `len(full_ids) - 1` (`z[-1]`) predicts the exact terminal stop boundary after response!
+        resp_start_logit_idx = max(len(p_ids) - 1, 0)
+        lq0_int = F.log_softmax(z0[resp_start_logit_idx:-1], dim=-1)
+        lq1_int = F.log_softmax(z1[resp_start_logit_idx:-1], dim=-1)
+        interior_fkl.append(float(_compute_token_divergence(lq0_int, lq1_int, objective="fkl", skew_beta=0.1).mean().item()))
+        interior_rkl.append(float(_compute_token_divergence(lq0_int, lq1_int, objective="rkl", skew_beta=0.1).mean().item()))
+
+        lq0_term = F.log_softmax(z0[-1:], dim=-1)
+        lq1_term = F.log_softmax(z1[-1:], dim=-1)
+        terminal_fkl.append(float(_compute_token_divergence(lq0_term, lq1_term, objective="fkl", skew_beta=0.1).mean().item()))
+        terminal_rkl.append(float(_compute_token_divergence(lq0_term, lq1_term, objective="rkl", skew_beta=0.1).mean().item()))
+
+        p1_term = lq1_term[0].exp()
+        term_canonical_m1.append(float(sum(p1_term[s].item() for s in b_s if s < v_min)))
+        term_foreign_m1.append(float(sum(p1_term[s].item() for s in foreign_f if s < v_min)))
+
+    if not term_canonical_m1:
+        raise RuntimeError(f"Zero valid probe sequences (`len <= 2048` with `>= 2` response tokens) in {probe_jsonl}!")
+
+    n_eval = float(len(term_canonical_m1))
+    out: Dict[str, Any] = {
+        "demo": "Demo-4_3class_eos_topology_and_2x2_CPD",
+        "topology_class": topo_class,
+        "num_evaluated_sequences": len(term_canonical_m1),
+        "student_stop_set_B_S": sorted(b_s),
+        "partner_stop_set_B_T": sorted(b_t),
+        "foreign_stop_set_F": foreign_f,
+        "mean_partner_terminal_canonical_stop_mass": sum(term_canonical_m1) / n_eval,
+        "mean_partner_terminal_foreign_stop_mass": sum(term_foreign_m1) / n_eval,
+        "mean_response_interior_fkl": sum(interior_fkl) / n_eval,
+        "mean_response_interior_rkl": sum(interior_rkl) / n_eval,
+        "mean_terminal_boundary_fkl": sum(terminal_fkl) / n_eval,
+        "mean_terminal_boundary_rkl": sum(terminal_rkl) / n_eval,
+    }
+
+    if run_2x2_cpd:
+        prompts = [str(r.get("prompt", "")) for r in rows if str(r.get("prompt", "")).strip()]
+        g00, d00 = generate_cpd_hazard_swap_completions(
+            content_model=m0, hazard_model=m0, tokenizer=tok_0, prompts=prompts, stop_token_ids=union_stops, max_new_tokens=max_new_tokens
+        )
+        g11, d11 = generate_cpd_hazard_swap_completions(
+            content_model=m1, hazard_model=m1, tokenizer=tok_0, prompts=prompts, stop_token_ids=union_stops, max_new_tokens=max_new_tokens
+        )
+        g10, d10 = generate_cpd_hazard_swap_completions(
+            content_model=m1, hazard_model=m0, tokenizer=tok_0, prompts=prompts, stop_token_ids=union_stops, max_new_tokens=max_new_tokens
+        )
+        g01, d01 = generate_cpd_hazard_swap_completions(
+            content_model=m0, hazard_model=m1, tokenizer=tok_0, prompts=prompts, stop_token_ids=union_stops, max_new_tokens=max_new_tokens
+        )
+        eos_pct = lambda gs: 100.0 * sum(1.0 if x["ended_with_eos"] else 0.0 for x in gs) / float(max(len(gs), 1))
+        mean_len = lambda gs: sum(float(x["num_tokens"]) for x in gs) / float(max(len(gs), 1))
+        out["cpd_2x2_natural_eos_pct"] = summarize_2x2_cpd_factorial(
+            y_00_orig=eos_pct(g00),
+            y_10_distilled_content_orig_hazard=eos_pct(g10),
+            y_01_orig_content_distilled_hazard=eos_pct(g01),
+            y_11_distilled=eos_pct(g11),
+        )
+        out["cpd_2x2_mean_tokens"] = summarize_2x2_cpd_factorial(
+            y_00_orig=mean_len(g00),
+            y_10_distilled_content_orig_hazard=mean_len(g10),
+            y_01_orig_content_distilled_hazard=mean_len(g01),
+            y_11_distilled=mean_len(g11),
+        )
+        out["cpd_2x2_invariants"] = {"m0_self": d00, "m1_self": d11, "c1_h0": d10, "c0_h1": d01}
+
+    return out
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Colab 96GB Dual-vLLM & Demo-0..4 Suite")
+    p.add_argument(
+        "--action",
+        choices=[
+            "verify_invariants",
+            "print_demo3_plan",
+            "dual_vllm_eval",
+            "demo0_carryover",
+            "demo1_svd",
+            "demo2_scope10",
+            "demo3_hcd",
+            "demo4_topology_crisp",
+        ],
+        default="verify_invariants",
+    )
+    p.add_argument("--work_dir", default="/var/tmp/neo_colab_demos")
+    p.add_argument("--out_json", default="")
+    p.add_argument("--jobs_json", default="")
+    p.add_argument("--heldout_q_jsonl", default="")
+    p.add_argument("--heldout_a_jsonl", default="")
+    p.add_argument("--audit_dir", default="")
+    p.add_argument("--orig_run_id", default="orig_qwen3_1p7b_base")
+    p.add_argument("--adapters_root", default="")
+    p.add_argument("--base_model_dir", default="")
+    p.add_argument("--student_model", default="")
+    p.add_argument("--teacher_model", default="")
+    p.add_argument("--dataset_jsonl", default="")
+    p.add_argument("--probe_jsonl", default="")
+    p.add_argument("--max_steps", type=int, default=64)
+    p.add_argument("--max_parallel_streams", type=int, default=2)
+    p.add_argument("--_internal_demo3_train_worker", default="", help=argparse.SUPPRESS)
+    p.add_argument("--_internal_dual_eval_worker", default="", help=argparse.SUPPRESS)
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args._internal_demo3_train_worker:
+        verify_step3_preregistration_binding()
+        req_p = assert_not_dev_shm_path(args._internal_demo3_train_worker, "--_internal_demo3_train_worker")
+        kw = json.loads(req_p.read_text(encoding="utf-8"))
+        arm = Demo3HcdArmSpec(**kw["arm"])
+        train_single_demo3_hcd_arm(
+            arm=arm,
+            student_model_path=kw["student_model_path"],
+            teacher_model_path=kw["teacher_model_path"],
+            dataset_jsonl=Path(kw["dataset_jsonl"]),
+            out_dir=Path(kw["out_dir"]),
+            max_steps=int(kw.get("max_steps", 64)),
+        )
+        return 0
+
+    if args._internal_dual_eval_worker:
+        verify_step3_preregistration_binding()
+        req_p = assert_not_dev_shm_path(args._internal_dual_eval_worker, "--_internal_dual_eval_worker")
+        kw = json.loads(req_p.read_text(encoding="utf-8"))
+        out_dir = assert_not_dev_shm_path(kw["out_dir"], "dual_eval out_dir")
+        doc = invoke_three_score_with_patched_vllm_util(
+            vllm_util=float(kw["vllm_util"]),
+            model_path=str(kw["model_path"]),
+            run_id=str(kw["run_id"]),
+            out_dir=out_dir,
+            orig_model_path=kw.get("orig_model_path"),
+            probe_jsonl=Path(kw["probe_jsonl"]) if kw.get("probe_jsonl") else None,
+            heldout_math_questions_jsonl=Path(kw["hq"]),
+            heldout_math_answers_jsonl=Path(kw["ha"]),
+            include_code_grid=True,
+            include_mcq_cyclic=True,
+        )
+        write_strict_acceptance_json(out_dir / f"audit_metrics_{kw['run_id']}.json", doc)
+        return 0
+
+    w_dir = assert_not_dev_shm_path(args.work_dir, "--work_dir")
+    out_p_opt = assert_not_dev_shm_path(args.out_json, "--out_json") if args.out_json else None
+    verify_step3_preregistration_binding()
+
+    if args.action == "print_demo3_plan":
+        arms = [asdict(a) for a in build_demo3_hcd_11arm_specs()]
+        print(json.dumps({"num_arms": len(arms), "arms": arms}, indent=2, allow_nan=False))
+        return 0
+
+    if args.action == "dual_vllm_eval":
+        jobs_p = assert_not_dev_shm_path(args.jobs_json, "--jobs_json")
+        jobs = json.loads(jobs_p.read_text(encoding="utf-8"))
+        res = run_dual_vllm_checkpoint_eval_queue(
+            work_dir=w_dir,
+            eval_jobs=jobs,
+            heldout_questions_jsonl=assert_not_dev_shm_path(args.heldout_q_jsonl, "--heldout_q_jsonl"),
+            heldout_answers_jsonl=assert_not_dev_shm_path(args.heldout_a_jsonl, "--heldout_a_jsonl"),
+        )
+        dst = out_p_opt or (w_dir / "dual_vllm_eval_summary.json")
+        write_strict_acceptance_json(dst, {"status": "ok", "results": res})
+        print(json.dumps({"status": "ok", "num_evaluated": len(res), "out_json": str(dst)}))
+        return 0
+
+    if args.action == "demo0_carryover":
+        aud_dir = assert_not_dev_shm_path(args.audit_dir, "--audit_dir")
+        recs: Dict[str, Any] = {}
+        for fp in sorted(aud_dir.glob("audit_gsm8k_paired_*.json")):
+            rid = fp.name[len("audit_gsm8k_paired_") : -len(".json")]
+            recs[rid] = json.loads(fp.read_text(encoding="utf-8"))
+        rep = run_demo0_stop_margin_carryover(recs, orig_arm_id=args.orig_run_id)
+        dst = out_p_opt or (w_dir / "demo0_carryover_report.json")
+        write_strict_acceptance_json(dst, rep)
+        print(json.dumps({"status": "ok", "out_json": str(dst)}))
+        return 0
+
+    if args.action == "demo1_svd":
+        root = assert_not_dev_shm_path(args.adapters_root, "--adapters_root")
+        base_d = assert_not_dev_shm_path(args.base_model_dir, "--base_model_dir") if args.base_model_dir else None
+        found: Dict[str, Path] = {}
+        for p in sorted(root.glob("*")):
+            if p.is_dir() and ((p / "adapter_weights.safetensors").is_file() or (p / "adapter_model.safetensors").is_file()):
+                found[p.name] = p
+        rep = run_demo1_2d1_svd_intruder_spectrum(found, base_model_dir=base_d)
+        dst = out_p_opt or (w_dir / "demo1_2d1_svd_report.json")
+        write_strict_acceptance_json(dst, rep)
+        print(json.dumps({"status": "ok", "num_adapters": rep["num_adapters"], "out_json": str(dst)}))
+        return 0
+
+    if args.action == "demo2_scope10":
+        pr_p = assert_not_dev_shm_path(args.probe_jsonl, "--probe_jsonl")
+        rep = run_demo2_scope10_predictor(
+            student_model_path=args.student_model,
+            teacher_model_path=args.teacher_model,
+            probe_jsonl=pr_p,
+        )
+        dst = out_p_opt or (w_dir / "demo2_scope10_report.json")
+        write_strict_acceptance_json(dst, rep)
+        print(json.dumps({"status": "ok", "out_json": str(dst)}))
+        return 0
+
+    if args.action == "demo3_hcd":
+        ds_p = assert_not_dev_shm_path(args.dataset_jsonl, "--dataset_jsonl")
+        pr_p = assert_not_dev_shm_path(args.probe_jsonl, "--probe_jsonl") if args.probe_jsonl else None
+        rep = run_demo3_hcd_11arm_and_cpd(
+            work_dir=w_dir,
+            student_model_path=args.student_model,
+            teacher_model_path=args.teacher_model,
+            dataset_jsonl=ds_p,
+            eval_prompts_jsonl=pr_p,
+            max_steps=args.max_steps,
+            max_parallel_streams=args.max_parallel_streams,
+        )
+        if out_p_opt is not None:
+            write_strict_acceptance_json(out_p_opt, rep)
+        print(json.dumps({"status": "ok", "num_arms": len(rep["arms"])}))
+        return 0
+
+    if args.action == "demo4_topology_crisp":
+        pr_p = assert_not_dev_shm_path(args.probe_jsonl, "--probe_jsonl")
+        rep = run_demo4_3class_eos_and_crisp8b_cpd(
+            base_or_orig_model_path=args.student_model,
+            partner_or_crisp_model_path=args.teacher_model,
+            probe_jsonl=pr_p,
+        )
+        dst = out_p_opt or (w_dir / "demo4_topology_crisp_report.json")
+        write_strict_acceptance_json(dst, rep)
+        print(json.dumps({"status": "ok", "topology_class": rep["topology_class"], "out_json": str(dst)}))
+        return 0
+
+    print(json.dumps({"status": "locked_13_files_verified", "work_dir": str(w_dir)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

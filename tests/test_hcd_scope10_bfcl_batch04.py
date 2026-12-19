@@ -481,11 +481,39 @@ def test_round3_dual_vllm_util_patch_permissive_eos_bfcl_cache_and_single_gpu_gu
         max_llama_probe_rows=64,
     )
 
-    # Demo-3 metadata SHA changes when generation_config.json changes (`Astra R4 #2`)
+    # Demo-3 metadata SHA changes when generation_config.json OR tokenizer.4.40.0.json changes (`Astra R4 #2, R5 #2`)
     sha_before = _compute_model_metadata_files_sha256(snap_dir)
     (snap_dir / "generation_config.json").write_text('{"eos_token_id": [151643, 151645]}', encoding="utf-8")
     sha_after = _compute_model_metadata_files_sha256(snap_dir)
     assert sha_before != sha_after
+    (snap_dir / "tokenizer.4.40.0.json").write_text('{"version": "4.40.0"}', encoding="utf-8")
+    assert _compute_model_metadata_files_sha256(snap_dir) != sha_after
+
+    # Empty probe file (`max_llama_probe_rows=0`) and padded `item_id` (`"bfcl_00 "`) rejected (`Astra R5 #1`)
+    assert not _is_valid_cached_bfcl_json(
+        valid_bfcl,
+        run_id="r1",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="d" * 64,
+        expected_item_ids=exp_ids,
+        expected_prov=prov,
+        require_llama_stop_mass=True,
+        max_llama_probe_rows=0,
+    )
+    padded_id_doc = json.loads(json.dumps(base_bfcl_doc))
+    padded_id_doc["paired_items"][0]["item_id"] = "bfcl_00 "
+    pad_p = tmp_path / "pad_id.json"
+    pad_p.write_text(json.dumps(padded_id_doc), encoding="utf-8")
+    assert not _is_valid_cached_bfcl_json(
+        pad_p,
+        run_id="r1",
+        slot_gpu_uuid="GPU-1",
+        bfcl_dataset_sha256="d" * 64,
+        expected_item_ids=exp_ids,
+        expected_prov=prov,
+        require_llama_stop_mass=True,
+        max_llama_probe_rows=32,
+    )
 
     # 5. `allow_single_gpu_lane=True`: rejected when `is_smoke=False`, and single-GPU smoke P3 skip emits
     #    `SMOKE_SINGLE_GPU_DEBUG_ONLY` (NEVER `ACCEPTANCE_OK`) at both lane and master level (`Astra R4 #3`)!

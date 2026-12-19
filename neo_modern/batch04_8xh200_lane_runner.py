@@ -685,8 +685,10 @@ def _is_valid_cached_bfcl_json(
         for row in items:
             if not isinstance(row, Mapping):
                 return False
-            iid = str(row.get("item_id") or "").strip()
-            observed_ids.append(iid)
+            raw_iid = row.get("item_id")
+            if not isinstance(raw_iid, str) or not raw_iid:
+                return False
+            observed_ids.append(raw_iid)
             for req_bool_k in (
                 "ended_with_eos",
                 "score_c_self_terminated_ast",
@@ -779,7 +781,7 @@ def _run_bfcl_and_llama_stop_mass_subprocess(
     max_pr_rows = 64
     if has_llama_probe and llama_probe_jsonl is not None:
         total_pr_lines = sum(1 for ln in llama_probe_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip())
-        max_pr_rows = min(64, max(total_pr_lines, 1))
+        max_pr_rows = min(64, total_pr_lines)
     if _is_valid_cached_bfcl_json(
         out_json,
         run_id=run_id,

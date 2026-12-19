@@ -560,21 +560,23 @@ def _load_selected_base_projection_weights(base_model_dir: Path) -> Dict[str, to
 
 
 def _compute_model_metadata_files_sha256(model_path: str | Path) -> str:
-    """Hash local tokenizer/model config JSON files (`config.json`, `generation_config.json`, `tokenizer*.json`, `special_tokens_map.json`)."""
+    """Hash all local non-weight config & tokenizer files (`*.json`, `*.model`, `*.tiktoken`, `merges.txt`, `vocab.*`)."""
     p = Path(str(model_path).rstrip("/\\"))
     if not p.is_dir():
         return ""
     h = hashlib.sha256()
-    for fn in (
-        "config.json",
-        "generation_config.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "tokenizer.json",
-    ):
-        fp = p / fn
-        if fp.is_file():
-            h.update(fn.encode("utf-8") + b"\0" + fp.read_bytes() + b"\0")
+    meta_files = sorted(
+        fp
+        for fp in p.iterdir()
+        if fp.is_file()
+        and not fp.name.endswith((".safetensors", ".bin", ".pt", ".pth", ".ot", ".msgpack", ".h5"))
+        and (
+            fp.name.endswith((".json", ".model", ".tiktoken", ".txt", ".spm"))
+            or fp.name.startswith(("tokenizer", "vocab", "merges", "special_tokens", "added_tokens", "config", "generation_config"))
+        )
+    )
+    for fp in meta_files:
+        h.update(fp.name.encode("utf-8") + b"\0" + fp.read_bytes() + b"\0")
     return h.hexdigest()
 def _infer_lr_from_run_id(run_id: str) -> Optional[float]:
     m = re.search(r"_lr([0-9]+(?:p[0-9]+)?e-[0-9]+)", run_id)

@@ -80,6 +80,7 @@ def test_all_new_modules_compile_and_locked_13_files_untouched() -> None:
         "neo_modern/bfcl_agentic_audit.py",
         "neo_modern/colab_demos_and_dual_vllm.py",
         "neo_modern/batch04_8xh200_lane_runner.py",
+        "neo_modern/prepare_step3_assets_spot.py",
     ):
         py_compile.compile(str(REPO_ROOT / rel), doraise=True)
 
@@ -2845,8 +2846,12 @@ def test_r7_all_31_batch04_specs_train_worker_flow_and_r7_counterexamples(tmp_pa
             hcd_run_d, expected_run_id=am_hcd["run_id"], expected_student_model=str(stu_p3),
             expected_lora_rank=int(am_hcd["lora_rank"]), expected_base_student_weights_sha256=stu_p3_sha,
         )
+        (hcd_run_d / "TRAIN_DONE.json").unlink()
+        with pytest.raises(ValueError, match="Persisted `target_modules` metadata must be `None` or `list"):
+            compute_authenticated_cpd_adapter_config_sha256(hcd_run_d, am_hcd["run_id"])
     finally:
         (hcd_run_d / "adapter_meta.json").write_text(am_txt_orig, encoding="utf-8")
+        (hcd_run_d / "TRAIN_DONE.json").write_text(td_txt_orig, encoding="utf-8")
 
     for mut_pcfg in (
         lambda cfg_d: cfg_d.__setitem__("ref_rank", 64.9),
@@ -2861,3 +2866,115 @@ def test_r7_all_31_batch04_specs_train_worker_flow_and_r7_counterexamples(tmp_pa
                 compute_authenticated_cpd_adapter_config_sha256(hcd_run_d, am_hcd["run_id"])
         finally:
             (hcd_run_d / "TRAIN_DONE.json").write_text(td_txt_orig, encoding="utf-8")
+
+
+def test_r10_spot_resumable_prepare_step3_assets_and_olmo2_kodcode_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify OLMo-2 `kodcode_4916` `Arm R` (`align=False`) contract and Stage-0 chunk cryptographic validation."""
+    import neo_modern.prepare_step3_assets_spot as p_spot
+    from neo_modern.step2_supervision_matrix import FROZEN_TEACHER_DECODING_CONFIG
+
+    def _fake_tokenize(rows: List[Dict[str, Any]], _s_tok: Any, *, teacher_chat_prefix_align: bool = False, **_kw: Any) -> Tuple[List[Dict[str, Any]], Any]:
+        kept = []
+        for r in rows:
+            if teacher_chat_prefix_align and r.get("_overflow_align_true"):
+                continue
+            if (not teacher_chat_prefix_align) and r.get("_overflow_align_false"):
+                continue
+            kept.append({"id": r["id"], "input_ids": [1, 2], "labels": [-100, 2]})
+        return kept, None
+
+    monkeypatch.setattr(p_spot, "tokenize_and_validate_sft_examples", _fake_tokenize)
+
+    r_rows = [
+        {"id": "kodcode_4916" if i == 2 else f"row_{i}", "prompt": f"Prompt {i}?", "response": f"Ans {i}", "_overflow_align_true": (i == 2)}
+        for i in range(6)
+    ]
+    t_rows = [{"id": "kodcode_4916" if i == 2 else f"row_{i}", "prompt": f"Prompt {i}?", "response": f"Teacher {i}"} for i in range(6)]
+    p_rows = [{"id": f"pr_{i}", "prompt": f"Probe {i}?", "response": f"P {i}"} for i in range(4)]
+
+    rep = p_spot.verify_olmo2_7b_paired_corpora_arm_contract(
+        r_rows, t_rows, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
+    )
+    assert rep["source_r_align_false_kept"] == 6
+    assert rep["source_r_align_true_kept"] == 5
+    assert rep["source_r_align_true_whitelisted_overflow_ids"] == ["kodcode_4916"]
+
+    # Non-whitelisted overflow ID at align=True MUST fail
+    bad_r = [dict(x) for x in r_rows]
+    bad_r[2]["_overflow_align_true"] = False
+    bad_r[3]["_overflow_align_true"] = True
+    with pytest.raises(RuntimeError, match="unexpected dropped row IDs at align=True"):
+        p_spot.verify_olmo2_7b_paired_corpora_arm_contract(
+            bad_r, t_rows, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
+        )
+
+    # Overflow at align=False (Arm R actual training mode) MUST fail even for kodcode_4916
+    bad_r_false = [dict(x) for x in r_rows]
+    bad_r_false[2]["_overflow_align_false"] = True
+    with pytest.raises(RuntimeError, match="failed OLMo-2-1124-7B Arm-R tokenization"):
+        p_spot.verify_olmo2_7b_paired_corpora_arm_contract(
+            bad_r_false, t_rows, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
+        )
+
+    # Teacher T overflow at align=True MUST fail
+    bad_t = [dict(x) for x in t_rows]
+    bad_t[2]["_overflow_align_true"] = True
+    with pytest.raises(RuntimeError, match="olmo2_step2_teacher_t failed OLMo-2-1124-7B joint tokenization"):
+        p_spot.verify_olmo2_7b_paired_corpora_arm_contract(
+            r_rows, bad_t, p_rows, student_tokenizer=object(), teacher_tokenizer=object(), required_count=6, expected_probe_count=4
+        )
+
+    # Stage-0 chunk cryptographic payload validation & tamper counterexamples
+    dec = dict(FROZEN_TEACHER_DECODING_CONFIG)
+    w_sha = "a" * 64
+    prompts = [{"id": "q1", "prompt": "What is 2+2?"}, {"id": "q2", "prompt": "What is 3+3?"}]
+    recs = [
+        {"id": "q1", "prompt": "What is 2+2?", "response": "4", "teacher_finish_reason": "stop", "teacher_stop_reason": None, "teacher_raw_text_sha256": "b" * 64},
+        {"id": "q2", "prompt": "What is 3+3?", "response": "6", "teacher_finish_reason": "length", "teacher_stop_reason": None, "teacher_raw_text_sha256": "c" * 64},
+    ]
+    payload = p_spot.build_stage0_chunk_payload(
+        teacher_alias="Qwen__Qwen3-32B-Instruct",
+        teacher_weights_sha256=w_sha,
+        decoding_config=dec,
+        chunk_index=1,
+        input_prompts=prompts,
+        records=recs,
+    )
+    exp_p_sha = payload["input_prompts_sha256"]
+    assert p_spot.validate_stage0_chunk_payload(
+        payload,
+        expected_teacher_alias="Qwen__Qwen3-32B-Instruct",
+        expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec,
+        expected_prompts_sha256=exp_p_sha,
+        expected_chunk_index=1,
+        expected_prompt_ids=["q1", "q2"],
+    ) == recs
+
+    # Reject bool `chunk_index=True` vs `1`
+    p_bool = dict(payload, chunk_index=True)
+    assert p_spot.validate_stage0_chunk_payload(
+        p_bool, expected_teacher_alias="Qwen__Qwen3-32B-Instruct", expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec, expected_prompts_sha256=exp_p_sha, expected_chunk_index=1, expected_prompt_ids=["q1", "q2"],
+    ) is None
+
+    # Reject float `max_new_tokens=2048.0` in `decoding_config`
+    p_fdec = dict(payload, decoding_config=dict(dec, max_new_tokens=float(dec["max_new_tokens"])))
+    assert p_spot.validate_stage0_chunk_payload(
+        p_fdec, expected_teacher_alias="Qwen__Qwen3-32B-Instruct", expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec, expected_prompts_sha256=exp_p_sha, expected_chunk_index=1, expected_prompt_ids=["q1", "q2"],
+    ) is None
+
+    # Reject cross-chunk injected `id="q999"` even with recomputed `records_sha256`
+    p_inj = p_spot.build_stage0_chunk_payload(
+        teacher_alias="Qwen__Qwen3-32B-Instruct",
+        teacher_weights_sha256=w_sha,
+        decoding_config=dec,
+        chunk_index=1,
+        input_prompts=prompts,
+        records=[dict(recs[0], id="q999")],
+    )
+    assert p_spot.validate_stage0_chunk_payload(
+        p_inj, expected_teacher_alias="Qwen__Qwen3-32B-Instruct", expected_teacher_weights_sha256=w_sha,
+        expected_decoding_config=dec, expected_prompts_sha256=exp_p_sha, expected_chunk_index=1, expected_prompt_ids=["q1", "q2"],
+    ) is None

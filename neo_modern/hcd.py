@@ -1044,16 +1044,21 @@ def _strict_json_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def canonicalize_strict_target_modules_or_none(raw: Any) -> Optional[Tuple[str, ...]]:
+def canonicalize_strict_target_modules_or_none(raw: Any, *, allow_comma_string: bool = False) -> Optional[Tuple[str, ...]]:
     """
-    Parse `target_modules` (`None`, comma-separated `str`, or `list[str]`) WITHOUT silently stripping
-    whitespace-padded elements like `'q_proj '` (`Astra R7 P0-03` fix!).
+    Validate persisted `target_modules` metadata (`None` or `list[str]` ONLY by default, matching locked
+    `contract_audit_eval.py:381` which wraps non-list values as a single string and rejecting comma-joined
+    strings like `'q_proj,k_proj'` AND whitespace-padded elements like `'q_proj '`; `Astra R7 P0-03 & R8 P0-01` / `Opus R8 §四.1`!).
     """
     import re as _re
 
     if raw is None:
         return None
     if isinstance(raw, str):
+        if not allow_comma_string:
+            raise ValueError(
+                f"Persisted `target_modules` metadata must be `None` or `list[str]` (string {raw!r} prohibited; `Astra R8 P0-01`)!"
+            )
         if not raw or raw != raw.strip():
             raise ValueError(f"Non-canonical whitespace or empty target_modules string: {raw!r}")
         parts = raw.split(",")

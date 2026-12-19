@@ -2652,17 +2652,24 @@ def compute_authenticated_cpd_adapter_config_sha256(adapter_path: str | Path, ex
         if td_p.is_file():
             td = json.loads(td_p.read_text(encoding="utf-8"))
             pcfg = ((td.get("provenance") or {}).get("config") or {}) if isinstance(td, Mapping) else {}
+            p_lr = pcfg.get("lora_rank") if isinstance(pcfg, Mapping) else None
+            p_rr = pcfg.get("ref_rank", 64) if isinstance(pcfg, Mapping) else None
+            p_rs = pcfg.get("ref_scaling", 2.0) if isinstance(pcfg, Mapping) else None
             if (
                 not isinstance(pcfg, Mapping)
                 or pcfg.get("parameterization") != am.get("parameterization")
                 or pcfg.get("scaling_rule") != am.get("scaling_rule")
-                or pcfg.get("lora_rank") != am.get("lora_rank")
-                or int(pcfg.get("ref_rank", 64)) != int(am.get("ref_rank", 64))
-                or not math.isclose(float(pcfg.get("ref_scaling", 2.0)), float(am.get("ref_scaling", 2.0)), rel_tol=0.0, abs_tol=1e-12)
+                or type(p_lr) is not int
+                or int(p_lr) != int(am["lora_rank"])
+                or type(p_rr) is not int
+                or int(p_rr) != int(am.get("ref_rank", 64))
+                or not isinstance(p_rs, (int, float))
+                or isinstance(p_rs, bool)
+                or not math.isclose(float(p_rs), float(am.get("ref_scaling", 2.0)), rel_tol=0.0, abs_tol=1e-12)
                 or not _strict_json_equal(pcfg.get("init_lora_weights"), am.get("init_lora_weights"))
                 or canonicalize_strict_target_modules_or_none(pcfg.get("target_modules")) != canon_tm
             ):
-                raise ValueError(f"Bundle {ap} adapter_meta.json contradicts TRAIN_DONE.provenance.config (`Astra R7 P1-02`)!")
+                raise ValueError(f"Bundle {ap} adapter_meta.json contradicts TRAIN_DONE.provenance.config (`Astra R7 P1-02 / R8 §四`)!")
         if expected_aid in CANONICAL_G1_SIX_ADAPTER_IDS:
             if (
                 sc.rule != "alpha_2r"

@@ -2831,3 +2831,33 @@ def test_r7_all_31_batch04_specs_train_worker_flow_and_r7_counterexamples(tmp_pa
     assert not _verify_base_model_dir_matches_aid_scale(
         float_cfg_base, "p2_qwen3_1p7b_armKbare_skl_align0_std_r8_lr2e-05_s31001", require_formal_qwen3_config=True
     )
+
+    # 4. `Astra R8 P0-01 & §四` + `Opus R8 §四.1`: comma-string `target_modules` in persisted JSON & non-int/str `pcfg` numbers MUST fail!
+    try:
+        d_csv = json.loads(am_txt_orig)
+        d_csv["target_modules"] = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"
+        (hcd_run_d / "adapter_meta.json").write_text(json.dumps(d_csv), encoding="utf-8")
+        with pytest.raises(ValueError, match="Persisted `target_modules` metadata must be `None` or `list"):
+            verify_lora_adapter_bijection_against_base(hcd_run_d, stu_p3)
+        with pytest.raises(ValueError, match="Persisted `target_modules` metadata must be `None` or `list"):
+            compute_authenticated_cpd_adapter_config_sha256(hcd_run_d, am_hcd["run_id"])
+        assert not verify_bundle_adapter_meta_for_merge(
+            hcd_run_d, expected_run_id=am_hcd["run_id"], expected_student_model=str(stu_p3),
+            expected_lora_rank=int(am_hcd["lora_rank"]), expected_base_student_weights_sha256=stu_p3_sha,
+        )
+    finally:
+        (hcd_run_d / "adapter_meta.json").write_text(am_txt_orig, encoding="utf-8")
+
+    for mut_pcfg in (
+        lambda cfg_d: cfg_d.__setitem__("ref_rank", 64.9),
+        lambda cfg_d: cfg_d.__setitem__("lora_rank", 8.0),
+        lambda cfg_d: cfg_d.__setitem__("ref_scaling", "2.0"),
+    ):
+        try:
+            td_mut = json.loads(td_txt_orig)
+            mut_pcfg(td_mut["provenance"]["config"])
+            (hcd_run_d / "TRAIN_DONE.json").write_text(json.dumps(td_mut), encoding="utf-8")
+            with pytest.raises(ValueError, match="contradicts TRAIN_DONE.provenance.config"):
+                compute_authenticated_cpd_adapter_config_sha256(hcd_run_d, am_hcd["run_id"])
+        finally:
+            (hcd_run_d / "TRAIN_DONE.json").write_text(td_txt_orig, encoding="utf-8")

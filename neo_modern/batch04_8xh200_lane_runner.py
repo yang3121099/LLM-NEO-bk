@@ -34,6 +34,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .bfcl_agentic_audit import (
+    OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256,
     evaluate_model_on_bfcl_three_score_hf_or_vllm,
     load_bfcl_slice,
 )
@@ -42,7 +43,11 @@ from .contract_audit_eval import (
     resolve_model_eos_id_set,
 )
 from .eval_harness import compute_model_dir_weights_sha256
-from .hcd import verify_hcd_arm_config_file
+from .hcd import (
+    ensure_transformers_pretrained_config_dtype_property,
+    resolve_union_stop_ids,
+    verify_hcd_arm_config_file,
+)
 from .orchestrator import ExperimentSpec, compute_spec_hash
 from .step3_scale_crossfamily_fleet import (
     EXPECTED_ALIAS_EOS_SETS,
@@ -74,8 +79,8 @@ from .train_kd import merge_saved_bundle_to_export_dir
 
 MAX_ACCEPTANCE_JSON_BYTES: int = 5 * 1024 * 1024  # 5 MiB strict Batch-04 contract cap
 LINUX_AF_UNIX_MAX_SAFE_RPC_BASE_LEN: int = 66     # 66 + 1 ('/') + 37 (uuid4/ipc suffix) = 104 < 107 bytes!
-BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.1"
-BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.1_mp0"
+BATCH04_VERSION: str = "batch04_fleet_v50_manual_local_only_v1.3.2"
+BATCH04_EVAL_SCHEMA_MP0: str = "batch04_eval_v1.3.2_mp0"
 BATCH04_METHOD_EXTENSION_PILLARS: Tuple[str, ...] = (
     "P1_QWEN3_8B_FROM_32B",
     "P3_LLAMA31_8B",
@@ -590,15 +595,17 @@ def check_prestaged_pillar_models_and_corpora(
         )
         if not bfcl_p.is_file() or bfcl_p.stat().st_size == 0:
             missing_reasons.append("corpus:bfcl_simple.jsonl (mandatory official Gorilla BFCL file missing)")
-        elif "bfcl_simple.jsonl" not in declared_map:
-            missing_reasons.append("corpus:bfcl_simple.jsonl (missing pinned SHA-256 in step3_corpora_manifest.json)")
         else:
-            exp_b_sha = str(declared_map["bfcl_simple.jsonl"]).strip().lower()
             try:
+                if "bfcl_simple.jsonl" in declared_map:
+                    exp_b_sha = _assert_64hex(declared_map["bfcl_simple.jsonl"], "corpora_sha256['bfcl_simple.jsonl']")
+                else:
+                    exp_b_sha = OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256
                 _, act_b_sha, b_src = load_bfcl_slice(
                     bfcl_p,
                     require_official_file=True,
                     expected_official_sha256=exp_b_sha,
+                    enforce_pinned_canonical_sha256=True,
                 )
                 if b_src != "official_gorilla_bfcl_simple_jsonl":
                     missing_reasons.append(f"corpus:bfcl_simple.jsonl (invalid non-official source {b_src!r})")
@@ -767,6 +774,7 @@ def _internal_bfcl_and_stop_mass_worker(req_json_path: Path) -> None:
         bfcl_jsonl_path=bfcl_p,
         require_official_file=req_official_bfcl,
         expected_official_sha256=exp_bfcl_sha if req_official_bfcl else "",
+        enforce_pinned_canonical_sha256=req_official_bfcl,
     )
     hw = _collect_hardware_and_stack_provenance()
     eval_uuid = _extract_single_assigned_gpu_uuid_from_hw(hw, f"BFCL worker ({kw['run_id']})")
@@ -1174,9 +1182,45 @@ def run_batch04_pillar_lane(
     ha_p = corp_dir / "math_heldout_1600_answers.jsonl"
     exp_hq_sha = verified_corp_shas[hq_p.name]
     exp_ha_sha = verified_corp_shas[ha_p.name]
+    expected_held_ids = [
+        str(json.loads(ln)["id"]) for ln in hq_p.read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
     exp_hgold_sha = compute_heldout1600_normalized_gold_map_sha256(
         [json.loads(ln) for ln in ha_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     )
+    exp_pillar_union_stops = resolve_union_stop_ids(
+        verified_eos[pillar.student_local_alias],
+        verified_eos[pillar.teacher_local_alias],
+    )
+    exp_eff_bsz = int(pillar.per_device_batch_size) * int(pillar.grad_accum_steps)
+
+    def _verify_batch04_hcd_bundle(rdir: Path, sp: ExperimentSpec, act_fw: str) -> bool:
+        req_steps = int(sp.max_steps or target_steps)
+        min_samples = (req_steps * exp_eff_bsz) if (not is_smoke) else 1
+        return verify_hcd_arm_config_file(
+            rdir / "hcd_arm_config.json",
+            expected_run_id=sp.run_id,
+            expected_spec_hash=sp.spec_hash,
+            expected_weights_sha256=act_fw,
+            expected_arm_mode="hcd",
+            expected_content_objective="skl",
+            expected_stop_mode="keep",
+            expected_mu_stop=1.0,
+            expected_kl_orig_coef=0.5,
+            expected_kd_ratio=float(sp.kd_ratio),
+            expected_prefix_align=bool(sp.teacher_chat_prefix_align),
+            expected_union_stop_ids=exp_pillar_union_stops,
+            expected_max_steps=req_steps,
+            expected_per_device_batch_size=int(pillar.per_device_batch_size),
+            expected_grad_accum_steps=int(pillar.grad_accum_steps),
+            expected_effective_batch_size=exp_eff_bsz,
+            expected_min_samples_consumed=min_samples,
+            expected_lora_rank=int(sp.lora_rank or 8),
+            expected_learning_rate=float(sp.learning_rate),
+            expected_seed=int(sp.seed),
+            expected_student_weights_sha256=model_shas[pillar.student_local_alias],
+            expected_teacher_weights_sha256=model_shas[pillar.teacher_local_alias],
+        )
 
     def _train_worker(slot: LogicalGpuSlot) -> List[str]:
         s_idx = slot.slot_index
@@ -1195,19 +1239,7 @@ def run_batch04_pillar_lane(
             if td_p.is_file() and w_p.is_file():
                 td_doc = json.loads(td_p.read_text(encoding="utf-8"))
                 act_fw = compute_model_dir_weights_sha256(w_p)
-                hcd_cfg_ok = (not is_hcd_batch04_spec(sp)) or verify_hcd_arm_config_file(
-                    rdir / "hcd_arm_config.json",
-                    expected_run_id=rid,
-                    expected_spec_hash=sp.spec_hash,
-                    expected_weights_sha256=act_fw,
-                    expected_arm_mode="hcd",
-                    expected_content_objective="skl",
-                    expected_stop_mode="keep",
-                    expected_mu_stop=1.0,
-                    expected_kl_orig_coef=0.5,
-                    expected_kd_ratio=float(sp.kd_ratio),
-                    expected_prefix_align=bool(sp.teacher_chat_prefix_align),
-                )
+                hcd_cfg_ok = (not is_hcd_batch04_spec(sp)) or _verify_batch04_hcd_bundle(rdir, sp, act_fw)
                 if (
                     hcd_cfg_ok
                     and int(td_doc.get("completed_steps", 0)) == int(sp.max_steps or target_steps)
@@ -1240,20 +1272,8 @@ def run_batch04_pillar_lane(
             td_doc = json.loads(td_p.read_text(encoding="utf-8"))
             if _assert_64hex(td_doc.get("weights_sha256"), f"TRAIN_DONE[{rid}].weights_sha256") != w_sha:
                 raise RuntimeError(f"Post-train weights_sha256 mismatch on {rid}!")
-            if is_hcd_batch04_spec(sp) and not verify_hcd_arm_config_file(
-                rdir / "hcd_arm_config.json",
-                expected_run_id=rid,
-                expected_spec_hash=sp.spec_hash,
-                expected_weights_sha256=w_sha,
-                expected_arm_mode="hcd",
-                expected_content_objective="skl",
-                expected_stop_mode="keep",
-                expected_mu_stop=1.0,
-                expected_kl_orig_coef=0.5,
-                expected_kd_ratio=float(sp.kd_ratio),
-                expected_prefix_align=bool(sp.teacher_chat_prefix_align),
-            ):
-                raise RuntimeError(f"Post-train HCD arm config verification failed on {rid} (`Astra P1-08`)!")
+            if is_hcd_batch04_spec(sp) and not _verify_batch04_hcd_bundle(rdir, sp, w_sha):
+                raise RuntimeError(f"Post-train HCD arm config/geometry verification failed on {rid} (`Astra R2 P0-02`)!")
             (rdir / "resume_state.pt").unlink(missing_ok=True)
             write_strict_acceptance_json(
                 b_dig_p,
@@ -1289,31 +1309,84 @@ def run_batch04_pillar_lane(
         orig_p0_spec.eval_limit = 16
         orig_p0_spec.spec_hash = compute_spec_hash(orig_p0_spec)
 
+    ensure_transformers_pretrained_config_dtype_property()
     bfcl_items_loaded, bfcl_ds_sha, _ = load_bfcl_slice(
         bfcl_jsonl if bfcl_jsonl.is_file() else None,
         require_official_file=(not is_smoke),
         expected_official_sha256=verified_corp_shas.get("bfcl_simple.jsonl", "") if (not is_smoke) else "",
+        enforce_pinned_canonical_sha256=(not is_smoke),
     )
     bfcl_item_ids = [it.item_id for it in bfcl_items_loaded]
 
     def _run_canonical_evals_on_slot0() -> str:
         u0 = probed_slot_uuids[canon_idx]
 
-        def _has_mp0_prov(prov_p: Path) -> bool:
-            if not prov_p.is_file():
+        def _has_mp0_p0_prov(prov_p: Path, rid: str, exp_sw_sha: str) -> bool:
+            mp = res_p0_dir / f"metrics_{rid}.json"
+            if not (prov_p.is_file() and mp.is_file()):
                 return False
             try:
                 pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
                 return (
-                    pdoc.get("vllm_v1_multiprocessing") == "0"
+                    pdoc.get("run_id") == rid
+                    and pdoc.get("vllm_v1_multiprocessing") == "0"
                     and pdoc.get("batch04_eval_schema") == BATCH04_EVAL_SCHEMA_MP0
+                    and pdoc.get("source_weights_sha256") == exp_sw_sha
+                    and pdoc.get("metrics_sha256") == hashlib.sha256(mp.read_bytes()).hexdigest()
+                )
+            except Exception:
+                return False
+
+        def _has_mp0_audit_prov(prov_p: Path, rid: str, exp_w_sha: str) -> bool:
+            aud_p = res_dir / f"audit_metrics_{rid}.json"
+            gsm_p = res_dir / f"audit_gsm8k_paired_{rid}.json"
+            held_p = res_dir / f"audit_heldout1600_paired_{rid}.json"
+            held_p0_p = res_dir / f"audit_heldout1600_p0_paired_{rid}.json"
+            if not all(fp.is_file() for fp in (prov_p, aud_p, gsm_p, held_p, held_p0_p)):
+                return False
+            try:
+                pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
+                if (
+                    pdoc.get("run_id") != rid
+                    or pdoc.get("weights_sha256") != exp_w_sha
+                    or pdoc.get("vllm_v1_multiprocessing") != "0"
+                    or pdoc.get("batch04_eval_schema") != BATCH04_EVAL_SCHEMA_MP0
+                    or pdoc.get("metrics_sha256") != hashlib.sha256(aud_p.read_bytes()).hexdigest()
+                    or pdoc.get("gsm8k_paired_sha256") != hashlib.sha256(gsm_p.read_bytes()).hexdigest()
+                    or pdoc.get("heldout1600_paired_sha256") != hashlib.sha256(held_p.read_bytes()).hexdigest()
+                    or pdoc.get("heldout1600_p0_paired_sha256") != hashlib.sha256(held_p0_p.read_bytes()).hexdigest()
+                ):
+                    return False
+                adoc = json.loads(aud_p.read_text(encoding="utf-8"))
+                mh_p0 = (((adoc.get("gates") or {}).get("math_heldout_1600") or {}).get("plain_4shot_eos_only")) or {}
+                hp0 = json.loads(held_p0_p.read_text(encoding="utf-8"))
+                if (
+                    hp0.get("ids") != expected_held_ids
+                    or len(expected_held_ids) != 1600
+                    or len(set(expected_held_ids)) != 1600
+                    or hp0.get("questions_sha256") != exp_hq_sha
+                    or hp0.get("answers_sha256") != exp_ha_sha
+                ):
+                    return False
+                fa_vec = hp0.get("p0_first_answer_correct") or []
+                st_vec = hp0.get("p0_self_terminated_correct") or []
+                if len(fa_vec) != 1600 or len(st_vec) != 1600:
+                    return False
+                return math.isclose(
+                    sum(1.0 if x else 0.0 for x in fa_vec) / 1600.0,
+                    float(mh_p0["first_answer_accuracy"]),
+                    abs_tol=1e-9,
+                ) and math.isclose(
+                    sum(1.0 if x else 0.0 for x in st_vec) / 1600.0,
+                    float(mh_p0["self_terminated_accuracy"]),
+                    abs_tol=1e-9,
                 )
             except Exception:
                 return False
 
         def _p0_one(sp_obj: ExperimentSpec, exp_sw_sha: str, ds_p: Optional[Path], pr_in: Optional[Path], is_orig: bool) -> None:
             p0_prov_p = res_p0_dir / f"p0_eval_gpu_provenance_{sp_obj.run_id}.json"
-            if _has_mp0_prov(p0_prov_p) and _is_valid_cached_p0_eval(
+            if _has_mp0_p0_prov(p0_prov_p, sp_obj.run_id, exp_sw_sha) and _is_valid_cached_p0_eval(
                 res_p0_dir, sp_obj, expected_source_weights_sha256=exp_sw_sha, expected_eval_gpu_uuid=u0
             ):
                 return
@@ -1365,7 +1438,7 @@ def run_batch04_pillar_lane(
                 env=env_p0,
                 log_path=w_dir / "logs" / f"eval_p0_{sp_obj.run_id}_slot{canon_slot.slot_index}.log",
             )
-            if not (_has_mp0_prov(p0_prov_p) and _is_valid_cached_p0_eval(
+            if not (_has_mp0_p0_prov(p0_prov_p, sp_obj.run_id, exp_sw_sha) and _is_valid_cached_p0_eval(
                 res_p0_dir, sp_obj, expected_source_weights_sha256=exp_sw_sha, expected_eval_gpu_uuid=u0
             )):
                 raise RuntimeError(f"Post-eval P0 artifact/provenance validation failed for {sp_obj.run_id}!")
@@ -1395,7 +1468,7 @@ def run_batch04_pillar_lane(
                 return
 
             aud_prov_p = res_dir / f"audit_eval_mp0_provenance_{rid}.json"
-            if _has_mp0_prov(aud_prov_p) and _is_valid_cached_audit_eval(
+            if _has_mp0_audit_prov(aud_prov_p, rid, exp_w_sha) and _is_valid_cached_audit_eval(
                 res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
                 expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
             ):
@@ -1421,27 +1494,52 @@ def run_batch04_pillar_lane(
                 }
             )
             code = (
-                "import json, os, sys; from pathlib import Path; "
-                "from neo_modern.contract_audit_eval import run_three_score_model_audit; "
+                "import hashlib, json, os, sys; from pathlib import Path; "
+                "import neo_modern.contract_audit_eval as cae; "
                 "from neo_modern.batch04_8xh200_lane_runner import write_strict_acceptance_json; "
                 "assert os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING') == '0'; "
-                "kw = json.loads(sys.argv[1]); out_d = Path(kw['out_dir']); "
-                "doc = run_three_score_model_audit(kw['model_path'], run_id=kw['run_id'], out_dir=out_d, "
+                "kw = json.loads(sys.argv[1]); out_d = Path(kw['out_dir']); rid = kw['run_id']; "
+                "hq_b = Path(kw['hq']).read_bytes(); ha_b = Path(kw['ha']).read_bytes(); "
+                "hq_sha = hashlib.sha256(hq_b).hexdigest(); ha_sha = hashlib.sha256(ha_b).hexdigest(); "
+                "exp_hids = [str(json.loads(l)['id']) for l in hq_b.decode('utf-8').splitlines() if l.strip()]; "
+                "cap = {}; orig_st = cae.score_termination_intervention_records; "
+                "def _wrap_st(bench, items, gens, *a, **k):\n"
+                "    s_d, r_l = orig_st(bench, items, gens, *a, **k)\n"
+                "    if bench == 'math500' and 'p0' not in cap and isinstance(r_l, list) and [str(x.get('id')) for x in r_l] == exp_hids:\n"
+                "        cap['p0'] = (s_d, r_l)\n"
+                "    return s_d, r_l\n"
+                "cae.score_termination_intervention_records = _wrap_st\n"
+                "try:\n"
+                "    doc = cae.run_three_score_model_audit(kw['model_path'], run_id=rid, out_dir=out_d, "
                 "orig_model_path=kw['orig_model_path'], probe_jsonl=Path(kw['probe_jsonl']) if kw['probe_jsonl'] else None, "
                 "heldout_math_questions_jsonl=Path(kw['hq']), heldout_math_answers_jsonl=Path(kw['ha']), "
                 "bundle_dir_for_runtime=Path(kw['bundle_dir']) if kw['bundle_dir'] else None, "
-                "max_lora_rank=int(kw['max_lora_rank']), include_code_grid=True, include_mcq_cyclic=True); "
-                "write_strict_acceptance_json(out_d / f\"audit_metrics_{kw['run_id']}.json\", doc); "
-                "write_strict_acceptance_json(out_d / f\"audit_eval_mp0_provenance_{kw['run_id']}.json\", {"
-                "'run_id': kw['run_id'], 'weights_sha256': kw['weights_sha256'], "
-                "'batch04_eval_schema': kw['eval_schema'], 'vllm_v1_multiprocessing': '0'})"
+                "max_lora_rank=int(kw['max_lora_rank']), include_code_grid=True, include_mcq_cyclic=True)\n"
+                "finally:\n"
+                "    cae.score_termination_intervention_records = orig_st\n"
+                "p0_s, p0_r = cap['p0']; "
+                "p0_pair_p = out_d / f'audit_heldout1600_p0_paired_{rid}.json'; "
+                "write_strict_acceptance_json(p0_pair_p, {'run_id': rid, 'questions_sha256': hq_sha, 'answers_sha256': ha_sha, "
+                "'gold_map_sha256': str(p0_s.get('gold_map_sha256') or ''), 'ids': [str(r['id']) for r in p0_r], "
+                "'p0_first_answer_correct': [bool(r['first_answer_correct']) for r in p0_r], "
+                "'p0_self_terminated_correct': [bool(r['self_terminated_correct']) for r in p0_r], "
+                "'p0_natural_eos_before_next_question': [bool(r['natural_eos_before_next_question']) for r in p0_r]}); "
+                "aud_p = out_d / f'audit_metrics_{rid}.json'; write_strict_acceptance_json(aud_p, doc); "
+                "gsm_p = out_d / f'audit_gsm8k_paired_{rid}.json'; held_p = out_d / f'audit_heldout1600_paired_{rid}.json'; "
+                "write_strict_acceptance_json(out_d / f'audit_eval_mp0_provenance_{rid}.json', {"
+                "'run_id': rid, 'weights_sha256': kw['weights_sha256'], "
+                "'batch04_eval_schema': kw['eval_schema'], 'vllm_v1_multiprocessing': '0', "
+                "'metrics_sha256': hashlib.sha256(aud_p.read_bytes()).hexdigest(), "
+                "'gsm8k_paired_sha256': hashlib.sha256(gsm_p.read_bytes()).hexdigest(), "
+                "'heldout1600_paired_sha256': hashlib.sha256(held_p.read_bytes()).hexdigest(), "
+                "'heldout1600_p0_paired_sha256': hashlib.sha256(p0_pair_p.read_bytes()).hexdigest()})"
             )
             _run_local_offline_subprocess(
                 [sys.executable, "-u", "-c", code, payload],
                 env=env_a,
                 log_path=w_dir / "logs" / f"eval_audit_{rid}_slot{canon_slot.slot_index}.log",
             )
-            if not (_has_mp0_prov(aud_prov_p) and _is_valid_cached_audit_eval(
+            if not (_has_mp0_audit_prov(aud_prov_p, rid, exp_w_sha) and _is_valid_cached_audit_eval(
                 res_dir, rid, expected_q_sha=exp_hq_sha, expected_a_sha=exp_ha_sha,
                 expected_gold_sha=exp_hgold_sha, expected_weights_sha256=exp_w_sha, expected_eval_gpu_uuid=u0,
             )):
@@ -1562,11 +1660,21 @@ def run_batch04_pillar_lane(
         m_doc = export_verified_json_copy(res_p0_dir / f"metrics_{rid}.json", lane_out / f"metrics_{rid}.json")
         p0_macro_by_run[rid] = 100.0 * float(m_doc["macro_avg"])
 
-    heldout_plain_by_run: Dict[str, Dict[str, float]] = {}
+    heldout_plain_by_run: Dict[str, Dict[str, Any]] = {}
     if not is_smoke:
         for rid, adoc in audit_docs.items():
+            export_verified_json_copy(
+                res_dir / f"audit_heldout1600_p0_paired_{rid}.json",
+                lane_out / f"audit_heldout1600_p0_paired_{rid}.json",
+            )
+            hp0_doc = json.loads((res_dir / f"audit_heldout1600_p0_paired_{rid}.json").read_text(encoding="utf-8"))
             mh_p0 = (((adoc.get("gates") or {}).get("math_heldout_1600") or {}).get("plain_4shot_eos_only")) or {}
+            fa_hits = sum(1 for x in (hp0_doc.get("p0_first_answer_correct") or ()) if bool(x))
+            st_hits = sum(1 for x in (hp0_doc.get("p0_self_terminated_correct") or ()) if bool(x))
             heldout_plain_by_run[rid] = {
+                "n_items": 1600,
+                "first_answer_hits": fa_hits,
+                "self_terminated_hits": st_hits,
                 "first_answer_pct": 100.0 * float(mh_p0["first_answer_accuracy"]),
                 "self_terminated_pct": 100.0 * float(mh_p0["self_terminated_accuracy"]),
             }
@@ -1589,6 +1697,7 @@ def run_batch04_pillar_lane(
         "local_only": True,
         "pillar_id": pillar.pillar_id,
         "verified_eos_sets": verified_eos,
+        "lane_probed_gpu_uuids": list(probed_slot_uuids),
         "canonical_eval_gpu_uuid": verified_uuid,
         "bfcl_eval_gpu_uuid": bfcl_uuid,
         "trained_runs": trained_ids,
@@ -1605,10 +1714,10 @@ def compute_batch04_gate_g4_method_verdict(
     lane_summaries: Mapping[str, Mapping[str, Any]],
 ) -> Dict[str, Any]:
     """
-    Evaluate `Addendum 4C §2 Gate G4` (`Astra P1-10` & `Opus P2-4`):
-    Compares `Arm HCD` against `max(Arm P, Arm K_chat)` across seeds `(31001, 31002)` on
-    `P1_QWEN3_8B_FROM_32B` and `P3_LLAMA31_8B` (`Heldout-1600` `plain_4shot_eos_only`:
-    mean ST gain `>= +5.0 pp`, mean 1st-answer delta `>= -2.0 pp`, and positive ST gain on all 4 `(pillar, seed)` pairs).
+    Evaluate `Addendum 4C §2 Gate G4` + `Addendum 4C.2 §4` (`Astra R2 P1-02 & §四`, `Opus R2 P2-4`):
+    Uses componentwise `max(Arm P, Arm K_chat)` per seed on BOTH self-terminated accuracy AND first-answer accuracy,
+    with exact integer hit counts across `2 seeds x 1,600 = 3,200` items per pillar (`>= +160` ST hits = `+5.0 pp`,
+    `>= -64` FA hits = `-2.0 pp`, and positive ST gain on all 4 `(pillar, seed)` pairs), plus individual paired deltas.
     """
     pillar_slug_map = {
         "P1_QWEN3_8B_FROM_32B": "qwen3_8b_base_from32b",
@@ -1617,6 +1726,13 @@ def compute_batch04_gate_g4_method_verdict(
     by_pillar: Dict[str, Any] = {}
     all_pairs_positive_st = True
     all_pillars_meet_thresholds = True
+
+    def _resolve_hits(entry: Mapping[str, Any], hits_k: str, pct_k: str, n_it: int) -> Tuple[int, bool]:
+        if hits_k in entry and isinstance(entry[hits_k], int) and not isinstance(entry[hits_k], bool):
+            return int(entry[hits_k]), True
+        raw_hits = (float(entry[pct_k]) / 100.0) * float(n_it)
+        rounded = int(round(raw_hits))
+        return rounded, math.isclose(raw_hits, float(rounded), abs_tol=1e-6)
 
     for pid, slug in pillar_slug_map.items():
         l_rep = lane_summaries.get(pid)
@@ -1627,6 +1743,11 @@ def compute_batch04_gate_g4_method_verdict(
             return {"evaluated": False, "reason": f"missing_heldout1600_metrics:{pid}", "gate_g4_method_go": False}
 
         seed_rows: List[Dict[str, Any]] = []
+        sum_dst_hits = 0
+        sum_dfa_hits = 0
+        sum_n_items = 0
+        all_int_exact = True
+
         for sd in BATCH04_METHOD_EXTENSION_SEEDS:
             r_hcd = f"s3_{slug}_armHCD_r8_lr2e-05_s{sd}"
             r_p = f"s3_{slug}_armP_r8_lr2e-05_s{sd}"
@@ -1636,30 +1757,68 @@ def compute_batch04_gate_g4_method_verdict(
             m_hcd = h_map[r_hcd]
             m_p = h_map[r_p]
             m_kc = h_map[r_kc]
-            stronger_tag = "armP" if float(m_p["self_terminated_pct"]) >= float(m_kc["self_terminated_pct"]) else "armKchat"
-            m_ref = m_p if stronger_tag == "armP" else m_kc
-            d_st = float(m_hcd["self_terminated_pct"]) - float(m_ref["self_terminated_pct"])
-            d_fa = float(m_hcd["first_answer_pct"]) - float(m_ref["first_answer_pct"])
-            if d_st <= 0.0:
+            n_it = int(m_hcd.get("n_items", 1600))
+
+            hcd_st_h, ok1 = _resolve_hits(m_hcd, "self_terminated_hits", "self_terminated_pct", n_it)
+            p_st_h, ok2 = _resolve_hits(m_p, "self_terminated_hits", "self_terminated_pct", n_it)
+            kc_st_h, ok3 = _resolve_hits(m_kc, "self_terminated_hits", "self_terminated_pct", n_it)
+            hcd_fa_h, ok4 = _resolve_hits(m_hcd, "first_answer_hits", "first_answer_pct", n_it)
+            p_fa_h, ok5 = _resolve_hits(m_p, "first_answer_hits", "first_answer_pct", n_it)
+            kc_fa_h, ok6 = _resolve_hits(m_kc, "first_answer_hits", "first_answer_pct", n_it)
+            all_int_exact = all_int_exact and ok1 and ok2 and ok3 and ok4 and ok5 and ok6
+
+            # Componentwise `max(Arm P, Arm K_chat)` (`Addendum 4C.2 §4` / `Astra R2 §四`)
+            ref_st_pct = max(float(m_p["self_terminated_pct"]), float(m_kc["self_terminated_pct"]))
+            ref_fa_pct = max(float(m_p["first_answer_pct"]), float(m_kc["first_answer_pct"]))
+            ref_st_h = max(p_st_h, kc_st_h)
+            ref_fa_h = max(p_fa_h, kc_fa_h)
+
+            d_st = float(m_hcd["self_terminated_pct"]) - ref_st_pct
+            d_fa = float(m_hcd["first_answer_pct"]) - ref_fa_pct
+            dst_h = hcd_st_h - ref_st_h
+            dfa_h = hcd_fa_h - ref_fa_h
+
+            is_pos = (dst_h > 0) if all_int_exact else (d_st > 0.0)
+            if not is_pos:
                 all_pairs_positive_st = False
+
+            sum_dst_hits += dst_h
+            sum_dfa_hits += dfa_h
+            sum_n_items += n_it
             seed_rows.append(
                 {
                     "seed": sd,
-                    "stronger_baseline": stronger_tag,
+                    "n_items": n_it,
+                    "stronger_st_baseline": "armP" if float(m_p["self_terminated_pct"]) >= float(m_kc["self_terminated_pct"]) else "armKchat",
+                    "stronger_fa_baseline": "armP" if float(m_p["first_answer_pct"]) >= float(m_kc["first_answer_pct"]) else "armKchat",
                     "hcd_self_terminated_pct": float(m_hcd["self_terminated_pct"]),
-                    "baseline_self_terminated_pct": float(m_ref["self_terminated_pct"]),
+                    "componentwise_max_self_terminated_pct": ref_st_pct,
                     "delta_self_terminated_pp": d_st,
+                    "delta_vs_armP_self_terminated_pp": float(m_hcd["self_terminated_pct"]) - float(m_p["self_terminated_pct"]),
+                    "delta_vs_armKchat_self_terminated_pp": float(m_hcd["self_terminated_pct"]) - float(m_kc["self_terminated_pct"]),
                     "hcd_first_answer_pct": float(m_hcd["first_answer_pct"]),
-                    "baseline_first_answer_pct": float(m_ref["first_answer_pct"]),
+                    "componentwise_max_first_answer_pct": ref_fa_pct,
                     "delta_first_answer_pp": d_fa,
+                    "delta_vs_armP_first_answer_pp": float(m_hcd["first_answer_pct"]) - float(m_p["first_answer_pct"]),
+                    "delta_vs_armKchat_first_answer_pp": float(m_hcd["first_answer_pct"]) - float(m_kc["first_answer_pct"]),
+                    "delta_self_terminated_hits": dst_h,
+                    "delta_first_answer_hits": dfa_h,
                 }
             )
 
         mean_dst = sum(r["delta_self_terminated_pp"] for r in seed_rows) / float(len(seed_rows))
         mean_dfa = sum(r["delta_first_answer_pp"] for r in seed_rows) / float(len(seed_rows))
-        pil_ok = (mean_dst >= 5.0) and (mean_dfa >= -2.0)
+        if all_int_exact and sum_n_items > 0:
+            pil_ok = (100 * sum_dst_hits >= 5 * sum_n_items) and (100 * sum_dfa_hits >= -2 * sum_n_items)
+        else:
+            pil_ok = (mean_dst >= 5.0 - 1e-9) and (mean_dfa >= -2.0 - 1e-9)
         all_pillars_meet_thresholds = all_pillars_meet_thresholds and pil_ok
         by_pillar[pid] = {
+            "comparison_rule": "componentwise_max_armP_armKchat",
+            "exact_integer_hits_verified": all_int_exact,
+            "total_items_2seed": sum_n_items,
+            "sum_delta_self_terminated_hits": sum_dst_hits,
+            "sum_delta_first_answer_hits": sum_dfa_hits,
             "mean_delta_self_terminated_pp": mean_dst,
             "mean_delta_first_answer_pp": mean_dfa,
             "meets_plus5_st_and_minus2_fa": pil_ok,
@@ -1668,6 +1827,7 @@ def compute_batch04_gate_g4_method_verdict(
 
     return {
         "evaluated": True,
+        "comparison_rule": "componentwise_max_armP_armKchat",
         "all_four_pillar_seed_pairs_positive_st": all_pairs_positive_st,
         "all_pillars_meet_plus5_st_and_minus2_fa": all_pillars_meet_thresholds,
         "gate_g4_method_go": bool(all_pairs_positive_st and all_pillars_meet_thresholds),
@@ -1722,6 +1882,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     w_dir = assert_not_dev_shm_path(args.work_dir, "--work_dir")
     pre_dir = assert_not_dev_shm_path(args.prestage_assets_dir, "--prestage_assets_dir")
     out_root = assert_not_dev_shm_path(args.output_root, "--output_root")
+    is_smoke = args.task == "llmneo_smoke_step3"
+    out_sub = (out_root / "smoke_isolated") if is_smoke else out_root
+    master_json_path = out_sub / f"{args.task}_master" / "acceptance_summary.json"
+    if args.task != "print_lane_plan":
+        # Unlink stale master marker immediately BEFORE argument/slot/preflight checks (`Astra R2 P1-04`)!
+        master_json_path.unlink(missing_ok=True)
     verify_step3_preregistration_binding()
 
     if args.task == "llmneo_bfcl_selftest":
@@ -1730,13 +1896,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_root / "bfcl_selftest" / "acceptance_summary.json",
             {
                 "batch04_version": BATCH04_VERSION,
-                "status": "ACCEPTANCE_OK",
+                "status": "BFCL_SELFTEST_OK",
+                "integrity_acceptance_ok": False,
                 "benchmark_source": src_kind,
                 "num_bfcl_items": len(items),
                 "bfcl_slice_sha256": digest,
             },
         )
-        print(json.dumps({"status": "ACCEPTANCE_OK", "summary": str(out_p)}))
+        print(json.dumps({"status": "BFCL_SELFTEST_OK", "summary": str(out_p)}))
         return 0
 
     eff_filter = LANE_TASK_PILLAR_MAP.get(args.task, args.pillar_filter)
@@ -1784,11 +1951,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"`--task llmneo_step3_all_8gpu` requires all 4 pillars (including P3_LLAMA31_8B) and 8 visible GPU slots "
             f"(got pillars={[p.pillar_id for p in pillars]}, slots={len(slots)}; `Opus P1-7` & `Astra P0-04`)!"
         )
-
-    is_smoke = args.task == "llmneo_smoke_step3"
-    out_sub = (out_root / "smoke_isolated") if is_smoke else out_root
-    master_json_path = out_sub / f"{args.task}_master" / "acceptance_summary.json"
-    master_json_path.unlink(missing_ok=True)
 
     # Pre-flight ALL selected pillars (especially P3_LLAMA31_8B & official Gorilla BFCL) BEFORE launching any 8-GPU lane
     # so missing gated Llama or non-official BFCL aborts at t=0s without wasting GPU hours (`Opus P1-7` & `Astra P0-05`)!
@@ -1866,6 +2028,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_method_extension=True,
         )
     }
+    expected_diag_21_ids = {
+        sp.run_id
+        for sp in build_batch04_extended_step3_specs(
+            local_models_root=(pre_dir / "models"),
+            max_steps=625,
+            include_method_extension=False,
+        )
+    }
+    observed_all_gpu_uuids: List[str] = []
+    for rep in lane_summaries.values():
+        u_list = rep.get("lane_probed_gpu_uuids")
+        if isinstance(u_list, list) and u_list:
+            observed_all_gpu_uuids.extend(str(u) for u in u_list if str(u))
+        else:
+            for uk in ("canonical_eval_gpu_uuid", "bfcl_eval_gpu_uuid"):
+                if rep.get(uk):
+                    observed_all_gpu_uuids.append(str(rep[uk]))
+    global_8uuid_distinct = (len(observed_all_gpu_uuids) == 8) and (len(set(observed_all_gpu_uuids)) == 8)
+
     full_4pillar_31run_ok = (
         (not is_smoke)
         and (not args.diagnosis_only_21_specs)
@@ -1873,6 +2054,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and set(lane_summaries.keys()) == set(PILLARS_BY_ID.keys())
         and all(rep.get("status") == "LANE_ACCEPTANCE_OK" for rep in lane_summaries.values())
         and (all_trained_union == expected_full_31_ids)
+        and global_8uuid_distinct
+    )
+    full_4pillar_diag21_ok = (
+        (not is_smoke)
+        and bool(args.diagnosis_only_21_specs)
+        and (not is_single_gpu_debug)
+        and set(lane_summaries.keys()) == set(PILLARS_BY_ID.keys())
+        and all(rep.get("status") == "DIAGNOSIS_ONLY_21_LANE_OK" for rep in lane_summaries.values())
+        and (all_trained_union == expected_diag_21_ids)
+        and global_8uuid_distinct
     )
 
     if full_4pillar_31run_ok:
@@ -1882,11 +2073,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif any_skipped_llama:
         master_status = "INCOMPLETE_SKIPPED_NO_GATED_LLAMA"
     elif is_smoke and all(rep.get("status") == "SMOKE_2GPU_OK" for rep in lane_summaries.values()):
-        master_status = "SMOKE_2GPU_OK"
-    elif (not is_smoke) and args.diagnosis_only_21_specs and all(
+        if len(lane_summaries) == 4 and not global_8uuid_distinct:
+            master_status = "INCOMPLETE_DUPLICATE_CROSS_LANE_GPU_UUID"
+        else:
+            master_status = "SMOKE_2GPU_OK"
+    elif full_4pillar_diag21_ok:
+        master_status = "DIAGNOSIS_ONLY_21_OK"
+    elif (not is_smoke) and args.diagnosis_only_21_specs and len(lane_summaries) == 1 and all(
         rep.get("status") == "DIAGNOSIS_ONLY_21_LANE_OK" for rep in lane_summaries.values()
     ):
-        master_status = "DIAGNOSIS_ONLY_21_OK"
+        master_status = "DIAGNOSIS_ONLY_21_LANE_OK"
     elif (not is_smoke) and len(lane_summaries) == 1 and all(
         rep.get("status") == "LANE_ACCEPTANCE_OK" for rep in lane_summaries.values()
     ):
@@ -1906,6 +2102,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "batch04_version": BATCH04_VERSION,
             "status": master_status,
             "integrity_acceptance_ok": (master_status == "ACCEPTANCE_OK"),
+            "global_8gpu_uuids_distinct": global_8uuid_distinct if len(lane_summaries) == 4 else None,
+            "observed_gpu_uuids": observed_all_gpu_uuids,
             "gate_g4_method_verdict": g4_method_verdict,
             "task": args.task,
             "smoke_mode": bool(is_smoke),
@@ -1917,6 +2115,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
     )
     print(json.dumps({"status": master_status, "master_acceptance_json": str(master_out)}))
+    if master_status.startswith("INCOMPLETE_") or master_status == "SMOKE_OR_PARTIAL_INCOMPLETE":
+        return 2
     return 0
 
 

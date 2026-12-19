@@ -326,9 +326,12 @@ def build_embedded_canonical_bfcl_slice() -> List[BfclSimpleItem]:
 
 
 def _extract_gorilla_user_query(raw_q: Any) -> str:
-    """Extract user utterance from Gorilla BFCL `question` (`[[{'role': 'user', 'content': ...}]]` or str)."""
+    """Extract non-empty user utterance from Gorilla BFCL `question` (`[[{'role': 'user', 'content': ...}]]` or str)."""
     if isinstance(raw_q, str):
-        return raw_q.strip()
+        s = raw_q.strip()
+        if not s:
+            raise ValueError("Empty Gorilla BFCL `question` string prohibited (`Astra R2 P0-04`)!")
+        return s
     if isinstance(raw_q, (list, tuple)):
         parts: List[str] = []
         for turn in raw_q:
@@ -340,7 +343,33 @@ def _extract_gorilla_user_query(raw_q: Any) -> str:
                 parts.append(str(turn["content"]).strip())
         if parts:
             return "\n".join(parts)
-    raise ValueError(f"Unsupported Gorilla BFCL `question` structure: {raw_q!r}")
+    raise ValueError(f"Unsupported or empty Gorilla BFCL `question` structure: {raw_q!r}")
+
+
+def _resolve_gorilla_matched_tool(tools: Sequence[Mapping[str, Any]], exp_fn: str, iid: str) -> Mapping[str, Any]:
+    """Validate Gorilla tool definitions and resolve target function (exact name or unique dotted suffix `simple_363`)."""
+    if not tools:
+        raise ValueError(f"Empty Gorilla BFCL `function` tool list on {iid} (`Astra R2 P0-04`)!")
+    by_name: Dict[str, Mapping[str, Any]] = {}
+    for t in tools:
+        if not isinstance(t, Mapping):
+            raise ValueError(f"Invalid non-dict Gorilla tool entry on {iid}: {t!r}")
+        t_name = str(t.get("name") or "").strip()
+        params = t.get("parameters")
+        props = params.get("properties") if isinstance(params, Mapping) else None
+        if not t_name or not isinstance(props, Mapping):
+            raise ValueError(f"Gorilla tool {t_name!r} on {iid} missing `name` or `parameters.properties` dict!")
+        if t_name in by_name:
+            raise ValueError(f"Duplicate Gorilla tool name {t_name!r} on {iid}!")
+        by_name[t_name] = t
+    if exp_fn in by_name:
+        return by_name[exp_fn]
+    suffix_matches = [t for name, t in by_name.items() if name.endswith("." + exp_fn)]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    raise ValueError(
+        f"Gorilla BFCL `ground_truth` function {exp_fn!r} on {iid} not found in tool schema {list(by_name)} (`Astra R2 P0-04`)!"
+    )
 
 
 def _parse_single_bfcl_jsonl_row(row: Mapping[str, Any]) -> Tuple[BfclSimpleItem, bool]:
@@ -351,14 +380,25 @@ def _parse_single_bfcl_jsonl_row(row: Mapping[str, Any]) -> Tuple[BfclSimpleItem
             raise ValueError(f"Official BFCL row missing `id`: {row!r}")
         u_query = _extract_gorilla_user_query(row["question"])
         raw_funcs = row["function"]
-        tools = tuple(dict(f) for f in (raw_funcs if isinstance(raw_funcs, (list, tuple)) else [raw_funcs]))
+        if not isinstance(raw_funcs, (list, tuple)) or len(raw_funcs) == 0:
+            raise ValueError(f"Official BFCL `function` on {iid} must be a non-empty list (`Astra R2 P0-04`)!")
+        tools = tuple(dict(f) for f in raw_funcs if isinstance(f, Mapping))
+        if len(tools) != len(raw_funcs):
+            raise ValueError(f"Malformed tool object in `function` list on {iid}!")
         gt_raw = row["ground_truth"]
         gt_entry = gt_raw[0] if isinstance(gt_raw, (list, tuple)) and gt_raw else gt_raw
         if not isinstance(gt_entry, Mapping) or len(gt_entry) != 1:
             raise ValueError(f"Expected single-function Gorilla BFCL `ground_truth` dict on {iid}, got {gt_raw!r}")
         exp_fn, raw_arg_map = next(iter(gt_entry.items()))
-        if not isinstance(raw_arg_map, Mapping):
-            raise ValueError(f"Malformed Gorilla BFCL ground_truth args on {iid}: {raw_arg_map!r}")
+        exp_fn_s = str(exp_fn).strip()
+        if not exp_fn_s or not isinstance(raw_arg_map, Mapping):
+            raise ValueError(f"Malformed Gorilla BFCL ground_truth on {iid}: fn={exp_fn!r}, args={raw_arg_map!r}")
+        matched_tool = _resolve_gorilla_matched_tool(tools, exp_fn_s, iid)
+        schema_props = matched_tool["parameters"]["properties"]
+        if not set(str(k) for k in raw_arg_map.keys()).issubset(set(str(k) for k in schema_props.keys())):
+            raise ValueError(
+                f"Gorilla BFCL ground_truth keys {list(raw_arg_map)} on {iid} not in tool properties {list(schema_props)} (`Astra R2 P0-04`)!"
+            )
         cand_map: Dict[str, Tuple[Any, ...]] = {}
         primary_args: Dict[str, Any] = {}
         req_keys: List[str] = []
@@ -377,7 +417,7 @@ def _parse_single_bfcl_jsonl_row(row: Mapping[str, Any]) -> Tuple[BfclSimpleItem
                 domain=str(row.get("domain") or iid.split("_")[0] or "bfcl_simple"),
                 user_query=u_query,
                 tools_schema=tools,
-                expected_func_name=str(exp_fn),
+                expected_func_name=exp_fn_s,
                 expected_args=primary_args,
                 required_keys=tuple(sorted(req_keys)),
                 expected_arg_candidates=cand_map,
@@ -405,6 +445,15 @@ def _parse_single_bfcl_jsonl_row(row: Mapping[str, Any]) -> Tuple[BfclSimpleItem
 
 
 OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS: int = 400
+OFFICIAL_GORILLA_BFCL_UPSTREAM_REVISION: str = "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256: str = "bbf1885a7b555bc11a8c11896c872048f875d7492faff8201bb864a954783954"
+
+
+def _assert_64hex_sha(val: str, label: str) -> str:
+    s = str(val or "").strip().lower()
+    if len(s) != 64 or any(c not in "0123456789abcdef" for c in s):
+        raise ValueError(f"{label} must be a non-empty 64-char hex SHA-256 digest (`Astra R2 P0-04`), got {val!r}")
+    return s
 
 
 def load_bfcl_slice(
@@ -413,22 +462,44 @@ def load_bfcl_slice(
     require_official_file: bool = False,
     expected_official_num_items: Optional[int] = OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS,
     expected_official_sha256: str = "",
+    enforce_pinned_canonical_sha256: bool = False,
 ) -> Tuple[List[BfclSimpleItem], str, str]:
     """
     Load pre-staged `bfcl_simple.jsonl` (official Gorilla BFCL or normalized JSONL).
-    When `require_official_file=True` (`Opus P1-6` & `Astra P0-05` strict formal gate):
+    When `require_official_file=True` (`Opus P1-6` & `Astra R2 P0-04` strict formal gate):
       - Requires `jsonl_path` on disk.
-      - Requires EVERY row to follow official Gorilla BFCL schema (`question, function, ground_truth`) — zero mixed files,
-        zero serialized synthetic dumps (`prestaged_bfcl_simple_jsonl` rejected!).
-      - Enforces unique unpadded `item_id`s, `expected_official_num_items` (400 for official BFCL simple),
-        and optional pinned `expected_official_sha256` from `step3_corpora_manifest.json`.
+      - Requires non-empty 64-hex `expected_official_sha256` (zero empty-digest bypass!) and, when
+        `enforce_pinned_canonical_sha256=True`, verifies exact match to `OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256`.
+      - Requires EVERY row to follow official Gorilla BFCL schema (`question, function, ground_truth`) with
+        validated non-empty question, tool schema, target function existence, and parameter keys.
     """
+    if require_official_file:
+        if expected_official_sha256 != "" or enforce_pinned_canonical_sha256:
+            exp_norm = (
+                _assert_64hex_sha(expected_official_sha256, "expected_official_sha256")
+                if expected_official_sha256 != ""
+                else OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256
+            )
+            if enforce_pinned_canonical_sha256 and exp_norm != OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256:
+                raise ValueError(
+                    f"Manifest BFCL SHA-256 ({exp_norm}) does not match pre-registered canonical Gorilla BFCL SHA-256 "
+                    f"({OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256}; `Addendum 4C.2 §1` / `Astra R2 P0-04`)!"
+                )
+        else:
+            exp_norm = ""
+    else:
+        exp_norm = _assert_64hex_sha(expected_official_sha256, "expected_official_sha256") if expected_official_sha256.strip() else ""
+
     if jsonl_path is not None and Path(jsonl_path).is_file():
         raw_bytes = Path(jsonl_path).read_bytes()
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        if expected_official_sha256.strip() and digest != expected_official_sha256.strip().lower():
+        if exp_norm and digest != exp_norm:
             raise ValueError(
-                f"Official BFCL SHA-256 mismatch on {jsonl_path}: disk={digest} != manifest={expected_official_sha256}"
+                f"Official BFCL SHA-256 mismatch on {jsonl_path}: disk={digest} != expected={exp_norm}"
+            )
+        if enforce_pinned_canonical_sha256 and digest != OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256:
+            raise ValueError(
+                f"Official BFCL SHA-256 on {jsonl_path} ({digest}) != pinned canonical Gorilla SHA-256 ({OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256})!"
             )
         items: List[BfclSimpleItem] = []
         seen_ids = set()
@@ -524,6 +595,16 @@ def _extract_balanced_json_at(text: str, start: int) -> Tuple[Optional[str], str
     return None, text[start:]
 
 
+def _dotted_ast_func_name(node: ast.AST) -> Optional[str]:
+    """Resolve `foo` or dotted `pkg.mod.foo` (`Opus R2 §四`: 166/400 Gorilla BFCL items have dotted names!)."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted_ast_func_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else None
+    return None
+
+
 def _extract_python_call_at(text: str, match_obj: re.Match[str]) -> Tuple[Optional[Tuple[str, Dict[str, Any]]], str]:
     start = match_obj.start()
     open_p = text.find("(", start)
@@ -558,16 +639,17 @@ def _extract_python_call_at(text: str, match_obj: re.Match[str]) -> Tuple[Option
     rem = text[end_idx + 1 :]
     try:
         tree = ast.parse(expr_s, mode="eval")
-        if not isinstance(tree.body, ast.Call) or not isinstance(tree.body.func, ast.Name):
+        if not isinstance(tree.body, ast.Call):
             return None, rem
-        if tree.body.args:
+        fn_dotted = _dotted_ast_func_name(tree.body.func)
+        if not fn_dotted or tree.body.args:
             return None, rem
         kwargs: Dict[str, Any] = {}
         for kw in tree.body.keywords:
             if kw.arg is None:
                 return None, rem
             kwargs[kw.arg] = ast.literal_eval(kw.value)
-        return (tree.body.func.id, kwargs), rem
+        return (fn_dotted, kwargs), rem
     except Exception:
         return None, rem
 
@@ -625,10 +707,10 @@ def parse_tool_call_candidate(
 
     j_pos = stripped.find("{")
     if known_tool_names:
-        alt = "|".join(re.escape(str(n)) for n in known_tool_names if str(n))
-        py_pat = rf"\b({alt})\s*\(" if alt else r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        alt = "|".join(re.escape(str(n)) for n in sorted(set(str(x) for x in known_tool_names if str(x)), key=len, reverse=True))
+        py_pat = rf"(?<![A-Za-z0-9_.])({alt})\s*\(" if alt else r"([A-Za-z_][A-Za-z0-9_.]*)\s*\("
     else:
-        py_pat = r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        py_pat = r"([A-Za-z_][A-Za-z0-9_.]*)\s*\("
     m_py = re.search(py_pat, stripped)
     py_pos = m_py.start() if m_py is not None else -1
 
@@ -651,8 +733,8 @@ def parse_tool_call_candidate(
     return parsed_py, has_chatter
 
 
-def _values_ast_equivalent(expected: Any, actual: Any) -> bool:
-    """Typed AST value comparison forbidding `bool` <-> `int` confusion."""
+def _values_ast_equivalent(expected: Any, actual: Any, *, gorilla_nested_candidates: bool = False) -> bool:
+    """Typed AST value comparison forbidding `bool` <-> `int` confusion (with Gorilla nested-dict candidate lists)."""
     if isinstance(expected, bool) or isinstance(actual, bool):
         return isinstance(expected, bool) and isinstance(actual, bool) and (expected is actual)
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
@@ -662,12 +744,46 @@ def _values_ast_equivalent(expected: Any, actual: Any) -> bool:
     if isinstance(expected, str) and isinstance(actual, str):
         return expected.strip().lower() == actual.strip().lower()
     if isinstance(expected, list) and isinstance(actual, list):
-        return len(expected) == len(actual) and all(_values_ast_equivalent(e, a) for e, a in zip(expected, actual))
+        return len(expected) == len(actual) and all(
+            _values_ast_equivalent(e, a, gorilla_nested_candidates=gorilla_nested_candidates)
+            for e, a in zip(expected, actual)
+        )
     if isinstance(expected, dict) and isinstance(actual, dict):
+        if gorilla_nested_candidates:
+            if not set(actual.keys()).issubset(set(expected.keys())):
+                return False
+            for ek, ev in expected.items():
+                if isinstance(ev, list):
+                    sub_req = ("" not in ev) and (None not in ev)
+                    if ek not in actual:
+                        if sub_req:
+                            return False
+                        continue
+                    av = actual[ek]
+                    if not any(
+                        _values_ast_equivalent(sub_cv, av, gorilla_nested_candidates=True)
+                        for sub_cv in ev
+                        if sub_cv != "" or av == ""
+                    ):
+                        return False
+                else:
+                    if ek not in actual or not _values_ast_equivalent(ev, actual[ek], gorilla_nested_candidates=True):
+                        return False
+            return True
         return set(expected.keys()) == set(actual.keys()) and all(
             _values_ast_equivalent(expected[k], actual[k]) for k in expected
         )
     return expected == actual
+
+
+def _accepted_func_names_for_item(item: BfclSimpleItem) -> Tuple[str, ...]:
+    names = [item.expected_func_name]
+    tool_names = [str(t.get("name") or "").strip() for t in item.tools_schema if isinstance(t, Mapping)]
+    if item.expected_func_name not in tool_names:
+        suf = [tn for tn in tool_names if tn.endswith("." + item.expected_func_name)]
+        if len(suf) == 1:
+            names.append(suf[0])
+    return tuple(names)
 
 
 def check_bfcl_ast_match(item: BfclSimpleItem, parsed: Optional[Tuple[str, Dict[str, Any]]]) -> bool:
@@ -675,7 +791,7 @@ def check_bfcl_ast_match(item: BfclSimpleItem, parsed: Optional[Tuple[str, Dict[
     if parsed is None:
         return False
     fn_name, args = parsed
-    if fn_name != item.expected_func_name:
+    if fn_name not in _accepted_func_names_for_item(item):
         return False
     allowed_keys = set(item.expected_arg_candidates.keys()) if item.expected_arg_candidates is not None else set(item.expected_args.keys())
     if not set(item.required_keys).issubset(args.keys()):
@@ -685,7 +801,11 @@ def check_bfcl_ast_match(item: BfclSimpleItem, parsed: Optional[Tuple[str, Dict[
     if item.expected_arg_candidates is not None:
         for k, actual_v in args.items():
             cands = item.expected_arg_candidates[k]
-            if not any(_values_ast_equivalent(cv, actual_v) for cv in cands if cv != "" or actual_v == ""):
+            if not any(
+                _values_ast_equivalent(cv, actual_v, gorilla_nested_candidates=True)
+                for cv in cands
+                if cv != "" or actual_v == ""
+            ):
                 return False
         return True
     for k, exp_v in item.expected_args.items():
@@ -811,6 +931,7 @@ def evaluate_model_on_bfcl_three_score_hf_or_vllm(
     require_official_file: bool = False,
     expected_official_num_items: Optional[int] = OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS,
     expected_official_sha256: str = "",
+    enforce_pinned_canonical_sha256: bool = False,
 ) -> Dict[str, Any]:
     """Driver accepting deterministic batch generator `generate_fn(prompts, stop_strings, max_tokens)`."""
     items, digest, src_kind = load_bfcl_slice(
@@ -818,6 +939,7 @@ def evaluate_model_on_bfcl_three_score_hf_or_vllm(
         require_official_file=require_official_file,
         expected_official_num_items=expected_official_num_items,
         expected_official_sha256=expected_official_sha256,
+        enforce_pinned_canonical_sha256=enforce_pinned_canonical_sha256,
     )
     raw_prompts = [format_bfcl_prompt(it, wrapped_contract=False) for it in items]
     wrap_prompts = [format_bfcl_prompt(it, wrapped_contract=True) for it in items]

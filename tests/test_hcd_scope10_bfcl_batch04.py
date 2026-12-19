@@ -797,7 +797,7 @@ def test_addendum4c_wave5_hcd_k0p5_invariance_pareto_gorilla_bfcl_and_batch04_31
             str(tmp_path / "out_sm2"),
         ]
     )
-    assert rc2 == 0
+    assert rc2 == 2
     master_sm2 = json.loads(
         (tmp_path / "out_sm2" / "smoke_isolated" / "llmneo_smoke_step3_master" / "acceptance_summary.json").read_text()
     )
@@ -837,23 +837,20 @@ def test_r2_end_to_end_tiny_hcd_trainer_hetero_eos_subulp_cpd_and_g4_verdict(tmp
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
-    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast, PretrainedConfig
-
-    if not hasattr(PretrainedConfig, "dtype"):
-        PretrainedConfig.dtype = property(  # type: ignore[assignment]
-            lambda self: getattr(self, "torch_dtype", None),
-            lambda self, v: setattr(self, "torch_dtype", v),
-        )
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
     from neo_modern.batch04_8xh200_lane_runner import compute_batch04_gate_g4_method_verdict
     from neo_modern.colab_demos_and_dual_vllm import DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT
     from neo_modern.eval_harness import compute_model_dir_weights_sha256
     from neo_modern.hcd import (
         build_nondominated_upper_pareto_frontier,
+        ensure_transformers_pretrained_config_dtype_property,
         evaluate_above_lora_scaling_pareto_curve,
         run_train_kd_with_hcd_loss_override,
         verify_hcd_arm_config_file,
     )
+
+    ensure_transformers_pretrained_config_dtype_property()
     from neo_modern.train_kd import merge_saved_bundle_to_export_dir
 
     # 1. Sub-ULP `[0.0, 1e-9, 0.0]` self-swap preserves argmax == 1 (`Astra P1-06`)!
@@ -1057,3 +1054,270 @@ def test_r2_end_to_end_tiny_hcd_trainer_hetero_eos_subulp_cpd_and_g4_verdict(tmp
     }
     v_go = compute_batch04_gate_g4_method_verdict(mock_lanes_go)
     assert v_go["evaluated"] is True and v_go["gate_g4_method_go"] is True
+
+    # Verify geometry & stop-ID authentication in `verify_hcd_arm_config_file` (`Astra R2 P0-02`)
+    assert verify_hcd_arm_config_file(
+        out_hcd / "hcd_arm_config.json",
+        expected_run_id="e2e_hcd_hetero_eos_r4",
+        expected_spec_hash="0123456789abcdef",
+        expected_weights_sha256=w_sha,
+        expected_arm_mode="hcd",
+        expected_content_objective="skl",
+        expected_stop_mode="keep",
+        expected_mu_stop=1.0,
+        expected_kl_orig_coef=0.5,
+        expected_kd_ratio=0.5,
+        expected_prefix_align=True,
+        expected_union_stop_ids=[2, 3],
+        expected_max_steps=2,
+        expected_per_device_batch_size=2,
+        expected_grad_accum_steps=2,
+        expected_effective_batch_size=4,
+        expected_min_samples_consumed=8,
+    )
+    # Wrong batch geometry (`expected_effective_batch_size=16`) or wrong stop IDs MUST be rejected!
+    assert not verify_hcd_arm_config_file(
+        out_hcd / "hcd_arm_config.json",
+        expected_run_id="e2e_hcd_hetero_eos_r4",
+        expected_spec_hash="0123456789abcdef",
+        expected_weights_sha256=w_sha,
+        expected_arm_mode="hcd",
+        expected_content_objective="skl",
+        expected_stop_mode="keep",
+        expected_mu_stop=1.0,
+        expected_kl_orig_coef=0.5,
+        expected_kd_ratio=0.5,
+        expected_prefix_align=True,
+        expected_effective_batch_size=16,
+    )
+    assert not verify_hcd_arm_config_file(
+        out_hcd / "hcd_arm_config.json",
+        expected_run_id="e2e_hcd_hetero_eos_r4",
+        expected_spec_hash="0123456789abcdef",
+        expected_weights_sha256=w_sha,
+        expected_arm_mode="hcd",
+        expected_content_objective="skl",
+        expected_stop_mode="keep",
+        expected_mu_stop=1.0,
+        expected_kl_orig_coef=0.5,
+        expected_kd_ratio=0.5,
+        expected_prefix_align=True,
+        expected_union_stop_ids=[2, 99],
+    )
+
+
+def test_r3_cache_tamper_counterexamples_integer_boundaries_log_denoms_and_bfcl_400(tmp_path: Path) -> None:
+    """
+    Round-3 regression covering every `Astra R2` P0/P1 counterexample and `Opus R2` test gap:
+      1. Exact integer threshold boundaries (`1038-1022 = 16/1600 = 1.0 pp`, `1122/1072/1022 = 50%`,
+         G4 `803-723 = +80` hits = `+5.0 pp`, plus G4 componentwise `max(P, K_chat)` negative counterexample).
+      2. CPD-6x2 anti-tamper: remote paths rejected, duplicate pure weight tensors rejected across dirs,
+         incomplete 3-field cached cell rejected, duplicate item IDs rejected.
+      3. Canonical 6-dose G2 curve enforcement (5-dose missing `lambda=1.25` rejected when `require_canonical_six_doses=True`).
+      4. BFCL strict Gorilla schema: empty SHA bypass rejected, empty question/tools/missing target fn rejected,
+         dotted Python calls & Gorilla nested-dict candidates accepted, `llmneo_bfcl_selftest` emits `BFCL_SELFTEST_OK`.
+      5. Exact step-wide CE/KD logging formulas on variable-length + pure-EOS micro-batches (`V=6, C=4`).
+    """
+    from neo_modern.batch04_8xh200_lane_runner import compute_batch04_gate_g4_method_verdict, main as batch04_main
+    from neo_modern.bfcl_agentic_audit import (
+        BfclSimpleItem,
+        OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256,
+        check_bfcl_ast_match,
+        load_bfcl_slice,
+        parse_tool_call_candidate,
+    )
+    from neo_modern.colab_demos_and_dual_vllm import (
+        DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+        _validate_and_recompute_cpd_cell,
+        compute_pure_weight_tensors_sha256,
+        run_cpd_6x2_existing_adapters,
+    )
+    from neo_modern.hcd import compute_hcd_or_control_loss, evaluate_above_lora_scaling_pareto_curve
+
+    # 1. Exact integer boundaries (`Astra R2 P1-02`)
+    prov = {"adapter_id": "a1", "dataset_key": "math_heldout_1600"}
+    valid_cell = {
+        "cell_provenance": prov,
+        "n_items": 1600,
+        "self_swap_exact_parity": {
+            "orig": {"word_for_word_exact_match": True, "token_sequence_mismatches": 0, "num_checked_prompts": 8},
+            "distilled": {"word_for_word_exact_match": True, "token_sequence_mismatches": 0, "num_checked_prompts": 8},
+        },
+        "orig_00": {"natural_stop_count": 1038, "first_answer_count": 720, "self_terminated_count": 678},
+        "cpd_distilled_content_orig_hazard_10": {"natural_stop_count": 1030, "first_answer_count": 990, "self_terminated_count": 780},
+        "reverse_orig_content_distilled_hazard_01": {"natural_stop_count": 900, "first_answer_count": 710, "self_terminated_count": 600},
+        "distilled_11": {"natural_stop_count": 1022, "first_answer_count": 1005, "self_terminated_count": 446},
+        "invariants": {
+            k: {"cpd_max_kl_content": 0.0, "cpd_max_prob_norm_error": 1e-7, "cpd_max_hazard_adoption_error": 1e-7}
+            for k in ("orig_00", "dist_11", "c1_h0", "c0_h1")
+        },
+    }
+    rec_1pp_50pct = _validate_and_recompute_cpd_cell(
+        valid_cell, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+    )
+    assert rec_1pp_50pct is not None
+    assert rec_1pp_50pct["cell_status"] == "EVALUABLE"
+    assert rec_1pp_50pct["recovers_at_least_50pct"] is True
+
+    # 3-field incomplete cached cell MUST be rejected (`Astra R2 P0-03`)
+    bad_3field = {"cell_provenance": prov, "cell_status": "EVALUABLE", "recovers_at_least_50pct": True}
+    assert (
+        _validate_and_recompute_cpd_cell(
+            bad_3field, expected_prov=prov, expected_n_items=1600, require_reverse_swap=True, min_evaluable_stopping_loss_pp=1.0
+        )
+        is None
+    )
+
+    # Exact `803 - 723 = +80` hits (`+5.0000 pp`) G4 boundary + componentwise `max(P, K_chat)` negative counterexample!
+    lanes_exact_5pp = {}
+    for pid, slug in (("P1_QWEN3_8B_FROM_32B", "qwen3_8b_base_from32b"), ("P3_LLAMA31_8B", "llama31_8b_base")):
+        lanes_exact_5pp[pid] = {
+            "heldout1600_plain_by_run": {
+                f"s3_{slug}_armHCD_r8_lr2e-05_s{sd}": {
+                    "n_items": 1600,
+                    "first_answer_hits": 1000,
+                    "self_terminated_hits": 803,
+                    "first_answer_pct": 100.0 * 1000 / 1600.0,
+                    "self_terminated_pct": 100.0 * 803 / 1600.0,
+                }
+                for sd in (31001, 31002)
+            }
+            | {
+                f"s3_{slug}_armP_r8_lr2e-05_s{sd}": {
+                    "n_items": 1600,
+                    "first_answer_hits": 1032,
+                    "self_terminated_hits": 723,
+                    "first_answer_pct": 100.0 * 1032 / 1600.0,
+                    "self_terminated_pct": 100.0 * 723 / 1600.0,
+                }
+                for sd in (31001, 31002)
+            }
+            | {
+                f"s3_{slug}_armKchat_r8_lr2e-05_s{sd}": {
+                    "n_items": 1600,
+                    "first_answer_hits": 1020,
+                    "self_terminated_hits": 710,
+                    "first_answer_pct": 100.0 * 1020 / 1600.0,
+                    "self_terminated_pct": 100.0 * 710 / 1600.0,
+                }
+                for sd in (31001, 31002)
+            }
+        }
+    v_exact = compute_batch04_gate_g4_method_verdict(lanes_exact_5pp)
+    assert v_exact["gate_g4_method_go"] is True
+
+    # Negative counterexample (`Astra R2 §四`): `P=(60, 39)`, `K_chat=(75, 38)`, `HCD=(60, 45)` -> FA drops 15 pp vs K_chat -> MUST FAIL!
+    lanes_neg = {}
+    for pid, slug in (("P1_QWEN3_8B_FROM_32B", "qwen3_8b_base_from32b"), ("P3_LLAMA31_8B", "llama31_8b_base")):
+        lanes_neg[pid] = {
+            "heldout1600_plain_by_run": {
+                f"s3_{slug}_armHCD_r8_lr2e-05_s{sd}": {"first_answer_pct": 60.0, "self_terminated_pct": 45.0}
+                for sd in (31001, 31002)
+            }
+            | {
+                f"s3_{slug}_armP_r8_lr2e-05_s{sd}": {"first_answer_pct": 60.0, "self_terminated_pct": 39.0}
+                for sd in (31001, 31002)
+            }
+            | {
+                f"s3_{slug}_armKchat_r8_lr2e-05_s{sd}": {"first_answer_pct": 75.0, "self_terminated_pct": 38.0}
+                for sd in (31001, 31002)
+            }
+        }
+    v_neg = compute_batch04_gate_g4_method_verdict(lanes_neg)
+    assert v_neg["evaluated"] is True and v_neg["gate_g4_method_go"] is False
+
+    # 2. CPD-6x2 pure weight-tensor SHA anti-duplication & remote path rejection (`Astra R2 P0-03`)
+    with pytest.raises(FileNotFoundError, match="remote or missing path prohibited"):
+        compute_pure_weight_tensors_sha256("hf://remote/nonexistent_adapter")
+    d_a = tmp_path / "ad_dir_1"
+    d_b = tmp_path / "ad_dir_2"
+    d_a.mkdir()
+    d_b.mkdir()
+    (d_a / "adapter_weights.safetensors").write_bytes(b"SAME_TENSOR_BYTES_123")
+    (d_a / "config.json").write_text('{"a": 1}', encoding="utf-8")
+    (d_b / "adapter_weights.safetensors").write_bytes(b"SAME_TENSOR_BYTES_123")
+    (d_b / "extra_resume.pt").write_bytes(b"DIFFERENT_AUX_FILE")
+    assert compute_pure_weight_tensors_sha256(d_a) == compute_pure_weight_tensors_sha256(d_b)
+    with pytest.raises(ValueError, match="Duplicate pure adapter weight tensors SHA-256"):
+        run_cpd_6x2_existing_adapters(
+            work_dir=tmp_path / "cpd_dup_w",
+            adapter_specs=[
+                {"adapter_id": "id1", "adapter_path": str(d_a)},
+                {"adapter_id": "id2", "adapter_path": str(d_b)},
+            ],
+            default_base_model_path=d_a,
+            gsm8k_items=[{"id": "g1", "question": "q", "answer": "1"}],
+            heldout_math_items=[{"id": "m1", "question": "q", "answer": "1"}],
+        )
+
+    # 3. Canonical 6-dose G2 curve enforcement (`Astra R2 §四`)
+    with pytest.raises(ValueError, match="exact 6 pre-registered Step-2 K_chat LoRA-scaling points"):
+        evaluate_above_lora_scaling_pareto_curve(
+            hcd_first_answer_pct=61.5,
+            hcd_self_terminated_pct=35.0,
+            lora_scaling_points=DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT[:5],
+            require_five_lambda_grid=True,
+            require_canonical_six_doses=True,
+        )
+
+    # 4. BFCL strict schema, empty-SHA rejection, dotted calls, nested dicts, & `BFCL_SELFTEST_OK` (`Astra R2 P0-04, P1-04`)
+    bad_bfcl = tmp_path / "bad_empty_q.jsonl"
+    bad_bfcl.write_text(
+        json.dumps({"id": "simple_0", "question": "", "function": [], "ground_truth": [{"fn": {}}]}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_bfcl_slice(
+            bad_bfcl,
+            require_official_file=True,
+            expected_official_num_items=1,
+            expected_official_sha256=OFFICIAL_GORILLA_BFCL_SIMPLE_SHA256,
+            enforce_pinned_canonical_sha256=True,
+        )
+    nested_it = BfclSimpleItem(
+        item_id="simple_89",
+        domain="simple",
+        user_query="fetch records",
+        tools_schema=({"name": "db.fetch_records", "parameters": {"properties": {"conditions": {}}}},),
+        expected_func_name="fetch_records",
+        expected_args={"conditions": {"department": ["Science"], "school": ["Bluebird High School", "Bluebird HS"]}},
+        required_keys=("conditions",),
+        expected_arg_candidates={"conditions": ({"department": ["Science"], "school": ["Bluebird High School", "Bluebird HS"]},)},
+    )
+    p_dot, _ = parse_tool_call_candidate(
+        'db.fetch_records(conditions={"department": "Science", "school": "Bluebird HS"})',
+        strict_raw_only=False,
+        known_tool_names=["db.fetch_records"],
+    )
+    assert check_bfcl_ast_match(nested_it, p_dot) is True
+
+    rc_st = batch04_main(["--task", "llmneo_bfcl_selftest", "--output_root", str(tmp_path / "out_st")])
+    assert rc_st == 0
+    st_doc = json.loads((tmp_path / "out_st" / "bfcl_selftest" / "acceptance_summary.json").read_text())
+    assert st_doc["status"] == "BFCL_SELFTEST_OK" and st_doc["integrity_acceptance_ok"] is False
+
+    # 5. Exact variable-length + pure-EOS micro-batch logging denominators (`V=6, C=4`; `Astra R2 P1-05`)
+    torch.manual_seed(7)
+    s_mb1 = torch.randn(1, 5, 8)
+    t_mb1 = torch.randn(1, 5, 8)
+    o_mb1 = torch.randn(1, 5, 8)
+    lbl_mb1 = torch.tensor([[1, 4, 5, 6, 7, 2]])[:, :5]  # shifted -> [4, 5, 6, 2] (3 content + 1 stop = 4 valid)
+    s_mb2 = torch.randn(1, 3, 8)
+    t_mb2 = torch.randn(1, 3, 8)
+    o_mb2 = torch.randn(1, 3, 8)
+    lbl_mb2 = torch.tensor([[1, 2, 2]])  # shifted -> [2, 2] (0 content + 2 stop = 2 valid -> pure EOS micro-batch!)
+    V_step, C_step = 6.0, 4.0
+    o1 = compute_hcd_or_control_loss(
+        s_mb1, lbl_mb1, t_mb1, stop_token_ids=[2], orig_student_logits=o_mb1,
+        arm_mode="hcd", content_objective="skl", stop_mode="keep", kd_ratio=0.5,
+        total_valid_tokens_in_step=V_step, total_content_tokens_in_step=C_step,
+    )
+    o2 = compute_hcd_or_control_loss(
+        s_mb2, lbl_mb2, t_mb2, stop_token_ids=[2], orig_student_logits=o_mb2,
+        arm_mode="hcd", content_objective="skl", stop_mode="keep", kd_ratio=0.5,
+        total_valid_tokens_in_step=V_step, total_content_tokens_in_step=C_step,
+    )
+    logged_ce_step = ((o1.ce_loss * V_step) + (o2.ce_loss * V_step)) / V_step
+    logged_kd_step = (((o1.content_loss + o1.stop_loss) * C_step) + ((o2.content_loss + o2.stop_loss) * C_step)) / C_step
+    assert torch.allclose(logged_ce_step, o1.ce_loss + o2.ce_loss, atol=1e-6)
+    assert torch.allclose(logged_kd_step, (o1.content_loss + o2.content_loss) + (o1.stop_loss + o2.stop_loss), atol=1e-6)

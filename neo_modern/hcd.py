@@ -229,19 +229,39 @@ def compute_hcd_or_control_loss(
         tlbl_shift = t_labels_eff
         o_shift = orig_student_logits
 
-    # Per-sample (`row b`) supervised token equality verification (`Astra R2 #7`: blocks cross-sample shift masking bugs!)
+    vocab_n = s_shift.size(-1)
+    partition = build_vocab_stop_partition(vocab_n, stop_token_ids, device=s_shift.device)
+
+    # Per-sample (`row b`) supervised token equality verification (`Astra R2 #7` + `Astra v1.3 P0-02` fix):
+    # Enforces exact row-by-row token count, content-token identity, and stop-position alignment while permitting
+    # heterogeneous native stop IDs (`y_S in S` vs `y_T in S`, e.g., Qwen 151643 vs 151645 or Llama 128001 vs 128009)!
     if teacher_labels is not None:
+        t_vocab_n = t_shift.size(-1)
         for b_idx in range(lbl_shift.size(0)):
             ys_b = lbl_shift[b_idx][lbl_shift[b_idx].ne(ignore_index)]
             yt_b = tlbl_shift[b_idx][tlbl_shift[b_idx].ne(ignore_index)]
-            if ys_b.numel() != yt_b.numel() or not bool(torch.equal(ys_b, yt_b)):
+            if ys_b.numel() != yt_b.numel():
                 raise ValueError(
                     f"Per-sample supervised response mismatch on batch row {b_idx}: "
                     f"student_len={ys_b.numel()} vs teacher_len={yt_b.numel()}!"
                 )
+            if ys_b.numel() > 0:
+                if bool((ys_b < 0).any().item()) or bool((ys_b >= vocab_n).any().item()):
+                    raise ValueError(f"Out-of-range student supervised token on row {b_idx}!")
+                if bool((yt_b < 0).any().item()) or bool((yt_b >= max(vocab_n, t_vocab_n)).any().item()):
+                    raise ValueError(f"Out-of-range teacher supervised token on row {b_idx}!")
+                ys_is_stop = partition.is_stop_vocab_mask[ys_b]
+                yt_in_s_range = yt_b < vocab_n
+                yt_is_stop = torch.zeros_like(ys_is_stop)
+                yt_is_stop[yt_in_s_range] = partition.is_stop_vocab_mask[yt_b[yt_in_s_range]]
+                if not bool(torch.equal(ys_is_stop, yt_is_stop)) or not bool(
+                    torch.equal(ys_b[~ys_is_stop], yt_b[~yt_is_stop])
+                ):
+                    raise ValueError(
+                        f"Per-sample supervised response mismatch on batch row {b_idx}: "
+                        f"content or stop-position alignment differs between student and teacher!"
+                    )
 
-    vocab_n = s_shift.size(-1)
-    partition = build_vocab_stop_partition(vocab_n, stop_token_ids, device=s_shift.device)
     valid_coords = torch.nonzero(lbl_shift.ne(ignore_index), as_tuple=False)
     t_valid_coords = torch.nonzero(tlbl_shift.ne(ignore_index), as_tuple=False)
     n_valid = int(valid_coords.size(0))
@@ -552,9 +572,18 @@ def cpd_hazard_swap_logprobs(
     zc_centered = zc - zc.amax(dim=-1, keepdim=True)
 
     if (content_logits is hazard_logits) or bool(torch.equal(zc, zh)):
-        # Compute log_softmax in FP64 then cast to FP32 so V=151,936 normalization stays within <1e-5
+        # Compute log_softmax in FP64 then cast to FP32, nudging true argmax by +1 FP32 ULP if sub-ULP logit
+        # differences (e.g., `[0.0, 1e-9, 0.0]`) rounded to a tie at `-ln(V)` (`Astra v1.3 P1-06` fix!).
         out_self64 = F.log_softmax(zc_centered.double(), dim=-1)
         out_self = out_self64.to(torch.float32)
+        true_argmax = torch.argmax(zc, dim=-1, keepdim=True)
+        got_argmax = torch.argmax(out_self, dim=-1, keepdim=True)
+        if not bool(torch.equal(true_argmax, got_argmax)):
+            row_max = out_self.amax(dim=-1, keepdim=True)
+            nudged = torch.nextafter(row_max, torch.full_like(row_max, float("inf")))
+            cur_at_true = out_self.gather(-1, true_argmax)
+            replacement_val = torch.where(true_argmax != got_argmax, nudged, cur_at_true)
+            out_self = out_self.scatter(-1, true_argmax, replacement_val)
         log_h_self, _, _, _ = compute_exact_stop_continue_logprobs(zc_centered, partition)
         h_mean = float(log_h_self.exp().mean().item())
         norm_err_self = float((out_self.double().exp().sum(dim=-1) - 1.0).abs().max().item())
@@ -675,6 +704,11 @@ def verify_teacher_stop_logit_perturbation_invariance(
     z_0_base = torch.randn((bsz, seqlen, int(vocab_size)), generator=g, dtype=torch.float32) * 1.2
 
     stop_set = set(int(x) for x in stop_token_ids)
+    # Place baseline teacher stop logits in an active boundary regime so BOTH `+delta_nats` and `-delta_nats`
+    # produce non-trivial `> 1e-2` gradient shifts on standard SKL/RKL (`Astra v1.3 P1-03` bidirectional check!).
+    for sid in stop_set:
+        z_t_base[..., sid] = 2.2
+        z_s_base[..., sid] = 2.0
     content_candidates = [i for i in range(int(vocab_size)) if i not in stop_set]
     labels = torch.full((bsz, seqlen), -100, dtype=torch.long)
     for b in range(bsz):
@@ -720,7 +754,13 @@ def verify_teacher_stop_logit_perturbation_invariance(
     rkl_plus = _rel_l2(g_rkl_0, _grad_for("standard_kd", "rkl", +abs(float(delta_nats))))
     rkl_minus = _rel_l2(g_rkl_0, _grad_for("standard_kd", "rkl", -abs(float(delta_nats))))
 
+    for val_chk in (hcd_plus, hcd_minus, skl_plus, skl_minus, rkl_plus, rkl_minus):
+        if not math.isfinite(val_chk):
+            raise RuntimeError(f"Non-finite gradient perturbation ratio detected: {val_chk!r}")
+
     hcd_max_rel = max(hcd_plus, hcd_minus)
+    skl_min_rel = min(skl_plus, skl_minus)
+    rkl_min_rel = min(rkl_plus, rkl_minus)
     skl_max_rel = max(skl_plus, skl_minus)
     rkl_max_rel = max(rkl_plus, rkl_minus)
     if hcd_max_rel > float(max_hcd_rel_diff):
@@ -728,10 +768,10 @@ def verify_teacher_stop_logit_perturbation_invariance(
             f"HCD +/-{delta_nats} nat teacher stop-logit gradient invariance FAILED: "
             f"rel_diff={hcd_max_rel:.3e} > {max_hcd_rel_diff:.1e}"
         )
-    if skl_max_rel < float(min_baseline_rel_diff) or rkl_max_rel < float(min_baseline_rel_diff):
+    if skl_min_rel <= float(min_baseline_rel_diff) or rkl_min_rel <= float(min_baseline_rel_diff):
         raise RuntimeError(
-            f"Baseline SKL/RKL unexpectedly insensitive to +/-{delta_nats} nat stop shift: "
-            f"skl={skl_max_rel:.3e}, rkl={rkl_max_rel:.3e}"
+            f"Baseline SKL/RKL unexpectedly insensitive in at least one +/-{delta_nats} nat direction: "
+            f"skl=({skl_plus:.3e}, {skl_minus:.3e}), rkl=({rkl_plus:.3e}, {rkl_minus:.3e})"
         )
     return {
         "delta_nats": float(delta_nats),
@@ -739,33 +779,85 @@ def verify_teacher_stop_logit_perturbation_invariance(
         "hcd_rel_grad_diff_plus": hcd_plus,
         "hcd_rel_grad_diff_minus": hcd_minus,
         "hcd_max_rel_grad_diff": hcd_max_rel,
+        "skl_min_rel_grad_diff": skl_min_rel,
+        "rkl_min_rel_grad_diff": rkl_min_rel,
         "skl_max_rel_grad_diff": skl_max_rel,
         "rkl_max_rel_grad_diff": rkl_max_rel,
         "invariance_gate_passed": True,
     }
 
 
+REQUIRED_FIVE_LORA_DOSES: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def build_nondominated_upper_pareto_frontier(
+    raw_points: Sequence[Tuple[float, ...]],
+) -> Tuple[List[Tuple[float, float]], List[float]]:
+    """
+    Validate `[0, 100]` finite coordinates, merge duplicate `x` by `max(y)`, and extract the strictly
+    non-dominated upper Pareto frontier (`x` strictly increasing, `y` strictly decreasing; `Astra v1.3 P1-04` fix!).
+    Accepts either `(first_ans_pct, self_term_pct)` 2-tuples or `(dose_lambda, first_ans_pct, self_term_pct)` 3-tuples.
+    """
+    if len(raw_points) < 2:
+        raise ValueError("Pareto curve requires at least 2 baseline points.")
+    by_x: Dict[float, float] = {}
+    observed_doses: List[float] = []
+    for entry in raw_points:
+        if len(entry) == 3:
+            lam_v, xv, yv = float(entry[0]), float(entry[1]), float(entry[2])
+            if not math.isfinite(lam_v):
+                raise ValueError(f"Non-finite LoRA scaling dose {lam_v!r}")
+            observed_doses.append(round(lam_v, 6))
+        elif len(entry) == 2:
+            xv, yv = float(entry[0]), float(entry[1])
+        else:
+            raise ValueError(f"Expected 2-tuple or 3-tuple Pareto point, got {entry!r}")
+        if not (math.isfinite(xv) and math.isfinite(yv) and 0.0 <= xv <= 100.0 and 0.0 <= yv <= 100.0):
+            raise ValueError(f"Out-of-bounds or non-finite accuracy point ({xv!r}, {yv!r}); expected [0, 100]!")
+        xr = round(xv, 8)
+        by_x[xr] = max(by_x.get(xr, -1.0), yv)
+
+    # Sweep from largest x (`first_answer_pct`) to smallest x, keeping only points strictly improving y (`self_term_pct`)
+    desc_x = sorted(by_x.items(), key=lambda kv: -kv[0])
+    frontier_rev: List[Tuple[float, float]] = []
+    best_y_so_far = -1.0
+    for x_cur, y_cur in desc_x:
+        if y_cur > best_y_so_far + 1e-12:
+            frontier_rev.append((x_cur, y_cur))
+            best_y_so_far = y_cur
+    frontier = list(reversed(frontier_rev))
+    return frontier, sorted(set(observed_doses))
+
+
 def evaluate_above_lora_scaling_pareto_curve(
     *,
     hcd_first_answer_pct: float,
     hcd_self_terminated_pct: float,
-    lora_scaling_points: Sequence[Tuple[float, float]],
+    lora_scaling_points: Sequence[Tuple[float, ...]],
     min_self_terminated_pct: float = 32.9,
     min_first_answer_pct: float = 60.5,
     restores_stopping_pct: float = 40.4,
+    require_five_lambda_grid: bool = False,
 ) -> Dict[str, Any]:
     """
-    Compare `(hcd_first_answer_pct, hcd_self_terminated_pct)` against the zero-training `K_chat` LoRA-scaling
-    curve `[(first_ans_pct_lam, self_term_pct_lam), ...]` (`Addendum 4C §2 Gate G2` / `Wave-5 §2 Demo-3 GO`).
+    Compare `(hcd_first_answer_pct, hcd_self_terminated_pct)` against the non-dominated upper Pareto envelope
+    of the zero-training `K_chat` LoRA-scaling curve (`Addendum 4C §2 Gate G2` + `Addendum 4C.1 §2`).
     """
-    if len(lora_scaling_points) < 2:
-        raise ValueError("lora_scaling_points requires at least 2 (first_answer_pct, self_terminated_pct) points.")
-    pts = sorted((float(x), float(y)) for x, y in lora_scaling_points)
     x_h = float(hcd_first_answer_pct)
     y_h = float(hcd_self_terminated_pct)
+    if not (math.isfinite(x_h) and math.isfinite(y_h) and 0.0 <= x_h <= 100.0 and 0.0 <= y_h <= 100.0):
+        raise ValueError(f"Invalid HCD accuracy coordinates ({x_h!r}, {y_h!r}); expected finite [0, 100]!")
 
-    # Evaluate piecewise-linear baseline self-terminated accuracy at x = x_h (clamped cleanly at endpoints)
-    if x_h <= pts[0][0]:
+    pts, doses = build_nondominated_upper_pareto_frontier(lora_scaling_points)
+    has_req_five = all(any(abs(d - req_d) <= 1e-5 for d in doses) for req_d in REQUIRED_FIVE_LORA_DOSES)
+    if require_five_lambda_grid and not has_req_five:
+        raise ValueError(
+            f"Gate G2 requires all 5 pre-registered LoRA scaling doses {REQUIRED_FIVE_LORA_DOSES}, got {doses}!"
+        )
+
+    if len(pts) == 1:
+        interp_y = pts[0][1]
+    elif x_h <= pts[0][0]:
         interp_y = pts[0][1]
     elif x_h >= pts[-1][0]:
         interp_y = pts[-1][1]
@@ -773,27 +865,28 @@ def evaluate_above_lora_scaling_pareto_curve(
         interp_y = pts[-1][1]
         for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
             if x0 <= x_h <= x1:
-                if abs(x1 - x0) < 1e-12:
-                    interp_y = max(y0, y1)
-                else:
-                    alpha = (x_h - x0) / (x1 - x0)
-                    interp_y = (1.0 - alpha) * y0 + alpha * y1
+                alpha = (x_h - x0) / max(x1 - x0, 1e-12)
+                interp_y = (1.0 - alpha) * y0 + alpha * y1
                 break
 
     strictly_dominating_curve_pts = [p for p in pts if p[0] >= x_h and p[1] >= y_h]
     above_curve = (y_h > interp_y) and (len(strictly_dominating_curve_pts) == 0)
     meets_st = y_h >= float(min_self_terminated_pct)
     meets_fa = x_h >= float(min_first_answer_pct)
+    dose_gate_ok = (not require_five_lambda_grid) or has_req_five
     return {
         "hcd_first_answer_pct": x_h,
         "hcd_self_terminated_pct": y_h,
+        "nondominated_upper_pareto_vertices": [list(p) for p in pts],
+        "observed_lora_doses": doses,
+        "five_lambda_grid_verified": bool(has_req_five),
         "lora_curve_self_terminated_at_matched_first_answer_pct": float(interp_y),
         "margin_above_lora_curve_pp": float(y_h - interp_y),
         "strictly_above_lora_scaling_curve": bool(above_curve),
         "meets_min_self_terminated_32p9": bool(meets_st),
         "meets_min_first_answer_60p5": bool(meets_fa),
         "qualifies_restores_stopping_40p4": bool(y_h >= float(restores_stopping_pct)),
-        "method_paper_go": bool(above_curve and meets_st and meets_fa),
+        "method_paper_go": bool(above_curve and meets_st and meets_fa and dose_gate_ok),
     }
 
 
@@ -831,6 +924,71 @@ def _collect_eos_ids_from_local_or_hub(model_path: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
+HCD_DRIVER_VERSION: str = "addendum4c_v1.3.1"
+
+
+def _train_kd_config_from_argv(tkd: Any, argv: Sequence[str]) -> Any:
+    """
+    Construct `tkd.TrainKDConfig` directly from `tkd.build_arg_parser().parse_args(list(argv))`,
+    matching locked `train_kd.py:3208-3274` field-for-field (`Opus v1.3 P0-1` & `Astra v1.3 P0-01` fix!).
+    """
+    args = tkd.build_arg_parser().parse_args(list(argv))
+    kw = dict(vars(args))
+    for neg_k, pos_k in (
+        ("no_bf16", "bf16"),
+        ("no_fp32_master_weights", "fp32_master_weights"),
+        ("no_gradient_checkpointing", "gradient_checkpointing"),
+        ("no_remap_teacher_eos", "remap_teacher_eos"),
+    ):
+        kw[pos_k] = not bool(kw.pop(neg_k))
+    tm = kw.get("target_modules")
+    kw["target_modules"] = [x.strip() for x in str(tm).split(",") if x.strip()] if tm else None
+    return tkd.TrainKDConfig(**kw)
+
+
+def verify_hcd_arm_config_file(
+    cfg_path: "Any",
+    *,
+    expected_run_id: str,
+    expected_spec_hash: str,
+    expected_weights_sha256: str,
+    expected_arm_mode: str,
+    expected_content_objective: str,
+    expected_stop_mode: str,
+    expected_mu_stop: float,
+    expected_kl_orig_coef: float,
+    expected_kd_ratio: float,
+    expected_prefix_align: bool,
+) -> bool:
+    """Cryptographically authenticate `hcd_arm_config.json` on cache hits & post-train (`Astra v1.3 P1-08`)."""
+    import json
+    from pathlib import Path
+
+    p = Path(cfg_path)
+    if not p.is_file() or p.stat().st_size == 0:
+        return False
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return (
+            isinstance(doc, dict)
+            and doc.get("hcd_driver_version") == HCD_DRIVER_VERSION
+            and doc.get("run_id") == expected_run_id
+            and str(doc.get("spec_hash") or "") == str(expected_spec_hash or "")
+            and str(doc.get("weights_sha256") or "") == str(expected_weights_sha256)
+            and doc.get("arm_mode") == expected_arm_mode
+            and doc.get("content_objective") == expected_content_objective
+            and doc.get("stop_mode") == expected_stop_mode
+            and math.isclose(float(doc.get("mu_stop", -999.0)), float(expected_mu_stop), abs_tol=1e-9)
+            and math.isclose(float(doc.get("kl_orig_coef", -999.0)), float(expected_kl_orig_coef), abs_tol=1e-9)
+            and math.isclose(float(doc.get("kd_ratio", -999.0)), float(expected_kd_ratio), abs_tol=1e-9)
+            and bool(doc.get("teacher_chat_prefix_align")) is bool(expected_prefix_align)
+            and isinstance(doc.get("union_stop_ids"), list)
+            and len(doc["union_stop_ids"]) >= 1
+        )
+    except Exception:
+        return False
+
+
 def run_train_kd_with_hcd_loss_override(
     train_kd_argv: Sequence[str],
     *,
@@ -848,11 +1006,18 @@ def run_train_kd_with_hcd_loss_override(
     so `orchestrator.py` post-export probe CE parity passes unchanged!).
     """
     import json
+    import os
     from pathlib import Path
 
     from . import train_kd as tkd
+    from .eval_harness import compute_model_dir_weights_sha256
 
-    cfg = tkd.parse_args_to_config(list(train_kd_argv))
+    cfg = _train_kd_config_from_argv(tkd, train_kd_argv)
+    if arm_mode == "hcd" and cfg.eos_kd_mode != "masked":
+        raise ValueError(
+            f"HCD requires cfg.eos_kd_mode == 'masked' so train_kd computes step-wide content-token denominators "
+            f"(got {cfg.eos_kd_mode!r}; `Opus P2-1`)"
+        )
     if explicit_stop_token_ids is not None:
         union_stops = resolve_union_stop_ids(explicit_stop_token_ids)
     else:
@@ -867,12 +1032,17 @@ def run_train_kd_with_hcd_loss_override(
 
     orig_apply_param = tkd.apply_parameterization
     orig_compute_kd = tkd.compute_chunked_kd_loss
+    orig_compute_topk = tkd.compute_offline_topk_kd_loss
     orig_count_kd_toks = tkd._count_step_kd_tokens
+    prev_disable_topk_env = os.environ.get("NEO_DISABLE_OFFLINE_TOPK")
 
     state_holder: Dict[str, Any] = {
         "cached_orig_logits": None,
         "in_orig_forward": False,
     }
+
+    def _forbid_offline_topk(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("Offline top-K KD cache bypass is prohibited inside HCD/control loss override (`Astra P1-02`)!")
 
     def _patched_apply_parameterization(model: Any, *args: Any, **kwargs: Any) -> Any:
         peft_m = orig_apply_param(model, *args, **kwargs)
@@ -945,7 +1115,7 @@ def run_train_kd_with_hcd_loss_override(
         teacher_eos_token_id: Optional[int] = None,
         **extra_kw: Any,
     ) -> DistillationLossOutput:
-        if (not torch.is_grad_enabled()) or (not student_logits.requires_grad) or teacher_logits is None:
+        if (not torch.is_grad_enabled()) or (not student_logits.requires_grad):
             state_holder["cached_orig_logits"] = None
             return orig_compute_kd(
                 student_logits,
@@ -972,8 +1142,17 @@ def run_train_kd_with_hcd_loss_override(
         if needs_orig and o_logits is None:
             raise RuntimeError(f"Missing cached orig_student_logits for HCD arm_mode={arm_mode!r} stop_mode={stop_mode!r}!")
 
+        if teacher_logits is None:
+            # Handle `kd_ratio == 0.0` two-channel HCD (`CE_C + L_stop`) without falling back to full-vocab CE (`Astra P1-02`)!
+            if float(kd_ratio) > 0.0:
+                raise RuntimeError(f"Missing teacher_logits during gradient step with kd_ratio={kd_ratio} > 0!")
+            t_use = torch.zeros_like(student_logits).detach()
+            eff_t_labels = None
+        else:
+            t_use = teacher_logits
+            eff_t_labels = teacher_labels
+
         s_use = student_logits
-        t_use = teacher_logits
         o_use = o_logits
         if s_use.size(-1) != t_use.size(-1):
             if vocab_policy != "truncate_shared":
@@ -985,7 +1164,8 @@ def run_train_kd_with_hcd_loss_override(
                 o_use = o_use[..., :v_min]
 
         if (
-            cfg.remap_teacher_eos
+            teacher_logits is not None
+            and cfg.remap_teacher_eos
             and student_eos_token_id is not None
             and teacher_eos_token_id is not None
             and int(student_eos_token_id) != int(teacher_eos_token_id)
@@ -995,12 +1175,16 @@ def run_train_kd_with_hcd_loss_override(
             t_use = remap_teacher_eos_logits(t_use, int(student_eos_token_id), int(teacher_eos_token_id))
 
         active_stops = tuple(sid for sid in union_stops if sid < s_use.size(-1))
+        # Non-HCD controls (`standard_kd`, `jsd_0p1`, `simpleopd_mask_kl`, `c2_top10_stop_anchor`) sum KD over ALL
+        # valid tokens, so their step-wide content denominator MUST be `total_valid_tokens_in_step` (`Astra v1.3 P1-01` fix!).
+        step_cont_denom = total_kd_tokens_in_step if arm_mode == "hcd" else total_valid_tokens_in_step
+
         hcd_out = compute_hcd_or_control_loss(
             s_use,
             labels,
             t_use,
             stop_token_ids=active_stops,
-            teacher_labels=teacher_labels,
+            teacher_labels=eff_t_labels,
             orig_student_logits=o_use,
             arm_mode=arm_mode,
             content_objective=content_objective,
@@ -1014,45 +1198,64 @@ def run_train_kd_with_hcd_loss_override(
             ignore_index=int(ignore_index),
             shift_inputs=True,
             total_valid_tokens_in_step=total_valid_tokens_in_step,
-            total_content_tokens_in_step=total_kd_tokens_in_step,
+            total_content_tokens_in_step=step_cont_denom,
             loss_scale=float(loss_scale),
         )
-        assert hcd_out.ce_sum is not None and hcd_out.kd_sum is not None
+        # Scale logged `ce_sum` / `kd_sum` to `valid_tokens` so `train_kd.py:2865-2866` (`step_ce / total_step_tokens`)
+        # logs exact per-token normalized `ce_loss` and `kd_loss` (`Astra` math note 3).
+        vtok_f = float(hcd_out.valid_tokens)
+        logged_ce_sum = (hcd_out.ce_loss * vtok_f).detach()
+        logged_kd_sum = ((hcd_out.content_loss + hcd_out.stop_loss) * vtok_f).detach()
         return DistillationLossOutput(
             loss=hcd_out.loss,
             ce_loss=hcd_out.ce_loss,
             kd_loss=(hcd_out.content_loss + hcd_out.stop_loss).detach(),
             valid_tokens=hcd_out.valid_tokens,
-            ce_sum=hcd_out.ce_sum,
-            kd_sum=hcd_out.kd_sum,
-            kd_tokens=hcd_out.content_tokens,
+            ce_sum=logged_ce_sum,
+            kd_sum=logged_kd_sum,
+            kd_tokens=(hcd_out.content_tokens if arm_mode == "hcd" else hcd_out.valid_tokens),
         )
 
+    os.environ["NEO_DISABLE_OFFLINE_TOPK"] = "1"
     tkd.apply_parameterization = _patched_apply_parameterization  # type: ignore[assignment]
     tkd.compute_chunked_kd_loss = _patched_compute_chunked_kd_loss  # type: ignore[assignment]
+    tkd.compute_offline_topk_kd_loss = _forbid_offline_topk  # type: ignore[assignment]
     tkd._count_step_kd_tokens = _patched_count_step_kd_tokens  # type: ignore[assignment]
     try:
         res = tkd.run_training(cfg)
     finally:
         tkd.apply_parameterization = orig_apply_param  # type: ignore[assignment]
         tkd.compute_chunked_kd_loss = orig_compute_kd  # type: ignore[assignment]
+        tkd.compute_offline_topk_kd_loss = orig_compute_topk  # type: ignore[assignment]
         tkd._count_step_kd_tokens = orig_count_kd_toks  # type: ignore[assignment]
+        if prev_disable_topk_env is None:
+            os.environ.pop("NEO_DISABLE_OFFLINE_TOPK", None)
+        else:
+            os.environ["NEO_DISABLE_OFFLINE_TOPK"] = prev_disable_topk_env
 
-    out_d = Path(cfg.output_dir)
-    hcd_meta = {
-        "run_id": cfg.run_id,
-        "spec_hash": cfg.spec_hash,
-        "hcd_driver_version": "addendum4c_v1.3",
-        "arm_mode": arm_mode,
-        "content_objective": content_objective,
-        "stop_mode": stop_mode,
-        "mu_stop": float(mu_stop),
-        "kl_orig_coef": float(kl_orig_coef),
-        "kd_ratio": float(cfg.kd_ratio),
-        "teacher_chat_prefix_align": bool(cfg.teacher_chat_prefix_align),
-        "union_stop_ids": list(union_stops),
-    }
-    (out_d / "hcd_arm_config.json").write_text(json.dumps(hcd_meta, indent=2) + "\n", encoding="utf-8")
+    is_main_rank = (not torch.distributed.is_available()) or (not torch.distributed.is_initialized()) or (torch.distributed.get_rank() == 0)
+    if is_main_rank:
+        out_d = Path(cfg.output_dir)
+        w_file = out_d / "adapter_weights.safetensors"
+        w_sha = compute_model_dir_weights_sha256(w_file) if w_file.is_file() else ""
+        hcd_meta = {
+            "run_id": cfg.run_id,
+            "spec_hash": cfg.spec_hash or "",
+            "weights_sha256": w_sha,
+            "hcd_driver_version": HCD_DRIVER_VERSION,
+            "arm_mode": arm_mode,
+            "content_objective": content_objective,
+            "stop_mode": stop_mode,
+            "mu_stop": float(mu_stop),
+            "kl_orig_coef": float(kl_orig_coef),
+            "kd_ratio": float(cfg.kd_ratio),
+            "teacher_chat_prefix_align": bool(cfg.teacher_chat_prefix_align),
+            "union_stop_ids": list(union_stops),
+        }
+        cfg_dst = out_d / "hcd_arm_config.json"
+        cfg_tmp = out_d / f".hcd_arm_config.json.tmp_{os.getpid()}"
+        cfg_tmp.write_text(json.dumps(hcd_meta, indent=2) + "\n", encoding="utf-8")
+        os.replace(str(cfg_tmp), str(cfg_dst))
     return res
 
 

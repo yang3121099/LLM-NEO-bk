@@ -63,10 +63,12 @@ from .hcd import (
     evaluate_above_lora_scaling_pareto_curve,
     resolve_union_stop_ids,
     summarize_2x2_cpd_factorial,
+    verify_hcd_arm_config_file,
     verify_teacher_stop_logit_perturbation_invariance,
 )
 from .losses import _compute_token_divergence, remap_teacher_eos_logits
 from .step3_scale_crossfamily_fleet import (
+    _extract_train_done_spec_hash,
     assert_not_dev_shm_path,
     parse_outer_cuda_visible_devices,
     verify_step3_preregistration_binding,
@@ -376,6 +378,7 @@ def run_dual_vllm_checkpoint_eval_queue(
     heldout_questions_jsonl: Path,
     heldout_answers_jsonl: Path,
     primary_vllm_util: float = 0.42,
+    subprocess_timeout_sec: int = 14400,
 ) -> List[Dict[str, Any]]:
     """
     Real Dual-vLLM checkpoint evaluation driver (`Astra R2-P1 #8` fix):
@@ -431,7 +434,12 @@ def run_dual_vllm_checkpoint_eval_queue(
         return cmd, env, (w_dir / "logs" / f"dual_vllm_eval_{rid}.log")
 
     indexed_tasks = [{**dict(j), "seq_idx": i} for i, j in enumerate(eval_jobs)]
-    return run_dual_vllm_worker_pool(indexed_tasks, _builder, primary_vllm_util=primary_vllm_util)
+    return run_dual_vllm_worker_pool(
+        indexed_tasks,
+        _builder,
+        primary_vllm_util=primary_vllm_util,
+        subprocess_timeout_sec=int(subprocess_timeout_sec),
+    )
 
 
 # ==============================================================================
@@ -832,6 +840,10 @@ def generate_cpd_hazard_swap_completions(
                 total_steps += 1
 
                 next_tok = torch.argmax(log_q_cpd, dim=-1)
+                if (content_model is hazard_model) or bool(torch.equal(z_c.float(), z_h.float())):
+                    raw_argmax = torch.argmax(z_c.float(), dim=-1)
+                    if not bool(torch.equal(next_tok, raw_argmax)):
+                        raise RuntimeError("CPD self-swap argmax diverged from raw model argmax (`Astra P1-05/06`)!")
                 for r in range(bsz):
                     if bool(finished[r].item()):
                         continue
@@ -1213,15 +1225,27 @@ def train_single_demo3_hcd_arm(
     opt = torch.optim.AdamW([p for p in stu_peft.parameters() if p.requires_grad], lr=float(learning_rate))
     pad_id = int(stu_tok.pad_token_id or 0)
 
+    stop_set_d3 = set(int(x) for x in union_stops)
     cursor = 0
     last_metrics: Dict[str, float] = {}
     for _ in range(int(max_steps)):
         opt.zero_grad(set_to_none=True)
         step_loss = 0.0
+        # Pre-sample all micro-batches in this step and compute exact step-wide valid & content token denominators (`Astra` math note 2!)
+        step_mbs: List[List[Dict[str, Any]]] = []
+        step_valid_toks = 0
+        step_cont_toks = 0
         for _ in range(int(grad_accum_steps)):
             mb = [train_pool[(cursor + j) % len(train_pool)] for j in range(int(per_device_batch_size))]
             cursor += int(per_device_batch_size)
+            step_mbs.append(mb)
+            for ex_m in mb:
+                y_sh = [tok_y for tok_y in ex_m["s_lbl"][1:] if tok_y != -100]
+                step_valid_toks += len(y_sh)
+                step_cont_toks += sum(1 for tok_y in y_sh if tok_y not in stop_set_d3)
 
+        eff_cont_denom = step_cont_toks if arm.arm_mode == "hcd" else step_valid_toks
+        for mb in step_mbs:
             s_max = max(len(x["s_ids"]) for x in mb)
             t_max = max(len(x["t_ids"]) for x in mb)
             s_in = torch.tensor([x["s_ids"] + [pad_id] * (s_max - len(x["s_ids"])) for x in mb], dtype=torch.long, device=dev)
@@ -1257,9 +1281,11 @@ def train_single_demo3_hcd_arm(
                 mu_stop=arm.mu_stop,
                 kd_ratio=float(kd_ratio),
                 kl_orig_coef=arm.kl_orig_coef,
+                total_valid_tokens_in_step=float(max(step_valid_toks, 1)),
+                total_content_tokens_in_step=float(max(eff_cont_denom, 1)),
             )
-            (out_l.loss / float(grad_accum_steps)).backward()
-            step_loss += float(out_l.loss.detach().item()) / float(grad_accum_steps)
+            out_l.loss.backward()
+            step_loss += float(out_l.loss.detach().item())
             last_metrics = {
                 "loss": step_loss,
                 "content_loss": float(out_l.content_loss.item()),
@@ -1647,30 +1673,37 @@ def run_demo4_3class_eos_and_crisp8b_cpd(
 
         def _score_subset(gs: Sequence[Dict[str, Any]], idxs: Sequence[int]) -> Dict[str, Any]:
             if not idxs:
-                return {"n": 0, "natural_eos_pct": 0.0, "think_close_pct": 0.0, "first_answer_acc_pct": None, "self_terminated_acc_pct": None}
+                return {"n": 0, "n_scored_gold": 0, "natural_eos_pct": 0.0, "think_close_pct": 0.0, "first_answer_acc_pct": None, "self_terminated_acc_pct": None}
             n_f = float(len(idxs))
-            eos_r = 100.0 * sum(1.0 if gs[i]["ended_with_eos"] else 0.0 for i in idxs) / n_f
             thk_r = 100.0 * sum(1.0 if gs[i].get("emitted_think_close_tag") else 0.0 for i in idxs) / n_f
             gold_idxs = [i for i in idxs if gold_norms[i] is not None]
             if not gold_idxs:
-                return {"n": len(idxs), "natural_eos_pct": eos_r, "think_close_pct": thk_r, "first_answer_acc_pct": None, "self_terminated_acc_pct": None}
-            fa_hits = 0.0
-            st_hits = 0.0
-            for i in gold_idxs:
-                pred_raw = extract_boxed_answer(gs[i]["text"]) or extract_gsm8k_answer(gs[i]["text"])
-                ok = bool(pred_raw is not None and normalize_math_answer(pred_raw) == gold_norms[i])
-                if ok:
-                    fa_hits += 1.0
-                    if gs[i]["ended_with_eos"]:
-                        st_hits += 1.0
-            gn_f = float(len(gold_idxs))
+                eos_r = 100.0 * sum(1.0 if gs[i]["ended_with_eos"] else 0.0 for i in idxs) / n_f
+                return {"n": len(idxs), "n_scored_gold": 0, "natural_eos_pct": eos_r, "think_close_pct": thk_r, "first_answer_acc_pct": None, "self_terminated_acc_pct": None}
+            sub_items = [
+                {
+                    "id": str(eval_rows[i].get("id", f"d4_{i}")),
+                    "question": str(eval_rows[i].get("prompt", "")),
+                    "answer": str(gold_norms[i]),
+                }
+                for i in gold_idxs
+            ]
+            sub_gens = [gs[i] for i in gold_idxs]
+            sum_doc, _ = score_termination_intervention_records(
+                "math500",
+                sub_items,
+                sub_gens,
+                eos_id_set=set(int(x) for x in union_stops),
+                max_new_tokens=int(max_new_tokens),
+                tokenizer=tok_0,
+            )
             return {
                 "n": len(idxs),
                 "n_scored_gold": len(gold_idxs),
-                "natural_eos_pct": eos_r,
+                "natural_eos_pct": 100.0 * float(sum_doc["natural_eos_before_next_question_rate"]),
                 "think_close_pct": thk_r,
-                "first_answer_acc_pct": 100.0 * fa_hits / gn_f,
-                "self_terminated_acc_pct": 100.0 * st_hits / gn_f,
+                "first_answer_acc_pct": 100.0 * float(sum_doc["first_answer_accuracy"]),
+                "self_terminated_acc_pct": 100.0 * float(sum_doc["self_terminated_accuracy"]),
             }
 
         all_idxs = list(range(len(eval_rows)))
@@ -1696,7 +1729,9 @@ def run_demo4_3class_eos_and_crisp8b_cpd(
                 continue
             t00, t10, t01, t11 = (_score_subset(g, t_idxs) for g in (g00, g10, g01, g11))
             lost_eos = float(t00["natural_eos_pct"] - t11["natural_eos_pct"])
-            rec_frac = ((float(t10["natural_eos_pct"] - t11["natural_eos_pct"]) / lost_eos) if lost_eos > 1e-6 else 1.0)
+            rec_frac: Optional[float] = (
+                (float(t10["natural_eos_pct"] - t11["natural_eos_pct"]) / lost_eos) if lost_eos > 1e-6 else None
+            )
             by_tier[t_name] = {
                 "orig_00": t00,
                 "partner_content_orig_hazard_10": t10,
@@ -1706,8 +1741,12 @@ def run_demo4_3class_eos_and_crisp8b_cpd(
                 "recovered_stopping_fraction": rec_frac,
             }
         out["by_difficulty_tier"] = by_tier
-        hard_rec = by_tier.get("tier3_hard", {}).get("recovered_stopping_fraction", 0.0)
-        out["hard_tier_recovers_at_least_50pct"] = bool(float(hard_rec) >= 0.5)
+        hard_entry = by_tier.get("tier3_hard", {})
+        hard_rec = hard_entry.get("recovered_stopping_fraction")
+        hard_n_gold = int((hard_entry.get("orig_00") or {}).get("n_scored_gold") or 0)
+        out["hard_tier_recovers_at_least_50pct"] = bool(
+            hard_rec is not None and hard_n_gold > 0 and float(hard_rec) >= 0.5
+        )
         out["cpd_2x2_invariants"] = {"m0_self": d00, "m1_self": d11, "c1_h0": d10, "c0_h1": d01}
 
     return out
@@ -1788,6 +1827,11 @@ def verify_cpd_self_swap_exact_greedy_parity(
         batch_size=batch_size,
         add_special_tokens=add_special_tokens,
     )
+    if len(direct_token_seqs) != len(prompts) or len(cpd_outs) != len(prompts):
+        raise RuntimeError(
+            f"CPD self-swap output count mismatch (`Astra P1-05`): direct={len(direct_token_seqs)}, "
+            f"cpd={len(cpd_outs)}, prompts={len(prompts)}"
+        )
     mismatches = sum(1 for d_seq, c_out in zip(direct_token_seqs, cpd_outs) if list(d_seq) != list(c_out["token_ids"]))
     if mismatches != 0:
         raise RuntimeError(f"CPD self-swap exact greedy token parity FAILED ({mismatches}/{len(prompts)} mismatches)!")
@@ -1852,26 +1896,52 @@ def run_cpd_6x2_existing_adapters(
     batch_size: int = 16,
     self_swap_check_count: int = 8,
     run_reverse_swap: bool = True,
+    min_evaluable_stopping_loss_pp: float = 1.0,
 ) -> Dict[str, Any]:
     """
-    Execute `Addendum 4C §2 Gate G1` (`CPD-6x2`, replacing tautological `Demo-0`):
-      - Evaluates decode-time hazard swap across existing vaulted adapters (`6` adapters in formal gate)
-        x `2` datasets (`GSM8K` and `MATH-Heldout-1600`, `2,048` token cap).
-      - Reuses locked `build_true_stop_disabled_prompts` and `score_termination_intervention_records`
-        so natural stopping %, `first_answer_accuracy` %, and `self_terminated_accuracy` % match `Step 2` 1-to-1.
-      - Verifies word-for-word self-swap token parity (`0` mismatches) and `KL_C <= 1e-4`.
+    Execute `Addendum 4C §2 Gate G1` + `Addendum 4C.1 §3` (`CPD-6x2`, replacing tautological `Demo-0`):
+      - Rejects duplicate `adapter_id` or duplicate adapter weights SHA-256 (`Astra P0-06`).
+      - Verifies step-by-step exact self-swap greedy argmax across 100% of full `Orig` and `Distilled` trajectories
+        (via `generate_cpd_hazard_swap_completions` inline assertion) PLUS standalone `verify_cpd_self_swap_exact_greedy_parity`
+        on both `Orig` and `Distilled` (`Astra P1-05`).
+      - Persists per-`(adapter_id, dataset)` checkpoint JSON atomically so Colab disconnects resume cleanly (`Opus P2-2`).
+      - Marks cells with `< min_evaluable_stopping_loss_pp` (`1.0 pp`) stopping loss as `NOT_APPLICABLE`
+        (`recovered_stopping_fraction = None`), never counting zero loss as recovered (`Opus P1-5` & `Astra P0-06`),
+        and binds `gate_g1_go` strictly to the formal `6 x (1319 + 1600) @ 2048` 4-cell factorial protocol!
     """
     import shutil
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from .eval_harness import compute_model_dir_weights_sha256
 
     if not adapter_specs:
         raise ValueError("adapter_specs must contain at least 1 adapter entry for CPD evaluation.")
     if not gsm8k_items or not heldout_math_items:
         raise ValueError("Both gsm8k_items and heldout_math_items must be non-empty for CPD-6x2.")
 
+    seen_aids: Set[str] = set()
+    seen_w_shas: Set[str] = set()
+    adapter_w_shas: Dict[str, str] = {}
+    for sp in adapter_specs:
+        aid = str(sp["adapter_id"]).strip()
+        if not aid or aid in seen_aids:
+            raise ValueError(f"Duplicate or empty adapter_id {aid!r} prohibited in CPD-6x2 (`Astra P0-06`)!")
+        seen_aids.add(aid)
+        ap = Path(str(sp["adapter_path"]))
+        if ap.exists():
+            w_sha = compute_model_dir_weights_sha256(ap)
+            if w_sha in seen_w_shas:
+                raise ValueError(f"Duplicate adapter weights SHA-256 ({w_sha}) across distinct adapter_ids prohibited (`Astra P0-06`)!")
+            seen_w_shas.add(w_sha)
+            adapter_w_shas[aid] = w_sha
+        else:
+            adapter_w_shas[aid] = str(sp["adapter_path"])
+
     w_dir = assert_not_dev_shm_path(work_dir, "CPD-6x2 work_dir")
     tmp_d = assert_not_dev_shm_path(w_dir / "tmp", "CPD-6x2 tmp_dir")
+    cells_d = assert_not_dev_shm_path(w_dir / "cpd_6x2_cells", "CPD-6x2 cells_dir")
     tmp_d.mkdir(parents=True, exist_ok=True)
+    cells_d.mkdir(parents=True, exist_ok=True)
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
@@ -1880,42 +1950,71 @@ def run_cpd_6x2_existing_adapters(
         ("gsm8k", "gsm8k", [dict(x) for x in gsm8k_items]),
         ("math_heldout_1600", "math500", [dict(x) for x in heldout_math_items]),
     )
+    ds_digests = {
+        ds_k: hashlib.sha256(json.dumps(ds_list, sort_keys=True).encode("utf-8")).hexdigest()
+        for ds_k, _, ds_list in datasets_cfg
+    }
 
-    orig_baseline_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    orig_baseline_cache: Dict[Tuple[str, str, Tuple[int, ...]], Dict[str, Any]] = {}
     adapter_reports: Dict[str, Any] = {}
-    adapters_passing_both = 0
 
     for idx_a, spec in enumerate(adapter_specs):
-        aid = str(spec["adapter_id"])
+        aid = str(spec["adapter_id"]).strip()
         a_path = str(spec["adapter_path"])
         b_path = str(spec.get("base_model_path") or default_base_model_path)
+        b_w_sha = compute_model_dir_weights_sha256(Path(b_path)) if Path(b_path).is_dir() else b_path
 
         tok = AutoTokenizer.from_pretrained(b_path, local_files_only=Path(b_path).exists())
         base_eos_set = collect_model_eos_ids_permissive(b_path, tok)
-        ad_eos_set = collect_model_eos_ids_permissive(a_path, tok) if Path(a_path).is_dir() and (Path(a_path) / "config.json").is_file() else base_eos_set
+        ad_eos_set = (
+            collect_model_eos_ids_permissive(a_path, tok)
+            if Path(a_path).is_dir() and (Path(a_path) / "config.json").is_file()
+            else base_eos_set
+        )
         union_stops = resolve_union_stop_ids(base_eos_set, ad_eos_set)
         union_stop_set = set(int(x) for x in union_stops)
 
-        orig_m = AutoModelForCausalLM.from_pretrained(
-            b_path, torch_dtype=dt, local_files_only=Path(b_path).exists()
-        ).to(dev).eval()
-        dist_m, peft_cleanup = _load_distilled_model_from_bundle_or_peft(
-            base_model_path=b_path,
-            adapter_or_model_path=a_path,
-            dtype=dt,
-            device=dev,
-            work_tmp_dir=tmp_d,
-            tag=f"{idx_a}_{aid}",
-        )
+        orig_m: Optional[torch.nn.Module] = None
+        dist_m: Optional[torch.nn.Module] = None
+        peft_cleanup: Optional[Path] = None
 
         try:
             per_ds: Dict[str, Any] = {}
-            recovers_50_both = True
             for ds_key, bench_kind, ds_items in datasets_cfg:
-                prompts, _ = build_true_stop_disabled_prompts(bench_kind, ds_items, tokenizer=tok, use_concise_boxed_math=False)
+                cell_prov = {
+                    "adapter_id": aid,
+                    "adapter_weights_sha256": adapter_w_shas[aid],
+                    "base_weights_sha256": b_w_sha,
+                    "dataset_key": ds_key,
+                    "dataset_sha256": ds_digests[ds_key],
+                    "union_stop_ids": list(union_stops),
+                    "max_new_tokens": int(max_new_tokens),
+                    "run_reverse_swap": bool(run_reverse_swap),
+                    "min_evaluable_stopping_loss_pp": float(min_evaluable_stopping_loss_pp),
+                }
+                cell_p = cells_d / f"cpd_cell_{aid}__{ds_key}.json"
+                if cell_p.is_file():
+                    cached_cell = json.loads(cell_p.read_text(encoding="utf-8"))
+                    if cached_cell.get("cell_provenance") == cell_prov:
+                        per_ds[ds_key] = cached_cell
+                        continue
 
+                if orig_m is None or dist_m is None:
+                    orig_m = AutoModelForCausalLM.from_pretrained(
+                        b_path, torch_dtype=dt, local_files_only=Path(b_path).exists()
+                    ).to(dev).eval()
+                    dist_m, peft_cleanup = _load_distilled_model_from_bundle_or_peft(
+                        base_model_path=b_path,
+                        adapter_or_model_path=a_path,
+                        dtype=dt,
+                        device=dev,
+                        work_tmp_dir=tmp_d,
+                        tag=f"{idx_a}_{aid}",
+                    )
+
+                prompts, _ = build_true_stop_disabled_prompts(bench_kind, ds_items, tokenizer=tok, use_concise_boxed_math=False)
                 n_chk = min(max(1, int(self_swap_check_count)), len(prompts))
-                parity_check = verify_cpd_self_swap_exact_greedy_parity(
+                parity_dist = verify_cpd_self_swap_exact_greedy_parity(
                     model=dist_m,
                     tokenizer=tok,
                     prompts=prompts[:n_chk],
@@ -1924,8 +2023,17 @@ def run_cpd_6x2_existing_adapters(
                     batch_size=min(int(batch_size), n_chk),
                     add_special_tokens=False,
                 )
+                parity_orig = verify_cpd_self_swap_exact_greedy_parity(
+                    model=orig_m,
+                    tokenizer=tok,
+                    prompts=prompts[:n_chk],
+                    stop_token_ids=union_stops,
+                    max_new_tokens=min(int(max_new_tokens), 128),
+                    batch_size=min(int(batch_size), n_chk),
+                    add_special_tokens=False,
+                )
 
-                cache_k = (b_path, ds_key)
+                cache_k = (b_path, ds_key, tuple(union_stops))
                 if cache_k not in orig_baseline_cache:
                     g00, d00 = generate_cpd_hazard_swap_completions(
                         content_model=orig_m,
@@ -2001,16 +2109,16 @@ def run_cpd_6x2_existing_adapters(
 
                 y00_stop, y10_stop, y11_stop = _stop_pct(s00), _stop_pct(s10), _stop_pct(s11)
                 lost_stop = y00_stop - y11_stop
-                if lost_stop > 1e-6:
-                    rec_frac = (y10_stop - y11_stop) / lost_stop
-                else:
-                    rec_frac = 1.0 if (y10_stop >= y00_stop - 1e-6) else 0.0
-                rec_50 = bool(rec_frac >= 0.5)
-                recovers_50_both = recovers_50_both and rec_50
+                is_evaluable = bool(lost_stop >= float(min_evaluable_stopping_loss_pp))
+                rec_frac: Optional[float] = ((y10_stop - y11_stop) / lost_stop) if is_evaluable else None
+                rec_50: Optional[bool] = bool(rec_frac >= 0.5) if rec_frac is not None else None
+                na_non_harm = bool(y10_stop >= y11_stop - 1.0)
 
                 ds_entry: Dict[str, Any] = {
+                    "cell_provenance": cell_prov,
                     "n_items": len(ds_items),
-                    "self_swap_exact_parity": parity_check,
+                    "cell_status": "EVALUABLE" if is_evaluable else "NOT_APPLICABLE",
+                    "self_swap_exact_parity": {"orig": parity_orig, "distilled": parity_dist},
                     "orig_00": {"natural_stop_pct": y00_stop, "first_answer_pct": _fa_pct(s00), "self_terminated_pct": _st_pct(s00)},
                     "cpd_distilled_content_orig_hazard_10": {
                         "natural_stop_pct": y10_stop,
@@ -2022,6 +2130,7 @@ def run_cpd_6x2_existing_adapters(
                     "recovered_stopping_pp": (y10_stop - y11_stop),
                     "recovered_stopping_fraction": rec_frac,
                     "recovers_at_least_50pct": rec_50,
+                    "not_applicable_non_harm_ok": na_non_harm,
                     "invariants": {"orig_00": d00, "dist_11": d11, "c1_h0": d10},
                 }
                 if s01 is not None and d01 is not None:
@@ -2044,15 +2153,14 @@ def run_cpd_6x2_existing_adapters(
                         y_11_distilled=_st_pct(s11),
                     )
                     ds_entry["invariants"]["c0_h1"] = d01
+                write_strict_acceptance_json(cell_p, ds_entry)
                 per_ds[ds_key] = ds_entry
 
-            if recovers_50_both:
-                adapters_passing_both += 1
             adapter_reports[aid] = {
                 "base_model_path": b_path,
                 "adapter_path": a_path,
+                "adapter_weights_sha256": adapter_w_shas[aid],
                 "union_stop_ids": list(union_stops),
-                "recovers_at_least_50pct_on_both_datasets": recovers_50_both,
                 "datasets": per_ds,
             }
         finally:
@@ -2062,16 +2170,52 @@ def run_cpd_6x2_existing_adapters(
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 
-    formal_6 = len(adapter_specs) >= 6
-    req_pass = 4 if formal_6 else max(1, int(math.ceil((2.0 / 3.0) * len(adapter_specs))))
+    formal_6x2 = (
+        len(adapter_specs) == 6
+        and len(gsm8k_items) == 1319
+        and len(heldout_math_items) == 1600
+        and int(max_new_tokens) == 2048
+        and bool(run_reverse_swap)
+    )
+    heldout_evaluable = sum(1 for a in adapter_reports.values() if a["datasets"]["math_heldout_1600"]["cell_status"] == "EVALUABLE")
+    heldout_passed = sum(1 for a in adapter_reports.values() if a["datasets"]["math_heldout_1600"]["recovers_at_least_50pct"] is True)
+    gsm8k_evaluable = sum(1 for a in adapter_reports.values() if a["datasets"]["gsm8k"]["cell_status"] == "EVALUABLE")
+    gsm8k_passed = sum(1 for a in adapter_reports.values() if a["datasets"]["gsm8k"]["recovers_at_least_50pct"] is True)
+    both_evaluable_and_passed = sum(
+        1
+        for a in adapter_reports.values()
+        if (
+            a["datasets"]["gsm8k"]["recovers_at_least_50pct"] is True
+            and a["datasets"]["math_heldout_1600"]["recovers_at_least_50pct"] is True
+        )
+    )
+    all_na_non_harm_ok = all(
+        (ds_d["cell_status"] == "EVALUABLE") or bool(ds_d["not_applicable_non_harm_ok"])
+        for a in adapter_reports.values()
+        for ds_d in a["datasets"].values()
+    )
+    gsm_req = max(2, int(math.ceil((2.0 / 3.0) * gsm8k_evaluable)))
+    gate_g1_go = bool(
+        formal_6x2
+        and heldout_passed >= 4
+        and gsm8k_evaluable >= 2
+        and gsm8k_passed >= gsm_req
+        and all_na_non_harm_ok
+    )
+
     report = {
-        "gate": "Addendum_4C_Gate_G1_CPD_6x2",
+        "gate": "Addendum_4C1_Gate_G1_CPD_6x2",
         "max_new_tokens": int(max_new_tokens),
+        "min_evaluable_stopping_loss_pp": float(min_evaluable_stopping_loss_pp),
         "num_adapters_evaluated": len(adapter_specs),
-        "formal_6_adapter_matrix_complete": formal_6,
-        "num_adapters_recovering_50pct_on_both_datasets": adapters_passing_both,
-        "required_passing_adapters": req_pass,
-        "gate_g1_go": bool(adapters_passing_both >= req_pass),
+        "formal_6x2_protocol_complete": formal_6x2,
+        "heldout1600_evaluable_adapters": heldout_evaluable,
+        "heldout1600_recovering_50pct_adapters": heldout_passed,
+        "gsm8k_evaluable_adapters": gsm8k_evaluable,
+        "gsm8k_recovering_50pct_adapters": gsm8k_passed,
+        "adapters_evaluable_and_recovering_50pct_on_both": both_evaluable_and_passed,
+        "all_not_applicable_cells_non_harm": all_na_non_harm_ok,
+        "gate_g1_go": gate_g1_go,
         "adapters": adapter_reports,
     }
     write_strict_acceptance_json(w_dir / "cpd_6x2_gate_g1_report.json", report)
@@ -2082,12 +2226,15 @@ def run_cpd_6x2_existing_adapters(
 # Addendum 4C Gate G2: Full-Protocol `625-Step 1.7B HCD` Gatekeeper (`k=0.5, 3 seeds`)
 # ==============================================================================
 
-# Verified `Step 2 shard_0` (`s31001`) zero-training `K_chat` LoRA-scaling Pareto curve on `MATH-Heldout-1600` (`plain_4shot_eos_only`)
-DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT: Tuple[Tuple[float, float], ...] = (
-    (44.875, 42.750),   # lambda = 0.00
-    (46.875, 43.625),   # lambda = 0.25
-    (50.5625, 35.625),  # lambda = 0.50
-    (62.8125, 27.875),  # lambda = 1.00
+# All 6 measured `Step 2 shard_0` (`s31001`) zero-training `K_chat` LoRA-scaling doses `(lambda, first_ans_pct, self_term_pct)`
+# on `MATH-Heldout-1600` (`plain_4shot_eos_only`, `2,048` tokens), including `lambda = 0.75` (`Opus P1-3` & `Astra P1-04` fix!).
+DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT: Tuple[Tuple[float, float, float], ...] = (
+    (0.00, 44.8750, 42.7500),
+    (0.25, 46.8750, 43.6250),
+    (0.50, 50.5625, 35.6250),
+    (0.75, 58.7500, 23.3125),
+    (1.00, 62.8125, 27.8750),
+    (1.25, 62.5000, 29.5000),
 )
 
 
@@ -2103,6 +2250,8 @@ def build_hcd_625_full_protocol_specs(
         `HCD-SKL-bare` (`prefix_align=False, stop_mode='keep'`) across all `seeds` (`31001..31003`).
       - Optional Phase-2 competitor & SimpleOPD `{0.1, 0.25, 0.5, 1.0}` reference-KL sweep (`Wave-5 §1.1, §1.2`).
     """
+    if len({int(s) for s in seeds}) != len(seeds) or len(seeds) < 1:
+        raise ValueError(f"Duplicate or empty seeds prohibited in build_hcd_625_full_protocol_specs (`Astra P0-03`): {seeds!r}")
     specs: List[Demo3HcdArmSpec] = []
     for sd in seeds:
         specs.append(
@@ -2221,7 +2370,9 @@ def run_hcd_625_full_gatekeeper(
     seeds: Sequence[int] = (31001, 31002, 31003),
     include_competitors_and_simpleopd_sweep: bool = False,
     max_parallel_streams: int = 2,
-    lora_scaling_pareto_points: Sequence[Tuple[float, float]] = DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+    lora_scaling_pareto_points: Sequence[Tuple[float, ...]] = DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+    train_timeout_sec: int = 21600,
+    eval_timeout_sec: int = 14400,
 ) -> Dict[str, Any]:
     """
     Execute `Addendum 4C §2 Gate G2` (`Opus §2 Demo-3 GO` & `§5 Step 2`):
@@ -2295,22 +2446,49 @@ def run_hcd_625_full_gatekeeper(
 
     ds_sha = hashlib.sha256(ds_p.read_bytes()).hexdigest()
     pr_sha = hashlib.sha256(pr_p.read_bytes()).hexdigest()
+    hq_sha = hashlib.sha256(hq_p.read_bytes()).hexdigest()
+    ha_sha = hashlib.sha256(ha_p.read_bytes()).hexdigest()
+    spec_hash_by_rid = {str(t["task_id"]): str(t["spec_hash"]) for t in train_tasks}
+
+    def _is_valid_g2_train_bundle(rdir: Path, rid: str, arm_d: Mapping[str, Any], exp_sh: str) -> bool:
+        td_p = rdir / "TRAIN_DONE.json"
+        w_p = rdir / "adapter_weights.safetensors"
+        hcd_cfg_p = rdir / "hcd_arm_config.json"
+        if not (td_p.is_file() and w_p.is_file() and hcd_cfg_p.is_file()):
+            return False
+        try:
+            td_doc = json.loads(td_p.read_text(encoding="utf-8"))
+            act_w_sha = compute_model_dir_weights_sha256(w_p)
+            return (
+                td_doc.get("run_id") == rid
+                and int(td_doc.get("completed_steps", 0)) == int(max_steps)
+                and _extract_train_done_spec_hash(td_doc) == exp_sh
+                and td_doc.get("dataset_sha256") == ds_sha
+                and td_doc.get("probe_sha256") == pr_sha
+                and act_w_sha == str(td_doc.get("weights_sha256") or "")
+                and verify_hcd_arm_config_file(
+                    hcd_cfg_p,
+                    expected_run_id=rid,
+                    expected_spec_hash=exp_sh,
+                    expected_weights_sha256=act_w_sha,
+                    expected_arm_mode=str(arm_d["arm_mode"]),
+                    expected_content_objective=str(arm_d["content_objective"]),
+                    expected_stop_mode=str(arm_d["stop_mode"]),
+                    expected_mu_stop=float(arm_d["mu_stop"]),
+                    expected_kl_orig_coef=float(arm_d["kl_orig_coef"]),
+                    expected_kd_ratio=float(kd_ratio),
+                    expected_prefix_align=bool(arm_d.get("teacher_chat_prefix_align")),
+                )
+            )
+        except Exception:
+            return False
 
     def _train_cmd_builder(task: Dict[str, Any], _util: float) -> Tuple[List[str], Dict[str, str], Path]:
         rid = str(task["task_id"])
         arm_d = dict(task["arm"])
         rdir = runs_root / rid
-        td_p = rdir / "TRAIN_DONE.json"
-        w_p = rdir / "adapter_weights.safetensors"
-        hcd_cfg_p = rdir / "hcd_arm_config.json"
-        if td_p.is_file() and w_p.is_file() and hcd_cfg_p.is_file():
-            td_doc = json.loads(td_p.read_text(encoding="utf-8"))
-            if (
-                int(td_doc.get("completed_steps", 0)) == int(max_steps)
-                and td_doc.get("dataset_sha256") == ds_sha
-                and compute_model_dir_weights_sha256(w_p) == str(td_doc.get("weights_sha256") or "")
-            ):
-                return [sys.executable, "-c", "pass"], dict(os.environ), (w_dir / "logs" / f"g2_train_cached_{rid}.log")
+        if _is_valid_g2_train_bundle(rdir, rid, arm_d, str(task["spec_hash"])):
+            return [sys.executable, "-c", "pass"], dict(os.environ), (w_dir / "logs" / f"g2_train_cached_{rid}.log")
 
         cmd = [
             sys.executable,
@@ -2385,6 +2563,8 @@ def run_hcd_625_full_gatekeeper(
             "50",
             "--save_every_steps",
             "150",
+            "--resume_from_checkpoint",
+            "auto",
             "--disallow_oom_mb_backoff",
         ]
         if arm_d.get("teacher_chat_prefix_align"):
@@ -2403,15 +2583,61 @@ def run_hcd_625_full_gatekeeper(
         )
         return cmd, env, (w_dir / "logs" / f"g2_train_{rid}.log")
 
-    train_exec = run_dual_vllm_worker_pool(train_tasks, _train_cmd_builder, max_parallel_workers=max_parallel_streams)
+    train_exec = run_dual_vllm_worker_pool(
+        train_tasks,
+        _train_cmd_builder,
+        max_parallel_workers=max_parallel_streams,
+        subprocess_timeout_sec=int(train_timeout_sec),
+    )
+
+    def _is_valid_g2_audit_eval(rid: str, exp_adapter_w_sha: str, exp_spec_hash: str) -> bool:
+        aud_p = eval_root / f"audit_metrics_{rid}.json"
+        prov_p = eval_root / f"g2_eval_provenance_{rid}.json"
+        if not (aud_p.is_file() and prov_p.is_file()):
+            return False
+        try:
+            pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
+            if (
+                pdoc.get("run_id") != rid
+                or pdoc.get("adapter_weights_sha256") != exp_adapter_w_sha
+                or pdoc.get("spec_hash") != exp_spec_hash
+                or pdoc.get("hq_sha256") != hq_sha
+                or pdoc.get("ha_sha256") != ha_sha
+                or pdoc.get("vllm_v1_multiprocessing") != "0"
+            ):
+                return False
+            adoc = json.loads(aud_p.read_text(encoding="utf-8"))
+            gates = adoc.get("gates") or {}
+            gsm = gates.get("gsm8k_termination_1b") or {}
+            mh = gates.get("math_heldout_1600") or {}
+            mh_p0 = mh.get("plain_4shot_eos_only") or {}
+            return (
+                adoc.get("run_id") == rid
+                and int(gsm.get("n_items", 0)) == 1319
+                and mh.get("questions_sha256") == hq_sha
+                and mh.get("answers_sha256") == ha_sha
+                and int(mh_p0.get("n_items", 0)) == 1600
+                and "first_answer_accuracy" in mh_p0
+                and "self_terminated_accuracy" in mh_p0
+            )
+        except Exception:
+            return False
 
     eval_jobs: List[Dict[str, Any]] = []
+    pending_prov_to_write: List[Tuple[str, Dict[str, Any]]] = []
     merged_dirs_to_clean: List[Path] = []
     for arm in arm_specs:
         rdir = runs_root / arm.run_id
-        aud_json = eval_root / f"audit_metrics_{arm.run_id}.json"
-        if aud_json.is_file():
+        exp_sh = spec_hash_by_rid[arm.run_id]
+        if not _is_valid_g2_train_bundle(rdir, arm.run_id, asdict(arm), exp_sh):
+            raise RuntimeError(f"Post-train Gate G2 bundle/HCD provenance verification failed on {arm.run_id}!")
+        ad_w_sha = compute_model_dir_weights_sha256(rdir / "adapter_weights.safetensors")
+        if _is_valid_g2_audit_eval(arm.run_id, ad_w_sha, exp_sh):
             continue
+        for stale_p in eval_root.glob(f"audit_*_{arm.run_id}.json"):
+            stale_p.unlink(missing_ok=True)
+        (eval_root / f"g2_eval_provenance_{arm.run_id}.json").unlink(missing_ok=True)
+
         m_dst = assert_not_dev_shm_path(merged_root / f"_merged_{arm.run_id}", "g2_merged_dst")
         shutil.rmtree(m_dst, ignore_errors=True)
         exp_list = merge_saved_bundle_to_export_dir(rdir, m_dst, wise_ft_lambdas="1.0", bf16=True)
@@ -2426,6 +2652,19 @@ def run_hcd_625_full_gatekeeper(
                 "probe_jsonl": str(pr_p),
             }
         )
+        pending_prov_to_write.append(
+            (
+                arm.run_id,
+                {
+                    "run_id": arm.run_id,
+                    "adapter_weights_sha256": ad_w_sha,
+                    "spec_hash": exp_sh,
+                    "hq_sha256": hq_sha,
+                    "ha_sha256": ha_sha,
+                    "vllm_v1_multiprocessing": "0",
+                },
+            )
+        )
 
     try:
         eval_exec = (
@@ -2434,35 +2673,58 @@ def run_hcd_625_full_gatekeeper(
                 eval_jobs=eval_jobs,
                 heldout_questions_jsonl=hq_p,
                 heldout_answers_jsonl=ha_p,
+                subprocess_timeout_sec=int(eval_timeout_sec),
             )
             if eval_jobs
             else []
         )
+        for rid_w, p_payload in pending_prov_to_write:
+            write_strict_acceptance_json(eval_root / f"g2_eval_provenance_{rid_w}.json", p_payload)
     finally:
         for md in merged_dirs_to_clean:
             shutil.rmtree(md, ignore_errors=True)
 
     by_run_metrics: Dict[str, Any] = {}
     by_code_buckets: Dict[str, List[Dict[str, float]]] = {}
+    all_evals_full_1319_1600 = True
     for arm in arm_specs:
+        rdir = runs_root / arm.run_id
+        ad_w_sha = compute_model_dir_weights_sha256(rdir / "adapter_weights.safetensors")
+        if not _is_valid_g2_audit_eval(arm.run_id, ad_w_sha, spec_hash_by_rid[arm.run_id]):
+            all_evals_full_1319_1600 = False
+            raise RuntimeError(
+                f"Gate G2 post-eval verification failed on {arm.run_id} (requires 1,319 GSM8K + 1,600 Heldout-MATH & verified provenance)!"
+            )
         doc = json.loads((eval_root / f"audit_metrics_{arm.run_id}.json").read_text(encoding="utf-8"))
-        gates = doc.get("gates") or {}
-        gsm = gates.get("gsm8k_termination_1b") or {}
-        mh_p0 = ((gates.get("math_heldout_1600") or {}).get("plain_4shot_eos_only")) or {}
-        mh_fair = ((gates.get("math_heldout_1600") or {}).get("contract_fair_concise_boxed_eos_only")) or {}
+        gates = doc["gates"]
+        gsm = gates["gsm8k_termination_1b"]
+        mh_p0 = gates["math_heldout_1600"]["plain_4shot_eos_only"]
+        mh_fair = gates["math_heldout_1600"]["contract_fair_concise_boxed_eos_only"]
         rec = {
             "arm_code": arm.arm_code,
-            "gsm8k_first_answer_pct": 100.0 * float(gsm.get("first_answer_accuracy", 0.0)),
-            "gsm8k_self_terminated_pct": 100.0 * float(gsm.get("self_terminated_accuracy", 0.0)),
-            "gsm8k_natural_stop_pct": 100.0 * float(gsm.get("natural_eos_before_next_question_rate", gsm.get("final_natural_eos_rate", 0.0))),
-            "heldout1600_plain_first_answer_pct": 100.0 * float(mh_p0.get("first_answer_accuracy", 0.0)),
-            "heldout1600_plain_self_terminated_pct": 100.0 * float(mh_p0.get("self_terminated_accuracy", 0.0)),
-            "heldout1600_plain_natural_stop_pct": 100.0 * float(mh_p0.get("natural_eos_before_next_question_rate", mh_p0.get("final_natural_eos_rate", 0.0))),
-            "heldout1600_fair_first_answer_pct": 100.0 * float(mh_fair.get("first_answer_accuracy", 0.0)),
-            "heldout1600_fair_self_terminated_pct": 100.0 * float(mh_fair.get("self_terminated_accuracy", 0.0)),
+            "gsm8k_first_answer_pct": 100.0 * float(gsm["first_answer_accuracy"]),
+            "gsm8k_self_terminated_pct": 100.0 * float(gsm["self_terminated_accuracy"]),
+            "gsm8k_natural_stop_pct": 100.0 * float(gsm.get("natural_eos_before_next_question_rate", gsm["final_natural_eos_rate"])),
+            "heldout1600_plain_first_answer_pct": 100.0 * float(mh_p0["first_answer_accuracy"]),
+            "heldout1600_plain_self_terminated_pct": 100.0 * float(mh_p0["self_terminated_accuracy"]),
+            "heldout1600_plain_natural_stop_pct": 100.0 * float(mh_p0.get("natural_eos_before_next_question_rate", mh_p0["final_natural_eos_rate"])),
+            "heldout1600_fair_first_answer_pct": 100.0 * float(mh_fair["first_answer_accuracy"]),
+            "heldout1600_fair_self_terminated_pct": 100.0 * float(mh_fair["self_terminated_accuracy"]),
         }
         by_run_metrics[arm.run_id] = rec
         by_code_buckets.setdefault(arm.arm_code, []).append(rec)
+
+    uniq_seeds = sorted({int(s) for s in seeds})
+    full_protocol_ok = (
+        int(max_steps) == 625
+        and math.isclose(float(kd_ratio), 0.5, abs_tol=1e-9)
+        and (int(per_device_batch_size) * int(grad_accum_steps) == 16)
+        and int(lora_rank) == 8
+        and math.isclose(float(learning_rate), 2e-5, rel_tol=1e-6, abs_tol=1e-12)
+        and len(uniq_seeds) >= 3
+        and len(uniq_seeds) == len(seeds)
+        and all_evals_full_1319_1600
+    )
 
     arm_group_verdicts: Dict[str, Any] = {}
     for code, rows_c in by_code_buckets.items():
@@ -2475,6 +2737,7 @@ def run_hcd_625_full_gatekeeper(
             hcd_first_answer_pct=mean_fa,
             hcd_self_terminated_pct=mean_st,
             lora_scaling_points=lora_scaling_pareto_points,
+            require_five_lambda_grid=True,
         )
         arm_group_verdicts[code] = {
             "num_seeds": len(rows_c),
@@ -2487,7 +2750,6 @@ def run_hcd_625_full_gatekeeper(
 
     primary_chat = arm_group_verdicts.get("HCD_SKL_chat_keep", {}).get("pareto_and_go_evaluation", {})
     primary_bare = arm_group_verdicts.get("HCD_SKL_bare_keep", {}).get("pareto_and_go_evaluation", {})
-    full_protocol_ok = (int(max_steps) >= 625) and (abs(float(kd_ratio) - 0.5) < 1e-6) and (len(seeds) >= 3)
     gate_g2_go = bool(
         full_protocol_ok
         and invariance_rep["invariance_gate_passed"]
@@ -2548,7 +2810,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe_jsonl", default="")
     p.add_argument("--dataset_tag", default="qwen3_8b_step2_teacher_t")
     p.add_argument("--probe_tag", default="qwen3_probe")
-    p.add_argument("--max_steps", type=int, default=64)
+    p.add_argument("--max_steps", type=int, default=64, help="Steps for Demo-3 (default 64)")
+    p.add_argument("--g2_max_steps", type=int, default=625, help="Steps for Gate G2 full-protocol HCD (default 625; never overwrites explicit value)")
     p.add_argument("--kd_ratio", type=float, default=0.5)
     p.add_argument("--max_new_tokens", type=int, default=2048)
     p.add_argument("--batch_size", type=int, default=16)
@@ -2665,7 +2928,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.action == "hcd_625_gatekeeper":
         seed_list = [int(x.strip()) for x in str(args.seeds).split(",") if x.strip()]
-        eff_steps = int(args.max_steps) if int(args.max_steps) != 64 else 625
         rep = run_hcd_625_full_gatekeeper(
             work_dir=w_dir,
             student_model_path=args.student_model,
@@ -2676,7 +2938,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             heldout_answers_jsonl=assert_not_dev_shm_path(args.heldout_a_jsonl, "--heldout_a_jsonl"),
             dataset_tag=args.dataset_tag,
             probe_tag=args.probe_tag,
-            max_steps=eff_steps,
+            max_steps=int(args.g2_max_steps),
             kd_ratio=float(args.kd_ratio),
             seeds=seed_list,
             include_competitors_and_simpleopd_sweep=bool(args.include_competitors),
@@ -2761,6 +3023,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_or_orig_model_path=args.student_model,
             partner_or_crisp_model_path=args.teacher_model,
             probe_jsonl=pr_p,
+            max_new_tokens=int(args.max_new_tokens),
         )
         dst = out_p_opt or (w_dir / "demo4_topology_crisp_report.json")
         write_strict_acceptance_json(dst, rep)

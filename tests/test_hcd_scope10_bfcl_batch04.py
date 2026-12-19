@@ -703,10 +703,26 @@ def test_addendum4c_wave5_hcd_k0p5_invariance_pareto_gorilla_bfcl_and_batch04_31
         "ground_truth": [{"get_weather": {"city": ["San Francisco, CA", "San Francisco"], "unit": ["celsius", "C"], "notes": [""]}}],
     }
     gorilla_p.write_text(json.dumps(gorilla_row) + "\n", encoding="utf-8")
-    g_items, _, g_src = load_bfcl_slice(gorilla_p, require_official_file=True)
+    # Default require_official_file=True enforces 400 items (rejecting 1-row slice unless expected_official_num_items=1)
+    with pytest.raises(ValueError, match="item count mismatch"):
+        load_bfcl_slice(gorilla_p, require_official_file=True)
+    g_items, _, g_src = load_bfcl_slice(gorilla_p, require_official_file=True, expected_official_num_items=1)
     assert g_src == "official_gorilla_bfcl_simple_jsonl"
     assert check_bfcl_ast_match(g_items[0], ("get_weather", {"city": "San Francisco", "unit": "C"}))
     assert not check_bfcl_ast_match(g_items[0], ("get_weather", {"city": "Boston", "unit": "C"}))
+
+    # Reject serialized synthetic dump & mixed Gorilla/non-Gorilla files (`Opus P1-6` & `Astra P0-05`)
+    dumped_syn_p = tmp_path / "dumped_syn.jsonl"
+    syn_item = build_embedded_canonical_bfcl_slice()[0]
+    from dataclasses import asdict as _dc_asdict
+    dumped_syn_p.write_text(json.dumps(_dc_asdict(syn_item)) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="official_gorilla_bfcl_simple_jsonl"):
+        load_bfcl_slice(dumped_syn_p, require_official_file=True, expected_official_num_items=1)
+
+    mixed_p = tmp_path / "mixed_bfcl.jsonl"
+    mixed_p.write_text(json.dumps(gorilla_row) + "\n" + json.dumps(_dc_asdict(syn_item)) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Mixed Gorilla and non-Gorilla rows prohibited"):
+        load_bfcl_slice(mixed_p, require_official_file=False)
 
     # Reject synthetic BFCL cache in formal mode (`require_official_bfcl_source=True`)
     syn_cache = tmp_path / "syn_bfcl.json"
@@ -786,3 +802,258 @@ def test_addendum4c_wave5_hcd_k0p5_invariance_pareto_gorilla_bfcl_and_batch04_31
         (tmp_path / "out_sm2" / "smoke_isolated" / "llmneo_smoke_step3_master" / "acceptance_summary.json").read_text()
     )
     assert master_sm2["status"] == "INCOMPLETE_SKIPPED_NO_GATED_LLAMA"
+
+    # Reject empty pillar_filter (`,`) and 2-GPU `llmneo_step3_all_8gpu --pillar_filter P1` (`Opus P1-7` & `Astra P0-04`)
+    with pytest.raises(ValueError, match="Empty pillar selection"):
+        resolve_selected_pillars(",")
+    with pytest.raises(ValueError, match="requires all 4 pillars"):
+        batch04_main(
+            [
+                "--task",
+                "llmneo_step3_all_8gpu",
+                "--local_only",
+                "--pillar_filter",
+                "P1",
+                "--work_dir",
+                str(tmp_path / "w_bad8"),
+                "--prestage_assets_dir",
+                str(tmp_path / "pre_bad8"),
+                "--output_root",
+                str(tmp_path / "out_bad8"),
+            ]
+        )
+
+
+def test_r2_end_to_end_tiny_hcd_trainer_hetero_eos_subulp_cpd_and_g4_verdict(tmp_path: Path) -> None:
+    """
+    End-to-end Round-2 verification (`Opus P0-1` & `Astra P0-01, P0-02, P0-06, P1-01, P1-03, P1-04, P1-06, P1-08, P1-10`):
+      1. Real 2-step + probe + bundle merge execution of `run_train_kd_with_hcd_loss_override` on tiny local
+         Llama models with heterogeneous student EOS (`2`) vs chat-template teacher EOS (`3`) under
+         `--teacher_chat_prefix_align` and `kd_ratio=0.5`, plus non-HCD control `simpleopd_mask_kl` denominator check.
+      2. Sub-ULP `[0.0, 1e-9, 0.0]` CPD self-swap preserving exact `argmax == 1`.
+      3. 6-dose upper Pareto envelope removing dominated `lambda=0.75` (`58.75, 23.3125`) and enforcing 5-dose grid.
+      4. `compute_batch04_gate_g4_method_verdict` paired 2-pillar x 2-seed evaluation.
+    """
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast, PretrainedConfig
+
+    if not hasattr(PretrainedConfig, "dtype"):
+        PretrainedConfig.dtype = property(  # type: ignore[assignment]
+            lambda self: getattr(self, "torch_dtype", None),
+            lambda self, v: setattr(self, "torch_dtype", v),
+        )
+
+    from neo_modern.batch04_8xh200_lane_runner import compute_batch04_gate_g4_method_verdict
+    from neo_modern.colab_demos_and_dual_vllm import DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT
+    from neo_modern.eval_harness import compute_model_dir_weights_sha256
+    from neo_modern.hcd import (
+        build_nondominated_upper_pareto_frontier,
+        evaluate_above_lora_scaling_pareto_curve,
+        run_train_kd_with_hcd_loss_override,
+        verify_hcd_arm_config_file,
+    )
+    from neo_modern.train_kd import merge_saved_bundle_to_export_dir
+
+    # 1. Sub-ULP `[0.0, 1e-9, 0.0]` self-swap preserves argmax == 1 (`Astra P1-06`)!
+    z_sub = torch.tensor([[0.0, 1.0e-9, 0.0]], dtype=torch.float32)
+    assert int(torch.argmax(z_sub, dim=-1).item()) == 1
+    lq_sub, diag_sub = cpd_hazard_swap_logprobs(z_sub, z_sub, stop_token_ids=[2])
+    assert int(torch.argmax(lq_sub, dim=-1).item()) == 1
+    assert diag_sub["cpd_max_prob_norm_error"] < 1e-5
+
+    # 2. Non-dominated upper Pareto envelope removes dominated `lambda=0.75` `(58.75, 23.3125)` (`Astra P1-04` & `Opus P1-3`)
+    frontier, doses = build_nondominated_upper_pareto_frontier(DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT)
+    assert doses == [0.0, 0.25, 0.5, 0.75, 1.0, 1.25]
+    assert all(abs(vx - 58.75) > 1e-4 for vx, _ in frontier)  # dominated lambda=0.75 removed!
+    ev5 = evaluate_above_lora_scaling_pareto_curve(
+        hcd_first_answer_pct=61.0,
+        hcd_self_terminated_pct=34.5,
+        lora_scaling_points=DEFAULT_STEP2_KCHAT_LORA_SCALING_PARETO_PCT,
+        require_five_lambda_grid=True,
+    )
+    assert ev5["five_lambda_grid_verified"] is True
+    assert ev5["method_paper_go"] is True
+
+    # 3. Real end-to-end 2-step + probe + merge tiny-Llama `run_train_kd_with_hcd_loss_override` with hetero EOS (`2` vs `3`)!
+    vocab_map = {
+        "<pad>": 0,
+        "<bos>": 1,
+        "<eos_stu>": 2,
+        "<eos_tea>": 3,
+        "<unk>": 4,
+        "user": 5,
+        "assistant": 6,
+        "solve": 7,
+        "math": 8,
+        "x": 9,
+        "equals": 10,
+        "five": 11,
+        "seven": 12,
+        "boxed": 13,
+    }
+    for extra_i in range(14, 32):
+        vocab_map[f"tok{extra_i}"] = extra_i
+
+    def _save_tiny_model_and_tok(target_dir: Path, eos_tok: str, eos_id: int, with_chat_tmpl: bool) -> None:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tk_core = Tokenizer(WordLevel(vocab=vocab_map, unk_token="<unk>"))
+        tk_core.pre_tokenizer = Whitespace()
+        fast_tok = PreTrainedTokenizerFast(
+            tokenizer_object=tk_core,
+            bos_token="<bos>",
+            eos_token=eos_tok,
+            pad_token="<pad>",
+            unk_token="<unk>",
+        )
+        if with_chat_tmpl:
+            fast_tok.chat_template = (
+                "{% for m in messages %}{{ m['role'] }} {{ m['content'] }} {% endfor %}{% if add_generation_prompt %}assistant {% endif %}"
+            )
+        fast_tok.save_pretrained(str(target_dir))
+        cfg_m = LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            bos_token_id=1,
+            eos_token_id=eos_id,
+            pad_token_id=0,
+        )
+        mdl = LlamaForCausalLM(cfg_m)
+        mdl.save_pretrained(str(target_dir))
+
+    stu_dir = tmp_path / "tiny_stu_base"
+    tea_dir = tmp_path / "tiny_tea_chat"
+    _save_tiny_model_and_tok(stu_dir, "<eos_stu>", 2, with_chat_tmpl=False)
+    _save_tiny_model_and_tok(tea_dir, "<eos_tea>", 3, with_chat_tmpl=True)
+
+    ds_p = tmp_path / "train_ds.jsonl"
+    pr_p = tmp_path / "probe_ds.jsonl"
+    ds_rows = [
+        {"id": f"tr_{i}", "prompt": "solve math x", "response": "x equals five boxed five" if i % 2 == 0 else "x equals seven boxed seven"}
+        for i in range(12)
+    ]
+    ds_p.write_text("\n".join(json.dumps(r) for r in ds_rows) + "\n", encoding="utf-8")
+    pr_p.write_text("\n".join(json.dumps(r) for r in ds_rows[:4]) + "\n", encoding="utf-8")
+
+    out_hcd = tmp_path / "out_hcd_e2e"
+    base_argv = [
+        "--student_model",
+        str(stu_dir),
+        "--teacher_model",
+        str(tea_dir),
+        "--dataset_jsonl",
+        str(ds_p),
+        "--probe_jsonl",
+        str(pr_p),
+        "--require_probe",
+        "--output_dir",
+        str(out_hcd),
+        "--run_id",
+        "e2e_hcd_hetero_eos_r4",
+        "--spec_hash",
+        "0123456789abcdef",
+        "--parameterization",
+        "lora",
+        "--scaling_rule",
+        "alpha_2r",
+        "--lora_rank",
+        "4",
+        "--ref_rank",
+        "4",
+        "--ref_scaling",
+        "2.0",
+        "--learning_rate",
+        "1e-3",
+        "--objective",
+        "skl",
+        "--kd_ratio",
+        "0.5",
+        "--eos_kd_mode",
+        "masked",
+        "--teacher_chat_prefix_align",
+        "--cutoff_len",
+        "64",
+        "--per_device_batch_size",
+        "2",
+        "--grad_accum_steps",
+        "2",
+        "--max_steps",
+        "2",
+        "--eval_probe_every",
+        "1",
+        "--save_every_steps",
+        "2",
+        "--no_bf16",
+        "--no_gradient_checkpointing",
+    ]
+    res_hcd = run_train_kd_with_hcd_loss_override(
+        base_argv,
+        arm_mode="hcd",
+        content_objective="skl",
+        stop_mode="keep",
+        mu_stop=1.0,
+    )
+    assert res_hcd["completed_steps"] == 2
+    assert (out_hcd / "TRAIN_DONE.json").is_file()
+    assert (out_hcd / "probe_trace.jsonl").is_file()
+    w_sha = compute_model_dir_weights_sha256(out_hcd / "adapter_weights.safetensors")
+    assert verify_hcd_arm_config_file(
+        out_hcd / "hcd_arm_config.json",
+        expected_run_id="e2e_hcd_hetero_eos_r4",
+        expected_spec_hash="0123456789abcdef",
+        expected_weights_sha256=w_sha,
+        expected_arm_mode="hcd",
+        expected_content_objective="skl",
+        expected_stop_mode="keep",
+        expected_mu_stop=1.0,
+        expected_kl_orig_coef=0.5,
+        expected_kd_ratio=0.5,
+        expected_prefix_align=True,
+    )
+    merged_out = tmp_path / "merged_hcd_e2e"
+    merged_list = merge_saved_bundle_to_export_dir(out_hcd, merged_out, wise_ft_lambdas="1.0", bf16=False)
+    assert Path(merged_list[0][1]).is_dir()
+
+    # Also verify non-HCD competitor `simpleopd_mask_kl` runs cleanly through the same locked trainer entrypoint (`Astra P1-01`)
+    out_sopd = tmp_path / "out_sopd_e2e"
+    sopd_argv = [out_sopd.as_posix() if x == str(out_hcd) else ("e2e_sopd_r4" if x == "e2e_hcd_hetero_eos_r4" else x) for x in base_argv]
+    res_sopd = run_train_kd_with_hcd_loss_override(
+        sopd_argv,
+        arm_mode="simpleopd_mask_kl",
+        content_objective="rkl",
+        stop_mode="free",
+        mu_stop=0.0,
+        kl_orig_coef=0.25,
+    )
+    assert res_sopd["completed_steps"] == 2
+
+    # 4. `compute_batch04_gate_g4_method_verdict` positive & negative checks (`Astra P1-10`)
+    mock_lanes_go = {
+        "P1_QWEN3_8B_FROM_32B": {
+            "heldout1600_plain_by_run": {
+                "s3_qwen3_8b_base_from32b_armHCD_r8_lr2e-05_s31001": {"first_answer_pct": 71.0, "self_terminated_pct": 46.0},
+                "s3_qwen3_8b_base_from32b_armP_r8_lr2e-05_s31001": {"first_answer_pct": 71.5, "self_terminated_pct": 39.0},
+                "s3_qwen3_8b_base_from32b_armKchat_r8_lr2e-05_s31001": {"first_answer_pct": 71.2, "self_terminated_pct": 38.5},
+                "s3_qwen3_8b_base_from32b_armHCD_r8_lr2e-05_s31002": {"first_answer_pct": 70.8, "self_terminated_pct": 45.5},
+                "s3_qwen3_8b_base_from32b_armP_r8_lr2e-05_s31002": {"first_answer_pct": 71.0, "self_terminated_pct": 39.5},
+                "s3_qwen3_8b_base_from32b_armKchat_r8_lr2e-05_s31002": {"first_answer_pct": 71.4, "self_terminated_pct": 40.0},
+            }
+        },
+        "P3_LLAMA31_8B": {
+            "heldout1600_plain_by_run": {
+                "s3_llama31_8b_base_armHCD_r8_lr2e-05_s31001": {"first_answer_pct": 52.0, "self_terminated_pct": 44.0},
+                "s3_llama31_8b_base_armP_r8_lr2e-05_s31001": {"first_answer_pct": 52.5, "self_terminated_pct": 37.0},
+                "s3_llama31_8b_base_armKchat_r8_lr2e-05_s31001": {"first_answer_pct": 52.2, "self_terminated_pct": 38.0},
+                "s3_llama31_8b_base_armHCD_r8_lr2e-05_s31002": {"first_answer_pct": 51.8, "self_terminated_pct": 43.5},
+                "s3_llama31_8b_base_armP_r8_lr2e-05_s31002": {"first_answer_pct": 52.0, "self_terminated_pct": 37.5},
+                "s3_llama31_8b_base_armKchat_r8_lr2e-05_s31002": {"first_answer_pct": 51.9, "self_terminated_pct": 38.0},
+            }
+        },
+    }
+    v_go = compute_batch04_gate_g4_method_verdict(mock_lanes_go)
+    assert v_go["evaluated"] is True and v_go["gate_g4_method_go"] is True

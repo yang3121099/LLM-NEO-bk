@@ -404,31 +404,64 @@ def _parse_single_bfcl_jsonl_row(row: Mapping[str, Any]) -> Tuple[BfclSimpleItem
     )
 
 
+OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS: int = 400
+
+
 def load_bfcl_slice(
     jsonl_path: Optional[Path] = None,
     *,
     require_official_file: bool = False,
+    expected_official_num_items: Optional[int] = OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS,
+    expected_official_sha256: str = "",
 ) -> Tuple[List[BfclSimpleItem], str, str]:
     """
     Load pre-staged `bfcl_simple.jsonl` (official Gorilla BFCL or normalized JSONL).
-    When `require_official_file=True` (formal non-smoke `Batch-04` acceptance, `Addendum 4C §2 Gate G4`),
-    fails closed if `jsonl_path` is missing instead of silently falling back to `embedded_synthetic_tool_ast_60`.
+    When `require_official_file=True` (`Opus P1-6` & `Astra P0-05` strict formal gate):
+      - Requires `jsonl_path` on disk.
+      - Requires EVERY row to follow official Gorilla BFCL schema (`question, function, ground_truth`) — zero mixed files,
+        zero serialized synthetic dumps (`prestaged_bfcl_simple_jsonl` rejected!).
+      - Enforces unique unpadded `item_id`s, `expected_official_num_items` (400 for official BFCL simple),
+        and optional pinned `expected_official_sha256` from `step3_corpora_manifest.json`.
     """
     if jsonl_path is not None and Path(jsonl_path).is_file():
         raw_bytes = Path(jsonl_path).read_bytes()
         digest = hashlib.sha256(raw_bytes).hexdigest()
+        if expected_official_sha256.strip() and digest != expected_official_sha256.strip().lower():
+            raise ValueError(
+                f"Official BFCL SHA-256 mismatch on {jsonl_path}: disk={digest} != manifest={expected_official_sha256}"
+            )
         items: List[BfclSimpleItem] = []
-        saw_gorilla = False
-        for line in raw_bytes.decode("utf-8").splitlines():
+        seen_ids = set()
+        gorilla_flags: List[bool] = []
+        for line_no, line in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
             row = json.loads(line)
             parsed_it, is_gorilla = _parse_single_bfcl_jsonl_row(row)
+            if not parsed_it.item_id or parsed_it.item_id != parsed_it.item_id.strip():
+                raise ValueError(f"Empty or whitespace-padded BFCL item_id {parsed_it.item_id!r} at line {line_no}!")
+            if parsed_it.item_id in seen_ids:
+                raise ValueError(f"Duplicate BFCL item_id {parsed_it.item_id!r} at line {line_no} in {jsonl_path}!")
+            seen_ids.add(parsed_it.item_id)
             items.append(parsed_it)
-            saw_gorilla = saw_gorilla or is_gorilla
+            gorilla_flags.append(bool(is_gorilla))
         if not items:
             raise ValueError(f"Pre-staged BFCL file {jsonl_path} contains 0 valid items!")
-        src_tag = "official_gorilla_bfcl_simple_jsonl" if saw_gorilla else "prestaged_bfcl_simple_jsonl"
+        if any(gorilla_flags) and not all(gorilla_flags):
+            raise ValueError(f"Mixed Gorilla and non-Gorilla rows prohibited in {jsonl_path} (`Opus P1-6` / `Astra P0-05`)!")
+        all_gorilla = all(gorilla_flags)
+        src_tag = "official_gorilla_bfcl_simple_jsonl" if all_gorilla else "prestaged_bfcl_simple_jsonl"
+        if require_official_file:
+            if src_tag != "official_gorilla_bfcl_simple_jsonl":
+                raise ValueError(
+                    f"Formal evaluation requires official Gorilla BFCL schema (`official_gorilla_bfcl_simple_jsonl`), "
+                    f"got {src_tag!r} in {jsonl_path} (serialized synthetic/custom slices prohibited)!"
+                )
+            if expected_official_num_items is not None and len(items) != int(expected_official_num_items):
+                raise ValueError(
+                    f"Official Gorilla BFCL simple item count mismatch in {jsonl_path}: "
+                    f"got {len(items)} != expected {expected_official_num_items}!"
+                )
         return items, digest, src_tag
 
     if require_official_file:
@@ -776,9 +809,16 @@ def evaluate_model_on_bfcl_three_score_hf_or_vllm(
     bfcl_jsonl_path: Optional[Path] = None,
     max_new_tokens: int = 256,
     require_official_file: bool = False,
+    expected_official_num_items: Optional[int] = OFFICIAL_GORILLA_BFCL_SIMPLE_NUM_ITEMS,
+    expected_official_sha256: str = "",
 ) -> Dict[str, Any]:
     """Driver accepting deterministic batch generator `generate_fn(prompts, stop_strings, max_tokens)`."""
-    items, digest, src_kind = load_bfcl_slice(bfcl_jsonl_path, require_official_file=require_official_file)
+    items, digest, src_kind = load_bfcl_slice(
+        bfcl_jsonl_path,
+        require_official_file=require_official_file,
+        expected_official_num_items=expected_official_num_items,
+        expected_official_sha256=expected_official_sha256,
+    )
     raw_prompts = [format_bfcl_prompt(it, wrapped_contract=False) for it in items]
     wrap_prompts = [format_bfcl_prompt(it, wrapped_contract=True) for it in items]
 

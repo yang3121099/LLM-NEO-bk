@@ -560,23 +560,22 @@ def _load_selected_base_projection_weights(base_model_dir: Path) -> Dict[str, to
 
 
 def _compute_model_metadata_files_sha256(model_path: str | Path) -> str:
-    """Hash all local non-weight config & tokenizer files (`*.json`, `*.model`, `*.tiktoken`, `merges.txt`, `vocab.*`)."""
+    """Recursively hash ALL local non-weight config/tokenizer/template files (`<= 32 MiB`, including `chat_template.jinja`, subdirectories, etc.)."""
     p = Path(str(model_path).rstrip("/\\"))
     if not p.is_dir():
         return ""
+    weight_exts = (".safetensors", ".bin", ".pt", ".pth", ".ot", ".msgpack", ".h5", ".gguf", ".onnx")
     h = hashlib.sha256()
-    meta_files = sorted(
-        fp
-        for fp in p.iterdir()
-        if fp.is_file()
-        and not fp.name.endswith((".safetensors", ".bin", ".pt", ".pth", ".ot", ".msgpack", ".h5"))
-        and (
-            fp.name.endswith((".json", ".model", ".tiktoken", ".txt", ".spm"))
-            or fp.name.startswith(("tokenizer", "vocab", "merges", "special_tokens", "added_tokens", "config", "generation_config"))
-        )
-    )
-    for fp in meta_files:
-        h.update(fp.name.encode("utf-8") + b"\0" + fp.read_bytes() + b"\0")
+    rel_entries: List[Tuple[str, Path]] = []
+    for fp in p.rglob("*"):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(p).as_posix()
+        if rel.startswith(".git/") or fp.name.endswith(weight_exts) or fp.stat().st_size > 32 * 1024 * 1024:
+            continue
+        rel_entries.append((rel, fp))
+    for rel, fp in sorted(rel_entries, key=lambda x: x[0]):
+        h.update(rel.encode("utf-8") + b"\0" + fp.read_bytes() + b"\0")
     return h.hexdigest()
 def _infer_lr_from_run_id(run_id: str) -> Optional[float]:
     m = re.search(r"_lr([0-9]+(?:p[0-9]+)?e-[0-9]+)", run_id)

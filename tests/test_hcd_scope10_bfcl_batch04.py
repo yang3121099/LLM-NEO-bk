@@ -487,7 +487,13 @@ def test_round3_dual_vllm_util_patch_permissive_eos_bfcl_cache_and_single_gpu_gu
     sha_after = _compute_model_metadata_files_sha256(snap_dir)
     assert sha_before != sha_after
     (snap_dir / "tokenizer.4.40.0.json").write_text('{"version": "4.40.0"}', encoding="utf-8")
-    assert _compute_model_metadata_files_sha256(snap_dir) != sha_after
+    sha_tok = _compute_model_metadata_files_sha256(snap_dir)
+    assert sha_tok != sha_after
+    (snap_dir / "chat_template.jinja").write_text("{{ messages[0]['content'] }}", encoding="utf-8")
+    sha_jinja = _compute_model_metadata_files_sha256(snap_dir)
+    assert sha_jinja != sha_tok
+    (snap_dir / "chat_template.jinja").write_text("{{ messages[0]['content'] }}<|im_end|>", encoding="utf-8")
+    assert _compute_model_metadata_files_sha256(snap_dir) != sha_jinja
 
     # Empty probe file (`max_llama_probe_rows=0`) and padded `item_id` (`"bfcl_00 "`) rejected (`Astra R5 #1`)
     assert not _is_valid_cached_bfcl_json(
